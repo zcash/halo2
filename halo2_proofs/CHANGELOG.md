@@ -7,6 +7,12 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+- Batch verification caches bounded instance-commitment window tables in the
+  parameters and evaluates public instance columns in lockstep across proofs.
+  Larger columns retain the generic MSM path; parameter serialization and
+  transcript commitments are unchanged.
+
 ## [0.4.2] - 2026-11-26
 ### Added
 - Default-enabled `glv` feature flag that enables `pasta_curves/glv` for MSM
