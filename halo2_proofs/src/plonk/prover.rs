@@ -1,6 +1,5 @@
 use ff::Field;
-use group::Curve;
-use rand_core::RngCore;
+use rand_core::Rng;
 use std::iter;
 use std::ops::RangeTo;
 
@@ -13,7 +12,7 @@ use super::{
     ChallengeY, Error, ProvingKey,
 };
 use crate::{
-    arithmetic::{eval_polynomial, CurveAffine},
+    arithmetic::{eval_polynomial, CurveAffine, CurveExt},
     circuit::Value,
     plonk::Assigned,
     poly::{
@@ -35,7 +34,7 @@ use crate::{
 pub fn create_proof<
     C: CurveAffine,
     E: EncodedChallenge<C>,
-    R: RngCore,
+    R: Rng,
     T: TranscriptWrite<C, E>,
     ConcreteCircuit: Circuit<C::Scalar>,
 >(
@@ -90,13 +89,16 @@ pub fn create_proof<
                     Ok(poly)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let instance_commitments_projective: Vec<_> = instance_values
+            let instance_commitments_projective: Vec<_> = instance
                 .iter()
-                .map(|poly| params.commit_lagrange(poly, Blind::default()))
+                .map(|values| params.commit_lagrange_instance(values))
                 .collect();
             let mut instance_commitments =
                 vec![C::identity(); instance_commitments_projective.len()];
-            C::Curve::batch_normalize(&instance_commitments_projective, &mut instance_commitments);
+            C::Curve::batch_normalize_vartime(
+                &instance_commitments_projective,
+                &mut instance_commitments,
+            );
             let instance_commitments = instance_commitments;
             drop(instance_commitments_projective);
 
@@ -308,7 +310,10 @@ pub fn create_proof<
                 .map(|(poly, blind)| params.commit_lagrange(poly, *blind))
                 .collect();
             let mut advice_commitments = vec![C::identity(); advice_commitments_projective.len()];
-            C::Curve::batch_normalize(&advice_commitments_projective, &mut advice_commitments);
+            C::Curve::batch_normalize_vartime(
+                &advice_commitments_projective,
+                &mut advice_commitments,
+            );
             let advice_commitments = advice_commitments;
             drop(advice_commitments_projective);
 
@@ -725,6 +730,27 @@ pub fn create_proof<
 }
 
 #[test]
+fn test_commit_instance() {
+    use pasta_curves::{EqAffine, Fp};
+
+    let params: Params<EqAffine> = Params::new(3);
+    let domain = crate::poly::EvaluationDomain::new(1, 3);
+    let instance = [Fp::from(3), Fp::ZERO, Fp::from(5)];
+
+    for instance in [&[][..], &instance[..]] {
+        let mut poly = domain.empty_lagrange();
+        for (coefficient, value) in poly.iter_mut().zip(instance.iter()) {
+            *coefficient = *value;
+        }
+
+        assert_eq!(
+            params.commit_lagrange_instance(instance),
+            params.commit_lagrange(&poly, Blind::default())
+        );
+    }
+}
+
+#[test]
 fn test_create_proof() {
     use crate::{
         circuit::SimpleFloorPlanner,
@@ -732,7 +758,8 @@ fn test_create_proof() {
         transcript::{Blake2bWrite, Challenge255},
     };
     use pasta_curves::EqAffine;
-    use rand_core::OsRng;
+    use rand::rngs::SysRng;
+    use rand_core::UnwrapErr;
 
     #[derive(Clone, Copy)]
     struct MyCircuit;
@@ -768,7 +795,7 @@ fn test_create_proof() {
         &pk,
         &[MyCircuit, MyCircuit],
         &[],
-        OsRng,
+        UnwrapErr(SysRng),
         &mut transcript,
     );
     assert!(matches!(proof.unwrap_err(), Error::InvalidInstances));
@@ -779,7 +806,7 @@ fn test_create_proof() {
         &pk,
         &[MyCircuit, MyCircuit],
         &[&[], &[]],
-        OsRng,
+        UnwrapErr(SysRng),
         &mut transcript,
     )
     .expect("proof generation should not fail");

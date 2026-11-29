@@ -4,11 +4,13 @@
 //! [halo]: https://eprint.iacr.org/2019/1021
 
 use super::{Coeff, LagrangeCoeff, Polynomial};
-use crate::arithmetic::{best_fft, best_multiexp, parallelize, CurveAffine, CurveExt};
+use crate::arithmetic::{
+    best_fft, best_multiexp, best_multiexp_public, parallelize, CurveAffine, CurveExt,
+};
 use crate::helpers::CurveRead;
 
 use ff::{Field, PrimeField};
-use group::{prime::PrimeCurveAffine, Curve, Group};
+use group::Group;
 use std::ops::{Add, AddAssign, Mul, MulAssign};
 
 mod msm;
@@ -67,14 +69,14 @@ impl<C: CurveAffine> Params<C> {
         let g = {
             let mut g = vec![C::identity(); n as usize];
             parallelize(&mut g, |g, starts| {
-                C::Curve::batch_normalize(&g_projective[starts..(starts + g.len())], g);
+                C::Curve::batch_normalize_vartime(&g_projective[starts..(starts + g.len())], g);
             });
             g
         };
 
         // Let's evaluate all of the Lagrange basis polynomials
         // using an inverse FFT.
-        let mut alpha_inv = <<C as PrimeCurveAffine>::Curve as Group>::Scalar::ROOT_OF_UNITY_INV;
+        let mut alpha_inv = <<C as group::CurveAffine>::Curve as Group>::Scalar::ROOT_OF_UNITY_INV;
         for _ in k..C::Scalar::S {
             alpha_inv = alpha_inv.square();
         }
@@ -90,7 +92,7 @@ impl<C: CurveAffine> Params<C> {
         let g_lagrange = {
             let mut g_lagrange = vec![C::identity(); n as usize];
             parallelize(&mut g_lagrange, |g_lagrange, starts| {
-                C::Curve::batch_normalize(
+                C::Curve::batch_normalize_vartime(
                     &g_lagrange_projective[starts..(starts + g_lagrange.len())],
                     g_lagrange,
                 );
@@ -100,8 +102,8 @@ impl<C: CurveAffine> Params<C> {
         };
 
         let hasher = C::CurveExt::hash_to_curve("Halo2-Parameters");
-        let w = hasher(&[1]).to_affine();
-        let u = hasher(&[2]).to_affine();
+        let w = hasher(&[1]).to_affine_vartime();
+        let u = hasher(&[2]).to_affine_vartime();
 
         Params {
             k,
@@ -147,6 +149,28 @@ impl<C: CurveAffine> Params<C> {
         tmp_bases.push(self.w);
 
         best_multiexp::<C>(&tmp_scalars, &tmp_bases)
+    }
+
+    /// This commits to an instance polynomial using its evaluations over the $2^k$ size
+    /// evaluation domain. The commitment has no blinding factor, because instance
+    /// polynomials are public.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `instance.len() <= 1 << k`.
+    pub(crate) fn commit_lagrange_instance(&self, instance: &[C::Scalar]) -> C::Curve {
+        assert!(instance.len() <= self.n as usize);
+
+        let mut tmp_scalars = Vec::with_capacity(instance.len() + 1);
+        let mut tmp_bases = Vec::with_capacity(instance.len() + 1);
+
+        tmp_scalars.extend(instance);
+        tmp_scalars.push(Blind::default().0);
+
+        tmp_bases.extend(&self.g_lagrange[..instance.len()]);
+        tmp_bases.push(self.w);
+
+        best_multiexp_public::<C>(&tmp_scalars, &tmp_bases)
     }
 
     /// Generates an empty multiscalar multiplication struct using the
@@ -259,7 +283,8 @@ impl<F: Field> MulAssign<F> for Blind<F> {
 fn test_commit_lagrange_epaffine() {
     const K: u32 = 6;
 
-    use rand_core::OsRng;
+    use rand::rngs::SysRng;
+    use rand_core::UnwrapErr;
 
     use crate::pasta::{EpAffine, Fq};
     let params = Params::<EpAffine>::new(K);
@@ -273,7 +298,7 @@ fn test_commit_lagrange_epaffine() {
 
     let b = domain.lagrange_to_coeff(a.clone());
 
-    let alpha = Blind(Fq::random(OsRng));
+    let alpha = Blind(Fq::random(&mut UnwrapErr(SysRng)));
 
     assert_eq!(params.commit(&b, alpha), params.commit_lagrange(&a, alpha));
 }
@@ -282,7 +307,8 @@ fn test_commit_lagrange_epaffine() {
 fn test_commit_lagrange_eqaffine() {
     const K: u32 = 6;
 
-    use rand_core::OsRng;
+    use rand::rngs::SysRng;
+    use rand_core::UnwrapErr;
 
     use crate::pasta::{EqAffine, Fp};
     let params = Params::<EqAffine>::new(K);
@@ -296,7 +322,7 @@ fn test_commit_lagrange_eqaffine() {
 
     let b = domain.lagrange_to_coeff(a.clone());
 
-    let alpha = Blind(Fp::random(OsRng));
+    let alpha = Blind(Fp::random(&mut UnwrapErr(SysRng)));
 
     assert_eq!(params.commit(&b, alpha), params.commit_lagrange(&a, alpha));
 }
@@ -306,7 +332,8 @@ fn test_opening_proof() {
     const K: u32 = 6;
 
     use ff::Field;
-    use rand_core::OsRng;
+    use rand::rngs::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::{
         commitment::{Blind, Params},
@@ -318,7 +345,7 @@ fn test_opening_proof() {
         Blake2bRead, Blake2bWrite, Challenge255, Transcript, TranscriptRead, TranscriptWrite,
     };
 
-    let rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
 
     let params = Params::<EpAffine>::new(K);
     let mut params_buffer = vec![];
@@ -333,9 +360,9 @@ fn test_opening_proof() {
         *a = Fq::from(i as u64);
     }
 
-    let blind = Blind(Fq::random(rng));
+    let blind = Blind(Fq::random(&mut rng));
 
-    let p = params.commit(&px, blind).to_affine();
+    let p = params.commit(&px, blind).to_affine_vartime();
 
     let mut transcript = Blake2bWrite::<Vec<u8>, EpAffine, Challenge255<EpAffine>>::init(vec![]);
     transcript.write_point(p).unwrap();
