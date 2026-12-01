@@ -11,6 +11,144 @@ and this project adheres to Rust's notion of
   - Duplicate assignments to the same lookup-table cell now return a table
     overwrite error before mutating the fixed-column assignment backend.
 
+## [0.4.2] - 2026-11-26
+### Added
+- Default-enabled `glv` feature flag that enables `pasta_curves/glv` for MSM
+  optimisations.
+
+### Changed
+- Verifier MSM evaluation and public instance commitments try the curve's
+  variable-time MSM hook before the generic signed-Booth implementation.
+  Witness-bearing prover MSMs retain the existing implementation.
+- Verification batches multi-opening denominators into one inversion and avoids
+  redundant IPA coefficient and MSM allocations. Batch verification applies
+  random weights during coefficient generation and coalesces commitment terms
+  once before the final MSM.
+  - **Breaking change:** The `Unpin`, `UnwindSafe`, and `RefUnwindSafe` auto
+    trait impls for `poly::commitment::{MSM, Guard}` and `plonk::SingleVerifier`
+    now have stricter bounds on the curve's base field and its `PrimeField::Repr`,
+    due to cached field representations and buffered terms. `Guard`'s `Unpin`
+    and `UnwindSafe` impls additionally require the corresponding trait on the
+    affine curve type `C`. The `UnwindSafe` and `RefUnwindSafe` impls for
+    `poly::multiopen::VerifierQuery` also now require `RefUnwindSafe` on
+    `<C::Base as PrimeField>::Repr`.
+    Generic downstream code relying on the previous bounds may need updating.
+    The impact is considered negligible: these verification objects are normally
+    constructed and consumed without pinning or crossing a `catch_unwind`
+    boundary, and neither initialization nor ordinary verification requires
+    these traits. The concrete `pasta_curves` implementations retain all of
+    these traits, and `Send` and `Sync` are unchanged.
+
+## [0.4.1] - 2026-10-26
+### Changed
+- `halo2_proofs::arithmetic::best_multiexp` now uses signed Booth recoding to
+  reduce its Pippenger bucket count. It computes each scalar's canonical
+  representation once per MSM rather than once per window, and derives its
+  window schedule from that representation instead of assuming a 256-bit
+  scalar.
+- `halo2_proofs::plonk::verify_proof` now computes instance commitments
+  directly from their supplied Lagrange coefficients, without zero-padding to
+  the evaluation domain, and batch-normalizes them when verifying at least
+  four commitments.
+- `halo2_proofs::plonk::create_proof` now commits directly to the supplied
+  instance values instead of zero-padding them to the evaluation domain first.
+- `halo2_proofs::arithmetic::best_multiexp` now uses serial window
+  accumulation when only one worker is available.
+
+## [0.4.0] - 2026-09-29
+### Added
+- `halo2_proofs::plonk::VerifyingKey::dump_vesta_lean_fixture_honest_with_proof_bytes`
+  and `dump_vesta_lean_fixture_match_only_with_proof_bytes` (behind the
+  `unstable-verifier-fingerprint` feature flag): as the existing exporters,
+  additionally given the proof byte string the verifier consumed, which the
+  fixture then carries hex-encoded as `capturedProofHex`. The exporter checks
+  that re-serializing the recorded proof reads (`write_point`, `write_scalar`,
+  in read order) reproduces the supplied bytes exactly, so the emitted typed
+  proof is their canonical parse. This lets a consumer check its own
+  proof-string decoder against the bytes the deployed verifier read.
+- Every Lean fixture the `unstable-verifier-fingerprint` exporters emit now
+  carries `capturedPinnedKeyDescription`: the exact compact `Debug` rendering
+  of the pinned verifying key that `VerifyingKey::from_parts` hashes into
+  `transcript_repr`. The exporter re-hashes it and checks the scalar before
+  emitting, so a consumer can recompute the key digest and read the pinned
+  fields instead of trusting the captured scalar.
+- `halo2_proofs::circuit::AssignedCell::evaluate_vartime`
+- `halo2_proofs::circuit::Value::evaluate_vartime`
+- `halo2_proofs::plonk::Assigned::evaluate_vartime`
+
+### Changed
+- The minimum supported Rust version is now 1.88.
+- Migrated to `ff 0.14`, `group 0.14`, `rand_core 0.10`, `pasta_curves 0.6`.
+- `halo2_proofs::plonk::create_proof` now has an `R: rand_core::Rng` bound,
+  replacing the deprecated `rand_core::RngCore`. `Rng` is the infallible half
+  of the new fallible RNG interface, so a fallible source such as
+  `getrandom::SysRng` must be wrapped in `rand_core::UnwrapErr` (which panics
+  on failure, matching the old `rand_core::OsRng` behaviour).
+- The `batch` feature flag now enables an optional `rand` dependency with its
+  `sys_rng` feature, instead of `rand_core/getrandom`.
+- The following APIs now have a `pasta_curves::arithmetic::VartimeField` bound
+  and make use of variable-time inversions for improved performance:
+  - `halo2_proofs::arithmetic::lagrange_interpolate`
+  - `halo2_proofs::dev::MockProver`
+  - `halo2_proofs::plonk::FloorPlanner::synthesize`
+  - `halo2_proofs::poly::EvaluationDomain::{new, l_i_range}`
+- The following APIs now use the new `pasta_curves::arithmetic::VartimeField`
+  bound on `pasta_curves::arithmetic::CurveAffine::ScalarExt` to use
+  variable-time inversions for improved performance:
+  - `halo2_proofs::plonk::{keygen_pk, keygen_vk, create_proof, verify_proof}`
+- The following APIs now use the new `pasta_curves::arithmetic::CurveExt`
+  variable-time methods for improved performance:
+  - `halo2_proofs::plonk`:
+    - `VerifyingKey::dump_vesta_lean_fixture`
+    - `VerifyingKey::dump_vesta_lean_fixture_match_only`
+    - `{keygen_vk, create_proof, verify_proof}`
+  - `halo2_proofs::poly::commitment`:
+    - `Params::new`
+    - `{create_proof, verify_proof}`
+    - `Guard::compute_g`
+
+## [0.3.5] - 2026-08-02
+### Added
+- `halo2_proofs::plonk::VerifyingKey::dump_vesta_lean_fixture_match_only`
+  (behind the `unstable-verifier-fingerprint` feature flag), the sibling of
+  `dump_vesta_lean_fixture` for captured *non-accepting* verifier runs (such
+  as random proof strings). In place of the honest exporter's eval theorems,
+  the exported fixture proves exact coefficient/term agreement of the
+  Lean-assembled MSM with the capture (`fingerprint_matches`) and that the
+  capture is non-accepting (`capturedMsm_evalNat_ne_zero`). The export fails
+  fast if the captured MSM *is* the group identity; accepting captures must
+  use `dump_vesta_lean_fixture`. Everything else (coordinate ordering,
+  on-curve validation, URS emission, instance-commitment re-derivation, and
+  the slot-reconstruction and term-count guards) is identical to the honest
+  exporter, so regeneration stays bit-reproducible across both modes.
+
+## [0.3.4] - 2026-07-22
+### Changed
+- `halo2_proofs::plonk::VerifyingKey::dump_vesta_lean_fixture` (behind the
+  `unstable-verifier-fingerprint` feature flag) now takes the verifier's
+  public `instances` (as in `verify_proof`) in place of the `num_proofs`
+  count. The exporter re-derives each instance commitment from the public
+  inputs and fails fast unless it reproduces the captured commitment, and the
+  exported fixture now emits the public inputs, their derivation, and an
+  `instance_commitments_derived` cross-check theorem. The exported Lean `vk`
+  now mirrors the Rust `VerifyingKey` field-for-field; its synthesized
+  `instanceCommitment` field has been removed.
+
+## [0.3.3] - 2026-07-20
+### Added
+- `unstable-verifier-fingerprint` feature flag, gating capture-only tooling
+  that exposes the assembled verifier MSM fingerprint and can export it as a
+  Lean fixture. This feature is unstable and exempt from semver; it is off by
+  default and does not affect proof acceptance.
+- `halo2_proofs::plonk::fingerprint` module (behind the
+  `unstable-verifier-fingerprint` feature flag):
+  - `capture_proof_fingerprint`
+  - `ChallengeRecorder`
+  - `TranscriptEvent`
+
+### Changed
+- The `nightly` feature flag now also enables `unstable-verifier-fingerprint`.
+
 ## [0.3.2] - 2025-12-04
 ### Added
 - `halo2_proofs::circuit`:
