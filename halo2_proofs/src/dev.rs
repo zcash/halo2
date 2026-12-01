@@ -933,15 +933,78 @@ mod tests {
     use group::ff::Field;
     use pasta_curves::Fp;
 
-    use super::{FailureLocation, MockProver, VerifyFailure};
+    use super::{CellValue, FailureLocation, MockProver, VerifyFailure};
     use crate::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         plonk::{
             Advice, Any, Circuit, Column, ConstraintSystem, Error, Expression, Selector,
-            TableColumn,
+            TableColumn, TableError,
         },
         poly::Rotation,
     };
+
+    #[test]
+    fn rejected_table_overwrite_preserves_fixed_cell() {
+        const K: u32 = 4;
+
+        struct TestCircuit {
+            duplicate_offset: usize,
+        }
+
+        impl Circuit<Fp> for TestCircuit {
+            type Config = TableColumn;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    duplicate_offset: self.duplicate_offset,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                meta.lookup_table_column()
+            }
+
+            fn synthesize(
+                &self,
+                table_column: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_table(
+                    || "table",
+                    |mut table| {
+                        for offset in 0..=1 {
+                            table.assign_cell(
+                                || "original",
+                                table_column,
+                                offset,
+                                || Value::known(Fp::from((offset + 3) as u64)),
+                            )?;
+                        }
+                        let result = table.assign_cell(
+                            || "duplicate",
+                            table_column,
+                            self.duplicate_offset,
+                            || Value::known(Fp::from(99)),
+                        );
+                        assert!(matches!(
+                            result,
+                            Err(Error::TableError(TableError::OverwriteDefault(..)))
+                        ));
+                        Ok(())
+                    },
+                )
+            }
+        }
+
+        for duplicate_offset in [0, 1] {
+            let prover = MockProver::run(K, &TestCircuit { duplicate_offset }, vec![]).unwrap();
+            assert_eq!(
+                prover.fixed[0][duplicate_offset],
+                CellValue::Assigned(Fp::from((duplicate_offset + 3) as u64))
+            );
+        }
+    }
 
     #[test]
     fn unassigned_cell() {
