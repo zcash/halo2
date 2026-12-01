@@ -7,6 +7,18 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+- Commitments to public instance columns use a table of multiples of the
+  Lagrange bases, evaluated in lockstep across columns: across all proofs in
+  batch verification, and across the circuits of one proof in `verify_proof`.
+  The table is built once enough short columns are committed together for it
+  to pay off, then cached in `Params`: at most 64 rows of 256 points (1 MiB on
+  the Pasta curves), kept as long as the parameters and shared by their clones.
+  Columns longer than 64 rows keep the per-column MSM. The `Debug` output and the
+  serialized form of `Params`, and the transcript, are unchanged.
+- Orchard-shaped public instance columns can use cached prepared fixed-base
+  sums and Boolean-flag offsets. Other layouts retain the existing path.
+
 ## [0.4.2] - 2026-11-26
 ### Added
 - Default-enabled `glv` feature flag that enables `pasta_curves/glv` for MSM
