@@ -82,8 +82,8 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> TableLayouter<F>
         if entry.1.get(offset).copied().unwrap_or(false) {
             return Err(Error::TableError(TableError::OverwriteDefault(
                 column,
-                format!("offset {}", offset),
-                format!("{:?}", to()),
+                format!("offset {offset}"),
+                "<not evaluated>".to_owned(),
             )));
         }
 
@@ -267,7 +267,7 @@ mod tests {
                             || "duplicate",
                             config.table,
                             0,
-                            || Value::known(Fp::zero()),
+                            || -> Value<Fp> { panic!("duplicate value must not be evaluated") },
                         )
                     },
                 )
@@ -277,7 +277,7 @@ mod tests {
         let prover = MockProver::run(K, &FaultyCircuit, vec![]);
         assert_eq!(
             format!("{}", prover.unwrap_err()),
-            "Attempted to overwrite table value offset 0 with Value { inner: Some(Trivial(0x0000000000000000000000000000000000000000000000000000000000000000)) } in TableColumn { inner: Column { index: 0, column_type: Fixed } }"
+            "Attempted to overwrite table value offset 0 with <not evaluated> in TableColumn { inner: Column { index: 0, column_type: Fixed } }"
         );
     }
 
@@ -337,7 +337,7 @@ mod tests {
                             || "duplicate",
                             config.table,
                             1,
-                            || Value::known(Fp::from(2)),
+                            || -> Value<Fp> { panic!("duplicate value must not be evaluated") },
                         )
                     },
                 )
@@ -347,7 +347,7 @@ mod tests {
         let prover = MockProver::run(K, &FaultyCircuit, vec![]);
         assert_eq!(
             format!("{}", prover.unwrap_err()),
-            "Attempted to overwrite table value offset 1 with Value { inner: Some(Trivial(0x0000000000000000000000000000000000000000000000000000000000000002)) } in TableColumn { inner: Column { index: 0, column_type: Fixed } }"
+            "Attempted to overwrite table value offset 1 with <not evaluated> in TableColumn { inner: Column { index: 0, column_type: Fixed } }"
         );
     }
 
