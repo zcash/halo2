@@ -5,6 +5,7 @@ members = [
     "halo2_gadgets",
     "halo2_poseidon",
     "halo2_proofs",
+    "solana_wallet",
 ]
 
 [workspace.package]
