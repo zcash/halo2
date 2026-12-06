@@ -61,6 +61,8 @@ rand = { workspace = true, optional = true }
 rand_core.workspace = true
 tracing.workspace = true
 blake2b_simd.workspace = true
+blake3 = { workspace = true, optional = true }
+chacha20 = { workspace = true, optional = true }
 maybe-rayon.workspace = true
 
 # Developer tooling dependencies
@@ -107,7 +109,7 @@ unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
 # Experimental PLONK backend over Pallas with Merkle/FRI commitments.
-unstable-plonk-fri = []
+unstable-plonk-fri = ["dep:blake3", "dep:chacha20", "dep:rand"]
 # Add flags for in-development features above this line.
 
 [lib]
