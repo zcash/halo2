@@ -1,0 +1,568 @@
+//! Reduction of 512-bit integers to canonical field elements, and limb encodings.
+//!
+//! A value is held as radix-2^64 limbs, least significant first, each range-checked to
+//! 64 bits. The chip reduces a 512-bit integer, such as a BLAKE2b-512 digest, modulo the
+//! Pallas base or scalar field by long multiplication with carries, checks that limbs
+//! encode a canonical field element, and decomposes limbs into bits.
+
+use num_bigint::BigUint;
+
+use super::{
+    decompose_running_sum::RunningSumConfig,
+    rigidity::{self, Witness},
+};
+use ff::{Field, PrimeField};
+use halo2_proofs::{
+    circuit::{AssignedCell, Layouter, Value},
+    plonk::{Advice, Column, ConstraintSystem, Error, Expression, Fixed, Selector},
+    poly::Rotation,
+};
+use pasta_curves::pallas;
+
+type Cell = AssignedCell<pallas::Base, pallas::Base>;
+
+const WORD_BYTES: usize = std::mem::size_of::<u64>();
+const WORD_BITS: usize = u64::BITS as usize;
+/// The byte length of the canonical encoding of a Pallas field element.
+const FIELD_BYTES: usize = 32;
+/// The number of radix-2^64 limbs of a field element.
+const FIELD_WORDS: usize = FIELD_BYTES / WORD_BYTES;
+/// The number of radix-2^64 limbs of the 512-bit integers that the chip reduces.
+const WIDE_WORDS: usize = 2 * FIELD_WORDS;
+
+/// The radix-2^64 limbs of the canonical encoding of a field element, least significant
+/// first.
+pub fn le_words(repr: [u8; FIELD_BYTES]) -> [u64; FIELD_WORDS] {
+    let words = repr.as_chunks::<WORD_BYTES>().0;
+    std::array::from_fn(|index| u64::from_le_bytes(words[index]))
+}
+
+const QUOTIENT_WORDS: usize = WIDE_WORDS - FIELD_WORDS + 1;
+// At most four products of u64 values feed each row of the multiplication.
+const CARRY_BITS: usize = WORD_BITS + 3;
+
+fn radix() -> pallas::Base {
+    pallas::Base::from_u128(1 << WORD_BITS)
+}
+
+/// Configuration of the reduction chip.
+#[derive(Clone, Debug)]
+pub struct ReductionConfig {
+    terms: [Column<Advice>; FIELD_WORDS],
+    coefficients: [Column<Fixed>; FIELD_WORDS],
+    addend: Column<Advice>,
+    target: Column<Advice>,
+    carry: Column<Advice>,
+    range: RunningSumConfig<pallas::Base, 1>,
+    carry_range: RunningSumConfig<pallas::Base, 1>,
+    step: Selector,
+    bit: Selector,
+    pack: Selector,
+    nonzero: Selector,
+}
+
+type LinearTerm<'a> = (u64, &'a Cell);
+
+struct Row<'a> {
+    terms: [Option<LinearTerm<'a>>; FIELD_WORDS],
+    addend: Option<&'a Cell>,
+    target: &'a Cell,
+}
+
+impl ReductionConfig {
+    /// Configures the chip, with its own advice and fixed columns. It assigns its zeros
+    /// through the constant column that the caller enables.
+    pub fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self {
+        let terms = std::array::from_fn(|_| meta.advice_column());
+        let coefficients = std::array::from_fn(|_| meta.fixed_column());
+        let [addend, target, carry] = std::array::from_fn(|_| meta.advice_column());
+        for column in terms.into_iter().chain([addend, target, carry]) {
+            meta.enable_equality(column);
+        }
+        let range_step = meta.selector();
+        let range_column = meta.advice_column();
+        let range = RunningSumConfig::configure(meta, range_step, range_column);
+        // Use the existing carry column so limb and carry checks can overlap.
+        let carry_range_step = meta.selector();
+        let carry_range = RunningSumConfig::configure(meta, carry_range_step, carry);
+        let step = meta.selector();
+        meta.create_gate("integer equality with carries", |meta| {
+            let q = meta.query_selector(step);
+            let before = meta.query_advice(carry, Rotation::cur());
+            let after = meta.query_advice(carry, Rotation::next());
+            let addend = meta.query_advice(addend, Rotation::cur());
+            let target = meta.query_advice(target, Rotation::cur());
+            let mut difference = before + addend - target - after * radix();
+            for (term, coefficient) in terms.into_iter().zip(coefficients) {
+                difference = difference
+                    + meta.query_advice(term, Rotation::cur()) * meta.query_fixed(coefficient);
+            }
+            [q * difference]
+        });
+        let bit = meta.selector();
+        meta.create_gate("bind decomposition bit", |meta| {
+            let q = meta.query_selector(bit);
+            let before = meta.query_advice(terms[0], Rotation::cur());
+            let after = meta.query_advice(terms[1], Rotation::cur());
+            let value = meta.query_advice(target, Rotation::cur());
+            [q * (before - after * pallas::Base::from(2) - value)]
+        });
+        let pack = meta.selector();
+        meta.create_gate("bind base field encoding", |meta| {
+            let q = meta.query_selector(pack);
+            let mut value = meta.query_advice(target, Rotation::cur());
+            let mut weight = pallas::Base::ONE;
+            for col in terms {
+                value = value - meta.query_advice(col, Rotation::cur()) * weight;
+                weight *= radix();
+            }
+            [q * value]
+        });
+        let nonzero = meta.selector();
+        meta.create_gate("nonzero recovery field value", |meta| {
+            let q = meta.query_selector(nonzero);
+            let a = meta.query_advice(terms[0], Rotation::cur());
+            let inv = meta.query_advice(terms[1], Rotation::cur());
+            [q * (a * inv - Expression::Constant(pallas::Base::ONE))]
+        });
+        Self {
+            terms,
+            coefficients,
+            addend,
+            target,
+            carry,
+            range,
+            carry_range,
+            step,
+            bit,
+            pack,
+            nonzero,
+        }
+    }
+
+    /// Reduce a 512-bit integer, given as limbs, modulo the modulus of `P`, and return
+    /// the canonical limbs of the result.
+    pub fn reduce<P: PrimeField>(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        digest: &[Cell],
+    ) -> Result<Vec<Cell>, Error> {
+        assert_eq!(digest.len(), WIDE_WORDS);
+        let modulus =
+            BigUint::parse_bytes(P::MODULUS.trim_start_matches("0x").as_bytes(), 16).unwrap();
+        let max = &modulus - 1u8;
+        let number = digest
+            .iter()
+            .rev()
+            .fold(Value::known(BigUint::default()), |acc, word| {
+                acc.zip(word.value()).map(|(acc, word)| {
+                    let bytes = word.to_repr();
+                    (acc << WORD_BITS) + u64::from_le_bytes(bytes[..WORD_BYTES].try_into().unwrap())
+                })
+            });
+        let quotient = number
+            .as_ref()
+            .map(|number| words::<QUOTIENT_WORDS>(&(number / &modulus)));
+        let remainder = number.as_ref().map(|number| number % &modulus);
+        let complement = remainder
+            .as_ref()
+            .map(|remainder| words::<FIELD_WORDS>(&(&max - remainder)));
+        let remainder = remainder.as_ref().map(words::<FIELD_WORDS>);
+        let q = self.witness_words(&mut layouter, "quotient limb", quotient)?;
+        let r = self.witness_words(&mut layouter, "remainder limb", remainder)?;
+        let c = self.witness_words(&mut layouter, "complement limb", complement)?;
+
+        // Digest = q * pallas_scalar_modulus + r, by radix-2^64 long multiplication.
+        let modulus_words = words::<FIELD_WORDS>(&modulus);
+        let rows = digest
+            .iter()
+            .enumerate()
+            .map(|(i, target)| Row {
+                terms: std::array::from_fn(|j| {
+                    i.checked_sub(j)
+                        .and_then(|k| q.get(k))
+                        .map(|word| (modulus_words[j], word))
+                }),
+                addend: r.get(i),
+                target,
+            })
+            .collect::<Vec<_>>();
+        self.enforce_rows(layouter.namespace(|| "quotient and remainder"), &rows)?;
+
+        // The nonnegative complement witnesses r <= pallas_scalar_modulus - 1.
+        let max_words = layouter.assign_region(
+            || "maximum scalar limbs",
+            |mut region| {
+                words::<FIELD_WORDS>(&max)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, word)| {
+                        region.assign_advice_from_constant(
+                            || "modulus minus one limb",
+                            self.target,
+                            i,
+                            pallas::Base::from(word),
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            },
+        )?;
+        let rows = max_words
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let mut terms = [None; FIELD_WORDS];
+                terms[0] = Some((1, &r[i]));
+                Row {
+                    terms,
+                    addend: Some(&c[i]),
+                    target,
+                }
+            })
+            .collect::<Vec<_>>();
+        self.enforce_rows(layouter.namespace(|| "canonical scalar"), &rows)?;
+        Ok(r)
+    }
+
+    /// Interpret canonical limbs as their base field value.
+    pub fn base_from_words(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        limbs: &[Cell],
+    ) -> Result<Cell, Error> {
+        assert_eq!(limbs.len(), FIELD_WORDS);
+        layouter.assign_region(
+            || "pack canonical limbs into pallas::Base",
+            |mut region| {
+                self.pack.enable(&mut region, 0)?;
+                let mut weight = pallas::Base::ONE;
+                let mut value = Value::known(pallas::Base::ZERO);
+                for (limb, column) in limbs.iter().zip(self.terms) {
+                    limb.copy_advice(|| "limb", &mut region, column, 0)?;
+                    value = value + limb.value().map(|limb| *limb * weight);
+                    weight *= radix();
+                }
+                region.witness(|| "field element", self.target, 0, || value)
+            },
+        )
+    }
+
+    /// Constrain a value to be nonzero.
+    pub fn require_nonzero(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        value: &Cell,
+    ) -> Result<(), Error> {
+        layouter.assign_region(
+            || "nonzero value",
+            |mut region| {
+                self.nonzero.enable(&mut region, 0)?;
+                value.copy_advice(|| "original", &mut region, self.terms[0], 0)?;
+                region.witness(
+                    || "inverse",
+                    self.terms[1],
+                    0,
+                    || {
+                        value
+                            .value()
+                            .map(|v| v.invert().unwrap_or(pallas::Base::ZERO))
+                    },
+                )?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Constrain the four 64-bit words of a base-field cell's canonical encoding.
+    pub fn base_words(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        value: &Cell,
+    ) -> Result<Vec<Cell>, Error> {
+        let limbs = self.witness_words(
+            &mut layouter,
+            "canonical limb",
+            value.value().map(|value| le_words(value.to_repr())),
+        )?;
+        layouter.assign_region(
+            || "bind canonical base field limbs",
+            |mut region| {
+                self.pack.enable(&mut region, 0)?;
+                for (limb, column) in limbs.iter().zip(self.terms) {
+                    limb.copy_advice(|| "limb", &mut region, column, 0)?;
+                }
+                value.copy_advice(|| "base field value", &mut region, self.target, 0)?;
+                Ok(())
+            },
+        )?;
+        self.require_base_words(layouter, &limbs)?;
+        Ok(limbs)
+    }
+
+    /// Check that the assigned 256-bit integer is below the base modulus.
+    pub fn require_base_words(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        limbs: &[Cell],
+    ) -> Result<(), Error> {
+        assert_eq!(limbs.len(), FIELD_WORDS);
+        let zero = layouter.assign_region(
+            || "zero high limbs",
+            |mut region| {
+                region.assign_advice_from_constant(|| "zero", self.target, 0, pallas::Base::ZERO)
+            },
+        )?;
+        let mut digest = limbs.to_vec();
+        digest.resize(WIDE_WORDS, zero);
+        let canonical =
+            self.reduce::<pallas::Base>(layouter.namespace(|| "canonical base words"), &digest)?;
+        layouter.assign_region(
+            || "require reduced encoding",
+            |mut region| {
+                for (original, reduced) in limbs.iter().zip(&canonical) {
+                    region.constrain_equal(original.cell(), reduced.cell())?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Expose a little-endian, binary decomposition of the canonical limbs.
+    pub fn limb_bits(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        limbs: &[Cell],
+    ) -> Result<Vec<Cell>, Error> {
+        layouter.assign_region(
+            || "bits of canonical limbs",
+            |mut region| {
+                let mut bits = Vec::with_capacity(limbs.len() * WORD_BITS);
+                for (limb_index, limb) in limbs.iter().enumerate() {
+                    let offset = limb_index * (WORD_BITS + 1);
+                    let sums = self.range.copy_decompose(
+                        &mut region,
+                        offset,
+                        limb.clone(),
+                        true,
+                        WORD_BITS,
+                        WORD_BITS,
+                    )?;
+                    for (bit_index, pair) in sums.windows(2).enumerate() {
+                        let row = offset + bit_index;
+                        self.bit.enable(&mut region, row)?;
+                        pair[0].copy_advice(|| "sum", &mut region, self.terms[0], row)?;
+                        pair[1].copy_advice(|| "next sum", &mut region, self.terms[1], row)?;
+                        bits.push(region.witness(
+                            || "decomposition bit",
+                            self.target,
+                            row,
+                            || pair[0].value().copied() - pair[1].value().map(|v| v.double()),
+                        )?);
+                    }
+                }
+                Ok(bits)
+            },
+        )
+    }
+
+    /// Witness 64-bit limbs with their range checks. `site` names them for a
+    /// test that replaces one.
+    pub fn witness_words<const N: usize>(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        site: &'static str,
+        words: Value<[u64; N]>,
+    ) -> Result<Vec<Cell>, Error> {
+        let words = rigidity::limbs(site, words);
+        layouter.assign_region(
+            || "range-checked scalar reduction limbs",
+            |mut region| {
+                (0..N)
+                    .map(|index| {
+                        let sum = self.range.witness_decompose(
+                            &mut region,
+                            index * (WORD_BITS + 1),
+                            words.map(|words| pallas::Base::from(words[index])),
+                            true,
+                            WORD_BITS,
+                            WORD_BITS,
+                        )?;
+                        Ok(sum[0].clone())
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    fn enforce_rows(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        rows: &[Row<'_>],
+    ) -> Result<(), Error> {
+        let inverse = radix().invert().unwrap();
+        let carries = layouter.assign_region(
+            || "integer equality",
+            |mut region| {
+                let mut carry = region.assign_advice_from_constant(
+                    || "initial carry",
+                    self.carry,
+                    0,
+                    pallas::Base::ZERO,
+                )?;
+                let mut carries = Vec::with_capacity(rows.len());
+                for (i, row) in rows.iter().enumerate() {
+                    self.step.enable(&mut region, i)?;
+                    let mut total = carry.value().copied() - row.target.value().copied();
+                    row.target
+                        .copy_advice(|| "target limb", &mut region, self.target, i)?;
+                    for (j, term) in row.terms.iter().enumerate() {
+                        let coefficient = match term {
+                            Some((coefficient, word)) => {
+                                let coefficient = pallas::Base::from(*coefficient);
+                                word.copy_advice(|| "multiplicand", &mut region, self.terms[j], i)?;
+                                total = total + word.value().copied() * Value::known(coefficient);
+                                coefficient
+                            }
+                            None => pallas::Base::ZERO,
+                        };
+                        region.assign_fixed(
+                            || "fixed multiplier",
+                            self.coefficients[j],
+                            i,
+                            || Value::known(coefficient),
+                        )?;
+                        if term.is_none() {
+                            region.assign_advice_from_constant(
+                                || "absent product",
+                                self.terms[j],
+                                i,
+                                pallas::Base::ZERO,
+                            )?;
+                        }
+                    }
+                    if let Some(addend) = row.addend {
+                        addend.copy_advice(|| "addend", &mut region, self.addend, i)?;
+                        total = total + addend.value().copied();
+                    } else {
+                        region.assign_advice_from_constant(
+                            || "absent addend",
+                            self.addend,
+                            i,
+                            pallas::Base::ZERO,
+                        )?;
+                    }
+                    let next = total.map(|total| total * inverse);
+                    carry = region.witness(|| "limb carry", self.carry, i + 1, || next)?;
+                    carries.push(carry.clone());
+                }
+                region.constrain_constant(carry.cell(), pallas::Base::ZERO)?;
+                Ok(carries)
+            },
+        )?;
+
+        // Each equation has magnitude below 2^(64+67), so equality in pallas::Base
+        // implies integer equality. This check includes the multiplication carry.
+        layouter.assign_region(
+            || "range-checked carries",
+            |mut region| {
+                for (i, cell) in carries.iter().enumerate() {
+                    self.carry_range.copy_decompose(
+                        &mut region,
+                        i * (CARRY_BITS + 1),
+                        cell.clone(),
+                        true,
+                        CARRY_BITS,
+                        CARRY_BITS,
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+fn words<const N: usize>(integer: &BigUint) -> [u64; N] {
+    let digits = integer.to_u64_digits();
+    assert!(digits.len() <= N);
+    std::array::from_fn(|index| digits.get(index).copied().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use ff::FromUniformBytes;
+    use halo2_proofs::{
+        circuit::SimpleFloorPlanner,
+        dev::MockProver,
+        plonk::{Circuit, Instance},
+    };
+
+    use super::*;
+
+    const ROW_LOG: u32 = 12;
+
+    /// Reduces a 512-bit integer modulo both Pallas moduli.
+    struct WideCircuit {
+        words: Value<[u64; WIDE_WORDS]>,
+    }
+
+    impl Circuit<pallas::Base> for WideCircuit {
+        type Config = (ReductionConfig, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self {
+                words: Value::unknown(),
+            }
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let reduced = meta.instance_column();
+            meta.enable_equality(reduced);
+            (ReductionConfig::configure(meta), reduced)
+        }
+
+        fn synthesize(
+            &self,
+            (config, reduced): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            let words = config.witness_words(&mut layouter, "wide limb", self.words)?;
+            let base = config.reduce::<pallas::Base>(layouter.namespace(|| "mod p"), &words)?;
+            let scalar = config.reduce::<pallas::Scalar>(layouter.namespace(|| "mod q"), &words)?;
+            for (row, limb) in base.iter().chain(&scalar).enumerate() {
+                layouter.constrain_instance(limb.cell(), reduced, row)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn limbs<F: PrimeField<Repr = [u8; FIELD_BYTES]>>(value: F) -> [pallas::Base; FIELD_WORDS] {
+        le_words(value.to_repr()).map(pallas::Base::from)
+    }
+
+    #[test]
+    fn reduces_like_to_base_and_to_scalar() {
+        let patterned: [u8; 2 * FIELD_BYTES] = std::array::from_fn(|i| (i * 73 + 5) as u8);
+        for bytes in [[u8::MAX; 2 * FIELD_BYTES], patterned] {
+            let words: [u64; WIDE_WORDS] = std::array::from_fn(|i| {
+                u64::from_le_bytes(bytes[i * WORD_BYTES..][..WORD_BYTES].try_into().unwrap())
+            });
+            let mut expected = limbs(pallas::Base::from_uniform_bytes(&bytes)).to_vec();
+            expected.extend(limbs(pallas::Scalar::from_uniform_bytes(&bytes)));
+            let circuit = WideCircuit {
+                words: Value::known(words),
+            };
+            MockProver::run(ROW_LOG, &circuit, vec![expected.clone()])
+                .unwrap()
+                .assert_satisfied();
+
+            expected[FIELD_WORDS] += pallas::Base::ONE;
+            assert!(MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .verify()
+                .is_err());
+        }
+    }
+}

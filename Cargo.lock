@@ -867,11 +867,13 @@ version = "0.6.0"
 dependencies = [
  "arrayvec",
  "bitvec",
+ "blake2b_simd",
  "criterion",
  "ff",
  "group",
  "halo2_poseidon",
  "halo2_proofs",
+ "num-bigint",
  "pasta_curves",
  "plotters",
  "pprof",
