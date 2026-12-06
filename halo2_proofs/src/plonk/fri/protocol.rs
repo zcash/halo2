@@ -1259,6 +1259,27 @@ impl ReferenceKey {
         instances: &[Vec<Fp>],
         entropy_source: &mut dyn FnMut(&mut [u8]),
     ) -> Option<ReferenceProof> {
+        self.prove_with(
+            fixture,
+            instances,
+            entropy_source,
+            Self::lookup_multiplicities,
+            Self::products,
+        )
+    }
+
+    /// Run the proving rounds with the given multiplicity columns and
+    /// products. The honest prover derives both from the witness and refuses
+    /// a witness that they cannot fit. A test passes its own to commit an
+    /// argument that is false.
+    fn prove_with(
+        &self,
+        fixture: &MockProver<Fp>,
+        instances: &[Vec<Fp>],
+        entropy_source: &mut dyn FnMut(&mut [u8]),
+        multiplicities: impl Fn(&Self, &[Vec<Fp>]) -> Option<Vec<Vec<Fp>>>,
+        products: impl Fn(&Self, &[Vec<Fp>], &[LookupValues], Fp, Fp) -> Option<Vec<Vec<Fp>>>,
+    ) -> Option<ReferenceProof> {
         let params = self.params;
         let bound = params.degree_bound();
         let mut entropy: Entropy<'_> = Some(entropy_source);
@@ -1280,7 +1301,7 @@ impl ReferenceKey {
         let mut polynomials = self.known_polynomials(&rows);
         rows.extend(fixture.advice().map(Iterator::collect));
         if self.lookup_argument == LookupArgument::LogDerivative {
-            rows.extend(self.lookup_multiplicities(&rows)?);
+            rows.extend(multiplicities(self, &rows)?);
         }
         let advice_batch =
             self.commit_columns(&lde, &rows[self.layout.advice.start..], &mut entropy)?;
@@ -1296,7 +1317,7 @@ impl ReferenceKey {
 
         let beta = transcript.challenge(b"beta");
         let gamma = transcript.challenge(b"gamma");
-        let products = self.products(&rows, &lookup_values, beta, gamma)?;
+        let products = products(self, &rows, &lookup_values, beta, gamma)?;
         drop(lookup_values);
         drop(rows);
         let product_batch = self.commit_columns(&lde, &products, &mut entropy)?;
@@ -1768,7 +1789,8 @@ mod soundness {
     const BLOWUP_LOG: u32 = 2;
     const QUERY_COUNT: usize = 8;
 
-    /// The constraints of the fixture in the order they are emitted.
+    /// The constraints of the fixture in the order they are emitted. A
+    /// logarithmic-derivative lookup has the first three of the lookup's five.
     const CONSTRAINTS: [&str; 11] = [
         "gate",
         "copy start",
@@ -2052,6 +2074,14 @@ mod soundness {
         assert!(!accepts(&key, outside, squared, squared));
         // The copy: the public input is not the output.
         assert!(!accepts(&key, 3, 9, 10));
+
+        // The gate and the copy again under logarithmic-derivative lookups.
+        // The honest prover refuses an input outside that argument's table,
+        // so `rejects_provers_that_commit_a_false_lookup` plays the prover.
+        let key = log_derivative_key();
+        assert!(accepts(&key, 3, 9, 9));
+        assert!(!accepts(&key, 3, 10, 10));
+        assert!(!accepts(&key, 3, 9, 10));
     }
 
     #[test]
@@ -2237,6 +2267,106 @@ mod soundness {
         );
     }
 
+    /// What a prover can commit as a logarithmic-derivative lookup when an
+    /// input is not in the table. No choice satisfies all three constraints.
+    #[derive(Clone, Copy, Debug)]
+    enum Forgery {
+        /// Leave the input out of the multiplicities.
+        Skip,
+        /// Count the input at a table row that holds another value.
+        Credit,
+        /// Leave it out, and end the running sum at zero regardless.
+        Close,
+        /// Leave it out, and start the running sum where it will end at zero.
+        Shift,
+    }
+
+    impl Forgery {
+        const ALL: [Self; 4] = [Self::Skip, Self::Credit, Self::Close, Self::Shift];
+
+        /// The one constraint that the forgery fails.
+        fn breaks(self) -> &'static str {
+            match self {
+                Self::Skip | Self::Credit => "lookup end",
+                Self::Close => "lookup step",
+                Self::Shift => "lookup start",
+            }
+        }
+
+        /// Count each input at the first table row with its value. The
+        /// honest prover does the same, and refuses an input without one.
+        fn counts(self, key: &ReferenceKey, rows: &[Vec<Fp>]) -> Vec<Vec<Fp>> {
+            // The fixture's tuples are one column wide, so the challenge
+            // that compresses them does not enter their values.
+            let (lookups, _) = key.prepare_lookups(rows, Fp::ONE).unwrap();
+            let stray = matches!(self, Self::Credit).then_some(0);
+            lookups
+                .iter()
+                .map(|lookup| {
+                    let mut first = BTreeMap::new();
+                    for (row, value) in lookup.table.iter().enumerate() {
+                        first.entry(*value).or_insert(row);
+                    }
+                    let mut counts = vec![Fp::ZERO; key.rows];
+                    for input in &lookup.inputs {
+                        if let Some(row) = first.get(input).copied().or(stray) {
+                            counts[row] += Fp::ONE;
+                        }
+                    }
+                    counts
+                })
+                .collect()
+        }
+
+        /// The running sum of one lookup over the committed multiplicities.
+        fn running_sum(
+            self,
+            key: &ReferenceKey,
+            counts: &[Fp],
+            lookup: &LookupValues,
+            beta: Fp,
+        ) -> Vec<Fp> {
+            let mut sums = vec![Fp::ZERO; key.rows];
+            for row in 0..key.active_rows {
+                let input = (lookup.inputs[row] + beta).invert().unwrap();
+                let table = (lookup.table[row] + beta).invert().unwrap();
+                sums[row + 1] = sums[row] + input - counts[row] * table;
+            }
+            let end = sums[key.active_rows];
+            match self {
+                Self::Skip | Self::Credit => {}
+                Self::Close => sums[key.active_rows] = Fp::ZERO,
+                Self::Shift => {
+                    for sum in &mut sums[..=key.active_rows] {
+                        *sum -= end;
+                    }
+                }
+            }
+            sums
+        }
+    }
+
+    /// The honest copy products, and the forgery's running sum for each
+    /// lookup of a logarithmic-derivative key.
+    fn forged_products(
+        key: &ReferenceKey,
+        rows: &[Vec<Fp>],
+        lookups: &[LookupValues],
+        beta: Fp,
+        gamma: Fp,
+        forgery: Forgery,
+    ) -> Option<Vec<Vec<Fp>>> {
+        let mut products = key.products(rows, &[], beta, gamma)?;
+        let counts = &rows[key.layout.lookup_counts.clone()];
+        products.extend(
+            lookups
+                .iter()
+                .zip(counts)
+                .map(|(lookup, counts)| forgery.running_sum(key, counts, lookup, beta)),
+        );
+        Some(products)
+    }
+
     /// The rows an honest prover commits for a fixture. A test may rewrite
     /// them and then evaluate every constraint on every row.
     struct Trace<'a> {
@@ -2248,12 +2378,29 @@ mod soundness {
 
     impl<'a> Trace<'a> {
         fn new(key: &'a ReferenceKey, fixture: &MockProver<Fp>, instances: &[Vec<Fp>]) -> Self {
+            Self::with_counts(key, fixture, instances, |rows| {
+                key.lookup_multiplicities(rows).unwrap()
+            })
+        }
+
+        /// The trace of a prover that commits `counts` as the multiplicity
+        /// columns of a logarithmic-derivative key.
+        fn with_counts(
+            key: &'a ReferenceKey,
+            fixture: &MockProver<Fp>,
+            instances: &[Vec<Fp>],
+            counts: impl FnOnce(&[Vec<Fp>]) -> Vec<Vec<Fp>>,
+        ) -> Self {
             let [theta, beta, gamma, y] =
                 [1, 2, 3, 4].map(|seed| Fp::from_uniform_bytes(&[seed; 64]));
             let fixture = fixture.plonk_fixture();
             let advice: Vec<Vec<Fp>> = fixture.advice().map(Iterator::collect).collect();
             let mut rows = key.known_rows(instances).unwrap();
             rows.extend(advice);
+            if key.lookup_argument == LookupArgument::LogDerivative {
+                let counts = counts(&rows);
+                rows.extend(counts);
+            }
             let (lookups, permuted) = key.prepare_lookups(&rows, theta).unwrap();
             rows.extend(permuted);
             let mut trace = Self {
@@ -2271,17 +2418,28 @@ mod soundness {
             trace
         }
 
-        /// Recompute both grand products from the other columns.
+        /// Recompute the copy and lookup products from the other columns. A
+        /// running sum follows its recurrence wherever that leaves it.
         fn fill_products(&mut self) {
+            let key = self.key;
             let Challenges { beta, gamma, .. } = self.challenges;
-            self.rows.truncate(self.key.layout.copy_products.start);
-            let products = self.key.products(&self.rows, &self.lookups, beta, gamma);
+            self.rows.truncate(key.layout.copy_products.start);
+            let products = match key.lookup_argument {
+                LookupArgument::Permutation => key.products(&self.rows, &self.lookups, beta, gamma),
+                LookupArgument::LogDerivative => {
+                    forged_products(key, &self.rows, &self.lookups, beta, gamma, Forgery::Skip)
+                }
+            };
             self.rows.extend(products.unwrap());
         }
 
         /// The constraints that fail on some row.
         fn broken(&self) -> Vec<&'static str> {
             let key = self.key;
+            let emits = match key.lookup_argument {
+                LookupArgument::Permutation => CONSTRAINTS.len(),
+                LookupArgument::LogDerivative => CONSTRAINTS.len() - 2,
+            };
             let mut failed = [false; CONSTRAINTS.len()];
             let mut x = Fp::ONE;
             for row in 0..key.rows {
@@ -2295,7 +2453,7 @@ mod soundness {
                         emitted += 1;
                     },
                 );
-                assert_eq!(emitted, CONSTRAINTS.len());
+                assert_eq!(emitted, emits);
                 x *= key.domain.get_omega();
             }
             let names = CONSTRAINTS.into_iter().zip(failed);
@@ -2370,6 +2528,100 @@ mod soundness {
         trace.rows[permuted_table].swap(0, key.active_rows - 2);
         trace.fill_products();
         assert_eq!(trace.broken(), ["lookup first"]);
+    }
+
+    /// The logarithmic-derivative lookup on altered traces. Its honest
+    /// prover refuses an input outside the table, so the traces come from
+    /// provers that commit an argument for one anyway.
+    #[test]
+    fn detects_each_log_derivative_constraint_on_altered_traces() {
+        let key = log_derivative_key();
+        let (valid, instances) = fixture(3, 9, 9);
+        let honest = Trace::new(&key, &valid, &instances);
+        assert!(honest.broken().is_empty());
+        // The test's own multiplicities and running sum are the prover's
+        // wherever the prover has any.
+        let counts = key.layout.lookup_counts.start;
+        assert_eq!(
+            Forgery::Skip.counts(&key, &honest.rows[..counts]),
+            [honest.rows[counts].clone()]
+        );
+        let Challenges { beta, gamma, .. } = honest.challenges;
+        assert_eq!(
+            key.products(&honest.rows[..counts + 1], &honest.lookups, beta, gamma),
+            Some(honest.rows[key.layout.copy_products.start..].to_vec())
+        );
+
+        // The gate and the copy fail as they do under the other argument.
+        let broken = |input, output, public| {
+            let (fixture, instances) = self::fixture(input, output, public);
+            Trace::new(&key, &fixture, &instances).broken()
+        };
+        assert_eq!(broken(3, 10, 10), ["gate"]);
+        assert_eq!(broken(3, 9, 10), ["copy end"]);
+
+        let (outside, squared) = (TABLE_ROWS, TABLE_ROWS * TABLE_ROWS);
+        let (invalid, outside_instances) = fixture(outside, squared, squared);
+        assert!(invalid.verify().is_err());
+        let sum = key.layout.lookup_products.start;
+        for forgery in Forgery::ALL {
+            let mut trace = Trace::with_counts(&key, &invalid, &outside_instances, |rows| {
+                forgery.counts(&key, rows)
+            });
+            let lookup = &trace.lookups[0];
+            trace.rows[sum] = forgery.running_sum(&key, &trace.rows[counts], lookup, beta);
+            assert_eq!(trace.broken(), [forgery.breaks()], "{forgery:?}");
+        }
+
+        // Altered columns of the valid witness. A zero sum with zero
+        // multiplicities steps nowhere, and a multiplicity moved to another
+        // table row leaves a sum that does not return to zero.
+        let mut trace = Trace::new(&key, &valid, &instances);
+        trace.rows[sum][key.active_rows / 2] += Fp::ONE;
+        assert_eq!(trace.broken(), ["lookup step"]);
+        let mut trace = Trace::new(&key, &valid, &instances);
+        trace.rows[counts].fill(Fp::ZERO);
+        trace.rows[sum].fill(Fp::ZERO);
+        assert_eq!(trace.broken(), ["lookup step"]);
+        let mut trace = Trace::new(&key, &valid, &instances);
+        trace.rows[counts].swap(3, 4);
+        trace.fill_products();
+        assert_eq!(trace.broken(), ["lookup end"]);
+    }
+
+    /// The verifier rejects each of those provers. `prove_with` runs every
+    /// round of the honest prover around the forged columns.
+    #[test]
+    fn rejects_provers_that_commit_a_false_lookup() {
+        let key = log_derivative_key();
+        let prove = |fixture: &MockProver<Fp>, instances: &[Vec<Fp>], forgery: Forgery| {
+            let mut masks = |output: &mut [u8]| output.fill(7);
+            key.prove_with(
+                fixture,
+                instances,
+                &mut masks,
+                |key, rows| Some(forgery.counts(key, rows)),
+                |key, rows, lookups, beta, gamma| {
+                    forged_products(key, rows, lookups, beta, gamma, forgery)
+                },
+            )
+            .unwrap()
+        };
+        // With a valid witness the forger's columns are the honest ones.
+        let (valid, instances) = fixture(3, 9, 9);
+        let mut masks = |output: &mut [u8]| output.fill(7);
+        let honest = key.prove(&valid, &instances, &mut masks).unwrap();
+        let replayed = prove(&valid, &instances, Forgery::Skip);
+        assert_eq!(replayed.to_bytes(), honest.to_bytes());
+        assert!(key.verify(&instances, &replayed));
+
+        let (outside, squared) = (TABLE_ROWS, TABLE_ROWS * TABLE_ROWS);
+        let (invalid, instances) = fixture(outside, squared, squared);
+        assert!(key.prove(&invalid, &instances, &mut masks).is_none());
+        for forgery in Forgery::ALL {
+            let proof = prove(&invalid, &instances, forgery);
+            assert!(!key.verify(&instances, &proof), "{forgery:?}");
+        }
     }
 
     #[test]

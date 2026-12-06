@@ -63,8 +63,21 @@ pub(super) fn prove(
     lde: &Lde,
     batches: &[&CommittedBatch],
     composition: Vec<Fp>,
+    transcript: Transcript,
+    entropy: Entropy<'_>,
+) -> Option<OpeningProof> {
+    prove_with(lde, batches, composition, transcript, entropy, fold)
+}
+
+/// Run the opening with the given fold of each layer. A test passes its own
+/// to commit a layer that is not the fold of the one before it.
+fn prove_with(
+    lde: &Lde,
+    batches: &[&CommittedBatch],
+    composition: Vec<Fp>,
     mut transcript: Transcript,
     mut entropy: Entropy<'_>,
+    mut fold: impl FnMut(Domain, &[Fp], Fp) -> (Vec<Fp>, Domain),
 ) -> Option<OpeningProof> {
     let domain = lde.domain;
     let mut layer_domain = domain;
@@ -305,6 +318,17 @@ mod tests {
         coefficients: Vec<Fp>,
         claim: EvaluationClaim,
     ) -> bool {
+        cheating_prover_convinces_with(params, wide, coefficients, claim, fold)
+    }
+
+    /// The same prover with its own fold of each layer.
+    fn cheating_prover_convinces_with(
+        params: FriParameters,
+        wide: FriParameters,
+        coefficients: Vec<Fp>,
+        claim: EvaluationClaim,
+        fold: impl FnMut(Domain, &[Fp], Fp) -> (Vec<Fp>, Domain),
+    ) -> bool {
         let lde = Lde::new(params);
         let wide = Lde::new(wide);
         let evaluations = wide.evaluate(&coefficients);
@@ -325,26 +349,112 @@ mod tests {
                 )
             })
             .collect();
-        let proof = prove(&lde, &[&batch], composition, transcript, None).unwrap();
+        let proof = prove_with(&lde, &[&batch], composition, transcript, None, fold).unwrap();
         verify(params, batch.commitment().root, &claims, &proof)
+    }
+
+    /// Parameters with one, two and three folds. The last bound is not a
+    /// power of two, as in the recovery profile.
+    fn fold_profiles() -> [FriParameters; 4] {
+        let folds = |fold_rounds, degree_log| FriParameters {
+            fold_rounds,
+            ..FriParameters::new(degree_log, 2, 24).unwrap()
+        };
+        let uneven = FriParameters {
+            degree_bound: 3 << 9,
+            ..folds(3, 11)
+        };
+        assert!(uneven.has_exact_degree_bound());
+        [folds(1, 4), folds(2, 6), folds(3, 9), uneven]
     }
 
     #[test]
     fn rejects_an_opening_above_the_degree_bound() {
-        let params = FriParameters::new(4, 3, 20).unwrap();
-        // The prover uses the same evaluation domain with a larger degree bound.
-        let wide = FriParameters::new(5, 2, 20).unwrap();
-        let accepts = |count| {
-            let coefficients: Vec<_> = (1..=count).map(Fp::from).collect();
-            let claim = EvaluationClaim {
-                point: Fp::ZERO,
-                value: coefficients[0],
+        for params in fold_profiles() {
+            let bound = params.degree_bound() as u64;
+            // The prover uses the same evaluation domain with a larger
+            // degree bound.
+            let wide = FriParameters {
+                degree_bound: 2 * params.degree_bound,
+                ..params
             };
-            cheating_prover_convinces(params, wide, coefficients, claim)
-        };
-        let bound = params.degree_bound() as u64;
-        assert!(accepts(bound));
-        assert!(!accepts(bound + 1));
+            assert!(wide.has_exact_degree_bound());
+            let accepts = |count| {
+                let coefficients: Vec<_> = (1..=count).map(Fp::from).collect();
+                let claim = EvaluationClaim {
+                    point: Fp::ZERO,
+                    value: coefficients[0],
+                };
+                cheating_prover_convinces(params, wide, coefficients, claim)
+            };
+            assert!(accepts(bound), "{params:?}");
+            // One coefficient, one octet, one coefficient of the final
+            // polynomial and a whole bound too many.
+            let factor = params.folding_factor() as u64;
+            for excess in [1, ARITY as u64, factor, bound] {
+                assert!(!accepts(bound + excess), "{params:?} {excess}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_a_false_claim_under_each_number_of_folds() {
+        for params in fold_profiles() {
+            let coefficients: Vec<_> = (1..=params.degree_bound() as u64)
+                .map(|i| Fp::from(i * i + 3))
+                .collect();
+            let point = Fp::from(3);
+            let value = eval_polynomial(&coefficients, point);
+            let convinces = |value| {
+                let claim = EvaluationClaim { point, value };
+                cheating_prover_convinces(params, params, coefficients.clone(), claim)
+            };
+            assert!(convinces(value), "{params:?}");
+            assert!(!convinces(value + Fp::ONE), "{params:?}");
+        }
+    }
+
+    /// A query follows its value through every layer, so a prover cannot
+    /// commit a layer, or send a final polynomial, that is another word of
+    /// the right degree.
+    #[test]
+    fn rejects_a_layer_that_is_not_the_fold_of_the_one_before() {
+        for params in fold_profiles() {
+            let coefficients: Vec<_> = (1..=params.degree_bound() as u64)
+                .map(|i| Fp::from(i * i + 3))
+                .collect();
+            let point = Fp::from(3);
+            let claim = EvaluationClaim {
+                point,
+                value: eval_polynomial(&coefficients, point),
+            };
+            for replaced in 0..params.fold_rounds {
+                let mut round = 0;
+                let other_fold = |domain: Domain, values: &[Fp], challenge| {
+                    let (mut folded, next) = fold(domain, values, challenge);
+                    if round == replaced {
+                        // Below the bound that the folds leave at this layer.
+                        let len = params.degree_bound() >> (FOLD_LOG * (round + 1));
+                        let other: Vec<_> = (1..=len as u64).map(|i| Fp::from(7 * i + 1)).collect();
+                        folded = (0..next.len())
+                            .map(|index| eval_polynomial(&other, next.point(index)))
+                            .collect();
+                    }
+                    round += 1;
+                    (folded, next)
+                };
+                assert!(
+                    !cheating_prover_convinces_with(
+                        params,
+                        params,
+                        coefficients.clone(),
+                        claim,
+                        other_fold
+                    ),
+                    "{params:?} {replaced}"
+                );
+            }
+        }
     }
 
     #[test]
