@@ -867,6 +867,7 @@ version = "0.6.0"
 dependencies = [
  "arrayvec",
  "bitvec",
+ "blake2b_simd",
  "criterion",
  "ff",
  "group",
