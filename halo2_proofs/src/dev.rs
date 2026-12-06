@@ -36,6 +36,10 @@ pub use tfp::TracingFloorPlanner;
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-circuit-fixtures")))]
 pub mod circuit_fixture;
 
+#[cfg(feature = "unstable-plonk-fri")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-plonk-fri")))]
+pub mod plonk_fixture;
+
 #[cfg(feature = "dev-graph")]
 mod graph;
 
