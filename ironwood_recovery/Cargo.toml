@@ -1,0 +1,37 @@
+[package]
+name = "ironwood-recovery"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Keep the application fixtures out of the Halo 2 workspace.
+[workspace]
+resolver = "3"
+
+[features]
+default = ["multicore"]
+multicore = ["halo2_proofs/multicore", "orchard/multicore"]
+
+[dev-dependencies]
+blake2b_simd = "1"
+blake3 = "1.8"
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
+ff = "0.14"
+group = "0.14"
+halo2_gadgets = { path = "../halo2_gadgets", default-features = false }
+halo2_proofs = { path = "../halo2_proofs", default-features = false, features = ["unstable-plonk-fri"] }
+num-bigint = "0.4"
+orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "test-dependencies", "unstable-voting-circuits"] }
+pasta_curves = "0.6.4"
+proptest = "1"
+rand = { version = "0.10", features = ["thread_rng"] }
+rand_core = "0.10"
+sinsemilla = "0.2"
+
+# Orchard's fixed bases and commit domains use the same gadget types.
+[patch.crates-io]
+halo2_gadgets = { path = "../halo2_gadgets" }
+halo2_poseidon = { path = "../halo2_poseidon" }
+halo2_proofs = { path = "../halo2_proofs" }
