@@ -1,11 +1,19 @@
-# Ironwood recovery fixtures
+# IronwoodJoinSplit fixture
 
-This crate exercises the ZIP 2005 one-note recovery circuit with public
-Orchard note and key derivations. The circuit opens a legacy note, checks
-its 32-level Poseidon membership path, and binds the nullifier, candidate
-output commitment, and value balance. The fixture covers both recovery key
-branches and both address scopes. The circuit and proof fixtures use the
-37-query, three-fold FRI profile at `k = 17`.
+This crate models the [IronwoodJoinSplit statement] with a 32-level Poseidon
+membership tree. A shared ZIP 2005 spending key derives the internal and
+external incoming viewing keys. Each of two legacy inputs selects its scope,
+derives its original Orchard nullifier, and checks membership when its value
+is nonzero.
+
+Two standard Ironwood Sinsemilla output commitments each take the corresponding
+input's nullifier as rho. The circuit range-checks the four note values and
+the two unsigned public amounts, then checks integer balance.
+
+The model supplies each output's psi and rcm as witnesses. Post-break
+deployment requires binding their V3 derivations to the output fields. The
+Poseidon tree's collapsing property and the signature-of-knowledge security
+of the recovery proof on the transaction digest also remain proof obligations.
 
 Run the suite from the Halo 2 checkout.
 
@@ -13,19 +21,10 @@ Run the suite from the Halo 2 checkout.
 cargo test --locked --release --manifest-path ironwood_recovery/Cargo.toml
 ```
 
-Run the full proving check for both key branches with several GiB of RAM
-available.
+The fixture uses a 37-query, three-fold FRI profile at `k = 18`.
+The pinned circuit description and proof live under `tests/fixtures`. Generate
+replacements with `-- --ignored write_join_split_proof_fixture` in release mode.
+The generator writes to `IRONWOOD_FRI_FIXTURE_DIR` or a directory under the
+system temporary directory.
 
-```sh
-cargo test --locked --release --manifest-path ironwood_recovery/Cargo.toml -- --ignored proves_recoveries_under_fri
-```
-
-The stored input and proof bytes and the pinned circuit description live
-under `tests/fixtures`. Generate replacements with
-`-- --ignored write_recovery_proof_fixture`. The generator writes to
-`IRONWOOD_FRI_FIXTURE_DIR` or a directory under the system temporary
-directory.
-
-The Poseidon tree's collapsing property and the signature-of-knowledge
-security of the recovery proof remain proof obligations for deployment.
-[ZIP 2005](https://zips.z.cash/zip-2005#repairing-the-note-commitment-merkle-tree)
+[IronwoodJoinSplit statement]: https://zcash.github.io/pqzcash/statements/ironwood-joinsplit.html

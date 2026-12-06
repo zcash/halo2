@@ -21,8 +21,6 @@ use halo2_proofs::{
 /// The ZIP 2005 domain separator for the V3 note randomness preimage.
 const ZIP2005_ORCHARD_QR_RCM_DOMAIN_SEPARATOR: u8 = 0x0b;
 
-mod blake3;
-
 /// BLAKE2b parameters from RFC 7693, Sections 2.1, 2.6 and 2.7.
 const IV: [u64; 8] = [
     0x6a09e667f3bcc908,

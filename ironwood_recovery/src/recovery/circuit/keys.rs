@@ -7,7 +7,7 @@ use super::{
     reduction::ReductionConfig,
     Cell, Fp, Scalar,
 };
-use crate::recovery::{KEY_BYTES, QK_CONTEXT, RIVK_EXT_DOMAIN};
+use crate::recovery::KEY_BYTES;
 use halo2_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
@@ -52,31 +52,6 @@ impl HashConfig {
             external_rivk: reduction
                 .reduce::<Scalar>(layouter.namespace(|| "legacy rivk mod Fq"), &rivk_hash)?,
         })
-    }
-
-    /// Bind qsk to qk with BLAKE3 and derive rivk_ext from qk, ak and nk.
-    /// The PRF takes ak as its x-coordinate alone, whichever sign the
-    /// point has.
-    pub(super) fn quantum_external_rivk_limbs(
-        &self,
-        reduction: &ReductionConfig,
-        mut layouter: impl Layouter<Fp>,
-        qsk: Value<[u8; KEY_BYTES]>,
-        ak_words: &[Cell],
-        nk_words: &[Cell],
-    ) -> Result<Vec<Cell>, Error> {
-        let digest = layouter.assign_region(
-            || "ZIP 2005 qsk and external rivk",
-            |mut region| {
-                let mut hasher = Hasher::new(self, &mut region)?;
-                let secret = hasher.assign_preimage(&qsk.transpose_array())?;
-                let qk = hasher.blake3(QK_CONTEXT, &secret)?;
-                let ak = hasher.encode_words(ak_words.iter())?;
-                let nk = hasher.encode_words(nk_words.iter())?;
-                hasher.expand_rivk(&qk, RIVK_EXT_DOMAIN, &ak, &nk)
-            },
-        )?;
-        reduction.reduce::<Scalar>(layouter.namespace(|| "qsk rivk_ext mod Fq"), &digest)
     }
 
     /// Derive the internal incoming-viewing-key randomness from rivk_ext.

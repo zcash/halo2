@@ -1,9 +1,8 @@
-//! Full-depth test circuit for one-note ZIP 2005 recovery.
+//! The modeled IronwoodJoinSplit over the rehashed Ironwood tree.
 //!
-//! Bind the recovery key to a legacy note and check the note's membership
-//! and original nullifier. The payment constraints bind a candidate output
-//! and enforce the public value balance. The circuit exposes `rk` for the
-//! separate RedPallas signature check.
+//! One spending key authorizes two recoverable inputs. Each input selects its
+//! address scope, and a zero-valued input can omit membership. Both outputs
+//! use Orchard NoteCommit and the corresponding input nullifier as rho.
 
 mod curve;
 mod hash;
@@ -16,23 +15,9 @@ mod witness;
 
 use alloc::{vec, vec::Vec};
 
-use self::{
-    curve::{CompleteCurve, CurvePoint},
-    hash::{qr_preimage, HashConfig, PREIMAGE_BYTES},
-    keys::ASK_DOMAIN,
-    payment::{public_balance, Config as PaymentConfig, NoteFields, NOTE_DOMAIN, RATE, WIDTH},
-    reduction::ReductionConfig,
-};
-use super::{
-    prf_expand, LegacyLeaf, RecoveryPath, RecoverySpendingKey, RecoveryTree, DEPTH, KEY_BYTES,
-    LEGACY_LEAF_DOMAIN, LEGACY_NODE_DOMAIN,
-};
-use ff::{Field, FromUniformBytes, PrimeField};
+use ff::{Field, PrimeField};
 use group::{Curve, CurveAffine as _, GroupEncoding};
-use halo2_gadgets::{
-    ecc::chip::FixedPoint as _,
-    poseidon::primitives::{ConstantLength, Hash, P128Pow5T3},
-};
+use halo2_gadgets::ecc::chip::FixedPoint as _;
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
     dev::MockProver,
@@ -44,70 +29,84 @@ use orchard::{
         fixed_bases::spend_auth_g::generator as spend_auth_generator, OrchardBaseFieldBases,
         OrchardCommitDomains, L_ORCHARD_BASE, L_VALUE,
     },
-    keys::{FullViewingKey, Scope, SpendingKey},
+    keys::{FullViewingKey, Scope},
+    note::{ExtractedNoteCommitment, RandomSeed, Rho},
     value::NoteValue,
     Note, NoteVersion,
 };
-use pasta_curves::{
-    arithmetic::CurveAffine as _,
-    pallas::{self, Base as Fp, Scalar},
-};
+use pasta_curves::pallas::{self, Base as Fp, Scalar};
 use proptest::{
     strategy::{Strategy, ValueTree},
     test_runner::TestRunner,
 };
 
+use self::{
+    curve::{CompleteCurve, CurvePoint},
+    hash::{qr_preimage, HashConfig, PREIMAGE_BYTES},
+    payment::Config as PaymentConfig,
+    reduction::ReductionConfig,
+};
+use super::{
+    LegacyLeaf, RecoveryPath, RecoveryTree, DEPTH, KEY_BYTES, LEGACY_LEAF_DOMAIN,
+    LEGACY_NODE_DOMAIN,
+};
+
 type Cell = AssignedCell<Fp, Fp>;
+type Config = (HashConfig, ReductionConfig, CompleteCurve, PaymentConfig);
 const FIELD_BYTES: usize = 32;
 const WORD_BYTES: usize = size_of::<u64>();
 const FIELD_WORDS: usize = FIELD_BYTES / WORD_BYTES;
 const WORD_BITS: usize = u64::BITS as usize;
 const RHO_WORD: usize = 2 * FIELD_WORDS + L_VALUE / WORD_BITS;
 const PSI_WORD: usize = RHO_WORD + FIELD_WORDS;
-const BASE_ENCODING_BITS: usize = FIELD_WORDS * WORD_BITS;
-// The primary inputs start with the recovery root, then rk and the nullifier.
+const POINT_BITS: usize = FIELD_WORDS * WORD_BITS;
+
+const NOTES: usize = 2;
 const ROOT_ROW: usize = 0;
-const RK_ROW: usize = ROOT_ROW + 1;
-const NULLIFIER_ROW: usize = RK_ROW + 2;
-const COMMITMENT_ROW: usize = NULLIFIER_ROW + 1;
+const NULLIFIER_ROW: usize = ROOT_ROW + 1;
+const COMMITMENT_ROW: usize = NULLIFIER_ROW + NOTES;
+const PRIMARY_LEN: usize = COMMITMENT_ROW + NOTES;
+const ROW_LOG: u32 = 18;
 
-/// The key witness of the statement. It holds exactly one branch, and the
-/// circuit keeps private which one.
-#[derive(Clone, Copy)]
-enum RecoveryAuthority {
-    /// `sk`, from which `ak`, `nk` and `rivk_ext` all derive.
-    Legacy([u8; KEY_BYTES]),
-    /// `qsk`, with the `ak` and `nk` that `rivk_ext` binds to its `qk`.
-    Quantum {
-        qsk: [u8; KEY_BYTES],
-        ak: pallas::Affine,
-        nk: Fp,
-    },
-}
-
-struct RecoveryNoteOpening {
+struct InputNote {
     preimage: [Value<u8>; PREIMAGE_BYTES],
     path: Value<RecoveryPath>,
-    authority: Value<RecoveryAuthority>,
-    internal_scope: Value<bool>,
-    alpha: Value<Scalar>,
-    output: NoteFields,
-    owner: Value<Fp>,
+    internal: Value<bool>,
 }
 
-impl Circuit<Fp> for RecoveryNoteOpening {
-    type Config = (HashConfig, ReductionConfig, CompleteCurve, PaymentConfig);
+struct OutputNote {
+    gd: Value<pallas::Affine>,
+    pkd: Value<pallas::Affine>,
+    value: Value<u64>,
+    psi: Value<Fp>,
+    rcm: Value<Scalar>,
+}
+
+struct IronwoodJoinSplit {
+    sk: Value<[u8; KEY_BYTES]>,
+    inputs: [InputNote; NOTES],
+    outputs: [OutputNote; NOTES],
+}
+
+impl Circuit<Fp> for IronwoodJoinSplit {
+    type Config = Config;
     type FloorPlanner = SimpleFloorPlanner;
 
     fn without_witnesses(&self) -> Self {
         Self {
-            preimage: [Value::unknown(); PREIMAGE_BYTES],
-            path: Value::unknown(),
-            authority: Value::unknown(),
-            internal_scope: Value::unknown(),
-            alpha: Value::unknown(),
-            output: NoteFields::unknown(),
-            owner: Value::unknown(),
+            sk: Value::unknown(),
+            inputs: core::array::from_fn(|_| InputNote {
+                preimage: [Value::unknown(); PREIMAGE_BYTES],
+                path: Value::unknown(),
+                internal: Value::unknown(),
+            }),
+            outputs: core::array::from_fn(|_| OutputNote {
+                gd: Value::unknown(),
+                pkd: Value::unknown(),
+                value: Value::unknown(),
+                psi: Value::unknown(),
+                rcm: Value::unknown(),
+            }),
         }
     }
 
@@ -122,190 +121,133 @@ impl Circuit<Fp> for RecoveryNoteOpening {
 
     fn synthesize(
         &self,
-        (hash, reduction, curve, payment): Self::Config,
+        config: Self::Config,
         mut layouter: impl Layouter<Fp>,
     ) -> Result<(), Error> {
+        let (hash, _, curve, payment) = &config;
         hash.load_table(&mut layouter)?;
         curve.load(&mut layouter)?;
+        let (nk, ivks) = derive_keys(&config, layouter.namespace(|| "shared keys"), self.sk)?;
+
+        let mut inputs = Vec::with_capacity(NOTES);
+        let mut outputs = Vec::with_capacity(NOTES);
+        for (index, (input, output)) in self.inputs.iter().zip(&self.outputs).enumerate() {
+            let (nullifier, value) = input.open(
+                &config,
+                layouter.namespace(|| format!("input {index}")),
+                &nk,
+                &ivks,
+            )?;
+            layouter.constrain_instance(nullifier.cell(), hash.instance, NULLIFIER_ROW + index)?;
+            inputs.push(value);
+
+            let (commitment, value) = output.commit(
+                &config,
+                layouter.namespace(|| format!("output {index}")),
+                &nullifier,
+            )?;
+            layouter.constrain_instance(
+                commitment.cell(),
+                hash.instance,
+                COMMITMENT_ROW + index,
+            )?;
+            outputs.push(value);
+        }
+
+        payment
+            .balance
+            .enforce(layouter.namespace(|| "value balance"), &inputs, &outputs)?;
+        payment.bind_digest(layouter.namespace(|| "transaction digest"))
+    }
+}
+
+fn derive_keys(
+    (hash, reduction, curve, _): &Config,
+    mut layouter: impl Layouter<Fp>,
+    sk: Value<[u8; KEY_BYTES]>,
+) -> Result<(Cell, [Cell; 2]), Error> {
+    let keys = hash.legacy_key_limbs(reduction, layouter.namespace(|| "legacy key PRFs"), sk)?;
+    let ask = reduction.limb_bits(layouter.namespace(|| "ask bits"), &keys.ask)?;
+    let ak = curve.multiply(layouter.namespace(|| "ak"), spend_auth_generator(), &ask)?;
+    let ak = reduction.base_words(layouter.namespace(|| "canonical ak"), &ak.inner().x())?;
+    let nk = reduction.base_from_words(layouter.namespace(|| "nk"), &keys.nk)?;
+    let internal_rivk = hash.internal_rivk_limbs(
+        reduction,
+        layouter.namespace(|| "internal rivk"),
+        &keys.external_rivk,
+        &ak,
+        &keys.nk,
+    )?;
+
+    let ak_bits = reduction.limb_bits(layouter.namespace(|| "ak bits"), &ak)?;
+    let nk_bits = reduction.limb_bits(layouter.namespace(|| "nk bits"), &keys.nk)?;
+    let message = [&ak_bits[..L_ORCHARD_BASE], &nk_bits[..L_ORCHARD_BASE]].concat();
+    let domain = OrchardCommitDomains::CommitIvk;
+    let ivk_hash =
+        curve.sinsemilla_hash(layouter.namespace(|| "shared IVK hash"), &domain, &message)?;
+
+    let mut derive_ivk = |scope: &'static str, rivk: &[Cell]| {
+        let mut layouter = layouter.namespace(|| scope);
+        let bits = reduction.limb_bits(layouter.namespace(|| "rivk bits"), rivk)?;
+        let ivk = curve
+            .blind_sinsemilla(
+                layouter.namespace(|| "CommitIvk"),
+                &domain,
+                &ivk_hash,
+                &bits,
+            )?
+            .inner()
+            .x();
+        reduction.require_nonzero(layouter.namespace(|| "nonzero ivk"), &ivk)?;
+        Ok::<_, Error>(ivk)
+    };
+    let external = derive_ivk("external ivk", &keys.external_rivk)?;
+    let internal = derive_ivk("internal ivk", &internal_rivk)?;
+    Ok((nk, [external, internal]))
+}
+
+impl InputNote {
+    fn open(
+        &self,
+        (hash, reduction, curve, payment): &Config,
+        mut layouter: impl Layouter<Fp>,
+        nk: &Cell,
+        ivks: &[Cell; 2],
+    ) -> Result<(Cell, Cell), Error> {
         let (words, rcm) = hash.note_hash_limbs(
-            &reduction,
+            reduction,
             layouter.namespace(|| "ZIP 2005 note hash"),
             &self.preimage,
         )?;
-        let rho = &words[RHO_WORD..PSI_WORD];
-        reduction.require_base_words(layouter.namespace(|| "canonical rho"), rho)?;
+        let rho_words = &words[RHO_WORD..PSI_WORD];
+        reduction.require_base_words(layouter.namespace(|| "canonical rho"), rho_words)?;
         let bits = reduction.limb_bits(layouter.namespace(|| "encoded V3 note"), &words)?;
         let blinder = reduction.limb_bits(layouter.namespace(|| "derived blinder bits"), &rcm)?;
-        // Sinsemilla absorbs 255 bits each of rho and psi. The PRF absorbs
-        // their full canonical encodings, and both consume the same limbs.
+        // The PRF absorbs the full canonical encodings of rho and psi.
+        // Sinsemilla absorbs only the low 255 bits of the same cells.
         let message = [
             &bits[..RHO_WORD * WORD_BITS + L_ORCHARD_BASE],
             &bits[PSI_WORD * WORD_BITS..PSI_WORD * WORD_BITS + L_ORCHARD_BASE],
         ]
         .concat();
         let commitment = curve.sinsemilla_commit(
-            layouter.namespace(|| "complete legacy NoteCommit"),
+            layouter.namespace(|| "legacy NoteCommit"),
             OrchardCommitDomains::NoteCommit,
             &message,
             &blinder,
         )?;
-        // Complete additions produce a defined point. ZIP 2005 permits the
-        // identity commitment, whose extracted x-coordinate is zero.
 
-        // BindKeys^sk derives every key component from sk. The quantum
-        // branch runs it on a placeholder and discards the result.
-        let spending_key = self.authority.map(|authority| match authority {
-            RecoveryAuthority::Legacy(spending_key) => spending_key,
-            RecoveryAuthority::Quantum { .. } => [0; KEY_BYTES],
-        });
-        let derived = hash.legacy_key_limbs(
-            &reduction,
-            layouter.namespace(|| "legacy spending authority"),
-            spending_key,
-        )?;
-        let ask = reduction.limb_bits(layouter.namespace(|| "ask bits"), &derived.ask)?;
-        let derived_ak = curve.multiply(
-            layouter.namespace(|| "spending key point"),
-            spend_auth_generator(),
-            &ask,
-        )?;
-
-        // The quantum branch takes ak and nk as given and binds them to qk.
-        let given = self.authority.map(|authority| match authority {
-            RecoveryAuthority::Legacy(_) => (pallas::Affine::identity(), Fp::ZERO),
-            RecoveryAuthority::Quantum { ak, nk, .. } => (ak, nk),
-        });
-        let given_ak = curve.point(
-            layouter.namespace(|| "quantum FVK ak"),
-            witness::point("given ak", given.map(|(ak, _)| ak)),
-        )?;
-        let given_nk = payment.load(
-            layouter.namespace(|| "quantum FVK nk"),
-            given.map(|(_, nk)| nk),
-        )?;
-        let given_nk = reduction.base_words(layouter.namespace(|| "canonical nk"), &given_nk)?;
-
-        // One private tag selects the branch of every key component, so that
-        // a witness cannot take ak, nk and rivk_ext from different branches.
-        let quantum = self.authority.map(|authority| match authority {
-            RecoveryAuthority::Legacy(_) => false,
-            RecoveryAuthority::Quantum { .. } => true,
-        });
-        let branch = payment.load(
-            layouter.namespace(|| "key branch"),
-            quantum.map(|quantum| Fp::from(u64::from(quantum))),
-        )?;
-        let ak_coordinates = reduction.choose_words(
-            layouter.namespace(|| "select ak"),
-            &branch,
-            &[derived_ak.inner().x(), derived_ak.inner().y()],
-            &[given_ak.inner().x(), given_ak.inner().y()],
-        )?;
-        let nk_words = reduction.choose_words(
-            layouter.namespace(|| "select nk"),
-            &branch,
-            &derived.nk,
-            &given_nk,
-        )?;
-        let chosen_ak = quantum
-            .zip(derived_ak.inner().point())
-            .zip(given_ak.inner().point())
-            .map(|((quantum, derived), given)| if quantum { given } else { derived });
-        let ak = curve.point(layouter.namespace(|| "ak"), witness::point("ak", chosen_ak))?;
-        layouter.assign_region(
-            || "bind ak to its branch",
-            |mut region| {
-                region.constrain_equal(ak.inner().x().cell(), ak_coordinates[0].cell())?;
-                region.constrain_equal(ak.inner().y().cell(), ak_coordinates[1].cell())
-            },
-        )?;
-        reduction.require_nonzero(
-            layouter.namespace(|| "nonidentity authorization key"),
-            &ak.inner().y(),
-        )?;
-        // The statement leaves the sign of the point free, and ak is its
-        // x-coordinate wherever a hash or commitment takes it.
-        let ak_words =
-            reduction.base_words(layouter.namespace(|| "canonical ak"), &ak.inner().x())?;
-
-        // rk rerandomizes ak by alpha, as in the legacy Action.
-        let alpha = self.alpha.map(|alpha| {
-            let bytes = alpha.to_repr();
-            core::array::from_fn(|i| {
-                let word = &bytes[i * WORD_BYTES..(i + 1) * WORD_BYTES];
-                u64::from_le_bytes(word.try_into().unwrap())
-            })
-        });
-        let alpha = reduction.witness_words::<FIELD_WORDS>(&mut layouter, "alpha limb", alpha)?;
-        let alpha = reduction.limb_bits(layouter.namespace(|| "alpha bits"), &alpha)?;
-        let randomizer = curve.multiply(
-            layouter.namespace(|| "spend authorization randomizer"),
-            spend_auth_generator(),
-            &alpha,
-        )?;
-        let rk = ak.add(layouter.namespace(|| "rk"), &randomizer)?;
-        reduction.require_nonzero(
-            layouter.namespace(|| "nonidentity randomized key"),
-            &rk.inner().y(),
-        )?;
-        for (row, coordinate) in [rk.inner().x(), rk.inner().y()].iter().enumerate() {
-            layouter.constrain_instance(coordinate.cell(), hash.instance, RK_ROW + row)?;
-        }
-
-        // In the quantum branch rivk_ext hashes ak and nk under qk, and
-        // knowing the qsk behind qk is the statement of SoK^qsk.
-        let qsk = self.authority.map(|authority| match authority {
-            RecoveryAuthority::Legacy(_) => [0; KEY_BYTES],
-            RecoveryAuthority::Quantum { qsk, .. } => qsk,
-        });
-        let quantum_rivk = hash.quantum_external_rivk_limbs(
-            &reduction,
-            layouter.namespace(|| "qsk key binding"),
-            qsk,
-            &ak_words,
-            &nk_words,
-        )?;
-        let external_rivk = reduction.choose_words(
-            layouter.namespace(|| "select rivk_ext"),
-            &branch,
-            &derived.external_rivk,
-            &quantum_rivk,
-        )?;
-        let internal_rivk = hash.internal_rivk_limbs(
-            &reduction,
-            layouter.namespace(|| "internal key binding"),
-            &external_rivk,
-            &ak_words,
-            &nk_words,
-        )?;
         let scope = payment.load(
-            layouter.namespace(|| "key scope"),
-            self.internal_scope
-                .map(|internal| Fp::from(u64::from(internal))),
+            layouter.namespace(|| "input key scope"),
+            self.internal.map(|internal| Fp::from(u64::from(internal))),
         )?;
-        let rivk = reduction.choose_words(
-            layouter.namespace(|| "select key scope"),
+        let ivk = reduction.choose_words(
+            layouter.namespace(|| "select input ivk"),
             &scope,
-            &external_rivk,
-            &internal_rivk,
+            &ivks[..1],
+            &ivks[1..],
         )?;
-        let ak_bits = reduction.limb_bits(layouter.namespace(|| "ak bits"), &ak_words)?;
-        let nk_bits = reduction.limb_bits(layouter.namespace(|| "nk bits"), &nk_words)?;
-        let message = [&ak_bits[..L_ORCHARD_BASE], &nk_bits[..L_ORCHARD_BASE]].concat();
-        let rivk = reduction.limb_bits(layouter.namespace(|| "rivk bits"), &rivk)?;
-        let ivk = curve
-            .sinsemilla_commit(
-                layouter.namespace(|| "complete CommitIvk"),
-                OrchardCommitDomains::CommitIvk,
-                &message,
-                &rivk,
-            )?
-            .inner()
-            .x();
-        reduction.require_nonzero(layouter.namespace(|| "nonzero ivk"), &ivk)?;
-        let ivk_words = reduction.base_words(layouter.namespace(|| "canonical ivk"), &ivk)?;
-        let ivk_bits = reduction.limb_bits(layouter.namespace(|| "ivk bits"), &ivk_words)?;
-
+        let ivk_bits = base_bits(reduction, layouter.namespace(|| "ivk bits"), &ivk[0])?;
         let gd: Value<pallas::Affine> = self.preimage
             [hash::DOMAIN_OFFSET + 1..hash::DOMAIN_OFFSET + 1 + FIELD_BYTES]
             .iter()
@@ -319,31 +261,29 @@ impl Circuit<Fp> for RecoveryNoteOpening {
             layouter.namespace(|| "diversified base"),
             witness::point("diversified base", gd),
         )?;
+        reduction.require_nonzero(layouter.namespace(|| "nonidentity gd"), &gd.inner().y())?;
         bind_point_encoding(
-            &reduction,
+            reduction,
             layouter.namespace(|| "bind gd"),
             &gd,
-            &bits[..BASE_ENCODING_BITS],
+            &bits[..POINT_BITS],
         )?;
         let pkd = curve.multiply_variable(layouter.namespace(|| "[ivk] gd"), &gd, &ivk_bits)?;
         bind_point_encoding(
-            &reduction,
+            reduction,
             layouter.namespace(|| "bind pkd"),
             &pkd,
-            &bits[BASE_ENCODING_BITS..2 * BASE_ENCODING_BITS],
+            &bits[POINT_BITS..2 * POINT_BITS],
         )?;
 
-        let nk = reduction.base_from_words(layouter.namespace(|| "nk"), &nk_words)?;
-        let rho_value = reduction.base_from_words(layouter.namespace(|| "rho"), rho)?;
+        let rho = reduction.base_from_words(layouter.namespace(|| "rho"), rho_words)?;
         let psi = reduction.base_from_words(layouter.namespace(|| "psi"), &words[PSI_WORD..])?;
         let prf = payment.hash(
             layouter.namespace(|| "Orchard nullifier PRF"),
-            [nk, rho_value.clone()],
+            [nk.clone(), rho.clone()],
         )?;
         let scalar = reduction.add_base(layouter.namespace(|| "nullifier scalar"), &prf, &psi)?;
-        let limbs =
-            reduction.base_words(layouter.namespace(|| "canonical nullifier scalar"), &scalar)?;
-        let scalar_bits = reduction.limb_bits(layouter.namespace(|| "nullifier bits"), &limbs)?;
+        let scalar_bits = base_bits(reduction, layouter.namespace(|| "nullifier bits"), &scalar)?;
         let mask = curve.multiply(
             layouter.namespace(|| "nullifier fixed base"),
             OrchardBaseFieldBases::NullifierK.generator(),
@@ -353,26 +293,6 @@ impl Circuit<Fp> for RecoveryNoteOpening {
             .add(layouter.namespace(|| "Orchard nullifier"), &mask)?
             .inner()
             .x();
-        layouter.constrain_instance(nullifier.cell(), hash.instance, NULLIFIER_ROW)?;
-
-        // The new note takes the nullifier of the note it replaces as its
-        // uniqueness input, as an Orchard output takes the nullifier of the
-        // note spent in its Action.
-        let owner = payment.load(layouter.namespace(|| "new recipient"), self.owner)?;
-        let (output_cm, output_amount) = payment.commitment(
-            layouter.namespace(|| "new note"),
-            owner,
-            nullifier.clone(),
-            &self.output,
-        )?;
-        layouter.constrain_instance(output_cm.cell(), hash.instance, COMMITMENT_ROW)?;
-        let value = words[RHO_WORD - 1].clone();
-        payment.balance.enforce(
-            layouter.namespace(|| "recovered bundle balance"),
-            &[value],
-            &[output_amount],
-        )?;
-        payment.bind_digest(layouter.namespace(|| "transaction digest"))?;
 
         let domain = payment.domain(
             layouter.namespace(|| "legacy leaf domain"),
@@ -380,20 +300,121 @@ impl Circuit<Fp> for RecoveryNoteOpening {
         )?;
         let mut root = payment.hash(
             layouter.namespace(|| "legacy leaf"),
-            [domain, commitment.inner().x(), rho_value],
+            [domain, commitment.inner().x(), rho],
         )?;
-        let path = self.path.as_ref();
         for level in 0..DEPTH {
             root = payment.merkle_parent(
                 layouter.namespace(|| "legacy path"),
                 LEGACY_NODE_DOMAIN + level as u64,
                 root,
-                path.map(|path| path.siblings[level]),
-                path.map(|path| (path.position >> level) & 1 == 1),
+                self.path.as_ref().map(|path| path.siblings[level]),
+                self.path
+                    .as_ref()
+                    .map(|path| (path.position >> level) & 1 == 1),
             )?;
         }
-        layouter.constrain_instance(root.cell(), hash.instance, ROOT_ROW)
+        let value = words[RHO_WORD - 1].clone();
+        payment.require_membership(
+            layouter.namespace(|| "real input membership"),
+            &value,
+            &root,
+            (hash.instance, ROOT_ROW),
+        )?;
+        Ok((nullifier, value))
     }
+}
+
+impl OutputNote {
+    fn commit(
+        &self,
+        (_, reduction, curve, payment): &Config,
+        mut layouter: impl Layouter<Fp>,
+        rho: &Cell,
+    ) -> Result<(Cell, Cell), Error> {
+        let gd = curve.point(layouter.namespace(|| "output gd"), self.gd)?;
+        reduction.require_nonzero(layouter.namespace(|| "nonidentity gd"), &gd.inner().y())?;
+        let pkd = curve.point(layouter.namespace(|| "output pkd"), self.pkd)?;
+        let value = payment.load(
+            layouter.namespace(|| "output value"),
+            self.value.map(Fp::from),
+        )?;
+        let psi = payment.load(layouter.namespace(|| "output psi"), self.psi)?;
+
+        let mut message = point_bits(reduction, layouter.namespace(|| "encode gd"), &gd)?;
+        message.extend(point_bits(
+            reduction,
+            layouter.namespace(|| "encode pkd"),
+            &pkd,
+        )?);
+        message.extend(reduction.limb_bits(
+            layouter.namespace(|| "encode output value"),
+            core::slice::from_ref(&value),
+        )?);
+        message.extend(base_bits(
+            reduction,
+            layouter.namespace(|| "encode output rho"),
+            rho,
+        )?);
+        message.extend(base_bits(
+            reduction,
+            layouter.namespace(|| "encode output psi"),
+            &psi,
+        )?);
+
+        // The published cost model takes psi and rcm as output witnesses.
+        let rcm = reduction.witness_words::<FIELD_WORDS>(
+            &mut layouter,
+            "output blinder limb",
+            self.rcm.map(|scalar| {
+                let bytes = scalar.to_repr();
+                core::array::from_fn(|i| {
+                    u64::from_le_bytes(
+                        bytes[i * WORD_BYTES..(i + 1) * WORD_BYTES]
+                            .try_into()
+                            .unwrap(),
+                    )
+                })
+            }),
+        )?;
+        let blinder = reduction.limb_bits(layouter.namespace(|| "output blinder bits"), &rcm)?;
+        let cmx = curve
+            .sinsemilla_commit(
+                layouter.namespace(|| "output NoteCommit"),
+                OrchardCommitDomains::NoteCommit,
+                &message,
+                &blinder,
+            )?
+            .inner()
+            .x();
+        Ok((cmx, value))
+    }
+}
+
+fn base_bits(
+    reduction: &ReductionConfig,
+    mut layouter: impl Layouter<Fp>,
+    value: &Cell,
+) -> Result<Vec<Cell>, Error> {
+    let words = reduction.base_words(layouter.namespace(|| "canonical base encoding"), value)?;
+    let mut bits = reduction.limb_bits(layouter.namespace(|| "base bits"), &words)?;
+    bits.truncate(L_ORCHARD_BASE);
+    Ok(bits)
+}
+
+fn point_bits(
+    reduction: &ReductionConfig,
+    mut layouter: impl Layouter<Fp>,
+    point: &CurvePoint,
+) -> Result<Vec<Cell>, Error> {
+    let mut bits = base_bits(
+        reduction,
+        layouter.namespace(|| "x bits"),
+        &point.inner().x(),
+    )?;
+    let y = reduction.base_words(layouter.namespace(|| "canonical y"), &point.inner().y())?;
+    let y = reduction.limb_bits(layouter.namespace(|| "y parity"), &y[..1])?;
+    bits.push(y[0].clone());
+    Ok(bits)
 }
 
 fn bind_point_encoding(
@@ -402,18 +423,12 @@ fn bind_point_encoding(
     point: &CurvePoint,
     encoded: &[Cell],
 ) -> Result<(), Error> {
-    let x = point.inner().x();
-    let y = point.inner().y();
-    reduction.require_nonzero(layouter.namespace(|| "nonidentity point"), &y)?;
-    let x = reduction.base_words(layouter.namespace(|| "canonical x"), &x)?;
-    let y = reduction.base_words(layouter.namespace(|| "canonical y"), &y)?;
-    let x = reduction.limb_bits(layouter.namespace(|| "x bits"), &x)?;
-    let y = reduction.limb_bits(layouter.namespace(|| "y bits"), &y[..1])?;
-    assert_eq!(encoded.len(), BASE_ENCODING_BITS);
+    let expected = point_bits(reduction, layouter.namespace(|| "point bits"), point)?;
+    assert_eq!(encoded.len(), POINT_BITS);
     layouter.assign_region(
         || "bind canonical compressed point",
         |mut region| {
-            for (expected, input) in x[..L_ORCHARD_BASE].iter().chain(&y[..1]).zip(encoded) {
+            for (expected, input) in expected.iter().zip(encoded) {
                 region.constrain_equal(expected.cell(), input.cell())?;
             }
             Ok(())
@@ -421,475 +436,157 @@ fn bind_point_encoding(
     )
 }
 
-const ROW_LOG: u32 = 17;
-const NOTE_VALUE: u64 = 9;
-const OUTPUT_VALUE: u64 = 7;
-
-#[derive(Clone, Copy)]
-enum TestAuthority {
-    Legacy,
-    Quantum,
+fn join_split_fixture() -> (IronwoodJoinSplit, Vec<Vec<Fp>>) {
+    fixture_with_values([9, 5], [7, 6], [2, 3])
 }
 
-/// `[H^ask(sk)] G`. The statement takes it without the sign adjustment that
-/// key generation applies to `ask`.
-fn derived_ak(spending_key: &SpendingKey) -> pallas::Affine {
-    let ask = prf_expand(spending_key.to_bytes(), ASK_DOMAIN).finalize();
-    let ask = Scalar::from_uniform_bytes(ask.as_array());
-    (pallas::Point::from(spend_auth_generator()) * ask).to_affine()
-}
-
-fn has_odd_y(point: pallas::Affine) -> bool {
-    point.coordinates().unwrap().y().to_repr()[0] & 1 == 1
-}
-
-/// The public coordinates of `rk` for this `ak` and randomizer.
-fn randomized(ak: pallas::Affine, alpha: Scalar) -> [Fp; 2] {
-    let randomizer = pallas::Point::from(spend_auth_generator()) * alpha;
-    let rk = (pallas::Point::from(ak) + randomizer).to_affine();
-    let rk = rk.coordinates().unwrap();
-    [*rk.x(), *rk.y()]
-}
-
-fn fixture_key() -> SpendingKey {
-    let (spending_key, ..) = arb_spendable_note(NoteValue::ZERO, NoteVersion::V3)
-        .new_tree(&mut TestRunner::deterministic())
-        .unwrap()
-        .current();
-    spending_key
-}
-
-fn fresh_alpha() -> Scalar {
-    let mut rng = rand::rng();
-    Scalar::random(&mut rng)
-}
-
-fn recovery_fixture(authority: TestAuthority, scope: Scope) -> (RecoveryNoteOpening, Vec<Vec<Fp>>) {
-    recovery_fixture_for(&fixture_key(), authority, scope, fresh_alpha())
-}
-
-fn recovery_fixture_for(
-    spending_key: &SpendingKey,
-    authority: TestAuthority,
-    scope: Scope,
-    alpha: Scalar,
-) -> (RecoveryNoteOpening, Vec<Vec<Fp>>) {
-    recovery_fixture_with(spending_key, authority, scope, NoteVersion::V3, alpha)
-}
-
-/// Build the witness and public inputs for a note of the given version. The
-/// tree, the nullifier and the preimage all follow that note.
-fn recovery_fixture_with(
-    spending_key: &SpendingKey,
-    authority: TestAuthority,
-    scope: Scope,
-    version: NoteVersion,
-    alpha: Scalar,
-) -> (RecoveryNoteOpening, Vec<Vec<Fp>>) {
-    let amount = NoteValue::from_raw(NOTE_VALUE);
-    let output_amount = NoteValue::from_raw(OUTPUT_VALUE);
+fn fixture_with_values(
+    inputs: [u64; NOTES],
+    outputs: [u64; NOTES],
+    public: [u64; 2],
+) -> (IronwoodJoinSplit, Vec<Vec<Fp>>) {
     let mut runner = TestRunner::deterministic();
-    let (_, base, _, _) = arb_spendable_note(amount, NoteVersion::V3)
-        .new_tree(&mut runner)
-        .unwrap()
-        .current();
-    let legacy_fvk = FullViewingKey::from(spending_key);
-    let (fvk, authority, ak) = match authority {
-        TestAuthority::Legacy => (
-            legacy_fvk,
-            RecoveryAuthority::Legacy(*spending_key.to_bytes()),
-            derived_ak(spending_key),
-        ),
-        TestAuthority::Quantum => {
-            let secret = RecoverySpendingKey::derive(spending_key);
-            let mut bytes = legacy_fvk.to_bytes();
-            bytes[2 * KEY_BYTES..].copy_from_slice(&secret.external_rivk(&legacy_fvk).to_repr());
-            let fvk = FullViewingKey::from_bytes(&bytes).unwrap();
-            let ak = pallas::Affine::from_bytes(&bytes[..KEY_BYTES].try_into().unwrap()).unwrap();
-            let nk = Fp::from_repr(bytes[KEY_BYTES..2 * KEY_BYTES].try_into().unwrap()).unwrap();
-            let qsk = secret.0;
-            (fvk, RecoveryAuthority::Quantum { qsk, ak, nk }, ak)
-        }
+    let base = |runner: &mut TestRunner, amount| {
+        arb_spendable_note(NoteValue::from_raw(amount), NoteVersion::V3)
+            .new_tree(runner)
+            .unwrap()
+            .current()
     };
-    let note = Note::from_parts(
-        fvk.address(base.recipient().diversifier(), scope),
-        base.value(),
-        base.rho(),
-        *base.rseed(),
-        version,
+    let (sk, first, _, _) = base(&mut runner, inputs[0]);
+    let (_, second, _, _) = base(&mut runner, inputs[1]);
+    let fvk = FullViewingKey::from(&sk);
+    let scopes = [Scope::External, Scope::Internal];
+    let notes: [Note; NOTES] = core::array::from_fn(|index| {
+        let note = [&first, &second][index];
+        Note::from_parts(
+            fvk.address(note.recipient().diversifier(), scopes[index]),
+            note.value(),
+            note.rho(),
+            *note.rseed(),
+            NoteVersion::V3,
+        )
+        .unwrap()
+    });
+
+    let tree = RecoveryTree::build(
+        notes
+            .iter()
+            .filter(|note| note.value() != NoteValue::ZERO)
+            .map(LegacyLeaf::from),
     )
     .unwrap();
-    // Use a distinct first leaf to exercise the right-child branch.
-    let (_, sibling, _, _) = arb_spendable_note(NoteValue::ZERO, NoteVersion::V3)
-        .new_tree(&mut runner)
-        .unwrap()
-        .current();
-    let tree = RecoveryTree::build([LegacyLeaf::from(&sibling), LegacyLeaf::from(&note)]).unwrap();
-    let mut public = vec![tree.anchor().root];
-    public.extend(randomized(ak, alpha));
-    let nullifier = Fp::from_repr(note.nullifier(&fvk).to_bytes()).unwrap();
-    public.push(nullifier);
+    let nullifiers = notes.each_ref().map(|note| note.nullifier(&fvk));
+    let mut primary = vec![tree.anchor().root];
+    primary.extend(nullifiers.map(|nf| Fp::from_repr(nf.to_bytes()).unwrap()));
 
-    let mut rng = rand::rng();
-    let owner = Fp::random(&mut rng);
-    let nonce = Fp::random(&mut rng);
-    let output_cm = Hash::<Fp, P128Pow5T3, ConstantLength<5>, WIDTH, RATE>::init().hash([
-        Fp::from(NOTE_DOMAIN),
-        owner,
-        Fp::from(output_amount.inner()),
-        nonce,
-        nullifier,
-    ]);
-    public.push(output_cm);
-    let digest = blake3::hash(b"synthetic Ironwood recovery payment");
+    let input_notes = core::array::from_fn(|index| {
+        let path = if inputs[index] == 0 {
+            RecoveryPath {
+                position: 0,
+                siblings: [Fp::ZERO; DEPTH],
+            }
+        } else {
+            let position = inputs[..index].iter().filter(|&&value| value != 0).count() as u32;
+            tree.path(position).unwrap()
+        };
+        InputNote {
+            preimage: qr_preimage(&notes[index]).map(Value::known),
+            path: Value::known(path),
+            internal: Value::known(scopes[index] == Scope::Internal),
+        }
+    });
+    let output_notes = core::array::from_fn(|index| {
+        let (_, note, _, _) = base(&mut runner, outputs[index]);
+        let rho = Rho::from_bytes(&nullifiers[index].to_bytes()).unwrap();
+        let seed = RandomSeed::from_bytes(*note.rseed().as_bytes(), &rho).unwrap();
+        let note =
+            Note::from_parts(note.recipient(), note.value(), rho, seed, NoteVersion::V3).unwrap();
+        let cmx = ExtractedNoteCommitment::from(note.commitment());
+        primary.push(Fp::from_repr(cmx.to_bytes()).unwrap());
+        let gd = note.recipient().g_d();
+        let pkd = note.recipient().pk_d().inner();
+        let psi = seed.psi(&rho);
+        let rcm = seed.rcm_v3(&rho, &gd, &pkd, outputs[index], &psi);
+        OutputNote {
+            gd: Value::known(gd.to_affine()),
+            pkd: Value::known(pkd.to_affine()),
+            value: Value::known(outputs[index]),
+            psi: Value::known(psi),
+            rcm: Value::known(rcm.inner()),
+        }
+    });
+    let digest = blake3::hash(b"synthetic IronwoodJoinSplit");
     let digest = digest
         .as_bytes()
         .as_chunks::<{ size_of::<u128>() }>()
         .0
         .iter()
         .map(|word| Fp::from_u128(u128::from_le_bytes(*word)))
-        .collect::<Vec<_>>();
-    let mut instances = vec![public, digest];
-    instances.extend(public_balance(amount - output_amount));
-    let circuit = RecoveryNoteOpening {
-        preimage: qr_preimage(&note).map(Value::known),
-        path: Value::known(tree.path(1).unwrap()),
-        authority: Value::known(authority),
-        internal_scope: Value::known(scope == Scope::Internal),
-        alpha: Value::known(alpha),
-        owner: Value::known(owner),
-        output: NoteFields {
-            value: Value::known(output_amount),
-            nonce: Value::known(nonce),
-        },
+        .collect();
+    let instances = vec![primary, digest, public.map(Fp::from).to_vec()];
+    let circuit = IronwoodJoinSplit {
+        sk: Value::known(*sk.to_bytes()),
+        inputs: input_notes,
+        outputs: output_notes,
     };
     (circuit, instances)
 }
 
-fn satisfied(circuit: &RecoveryNoteOpening, instances: Vec<Vec<Fp>>) -> bool {
-    let prover = MockProver::run(ROW_LOG, circuit, instances).unwrap();
-    prover.verify().is_ok()
+#[test]
+fn joinsplits_inputs_from_both_address_scopes() {
+    let (circuit, instances) = join_split_fixture();
+    MockProver::run(ROW_LOG, &circuit, instances)
+        .unwrap()
+        .assert_satisfied();
 }
 
 #[test]
-fn recovery_fixture_uses_fresh_private_randomizers() {
-    let (_, first) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    let (_, second) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    assert_eq!(&first[0][..RK_ROW], &second[0][..RK_ROW]);
-    assert_eq!(first[0][NULLIFIER_ROW], second[0][NULLIFIER_ROW]);
-    assert_ne!(
-        &first[0][RK_ROW..RK_ROW + 2],
-        &second[0][RK_ROW..RK_ROW + 2]
-    );
-    assert_ne!(first[0][COMMITMENT_ROW], second[0][COMMITMENT_ROW]);
+fn zero_value_input_can_omit_membership() {
+    let (circuit, instances) = fixture_with_values([9, 0], [6, 3], [0, 0]);
+    MockProver::run(ROW_LOG, &circuit, instances)
+        .unwrap()
+        .assert_satisfied();
 }
 
 #[test]
-fn recovers_both_key_branches_and_address_scopes() {
-    for authority in [TestAuthority::Legacy, TestAuthority::Quantum] {
-        for scope in [Scope::External, Scope::Internal] {
-            let (circuit, instances) = recovery_fixture(authority, scope);
-            let prover = MockProver::run(ROW_LOG, &circuit, instances).unwrap();
-            prover.assert_satisfied();
-        }
-    }
-}
-
-#[test]
-fn recovers_internal_notes_for_either_sign_of_ak() {
-    // The internal rivk hashes ak as an x-coordinate, so a legacy key
-    // recovers its change whichever sign `[H^ask(sk)] G` has.
-    assert!(!has_odd_y(derived_ak(&fixture_key())));
-    let spending_key = (1..)
-        .filter_map(|byte| SpendingKey::from_bytes([byte; KEY_BYTES]).into_option())
-        .find(|spending_key| has_odd_y(derived_ak(spending_key)))
-        .unwrap();
-    let (circuit, instances) = recovery_fixture_for(
-        &spending_key,
-        TestAuthority::Legacy,
-        Scope::Internal,
-        fresh_alpha(),
-    );
-    assert!(satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_wrong_balance_for_recovered_legacy_note() {
-    let (circuit, mut instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    let amount = NoteValue::from_raw(NOTE_VALUE);
-    let output_amount = NoteValue::from_raw(OUTPUT_VALUE);
-    instances.pop();
-    instances.extend(public_balance(amount - amount));
-    assert_ne!(amount, output_amount);
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_wrong_quantum_secret_and_scope() {
-    let (mut circuit, instances) = recovery_fixture(TestAuthority::Quantum, Scope::Internal);
-    circuit.authority = circuit.authority.map(|authority| match authority {
-        RecoveryAuthority::Quantum { ak, nk, .. } => RecoveryAuthority::Quantum {
-            qsk: [0; KEY_BYTES],
-            ak,
-            nk,
-        },
-        RecoveryAuthority::Legacy(_) => unreachable!(),
-    });
-    assert!(!satisfied(&circuit, instances));
-
-    let (mut circuit, instances) = recovery_fixture(TestAuthority::Legacy, Scope::Internal);
-    circuit.internal_scope = Value::known(false);
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_an_rk_that_does_not_rerandomize_ak() {
-    let (circuit, mut instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    instances[0][RK_ROW] += Fp::ONE;
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_identity_randomized_key() {
-    let spending_key = fixture_key();
-    let ask = prf_expand(spending_key.to_bytes(), ASK_DOMAIN).finalize();
-    let ask = Scalar::from_uniform_bytes(ask.as_array());
-    let (mut circuit, mut instances) = recovery_fixture_for(
-        &spending_key,
-        TestAuthority::Legacy,
-        Scope::External,
-        fresh_alpha(),
-    );
-    circuit.alpha = Value::known(-ask);
-    instances[0][RK_ROW..RK_ROW + 2].fill(Fp::ZERO);
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_a_quantum_address_under_the_legacy_branch() {
-    // The owner of a quantum address holds the sk that its qsk came from,
-    // but BindKeys^sk derives another rivk_ext from it. The public rk
-    // follows the legacy ak, so only the key binding can fail.
-    let spending_key = fixture_key();
-    let alpha = fresh_alpha();
-    let (mut circuit, mut instances) = recovery_fixture_for(
-        &spending_key,
-        TestAuthority::Quantum,
-        Scope::External,
-        alpha,
-    );
-    let rk = randomized(derived_ak(&spending_key), alpha);
-    instances[0][RK_ROW..RK_ROW + 2].copy_from_slice(&rk);
-    circuit.authority = Value::known(RecoveryAuthority::Legacy(*spending_key.to_bytes()));
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_tampered_public_inputs() {
-    let (circuit, instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    for row in [ROOT_ROW, NULLIFIER_ROW, COMMITMENT_ROW] {
-        let mut tampered = instances.clone();
-        tampered[0][row] += Fp::ONE;
-        assert!(!satisfied(&circuit, tampered), "row {row}");
-    }
-}
-
-#[test]
-fn rejects_an_incorrect_legacy_path() {
-    let (mut circuit, instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    circuit.path = circuit.path.map(|mut path| {
+fn rejects_wrong_membership_for_a_nonzero_input() {
+    let (mut circuit, instances) = join_split_fixture();
+    circuit.inputs[1].path = circuit.inputs[1].path.clone().map(|mut path| {
         path.position ^= 1;
         path
     });
-    assert!(!satisfied(&circuit, instances));
+    assert!(MockProver::run(ROW_LOG, &circuit, instances)
+        .unwrap()
+        .verify()
+        .is_err());
 }
 
 #[test]
-fn rejects_another_value_for_the_recovered_note() {
-    // The leaf fixes the value through the note randomness, which hashes
-    // every field. A balance that follows the claimed value does not help.
-    let (mut circuit, mut instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    let value = hash::DOMAIN_OFFSET + 1 + 2 * FIELD_BYTES;
-    circuit.preimage[value] = circuit.preimage[value].map(|byte| byte ^ 1);
-    let claimed = NoteValue::from_raw(NOTE_VALUE ^ 1);
-    instances.pop();
-    instances.extend(public_balance(claimed - NoteValue::from_raw(OUTPUT_VALUE)));
-    assert!(!satisfied(&circuit, instances));
+fn rejects_wrong_scope_and_requires_the_same_key_for_both_inputs() {
+    let (mut circuit, instances) = join_split_fixture();
+    // The second note is still in the tree and under the right spending key.
+    circuit.inputs[1].internal = Value::known(false);
+    assert!(MockProver::run(ROW_LOG, &circuit, instances.clone())
+        .unwrap()
+        .verify()
+        .is_err());
+
+    circuit.inputs[1].internal = Value::known(true);
+    circuit.sk = Value::known([42; KEY_BYTES]);
+    assert!(MockProver::run(ROW_LOG, &circuit, instances)
+        .unwrap()
+        .verify()
+        .is_err());
 }
 
 #[test]
-fn rejects_a_note_with_legacy_commitment_randomness() {
-    // A V2 note derives rcm from rseed and rho alone. Its commitment may be
-    // in the tree, but the relation opens only the ZIP 2005 derivation.
-    let (circuit, instances) = recovery_fixture_with(
-        &fixture_key(),
-        TestAuthority::Legacy,
-        Scope::External,
-        NoteVersion::V2,
-        fresh_alpha(),
-    );
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_another_spending_key_for_a_legacy_note() {
-    // The public rk follows the other key's ak, so only the key binding
-    // between that key and the note's address can fail.
-    let other = SpendingKey::from_bytes([7; KEY_BYTES]).unwrap();
-    let alpha = fresh_alpha();
-    let (mut circuit, mut instances) = recovery_fixture_for(
-        &fixture_key(),
-        TestAuthority::Legacy,
-        Scope::External,
-        alpha,
-    );
-    let rk = randomized(derived_ak(&other), alpha);
-    instances[0][RK_ROW..RK_ROW + 2].copy_from_slice(&rk);
-    circuit.authority = Value::known(RecoveryAuthority::Legacy(*other.to_bytes()));
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn rejects_a_viewing_key_holder_under_the_quantum_branch() {
-    // A full viewing key reveals the ak and nk of a legacy address. With a
-    // qsk of the holder's choice they derive another rivk_ext.
-    let spending_key = fixture_key();
-    let viewing_key = FullViewingKey::from(&spending_key).to_bytes();
-    let ak = pallas::Affine::from_bytes(&viewing_key[..KEY_BYTES].try_into().unwrap()).unwrap();
-    let nk = Fp::from_repr(viewing_key[KEY_BYTES..2 * KEY_BYTES].try_into().unwrap()).unwrap();
-    let alpha = fresh_alpha();
-    let (mut circuit, mut instances) =
-        recovery_fixture_for(&spending_key, TestAuthority::Legacy, Scope::External, alpha);
-    instances[0][RK_ROW..RK_ROW + 2].copy_from_slice(&randomized(ak, alpha));
-    circuit.authority = Value::known(RecoveryAuthority::Quantum {
-        qsk: [9; KEY_BYTES],
-        ak,
-        nk,
-    });
-    assert!(!satisfied(&circuit, instances));
-}
-
-#[test]
-fn recovers_under_the_quantum_branch_for_either_sign_of_ak() {
-    // Only the x-coordinate of ak enters a hash or a commitment. The prover
-    // takes the sign whose rk the signer can sign for.
-    let alpha = fresh_alpha();
-    let (mut circuit, mut instances) = recovery_fixture_for(
-        &fixture_key(),
-        TestAuthority::Quantum,
-        Scope::External,
-        alpha,
-    );
-    let mut negated = pallas::Affine::identity();
-    circuit.authority = circuit.authority.map(|authority| match authority {
-        RecoveryAuthority::Quantum { qsk, ak, nk } => {
-            negated = -ak;
-            RecoveryAuthority::Quantum { qsk, ak: -ak, nk }
-        }
-        RecoveryAuthority::Legacy(_) => unreachable!(),
-    });
-    let rk = randomized(negated, alpha);
-    assert_ne!(instances[0][RK_ROW..RK_ROW + 2], rk);
-    instances[0][RK_ROW..RK_ROW + 2].copy_from_slice(&rk);
-    assert!(satisfied(&circuit, instances));
-}
-
-#[test]
-fn leaves_the_transaction_digest_to_the_transcript() {
-    // No constraint reads the digest, so the relation holds for any value.
-    // A proof binds it because the verifier hashes the public inputs.
-    let (circuit, mut instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    instances[1][0] += Fp::ONE;
-    assert!(satisfied(&circuit, instances));
-}
-
-#[test]
-fn signer_uses_the_unadjusted_key_of_the_legacy_branch() {
-    use orchard::{
-        keys::SpendAuthorizingKey,
-        primitives::redpallas::{SigningKey, SpendAuth, VerificationKey},
-    };
-    use rand_core::SeedableRng;
-
-    // The statement takes `[H^ask(sk)] G` as ak, whatever its sign. A wallet
-    // stores ask negated when that point has an odd y, so its own signature
-    // verifies under the proof's rk only for a point with an even y.
-    let message = b"recovery spend authorization";
-    let scalar = Scalar::from_uniform_bytes(&[5; 64]);
-    for odd in [false, true] {
-        let spending_key = (1..)
-            .filter_map(|byte| SpendingKey::from_bytes([byte; KEY_BYTES]).into_option())
-            .find(|spending_key| has_odd_y(derived_ak(spending_key)) == odd)
-            .unwrap();
-        let [x, y] = randomized(derived_ak(&spending_key), scalar);
-        let exposed = pallas::Affine::from_xy(x, y).unwrap().to_bytes();
-        let rk = VerificationKey::<SpendAuth>::try_from(exposed).unwrap();
-
-        let ask = prf_expand(spending_key.to_bytes(), ASK_DOMAIN).finalize();
-        let ask = Scalar::from_uniform_bytes(ask.as_array());
-        let unadjusted = SigningKey::<SpendAuth>::try_from(ask.to_repr()).unwrap();
-        let mut rng = chacha20::ChaCha20Rng::from_seed([3; 32]);
-        let signature = unadjusted.randomize(&scalar).sign(&mut rng, message);
-        assert!(rk.verify(message, &signature).is_ok());
-
-        let wallet = SpendAuthorizingKey::from(&spending_key).randomize(&scalar);
-        let signature = wallet.sign(&mut rng, message);
-        assert_eq!(rk.verify(message, &signature).is_ok(), !odd);
-    }
-}
-
-/// Prove one recovery under each key branch with the recovery FRI profile,
-/// and verify both under one key.
-#[test]
-#[ignore = "run in release mode with about 6 GiB available for proving"]
-fn proves_recoveries_under_fri() {
-    use self::proof::RecoveryKey;
-    use std::time::Instant;
-
-    let (circuit, instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    let fixture = MockProver::run(ROW_LOG, &circuit, instances.clone()).unwrap();
-    let key = RecoveryKey::from_fixture(&fixture).unwrap();
-    let start = Instant::now();
-    let proof = key.prove_fixture(&fixture, &instances).unwrap();
-    let proving = start.elapsed();
-    drop(fixture);
-    let start = Instant::now();
-    assert!(key.verify(&instances, &proof));
-    println!(
-        "recovery proving_ms={:.0} verification_ms={:.0} proof_bytes={}",
-        proving.as_secs_f64() * 1_000.0,
-        start.elapsed().as_secs_f64() * 1_000.0,
-        proof.to_bytes().len(),
-    );
-
-    let proof = key.read_proof(&instances, &proof.to_bytes()).unwrap();
-    assert!(key.verify(&instances, &proof));
-
-    // The verifier hashes every public input, including the transaction
-    // digest, into its proof transcript. This check tests transcript binding;
-    // it does not establish chosen-message signature-of-knowledge security.
-    let balance = instances.len() - 1;
-    for (column, row) in [
-        (0, 0),
-        (0, RK_ROW),
-        (0, NULLIFIER_ROW),
-        (0, COMMITMENT_ROW),
-        (1, 0),
-        (balance, 0),
-    ] {
-        let mut tampered = instances.clone();
-        tampered[column][row] += Fp::ONE;
-        assert!(!key.verify(&tampered, &proof), "column {column} row {row}");
-    }
-
-    // The key does not depend on the witness, so it serves the other branch
-    // and scope. Neither proof verifies for the other statement.
-    let (circuit, other) = recovery_fixture(TestAuthority::Quantum, Scope::Internal);
-    let fixture = MockProver::run(ROW_LOG, &circuit, other.clone()).unwrap();
-    let other_proof = key.prove_fixture(&fixture, &other).unwrap();
-    assert!(key.verify(&other, &other_proof));
-    assert!(!key.verify(&instances, &other_proof));
-    assert!(!key.verify(&other, &proof));
+fn rejects_an_incorrect_output_commitment() {
+    let (circuit, mut instances) = join_split_fixture();
+    instances[0][COMMITMENT_ROW + 1] += Fp::ONE;
+    assert!(MockProver::run(ROW_LOG, &circuit, instances)
+        .unwrap()
+        .verify()
+        .is_err());
 }
 
 mod pinned_proof {
@@ -900,13 +597,13 @@ mod pinned_proof {
     }
 
     fn fixture() -> (MockProver<Fp>, Vec<Vec<Fp>>) {
-        let (circuit, instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
+        let (circuit, instances) = join_split_fixture();
         let fixture = MockProver::run(ROW_LOG, &circuit, instances.clone()).unwrap();
         (fixture, instances)
     }
 
     #[test]
-    fn stored_recovery_proof_verifies() {
+    fn stored_join_split_proof_verifies() {
         let (fixture, instances) = fixture();
         let key = RecoveryKey::from_fixture(&fixture).unwrap();
         drop(fixture);
@@ -929,43 +626,51 @@ mod pinned_proof {
             .collect();
         let proof = key.read_proof(&canonical, encoded_proof).unwrap();
 
+        for (column, row) in [
+            (0, ROOT_ROW),
+            (0, NULLIFIER_ROW),
+            (0, NULLIFIER_ROW + 1),
+            (0, COMMITMENT_ROW),
+            (0, COMMITMENT_ROW + 1),
+            (1, 0),
+            (2, 0),
+            (2, 1),
+        ] {
+            let mut changed = canonical.clone();
+            changed[column][row] += Fp::ONE;
+            assert!(!key.verify(&changed, &proof), "column {column}, row {row}");
+        }
+
         let mut missing_digest = canonical.clone();
         missing_digest[1].clear();
-        let mut extra_primary_row = canonical.clone();
-        extra_primary_row[0].push(Fp::ZERO);
-        let mut identity_rk = canonical.clone();
-        identity_rk[0][RK_ROW..RK_ROW + 2].fill(Fp::ZERO);
-        let mut oversized_digest_word = canonical.clone();
-        oversized_digest_word[1][0] = Fp::from_u128(u128::MAX) + Fp::ONE;
-        for malformed in [
-            missing_digest,
-            extra_primary_row,
-            identity_rk,
-            oversized_digest_word,
-        ] {
+        let mut missing_public_amount = canonical.clone();
+        missing_public_amount[2].pop();
+        let mut oversized_digest = canonical.clone();
+        oversized_digest[1][0] = Fp::from_u128(u128::MAX) + Fp::ONE;
+        for malformed in [missing_digest, missing_public_amount, oversized_digest] {
             assert!(key.read_proof(&malformed, encoded_proof).is_none());
             assert!(!key.verify(&malformed, &proof));
         }
     }
 
     #[test]
-    fn recovery_prover_rejects_missing_digest() {
-        let (circuit, mut instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-        instances[1].clear();
-        let fixture = MockProver::run(ROW_LOG, &circuit, instances.clone()).unwrap();
-        fixture.assert_satisfied();
-        let key = RecoveryKey::from_fixture(&fixture).unwrap();
-        assert!(key.prove_fixture(&fixture, &instances).is_none());
-    }
-
-    #[test]
-    #[ignore = "regenerates the pinned recovery fixture in release mode"]
-    fn write_recovery_proof_fixture() {
+    #[ignore = "regenerates the pinned JoinSplit fixture in release mode"]
+    fn write_join_split_proof_fixture() {
         let (fixture, instances) = fixture();
         let key = RecoveryKey::from_fixture(&fixture).unwrap();
+        let start = std::time::Instant::now();
         let proof = key.prove_fixture(&fixture, &instances).unwrap();
+        println!(
+            "join_split proving_ms={:.0}",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
         drop(fixture);
+        let start = std::time::Instant::now();
         assert!(key.verify(&instances, &proof));
+        println!(
+            "join_split verification_ms={:.0}",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
         support::write("recovery", &key, &instances, &proof.to_bytes());
     }
 }

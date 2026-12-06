@@ -119,11 +119,12 @@ impl CompleteCurve {
         }
     }
 
-    /// The columns of λ, α, β, γ and δ in the complete addition of
-    /// `halo2_gadgets`. Each is an inverse hint, and the gate leaves it free
-    /// in the cases where its divisor is zero.
-    pub(super) fn addition_hints(&self) -> [Column<Advice>; 5] {
-        core::array::from_fn(|hint| self.pack_columns[4 + hint])
+    /// Coordinate and hint columns of the complete-addition gate.
+    pub(super) fn addition_columns(&self) -> ([Column<Advice>; 4], [Column<Advice>; 5]) {
+        (
+            core::array::from_fn(|coordinate| self.pack_columns[coordinate]),
+            core::array::from_fn(|hint| self.pack_columns[4 + hint]),
+        )
     }
 
     pub(super) fn load(&self, layouter: &mut impl Layouter<Fp>) -> Result<(), Error> {
@@ -150,14 +151,12 @@ impl CompleteCurve {
         )
     }
 
-    /// Over the already constrained bit string, evaluate both additions of
-    /// each Sinsemilla step and the final blinding addition completely.
-    pub(super) fn sinsemilla_commit(
+    /// Evaluate the two additions of every Sinsemilla step completely.
+    pub(super) fn sinsemilla_hash(
         &self,
         mut layouter: impl Layouter<Fp>,
-        domain: OrchardCommitDomains,
+        domain: &OrchardCommitDomains,
         message: &[Cell],
-        randomness: &[Cell],
     ) -> Result<CurvePoint, Error> {
         let chip = EccChip::construct(self.ecc.clone(), CircuitVersion::AnchoredBase);
         let mut acc = CurvePoint::new_from_constant(
@@ -221,12 +220,35 @@ impl CompleteCurve {
                 )?
                 .add(layouter.namespace(|| "add prior accumulator"), &acc)?;
         }
+        Ok(acc)
+    }
+
+    /// Blind a previously computed Sinsemilla hash with a complete addition.
+    pub(super) fn blind_sinsemilla(
+        &self,
+        mut layouter: impl Layouter<Fp>,
+        domain: &OrchardCommitDomains,
+        hash: &CurvePoint,
+        randomness: &[Cell],
+    ) -> Result<CurvePoint, Error> {
         let blind = self.multiply(
             layouter.namespace(|| "Sinsemilla blinding"),
             domain.r().generator(),
             randomness,
         )?;
-        acc.add(layouter.namespace(|| "blind Sinsemilla commitment"), &blind)
+        hash.add(layouter.namespace(|| "blind Sinsemilla commitment"), &blind)
+    }
+
+    pub(super) fn sinsemilla_commit(
+        &self,
+        mut layouter: impl Layouter<Fp>,
+        domain: OrchardCommitDomains,
+        message: &[Cell],
+        randomness: &[Cell],
+    ) -> Result<CurvePoint, Error> {
+        let hash =
+            self.sinsemilla_hash(layouter.namespace(|| "Sinsemilla hash"), &domain, message)?;
+        self.blind_sinsemilla(layouter, &domain, &hash, randomness)
     }
 
     pub(super) fn point(

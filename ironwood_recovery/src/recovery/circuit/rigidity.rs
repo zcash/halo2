@@ -36,9 +36,9 @@ use std::{
 };
 
 use super::{
-    recovery_fixture,
+    join_split_fixture,
     witness::{self, Lie, Witness},
-    Fp, RecoveryNoteOpening, TestAuthority, ROW_LOG,
+    Fp, IronwoodJoinSplit, ROW_LOG,
 };
 use ff::{Field, PrimeField};
 use halo2_proofs::{
@@ -55,7 +55,6 @@ use halo2_proofs::{
     },
     poly::Rotation,
 };
-use orchard::keys::Scope;
 
 /// The region in which `halo2_gadgets` assigns its complete addition.
 const ADDITION_REGION: &str = "complete point addition";
@@ -305,7 +304,7 @@ impl Relation {
 
 #[test]
 fn pins_every_assigned_cell() {
-    let (circuit, instances) = recovery_fixture(TestAuthority::Quantum, Scope::Internal);
+    let (circuit, instances) = join_split_fixture();
     let prover = MockProver::run(ROW_LOG, &circuit, instances).unwrap();
     let fixture = prover.plonk_fixture();
     let relation = Relation::new(&fixture);
@@ -326,16 +325,34 @@ fn pins_every_assigned_cell() {
         found.flatten().collect()
     });
 
-    // The inverse hints of a complete addition are free where their divisor
-    // is zero, as when it adds the identity. No other cell may be.
-    let (.., curve, _) = RecoveryNoteOpening::configure(&mut ConstraintSystem::default());
-    let hints = curve.addition_hints().map(advice_column_index);
+    let (.., curve, _) = IronwoodJoinSplit::configure(&mut ConstraintSystem::default());
+    let (coordinates, hints) = curve.addition_columns();
+    let coordinates = coordinates.map(advice_column_index);
+    let hints = hints.map(advice_column_index);
     let unexpected: Vec<_> = unpinned
-        .iter()
-        .filter(|(region, column, _)| *region != ADDITION_REGION || !hints.contains(column))
+        .into_iter()
+        .filter(|&(region, column, row)| {
+            if region != ADDITION_REGION {
+                return true;
+            }
+            let [xp, yp, xq, yq] = coordinates.map(|column| relation.advice[column][row]);
+            let same_x = xp == xq;
+            // The gate leaves λ, α, β, γ and δ free in these exceptional
+            // additions. Check the corresponding coordinates at each row.
+            let exceptional = [
+                same_x && yp.is_zero_vartime(),
+                same_x,
+                xp.is_zero_vartime(),
+                xq.is_zero_vartime(),
+                (yp + yq).is_zero_vartime(),
+            ];
+            !hints
+                .into_iter()
+                .zip(exceptional)
+                .any(|(hint, free)| column == hint && free)
+        })
         .collect();
-    assert_eq!(unexpected, vec![] as Vec<&(&str, usize, usize)>);
-    assert!(unpinned.len() < cells.len() / 500);
+    assert!(unexpected.is_empty(), "{unexpected:?}");
 }
 
 /// Where a lie about one assignment is rejected, nearest first.
@@ -511,9 +528,7 @@ const LIES_PER_SITE: usize = 24;
 
 /// The sites of the recovery circuit where no constraint on the lied cell
 /// rejects every lie.
-const NOT_PINNED: [(&str, Rejection); 9] = [
-    // The randomizer of `rk`, a private input.
-    ("alpha limb", Rejection::Nowhere),
+const NOT_PINNED: [(&str, Rejection); 8] = [
     // A limb of a reduction, like the quotient and remainder limbs below.
     // The carries of its integer equalities tie the limbs to the reduced
     // value, and the last carry has to be zero.
@@ -524,14 +539,13 @@ const NOT_PINNED: [(&str, Rejection); 9] = [
     // The nibbles of a word that a hash takes as input. The word that they
     // pack to is tied to the original a few rows on.
     ("encoded nibble", Rejection::Region),
-    // The `ak` of the quantum branch, a private input. The `qsk` binds it
-    // through `rivk_ext`, and the note's `pk_d` then fails to follow.
-    ("given ak", Rejection::Later),
-    // The private fields of the statement that are single cells: the key
-    // branch and scope, `nk`, and the owner, value and nonce of the output.
+    // Private single-cell inputs, including scope and output value and psi.
     ("note witness", Rejection::Nowhere),
-    // The bytes of the note and of a key, which are private inputs.
-    ("preimage nibble", Rejection::Nowhere),
+    // The blinder is a private output witness in the modeled relation.
+    ("output blinder limb", Rejection::Nowhere),
+    // The note opening ties the two note preimages and the shared key to
+    // later constraints.
+    ("preimage nibble", Rejection::Later),
     ("quotient limb", Rejection::Later),
     ("remainder limb", Rejection::Later),
 ];
@@ -552,7 +566,7 @@ const CONFINED: [&str; 5] = [
 /// rejects and the private inputs, which the tests of `circuit` cover.
 #[test]
 fn rejects_lies_about_computed_cells() {
-    let (circuit, instances) = recovery_fixture(TestAuthority::Quantum, Scope::Internal);
+    let (circuit, instances) = join_split_fixture();
     let sites = rejections(ROW_LOG, &circuit, &instances, LIES_PER_SITE);
     assert!(sites.len() > NOT_PINNED.len());
     let not_pinned: Vec<_> = sites

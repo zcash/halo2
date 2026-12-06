@@ -1,12 +1,12 @@
 //! The public input layout and FRI parameters for the recovery fixture.
 
-use ff::{Field, PrimeField};
+use ff::PrimeField;
 use halo2_proofs::{
     dev::MockProver,
     plonk::fri::{FriParameters, LookupArgument, ReferenceKey, ReferenceProof},
 };
 
-use super::{Fp, COMMITMENT_ROW, RK_ROW, ROW_LOG};
+use super::{Fp, PRIMARY_LEN, ROW_LOG};
 
 pub(super) struct RecoveryKey(ReferenceKey);
 
@@ -47,13 +47,17 @@ impl RecoveryKey {
 }
 
 fn accepts_instances(instances: &[Vec<Fp>]) -> bool {
-    let [primary, digest, balance] = instances else {
+    let [primary, digest, public_values] = instances else {
         return false;
     };
-    [primary.len(), digest.len(), balance.len()] == [COMMITMENT_ROW + 1, 2, 1]
-        && (primary[RK_ROW] != Fp::ZERO || primary[RK_ROW + 1] != Fp::ZERO)
+    [primary.len(), digest.len(), public_values.len()] == [PRIMARY_LEN, 2, 2]
         && digest.iter().all(|word| {
             word.to_repr()[size_of::<u128>()..]
+                .iter()
+                .all(|&byte| byte == 0)
+        })
+        && public_values.iter().all(|value| {
+            value.to_repr()[size_of::<u64>()..]
                 .iter()
                 .all(|&byte| byte == 0)
         })

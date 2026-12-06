@@ -1,9 +1,4 @@
-//! Candidate note commitments and signed value balance for recovery tests.
-//!
-//! Outputs use Pasta Poseidon and one-time recipient tags. Each commitment
-//! includes a uniqueness input, as an Orchard note includes rho, so that no
-//! two notes share a commitment and with it a nullifier. The spending fixture
-//! exercises membership in a one-level tree.
+//! Rehashed note membership and integer value balance for IronwoodJoinSplit.
 
 use alloc::vec::Vec;
 
@@ -19,65 +14,19 @@ use halo2_gadgets::{
     },
 };
 use halo2_proofs::{
-    circuit::{Layouter, Region, SimpleFloorPlanner, Value},
-    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Instance, Selector},
+    circuit::{Layouter, Region, Value},
+    plonk::{Advice, Column, ConstraintSystem, Error, Instance, Selector},
     poly::Rotation,
 };
-use orchard::{
-    constants::L_VALUE,
-    value::{NoteValue, Sign, ValueSum},
-};
+use orchard::constants::L_VALUE;
 
 use super::{witness::Witness, Cell, Fp};
 
-/// Private domains for the test relation. All hash calls have a fixed length.
-const OWNER_DOMAIN: u64 = 1;
-pub(super) const NOTE_DOMAIN: u64 = 2;
-const NULLIFIER_DOMAIN: u64 = 3;
-const NODE_DOMAIN: u64 = 4;
-pub(super) const WIDTH: usize = 3;
-pub(super) const RATE: usize = 2;
+const WIDTH: usize = 3;
+const RATE: usize = 2;
 
 /// The fixture models a 256-bit transaction digest as two 128-bit Fp words.
 const DIGEST_WORDS: usize = 2;
-
-#[derive(Clone)]
-pub(super) struct NoteFields {
-    pub(super) value: Value<NoteValue>,
-    pub(super) nonce: Value<Fp>,
-}
-
-impl NoteFields {
-    pub(super) fn unknown() -> Self {
-        Self {
-            value: Value::unknown(),
-            nonce: Value::unknown(),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Output {
-    fields: NoteFields,
-    owner_tag: Value<Fp>,
-    /// The uniqueness input of a note that no spend accompanies.
-    rho: Value<Fp>,
-}
-
-#[derive(Clone)]
-struct Spend {
-    fields: NoteFields,
-    rho: Value<Fp>,
-    secret: Value<Fp>,
-    sibling: Value<Fp>,
-    is_right: Value<bool>,
-}
-
-#[derive(Clone)]
-struct LocalBundle {
-    spend: Option<Spend>,
-    output: Option<Output>,
-}
 
 #[derive(Clone)]
 pub(super) struct Config {
@@ -85,6 +34,7 @@ pub(super) struct Config {
     public: Column<Instance>,
     poseidon: Pow5Config<Fp, WIDTH, RATE>,
     swap: CondSwapConfig,
+    membership: Selector,
     pub(super) balance: BalanceConfig,
 }
 
@@ -104,12 +54,21 @@ impl Config {
             meta.enable_equality(column);
         }
         let swap = CondSwapChip::configure(meta, swap_columns);
+        let membership = meta.selector();
+        meta.create_gate("nonzero input requires membership", |meta| {
+            let q = meta.query_selector(membership);
+            let value = meta.query_advice(witness, Rotation::cur());
+            let root = meta.query_advice(witness, Rotation::next());
+            let anchor = meta.query_advice(witness, Rotation(2));
+            [q * value * (root - anchor)]
+        });
         let balance = BalanceConfig::configure(meta);
         Self {
             witness,
             public,
             poseidon,
             swap,
+            membership,
             balance,
         }
     }
@@ -194,123 +153,37 @@ impl Config {
         )
     }
 
-    /// Commit to a note under its uniqueness input. The caller makes that
-    /// input unique: the nullifier of the note spent alongside, or a public
-    /// value that the consensus rules never repeat.
-    pub(super) fn commitment(
+    /// Check the computed root for every input with nonzero value.
+    pub(super) fn require_membership(
         &self,
         mut layouter: impl Layouter<Fp>,
-        owner: Cell,
-        rho: Cell,
-        fields: &NoteFields,
-    ) -> Result<(Cell, Cell), Error> {
-        let domain = self.domain(layouter.namespace(|| "note domain"), NOTE_DOMAIN)?;
-        let amount = self.load(
-            layouter.namespace(|| "note value"),
-            fields.value.map(|value| Fp::from(value.inner())),
-        )?;
-        let nonce = self.load(layouter.namespace(|| "note nonce"), fields.nonce)?;
-        let cm = self.hash(
-            layouter.namespace(|| "committed note"),
-            [domain, owner, amount.clone(), nonce, rho],
-        )?;
-        Ok((cm, amount))
-    }
-}
-
-impl Circuit<Fp> for LocalBundle {
-    type Config = Config;
-    type FloorPlanner = SimpleFloorPlanner;
-
-    fn without_witnesses(&self) -> Self {
-        Self {
-            spend: self.spend.as_ref().map(|_| Spend {
-                fields: NoteFields::unknown(),
-                rho: Value::unknown(),
-                secret: Value::unknown(),
-                sibling: Value::unknown(),
-                is_right: Value::unknown(),
-            }),
-            output: self.output.as_ref().map(|_| Output {
-                fields: NoteFields::unknown(),
-                owner_tag: Value::unknown(),
-                rho: Value::unknown(),
-            }),
-        }
-    }
-
-    fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
-        Config::configure(meta)
-    }
-
-    fn synthesize(&self, config: Config, mut layouter: impl Layouter<Fp>) -> Result<(), Error> {
-        config.bind_digest(layouter.namespace(|| "transaction digest"))?;
-        let mut row = DIGEST_WORDS;
-        let mut inputs = Vec::new();
-        let mut spent = None;
-        if let Some(spend) = &self.spend {
-            let secret = config.load(layouter.namespace(|| "owner secret"), spend.secret)?;
-            let domain = config.domain(layouter.namespace(|| "owner domain"), OWNER_DOMAIN)?;
-            let owner =
-                config.hash(layouter.namespace(|| "owner tag"), [domain, secret.clone()])?;
-            let rho = config.load(layouter.namespace(|| "spent note rho"), spend.rho)?;
-            let (cm, value) = config.commitment(
-                layouter.namespace(|| "spent note"),
-                owner,
-                rho,
-                &spend.fields,
-            )?;
-            inputs.push(value);
-
-            let domain =
-                config.domain(layouter.namespace(|| "nullifier domain"), NULLIFIER_DOMAIN)?;
-            let nf = config.hash(
-                layouter.namespace(|| "new note nullifier"),
-                [domain, secret, cm.clone()],
-            )?;
-            let root = config.merkle_parent(
-                layouter.namespace(|| "note membership"),
-                NODE_DOMAIN,
-                cm,
-                spend.sibling,
-                spend.is_right,
-            )?;
-            layouter.constrain_instance(root.cell(), config.public, row)?;
-            layouter.constrain_instance(nf.cell(), config.public, row + 1)?;
-            row += 2;
-            spent = Some(nf);
-        }
-
-        let mut outputs = Vec::new();
-        if let Some(output) = &self.output {
-            let owner = config.load(layouter.namespace(|| "recipient tag"), output.owner_tag)?;
-            // A note created alongside a spend takes that spend's nullifier,
-            // as in Orchard. A bundle that only creates a note exposes the
-            // input, and the consensus rules keep it unique.
-            let rho = match spent {
-                Some(nullifier) => nullifier,
-                None => {
-                    let rho = config.load(layouter.namespace(|| "output rho"), output.rho)?;
-                    layouter.constrain_instance(rho.cell(), config.public, row + 1)?;
-                    rho
-                }
-            };
-            let (cm, value) = config.commitment(
-                layouter.namespace(|| "new output"),
-                owner,
-                rho,
-                &output.fields,
-            )?;
-            outputs.push(value);
-            layouter.constrain_instance(cm.cell(), config.public, row)?;
-        }
-        config.balance.enforce(layouter, &inputs, &outputs)
+        value: &Cell,
+        root: &Cell,
+        anchor: (Column<Instance>, usize),
+    ) -> Result<(), Error> {
+        layouter.assign_region(
+            || "input membership",
+            |mut region| {
+                self.membership.enable(&mut region, 0)?;
+                value.copy_advice(|| "input value", &mut region, self.witness, 0)?;
+                root.copy_advice(|| "computed root", &mut region, self.witness, 1)?;
+                region.assign_advice_from_instance(
+                    || "public anchor",
+                    anchor.0,
+                    anchor.1,
+                    self.witness,
+                    2,
+                )?;
+                Ok(())
+            },
+        )
     }
 }
 
 /// Two-bit windows exactly divide the Orchard note value width.
 const WINDOW_BITS: usize = 2;
-const BALANCE_ROW: usize = 0;
+const PUBLIC_IN: usize = 0;
+const PUBLIC_OUT: usize = 1;
 
 #[derive(Clone, Debug)]
 pub(super) struct BalanceConfig {
@@ -336,7 +209,7 @@ impl BalanceConfig {
         meta.enable_constant(constants);
 
         let step = meta.selector();
-        meta.create_gate("signed bundle balance", |meta| {
+        meta.create_gate("join-split balance", |meta| {
             let step = meta.query_selector(step);
             let input = meta.query_advice(input, Rotation::cur());
             let output = meta.query_advice(output, Rotation::cur());
@@ -357,22 +230,43 @@ impl BalanceConfig {
         }
     }
 
-    /// Copy the very cells whose values are committed by the note gadgets.
-    /// The caller determines the number of inputs and outputs in the circuit shape.
+    /// Enforce public inputs plus note inputs equal public outputs plus note outputs.
     pub(super) fn enforce(
         &self,
         mut layouter: impl Layouter<Fp>,
         inputs: &[Cell],
         outputs: &[Cell],
     ) -> Result<(), Error> {
-        for value in inputs.iter().chain(outputs) {
+        let (public_in, public_out) = layouter.assign_region(
+            || "public values in and out",
+            |mut region| {
+                let public_in = region.assign_advice_from_instance(
+                    || "public value in",
+                    self.balance,
+                    PUBLIC_IN,
+                    self.input,
+                    0,
+                )?;
+                let public_out = region.assign_advice_from_instance(
+                    || "public value out",
+                    self.balance,
+                    PUBLIC_OUT,
+                    self.output,
+                    0,
+                )?;
+                Ok((public_in, public_out))
+            },
+        )?;
+        let inputs: Vec<_> = inputs.iter().chain([&public_in]).collect();
+        let outputs: Vec<_> = outputs.iter().chain([&public_out]).collect();
+        for value in inputs.iter().chain(&outputs) {
             layouter.assign_region(
-                || "unsigned note value",
+                || "unsigned value",
                 |mut region| {
                     self.range.copy_decompose(
                         &mut region,
                         0,
-                        value.clone(),
+                        (*value).clone(),
                         true,
                         L_VALUE,
                         L_VALUE / WINDOW_BITS,
@@ -381,25 +275,27 @@ impl BalanceConfig {
                 },
             )?;
         }
-        // The number of summands is bounded by the row limit over Fp, so
-        // the integer sum of 64-bit values cannot wrap around the field.
-        let total = layouter.assign_region(
-            || "sum recovered inputs and committed outputs",
+
+        // Even at the circuit's row limit, summing 64-bit values cannot
+        // wrap around Fp. Equality here therefore means integer equality.
+        layouter.assign_region(
+            || "sum join-split values",
             |mut region| {
                 let mut sum =
                     region.assign_advice_from_constant(|| "initial sum", self.sum, 0, Fp::ZERO)?;
                 for row in 0..inputs.len().max(outputs.len()) {
                     self.step.enable(&mut region, row)?;
-                    let input = copy_or_zero(&mut region, self.input, row, inputs.get(row))?;
-                    let output = copy_or_zero(&mut region, self.output, row, outputs.get(row))?;
+                    let input =
+                        copy_or_zero(&mut region, self.input, row, inputs.get(row).copied())?;
+                    let output =
+                        copy_or_zero(&mut region, self.output, row, outputs.get(row).copied())?;
                     let next_sum =
                         sum.value().copied() + input.value().copied() - output.value().copied();
                     sum = region.witness(|| "running sum", self.sum, row + 1, || next_sum)?;
                 }
-                Ok(sum)
+                region.constrain_constant(sum.cell(), Fp::ZERO)
             },
-        )?;
-        layouter.constrain_instance(total.cell(), self.balance, BALANCE_ROW)
+        )
     }
 }
 
@@ -415,107 +311,14 @@ fn copy_or_zero(
     }
 }
 
-pub(super) fn public_balance(balance: ValueSum) -> Vec<Vec<Fp>> {
-    let (magnitude, sign) = balance.magnitude_sign();
-    let magnitude = Fp::from(magnitude);
-    let value = match sign {
-        Sign::Positive => magnitude,
-        Sign::Negative => -magnitude,
-    };
-    alloc::vec![alloc::vec![value]]
-}
-
-mod output_tests {
-    use alloc::vec;
-    use proptest::prelude::*;
-
-    use super::*;
-    use ff::FromUniformBytes;
-    use halo2_gadgets::poseidon::primitives;
-    use halo2_proofs::dev::MockProver;
-    use halo2_proofs::plonk::fri::{FriParameters, LookupArgument, ReferenceKey, ReferenceProof};
-    use orchard::value::testing::arb_positive_note_value;
-
-    const CASES: u32 = 2;
-    const ROW_LOG: u32 = 9;
-    const BLOWUP_LOG: u32 = 2;
-    const QUERY_COUNT: usize = 8;
-    const AMOUNT_LIMIT: u64 = 10;
-
-    fn hash<const N: usize>(values: [Fp; N]) -> Fp {
-        primitives::Hash::<Fp, P128Pow5T3, ConstantLength<N>, WIDTH, RATE>::init().hash(values)
-    }
-
-    fn prove(circuit: &LocalBundle, instances: Vec<Vec<Fp>>) -> (ReferenceKey, ReferenceProof) {
-        let fixture = MockProver::run(ROW_LOG, circuit, instances.clone()).unwrap();
-        let masked = FriParameters::new(ROW_LOG + 1, BLOWUP_LOG, QUERY_COUNT).unwrap();
-        let key = ReferenceKey::from_fixture(
-            &fixture,
-            masked,
-            1 << ROW_LOG,
-            1 << ROW_LOG,
-            LookupArgument::Permutation,
-        )
-        .unwrap();
-        let proof = key.prove_fixture(&fixture, &instances).unwrap();
-        assert!(key.verify(&instances, &proof));
-        (key, proof)
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(CASES))]
-
-        #[test]
-        fn proves_creation_then_recipient_spend(
-            amount in arb_positive_note_value(AMOUNT_LIMIT),
-            secret_bytes in any::<[u8; 64]>(),
-            nonce_bytes in any::<[u8; 64]>(),
-            sibling_bytes in any::<[u8; 64]>(),
-            rho_bytes in any::<[u8; 64]>(),
-            is_right in any::<bool>(),
-        ) {
-            let secret = Fp::from_uniform_bytes(&secret_bytes);
-            let nonce = Fp::from_uniform_bytes(&nonce_bytes);
-            let sibling = Fp::from_uniform_bytes(&sibling_bytes);
-            let rho = Fp::from_uniform_bytes(&rho_bytes);
-            let owner = hash([Fp::from(OWNER_DOMAIN), secret]);
-            let commitment = hash([Fp::from(NOTE_DOMAIN), owner, Fp::from(amount.inner()), nonce, rho]);
-            let nullifier = hash([Fp::from(NULLIFIER_DOMAIN), secret, commitment]);
-            let (left, right) = if is_right { (sibling, commitment) } else { (commitment, sibling) };
-            let anchor = hash([Fp::from(NODE_DOMAIN), left, right]);
-            let fields = NoteFields { value: Value::known(amount), nonce: Value::known(nonce) };
-            let create = LocalBundle { spend: None, output: Some(Output { fields: fields.clone(), owner_tag: Value::known(owner), rho: Value::known(rho) }) };
-            let mut create_public = vec![vec![Fp::ZERO, Fp::ZERO, commitment, rho]];
-            create_public.extend(public_balance(NoteValue::ZERO - amount));
-            prove(&create, create_public.clone());
-            // The commitment opens under its own uniqueness input alone.
-            create_public[0][3] += Fp::ONE;
-            prop_assert!(MockProver::run(ROW_LOG, &create, create_public).unwrap().verify().is_err());
-
-            let spend = LocalBundle {
-                spend: Some(Spend { fields, rho: Value::known(rho), secret: Value::known(secret), sibling: Value::known(sibling), is_right: Value::known(is_right) }),
-                output: None,
-            };
-            let mut spend_public = vec![vec![Fp::ONE, Fp::ZERO, anchor, nullifier]];
-            spend_public.extend(public_balance(amount - NoteValue::ZERO));
-            let (key, proof) = prove(&spend, spend_public.clone());
-
-            let mut other_transaction = spend_public.clone();
-            other_transaction[0][0] += Fp::ONE;
-            prop_assert!(!key.verify(&other_transaction, &proof));
-            let mut wrong_owner = spend.clone();
-            wrong_owner.spend.as_mut().unwrap().secret = Value::known(secret + Fp::ONE);
-            prop_assert!(MockProver::run(ROW_LOG, &wrong_owner, spend_public).unwrap().verify().is_err());
-        }
-    }
-}
-
 mod balance_tests {
     use super::*;
-    use halo2_proofs::dev::MockProver;
+    use ff::PrimeField;
     use halo2_proofs::plonk::fri::{FriParameters, LookupArgument, ReferenceKey};
+    use halo2_proofs::{circuit::SimpleFloorPlanner, dev::MockProver, plonk::Circuit};
+    use orchard::value::NoteValue;
 
-    const ROW_LOG: u32 = 8;
+    const ROW_LOG: u32 = 9;
     const BLOWUP_LOG: u32 = 2;
     const QUERY_COUNT: usize = 8;
     const INPUT_AMOUNT: u64 = 9;
@@ -587,8 +390,8 @@ mod balance_tests {
         let input = NoteValue::from_raw(INPUT_AMOUNT);
         let output = NoteValue::from_raw(OUTPUT_AMOUNT);
         let fixture = BalanceFixture::new(&[input, input], &[output, output]);
-        let instances = public_balance(((input - output) + (input - output)).unwrap());
-        let key_instances = public_balance(NoteValue::ZERO - NoteValue::ZERO);
+        let instances = public_values(2, 12);
+        let key_instances = public_values(0, 0);
         let empty_shape = BalanceFixture::new(&[NoteValue::ZERO; 2], &[NoteValue::ZERO; 2]);
         let params = FriParameters::new(ROW_LOG + 1, BLOWUP_LOG, QUERY_COUNT).unwrap();
         let key = ReferenceKey::from_fixture(
@@ -602,29 +405,57 @@ mod balance_tests {
         let proof_fixture = MockProver::run(ROW_LOG, &fixture, instances.clone()).unwrap();
         let proof = key.prove_fixture(&proof_fixture, &instances).unwrap();
         assert!(key.verify(&instances, &proof));
-        assert!(!key.verify(&public_balance(input - output), &proof));
+        assert!(!key.verify(&public_values(2, 11), &proof));
+        // The proof binds both amounts, even for the same net value.
+        assert!(!key.verify(&public_values(3, 13), &proof));
+    }
+
+    fn public_values(input: u64, output: u64) -> Vec<Vec<Fp>> {
+        alloc::vec![alloc::vec![Fp::from(input), Fp::from(output)]]
     }
 
     #[test]
-    fn constrains_unsigned_values_and_both_balance_signs() {
+    fn constrains_unsigned_values_and_public_balance() {
         let value = NoteValue::from_raw(INPUT_AMOUNT);
-        for (inputs, outputs) in [
-            (alloc::vec![value], alloc::vec![]),
-            (alloc::vec![], alloc::vec![value]),
+        for (inputs, outputs, public) in [
+            (
+                alloc::vec![value],
+                alloc::vec![],
+                public_values(0, INPUT_AMOUNT),
+            ),
+            (
+                alloc::vec![],
+                alloc::vec![value],
+                public_values(INPUT_AMOUNT, 0),
+            ),
         ] {
-            let balance = inputs.first().copied().unwrap_or(NoteValue::ZERO)
-                - outputs.first().copied().unwrap_or(NoteValue::ZERO);
             let fixture = BalanceFixture::new(&inputs, &outputs);
-            let prover = MockProver::run(ROW_LOG, &fixture, public_balance(balance)).unwrap();
-            assert!(prover.verify().is_ok());
+            MockProver::run(ROW_LOG, &fixture, public)
+                .unwrap()
+                .assert_satisfied();
         }
 
-        let invalid = -Fp::ONE;
-        let fixture = BalanceFixture {
-            inputs: alloc::vec![Value::known(invalid)],
-            outputs: alloc::vec![],
-        };
-        let prover = MockProver::run(ROW_LOG, &fixture, alloc::vec![alloc::vec![invalid]]).unwrap();
-        assert!(prover.verify().is_err());
+        let empty = BalanceFixture::new(&[], &[]);
+        let too_large = Fp::from_u128(1u128 << L_VALUE);
+        for invalid in [-Fp::ONE, too_large] {
+            let instances = alloc::vec![alloc::vec![invalid, invalid]];
+            assert!(MockProver::run(ROW_LOG, &empty, instances)
+                .unwrap()
+                .verify()
+                .is_err());
+
+            let fixture = BalanceFixture {
+                inputs: alloc::vec![Value::known(invalid)],
+                outputs: alloc::vec![Value::known(invalid)],
+            };
+            assert!(MockProver::run(ROW_LOG, &fixture, public_values(0, 0))
+                .unwrap()
+                .verify()
+                .is_err());
+        }
+        assert!(MockProver::run(ROW_LOG, &empty, public_values(1, 0))
+            .unwrap()
+            .verify()
+            .is_err());
     }
 }

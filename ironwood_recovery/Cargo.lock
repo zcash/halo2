@@ -560,7 +560,6 @@ version = "0.1.0"
 dependencies = [
  "blake2b_simd",
  "blake3",
- "chacha20",
  "ff",
  "group",
  "halo2_gadgets",
@@ -569,8 +568,6 @@ dependencies = [
  "orchard",
  "pasta_curves",
  "proptest",
- "rand",
- "rand_core",
  "sinsemilla",
 ]
 

@@ -1,6 +1,6 @@
 //! Legacy-tree and witness-preparation fixtures for recovery.
 //!
-//! The one-note recovery circuit is assembled in `circuit.rs`.
+//! The IronwoodJoinSplit circuit is assembled in `circuit.rs`.
 
 use alloc::vec::Vec;
 
@@ -16,7 +16,7 @@ use pasta_curves::pallas::{Base as Fp, Scalar};
 
 mod circuit;
 
-// Distinct from the Poseidon domains 1 through 4 in the payment circuit.
+// Domain tags for leaves, empty leaves, and the first internal level.
 const LEGACY_LEAF_DOMAIN: u64 = 5;
 const LEGACY_EMPTY_DOMAIN: u64 = 6;
 const LEGACY_NODE_DOMAIN: u64 = 7;
