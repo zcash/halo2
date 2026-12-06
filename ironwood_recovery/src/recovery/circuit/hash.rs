@@ -98,17 +98,29 @@ pub(super) struct HashConfig {
 
 impl HashConfig {
     pub(super) fn configure(meta: &mut ConstraintSystem<Fp>) -> Self {
+        let constant = meta.fixed_column();
+        meta.enable_constant(constant);
+        let instance = meta.instance_column();
+        meta.enable_equality(instance);
+        let truth_table = core::array::from_fn(|_| meta.lookup_table_column());
+        Self::configure_lane(meta, instance, truth_table)
+    }
+
+    /// A separate set of advice columns that shares the XOR and range table.
+    pub(super) fn second_lane(&self, meta: &mut ConstraintSystem<Fp>) -> Self {
+        Self::configure_lane(meta, self.instance, self.truth_table)
+    }
+
+    fn configure_lane(
+        meta: &mut ConstraintSystem<Fp>,
+        instance: Column<Instance>,
+        truth_table: [TableColumn; 4],
+    ) -> Self {
         let [left, right, aux, nibble, high, carry, rotated, packed] =
             core::array::from_fn(|_| meta.advice_column());
         for column in [left, right, aux, nibble, high, carry, rotated, packed] {
             meta.enable_equality(column);
         }
-        let constant = meta.fixed_column();
-        meta.enable_constant(constant);
-        let instance = meta.instance_column();
-        meta.enable_equality(instance);
-
-        let truth_table = core::array::from_fn(|_| meta.lookup_table_column());
         let range = meta.complex_selector();
         let xor = meta.complex_selector();
         let add = meta.selector();

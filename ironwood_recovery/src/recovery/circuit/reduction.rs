@@ -35,6 +35,7 @@ pub(super) struct ReductionConfig {
     target: Column<Advice>,
     carry: Column<Advice>,
     range: RunningSumConfig<Fp, 1>,
+    carry_range: RunningSumConfig<Fp, 1>,
     step: Selector,
     bit: Selector,
     pack: Selector,
@@ -62,6 +63,9 @@ impl ReductionConfig {
         let range_step = meta.selector();
         let range_column = meta.advice_column();
         let range = RunningSumConfig::configure(meta, range_step, range_column);
+        // Use the existing carry column so limb and carry checks can overlap.
+        let carry_range_step = meta.selector();
+        let carry_range = RunningSumConfig::configure(meta, carry_range_step, carry);
         let step = meta.selector();
         meta.create_gate("integer equality with carries", |meta| {
             let q = meta.query_selector(step);
@@ -129,6 +133,7 @@ impl ReductionConfig {
             target,
             carry,
             range,
+            carry_range,
             step,
             bit,
             pack,
@@ -518,7 +523,7 @@ impl ReductionConfig {
             || "range-checked carries",
             |mut region| {
                 for (i, cell) in carries.iter().enumerate() {
-                    self.range.copy_decompose(
+                    self.carry_range.copy_decompose(
                         &mut region,
                         i * (CARRY_BITS + 1),
                         cell.clone(),

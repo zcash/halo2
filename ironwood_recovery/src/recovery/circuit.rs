@@ -52,7 +52,12 @@ use super::{
 };
 
 type Cell = AssignedCell<Fp, Fp>;
-type Config = (HashConfig, ReductionConfig, CompleteCurve, PaymentConfig);
+type Config = (
+    [HashConfig; NOTES],
+    ReductionConfig,
+    CompleteCurve,
+    PaymentConfig,
+);
 const FIELD_BYTES: usize = 32;
 const WORD_BYTES: usize = size_of::<u64>();
 const FIELD_WORDS: usize = FIELD_BYTES / WORD_BYTES;
@@ -66,7 +71,7 @@ const ROOT_ROW: usize = 0;
 const NULLIFIER_ROW: usize = ROOT_ROW + 1;
 const COMMITMENT_ROW: usize = NULLIFIER_ROW + NOTES;
 const PRIMARY_LEN: usize = COMMITMENT_ROW + NOTES;
-const ROW_LOG: u32 = 17;
+const ROW_LOG: u32 = 16;
 
 struct InputNote {
     preimage: [Value<u8>; PREIMAGE_BYTES],
@@ -111,8 +116,10 @@ impl Circuit<Fp> for IronwoodJoinSplit {
     }
 
     fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let first_hash = HashConfig::configure(meta);
+        let second_hash = first_hash.second_lane(meta);
         (
-            HashConfig::configure(meta),
+            [first_hash, second_hash],
             ReductionConfig::configure(meta),
             CompleteCurve::configure(meta),
             PaymentConfig::configure(meta),
@@ -124,7 +131,8 @@ impl Circuit<Fp> for IronwoodJoinSplit {
         config: Self::Config,
         mut layouter: impl Layouter<Fp>,
     ) -> Result<(), Error> {
-        let (hash, _, curve, payment) = &config;
+        let (hashes, _, curve, payment) = &config;
+        let hash = &hashes[0];
         hash.load_table(&mut layouter)?;
         curve.load(&mut layouter)?;
         let (nk, ivks) = derive_keys(&config, layouter.namespace(|| "shared keys"), self.sk)?;
@@ -137,6 +145,7 @@ impl Circuit<Fp> for IronwoodJoinSplit {
                 layouter.namespace(|| format!("input {index}")),
                 &nk,
                 &ivks,
+                &hashes[index],
             )?;
             layouter.constrain_instance(nullifier.cell(), hash.instance, NULLIFIER_ROW + index)?;
             inputs.push(value);
@@ -162,16 +171,21 @@ impl Circuit<Fp> for IronwoodJoinSplit {
 }
 
 fn derive_keys(
-    (hash, reduction, curve, _): &Config,
+    ([hash, randomness_hash], reduction, curve, _): &Config,
     mut layouter: impl Layouter<Fp>,
     sk: Value<[u8; KEY_BYTES]>,
 ) -> Result<(Cell, [Cell; 2]), Error> {
-    let keys = hash.legacy_key_limbs(reduction, layouter.namespace(|| "legacy key PRFs"), sk)?;
+    let keys = hash.legacy_key_limbs(
+        randomness_hash,
+        reduction,
+        layouter.namespace(|| "legacy key PRFs"),
+        sk,
+    )?;
     let ask = reduction.limb_bits(layouter.namespace(|| "ask bits"), &keys.ask)?;
     let ak = curve.multiply(layouter.namespace(|| "ak"), spend_auth_generator(), &ask)?;
     let ak = reduction.base_words(layouter.namespace(|| "canonical ak"), &ak.inner().x())?;
     let nk = reduction.base_from_words(layouter.namespace(|| "nk"), &keys.nk)?;
-    let internal_rivk = hash.internal_rivk_limbs(
+    let internal_rivk = randomness_hash.internal_rivk_limbs(
         reduction,
         layouter.namespace(|| "internal rivk"),
         &keys.external_rivk,
@@ -209,10 +223,11 @@ fn derive_keys(
 impl InputNote {
     fn open(
         &self,
-        (hash, reduction, curve, payment): &Config,
+        (_, reduction, curve, payment): &Config,
         mut layouter: impl Layouter<Fp>,
         nk: &Cell,
         ivks: &[Cell; 2],
+        hash: &HashConfig,
     ) -> Result<(Cell, Cell), Error> {
         let (words, rcm) = hash.note_hash_limbs(
             reduction,
