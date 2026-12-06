@@ -26,6 +26,10 @@ mod vanishing;
 mod prover;
 mod verifier;
 
+#[cfg(feature = "unstable-plonk-fri")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-plonk-fri")))]
+pub mod fri;
+
 #[cfg(feature = "unstable-verifier-fingerprint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-verifier-fingerprint")))]
 pub mod fingerprint;
