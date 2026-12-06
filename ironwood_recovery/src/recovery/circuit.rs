@@ -66,7 +66,7 @@ const ROOT_ROW: usize = 0;
 const NULLIFIER_ROW: usize = ROOT_ROW + 1;
 const COMMITMENT_ROW: usize = NULLIFIER_ROW + NOTES;
 const PRIMARY_LEN: usize = COMMITMENT_ROW + NOTES;
-const ROW_LOG: u32 = 18;
+const ROW_LOG: u32 = 17;
 
 struct InputNote {
     preimage: [Value<u8>; PREIMAGE_BYTES],

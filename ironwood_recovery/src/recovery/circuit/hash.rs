@@ -293,12 +293,12 @@ impl<'r, 'a> Hasher<'r, 'a> {
         Ok(encoding)
     }
 
-    fn add<const N: usize>(
+    fn add_and_xor<const N: usize>(
         &mut self,
-        x: &Word<N>,
-        y: &Word<N>,
-        extra: &Word<N>,
-    ) -> Result<Word<N>, Error> {
+        [x, y, extra]: [&Word<N>; 3],
+        xor_word: &Word<N>,
+        rotation: usize,
+    ) -> Result<(Word<N>, Word<N>), Error> {
         let mut carry = self.constants[0].copy_advice(
             || "initial carry",
             self.region,
@@ -328,8 +328,11 @@ impl<'r, 'a> Hasher<'r, 'a> {
                 || total.map(|n| Fp::from(n / RADIX)),
             )?;
         }
-        self.row += 1;
-        Ok(result.try_into().unwrap())
+        let sum = result.try_into().unwrap();
+        // The final carry is the only assignment on this row. The next XOR
+        // can start here because it uses disjoint columns.
+        let mixed = self.xor_rotated_right(xor_word, &sum, rotation)?;
+        Ok((sum, mixed))
     }
 
     fn xor_rotated_right<const N: usize>(
@@ -397,14 +400,10 @@ impl<'r, 'a> Hasher<'r, 'a> {
         rotations: [usize; 4],
     ) -> Result<(), Error> {
         let zero = self.constant(0);
-        v[a] = self.add(&v[a], &v[b], x)?;
-        v[d] = self.xor_rotated_right(&v[d], &v[a], rotations[0])?;
-        v[c] = self.add(&v[c], &v[d], &zero)?;
-        v[b] = self.xor_rotated_right(&v[b], &v[c], rotations[1])?;
-        v[a] = self.add(&v[a], &v[b], y)?;
-        v[d] = self.xor_rotated_right(&v[d], &v[a], rotations[2])?;
-        v[c] = self.add(&v[c], &v[d], &zero)?;
-        v[b] = self.xor_rotated_right(&v[b], &v[c], rotations[3])?;
+        (v[a], v[d]) = self.add_and_xor([&v[a], &v[b], x], &v[d], rotations[0])?;
+        (v[c], v[b]) = self.add_and_xor([&v[c], &v[d], &zero], &v[b], rotations[1])?;
+        (v[a], v[d]) = self.add_and_xor([&v[a], &v[b], y], &v[d], rotations[2])?;
+        (v[c], v[b]) = self.add_and_xor([&v[c], &v[d], &zero], &v[b], rotations[3])?;
         Ok(())
     }
 

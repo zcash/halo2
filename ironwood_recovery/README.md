@@ -21,7 +21,7 @@ Run the suite from the Halo 2 checkout.
 cargo test --locked --release --manifest-path ironwood_recovery/Cargo.toml
 ```
 
-The fixture uses a 37-query, three-fold FRI profile at `k = 18`.
+The fixture uses a 37-query, three-fold FRI profile at `k = 17`.
 The pinned circuit description and proof live under `tests/fixtures`. Generate
 replacements with `-- --ignored write_join_split_proof_fixture` in release mode.
 The generator writes to `IRONWOOD_FRI_FIXTURE_DIR` or a directory under the
