@@ -17,14 +17,14 @@ use alloc::{vec, vec::Vec};
 
 use self::{
     curve::{CompleteCurve, CurvePoint},
-    hash::{qr_preimage, HashConfig, Hasher, PREIMAGE_BYTES},
+    hash::{qr_preimage, HashConfig, PREIMAGE_BYTES},
     keys::ASK_DOMAIN,
     payment::{public_balance, Config as PaymentConfig, NoteFields, NOTE_DOMAIN, RATE, WIDTH},
     reduction::ReductionConfig,
 };
 use super::{
-    prf_expand, LegacyLeaf, RecoveryPath, RecoverySpendingKey, RecoveryTree, DIGEST_BYTES,
-    KEY_BYTES,
+    prf_expand, LegacyLeaf, RecoveryPath, RecoverySpendingKey, RecoveryTree, DEPTH, KEY_BYTES,
+    LEGACY_LEAF_DOMAIN, LEGACY_NODE_DOMAIN,
 };
 use ff::{Field, FromUniformBytes, PrimeField};
 use group::{Curve, CurveAffine as _, GroupEncoding};
@@ -64,9 +64,9 @@ const WORD_BITS: usize = u64::BITS as usize;
 const RHO_WORD: usize = 2 * FIELD_WORDS + L_VALUE / WORD_BITS;
 const PSI_WORD: usize = RHO_WORD + FIELD_WORDS;
 const BASE_ENCODING_BITS: usize = FIELD_WORDS * WORD_BITS;
-const ROOT_WORDS: usize = DIGEST_BYTES / size_of::<u32>();
-// The primary inputs keep the order of the statement: rt, rk, nf.
-const RK_ROW: usize = ROOT_WORDS;
+// The primary inputs start with the recovery root, then rk and the nullifier.
+const ROOT_ROW: usize = 0;
+const RK_ROW: usize = ROOT_ROW + 1;
 const NULLIFIER_ROW: usize = RK_ROW + 2;
 const COMMITMENT_ROW: usize = NULLIFIER_ROW + 1;
 
@@ -334,7 +334,7 @@ impl Circuit<Fp> for RecoveryNoteOpening {
         let psi = reduction.base_from_words(layouter.namespace(|| "psi"), &words[PSI_WORD..])?;
         let prf = payment.hash(
             layouter.namespace(|| "Orchard nullifier PRF"),
-            [nk, rho_value],
+            [nk, rho_value.clone()],
         )?;
         let scalar = reduction.add_base(layouter.namespace(|| "nullifier scalar"), &prf, &psi)?;
         let limbs =
@@ -370,22 +370,25 @@ impl Circuit<Fp> for RecoveryNoteOpening {
         )?;
         payment.bind_digest(layouter.namespace(|| "transaction digest"))?;
 
-        let cmx = reduction.base_words(
-            layouter.namespace(|| "canonical cmx"),
-            &commitment.inner().x(),
+        let domain = payment.domain(
+            layouter.namespace(|| "legacy leaf domain"),
+            LEGACY_LEAF_DOMAIN,
         )?;
-        let root = layouter.assign_region(
-            || "path from the reconstructed note",
-            |mut region| {
-                let mut hasher = Hasher::new(&hash, &mut region)?;
-                let leaf = hasher.encode_words(cmx.iter().chain(rho))?;
-                hasher.legacy_root(&leaf, self.path.as_ref())
-            },
+        let mut root = payment.hash(
+            layouter.namespace(|| "legacy leaf"),
+            [domain, commitment.inner().x(), rho_value],
         )?;
-        for (i, limb) in root.iter().enumerate() {
-            layouter.constrain_instance(limb.cell(), hash.instance, i)?;
+        let path = self.path.as_ref();
+        for level in 0..DEPTH {
+            root = payment.merkle_parent(
+                layouter.namespace(|| "legacy path"),
+                LEGACY_NODE_DOMAIN + level as u64,
+                root,
+                path.map(|path| path.siblings[level]),
+                path.map(|path| (path.position >> level) & 1 == 1),
+            )?;
         }
-        Ok(())
+        layouter.constrain_instance(root.cell(), hash.instance, ROOT_ROW)
     }
 }
 
@@ -414,8 +417,7 @@ fn bind_point_encoding(
     )
 }
 
-// The 32-level BLAKE3 path takes over half of the rows of this fixture.
-const ROW_LOG: u32 = 18;
+const ROW_LOG: u32 = 17;
 const NOTE_VALUE: u64 = 9;
 const OUTPUT_VALUE: u64 = 7;
 
@@ -482,8 +484,9 @@ fn recovery_fixture_with(
 ) -> (RecoveryNoteOpening, Vec<Vec<Fp>>) {
     let amount = NoteValue::from_raw(NOTE_VALUE);
     let output_amount = NoteValue::from_raw(OUTPUT_VALUE);
+    let mut runner = TestRunner::deterministic();
     let (_, base, _, _) = arb_spendable_note(amount, NoteVersion::V3)
-        .new_tree(&mut TestRunner::deterministic())
+        .new_tree(&mut runner)
         .unwrap()
         .current();
     let legacy_fvk = FullViewingKey::from(spending_key);
@@ -512,15 +515,13 @@ fn recovery_fixture_with(
         version,
     )
     .unwrap();
-    let tree = RecoveryTree::build([LegacyLeaf::from(&note)]).unwrap();
-    let mut public = tree
-        .anchor()
-        .root
-        .as_chunks::<{ size_of::<u32>() }>()
-        .0
-        .iter()
-        .map(|bytes| Fp::from(u64::from(u32::from_le_bytes(*bytes))))
-        .collect::<Vec<_>>();
+    // Use a distinct first leaf to exercise the right-child branch.
+    let (_, sibling, _, _) = arb_spendable_note(NoteValue::ZERO, NoteVersion::V3)
+        .new_tree(&mut runner)
+        .unwrap()
+        .current();
+    let tree = RecoveryTree::build([LegacyLeaf::from(&sibling), LegacyLeaf::from(&note)]).unwrap();
+    let mut public = vec![tree.anchor().root];
     public.extend(randomized(ak, alpha));
     let nullifier = Fp::from_repr(note.nullifier(&fvk).to_bytes()).unwrap();
     public.push(nullifier);
@@ -548,7 +549,7 @@ fn recovery_fixture_with(
     instances.extend(public_balance(amount - output_amount));
     let circuit = RecoveryNoteOpening {
         preimage: qr_preimage(&note).map(Value::known),
-        path: Value::known(tree.path(0).unwrap()),
+        path: Value::known(tree.path(1).unwrap()),
         authority: Value::known(authority),
         internal_scope: Value::known(scope == Scope::Internal),
         alpha: Value::known(alpha),
@@ -682,12 +683,21 @@ fn rejects_a_quantum_address_under_the_legacy_branch() {
 #[test]
 fn rejects_tampered_public_inputs() {
     let (circuit, instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
-    // The last word of the anchor, the nullifier and the new commitment.
-    for row in [ROOT_WORDS - 1, NULLIFIER_ROW, COMMITMENT_ROW] {
+    for row in [ROOT_ROW, NULLIFIER_ROW, COMMITMENT_ROW] {
         let mut tampered = instances.clone();
         tampered[0][row] += Fp::ONE;
         assert!(!satisfied(&circuit, tampered), "row {row}");
     }
+}
+
+#[test]
+fn rejects_an_incorrect_legacy_path() {
+    let (mut circuit, instances) = recovery_fixture(TestAuthority::Legacy, Scope::External);
+    circuit.path = circuit.path.map(|mut path| {
+        path.position ^= 1;
+        path
+    });
+    assert!(!satisfied(&circuit, instances));
 }
 
 #[test]
@@ -827,7 +837,7 @@ fn signer_uses_the_unadjusted_key_of_the_legacy_branch() {
 /// Prove one recovery under each key branch with the recovery FRI profile,
 /// and verify both under one key.
 #[test]
-#[ignore = "run in release mode with about 10 GiB available for proving"]
+#[ignore = "run in release mode with about 6 GiB available for proving"]
 fn proves_recoveries_under_fri() {
     use self::proof::RecoveryKey;
     use std::time::Instant;

@@ -2,32 +2,27 @@
 //!
 //! The one-note recovery circuit is assembled in `circuit.rs`.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::vec::Vec;
 
-use ff::{FromUniformBytes, PrimeField};
+use ff::{Field, FromUniformBytes, PrimeField};
+use halo2_gadgets::poseidon::primitives::{ConstantLength, Hash, P128Pow5T3};
 use orchard::{
     keys::{FullViewingKey, Scope, SpendingKey},
     note::{ExtractedNoteCommitment, Nullifier, Rho},
     value::NoteValue,
     Note, NoteVersion, NOTE_COMMITMENT_TREE_DEPTH,
 };
-use pasta_curves::pallas::Scalar;
+use pasta_curves::pallas::{Base as Fp, Scalar};
 
 mod circuit;
 
-/// Domains for the fixed-depth legacy membership tree.
-const LEAF_CONTEXT: &str = "Zcash Ironwood recovery leaf v1";
-const EMPTY_CONTEXT: &str = "Zcash Ironwood recovery empty leaf v1";
-const NODE_CONTEXT: &str = "Zcash Ironwood recovery interior node v1";
+// Distinct from the Poseidon domains 1 through 4 in the payment circuit.
+const LEGACY_LEAF_DOMAIN: u64 = 5;
+const LEGACY_EMPTY_DOMAIN: u64 = 6;
+const LEGACY_NODE_DOMAIN: u64 = 7;
 
 const DEPTH: usize = NOTE_COMMITMENT_TREE_DEPTH;
 const CAPACITY: u64 = 1 << DEPTH;
-/// Use 256-bit BLAKE3 digests for this local candidate tree. A wider output
-/// would pass through the same 256-bit chaining value and bind no more.
-const DIGEST_BYTES: usize = blake3::OUT_LEN;
-/// A leaf hashes the canonical `cmx` followed by the canonical `rho`.
-const LEAF_BYTES: usize = 64;
-type Digest = [u8; DIGEST_BYTES];
 
 /// Domain and size from the ZIP 2005 key-derivation proposal.
 const PRF_EXPAND_PERSONALIZATION: &[u8; 16] = b"Zcash_ExpandSeed";
@@ -52,24 +47,23 @@ impl From<&Note> for LegacyLeaf {
 }
 
 impl LegacyLeaf {
-    fn digest(self) -> Digest {
-        let mut hash = blake3::Hasher::new_derive_key(LEAF_CONTEXT);
-        hash.update(&self.cmx.to_bytes())
-            .update(&self.rho.to_bytes());
-        digest(&hash)
+    fn digest(self) -> Fp {
+        let cmx = Fp::from_repr(self.cmx.to_bytes()).unwrap();
+        let rho = Fp::from_repr(self.rho.to_bytes()).unwrap();
+        tree_hash(LEGACY_LEAF_DOMAIN, cmx, rho)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecoveryAnchor {
-    root: Digest,
+    root: Fp,
     leaves: u64,
 }
 
 #[derive(Clone, Debug)]
 struct RecoveryPath {
     position: u32,
-    siblings: [Digest; DEPTH],
+    siblings: [Fp; DEPTH],
 }
 
 impl RecoveryPath {
@@ -78,11 +72,11 @@ impl RecoveryPath {
             return false;
         }
         let mut root = leaf.digest();
-        for (level, sibling) in self.siblings.iter().enumerate() {
+        for (level, sibling) in self.siblings.into_iter().enumerate() {
             let (left, right) = if self.position >> level & 1 == 0 {
-                (&root, sibling)
+                (root, sibling)
             } else {
-                (sibling, &root)
+                (sibling, root)
             };
             root = parent(level, left, right);
         }
@@ -92,8 +86,8 @@ impl RecoveryPath {
 
 /// Retain populated nodes so fixtures can construct Merkle paths.
 struct RecoveryTree {
-    levels: Vec<Vec<Digest>>,
-    empty: [Digest; DEPTH + 1],
+    levels: Vec<Vec<Fp>>,
+    empty: [Fp; DEPTH + 1],
 }
 
 impl RecoveryTree {
@@ -107,15 +101,15 @@ impl RecoveryTree {
             first.push(leaf.digest());
         }
 
-        let mut empty = [[0; DIGEST_BYTES]; DEPTH + 1];
-        empty[0] = digest(&blake3::Hasher::new_derive_key(EMPTY_CONTEXT));
+        let mut empty = [Fp::ZERO; DEPTH + 1];
+        empty[0] = tree_hash(LEGACY_EMPTY_DOMAIN, Fp::ZERO, Fp::ZERO);
         let mut levels = Vec::with_capacity(DEPTH + 1);
         levels.push(first);
         for level in 0..DEPTH {
-            empty[level + 1] = parent(level, &empty[level], &empty[level]);
+            empty[level + 1] = parent(level, empty[level], empty[level]);
             let nodes = levels[level]
                 .chunks(2)
-                .map(|pair| parent(level, &pair[0], pair.get(1).unwrap_or(&empty[level])))
+                .map(|pair| parent(level, pair[0], pair.get(1).copied().unwrap_or(empty[level])))
                 .collect();
             levels.push(nodes);
         }
@@ -148,20 +142,12 @@ impl RecoveryTree {
     }
 }
 
-/// Each level hashes under its own context. The two children then fill one
-/// block exactly, so a node costs a single compression.
-fn node_context(level: usize) -> String {
-    format!("{NODE_CONTEXT}, level {level}")
+fn parent(level: usize, left: Fp, right: Fp) -> Fp {
+    tree_hash(LEGACY_NODE_DOMAIN + level as u64, left, right)
 }
 
-fn parent(level: usize, left: &Digest, right: &Digest) -> Digest {
-    let mut hash = blake3::Hasher::new_derive_key(&node_context(level));
-    hash.update(left).update(right);
-    digest(&hash)
-}
-
-fn digest(hash: &blake3::Hasher) -> Digest {
-    *hash.finalize().as_bytes()
+fn tree_hash(domain: u64, left: Fp, right: Fp) -> Fp {
+    Hash::<Fp, P128Pow5T3, ConstantLength<3>, 3, 2>::init().hash([Fp::from(domain), left, right])
 }
 
 struct RecoverySpendingKey([u8; KEY_BYTES]);

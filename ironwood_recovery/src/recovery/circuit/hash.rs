@@ -1,21 +1,18 @@
 //! Shared hash constraints for ZIP 2005 recovery.
 //!
 //! BLAKE2b constrains note randomness and key expansion. BLAKE3 handles
-//! quantum-key derivation and the legacy Merkle path.
+//! quantum-key derivation.
 
 use alloc::{vec, vec::Vec};
 
 use super::{reduction::ReductionConfig, Cell, Fp, Scalar, FIELD_BYTES, WORD_BYTES};
 use crate::recovery::PRF_EXPAND_PERSONALIZATION;
-use ff::{Field, PrimeField};
+use ff::PrimeField;
 use group::GroupEncoding;
 use halo2_gadgets::utilities::range_check;
 use halo2_proofs::{
     circuit::{Layouter, Region, SimpleFloorPlanner, Value},
-    plonk::{
-        Advice, Circuit, Column, ConstraintSystem, Error, Expression, Instance, Selector,
-        TableColumn,
-    },
+    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Instance, Selector, TableColumn},
     poly::Rotation,
 };
 
@@ -97,7 +94,6 @@ pub(super) struct HashConfig {
     add: Selector,
     rotate: Selector,
     pack: Selector,
-    swap: Selector,
 }
 
 impl HashConfig {
@@ -118,7 +114,6 @@ impl HashConfig {
         let add = meta.selector();
         let rotate = meta.selector();
         let pack = meta.selector();
-        let swap = meta.selector();
 
         meta.lookup(|meta| {
             let q = meta.query_selector(range);
@@ -164,18 +159,6 @@ impl HashConfig {
             [q * (before * Fp::from(RADIX) + z - after)]
         });
 
-        meta.create_gate("swap Merkle children by direction", |meta| {
-            let q = meta.query_selector(swap);
-            let [a, b, dir, first, second] = [left, right, carry, nibble, rotated]
-                .map(|c| meta.query_advice(c, Rotation::cur()));
-            let delta = dir.clone() * (b.clone() - a.clone());
-            [
-                q.clone() * dir.clone() * (dir - Expression::Constant(Fp::ONE)),
-                q.clone() * (a + delta.clone() - first),
-                q * (b - delta - second),
-            ]
-        });
-
         Self {
             left,
             right,
@@ -192,7 +175,6 @@ impl HashConfig {
             add,
             rotate,
             pack,
-            swap,
         }
     }
 

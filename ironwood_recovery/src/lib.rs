@@ -1,4 +1,4 @@
-//! Fixtures for one-note Ironwood recovery with a BLAKE3 membership tree.
+//! Fixtures for one-note Ironwood recovery with a Poseidon membership tree.
 
 #![forbid(unsafe_code)]
 

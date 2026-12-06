@@ -149,7 +149,11 @@ impl Config {
         hash.hash(layouter.namespace(|| "Poseidon hash"), message)
     }
 
-    fn domain(&self, mut layouter: impl Layouter<Fp>, value: u64) -> Result<Cell, Error> {
+    pub(super) fn domain(
+        &self,
+        mut layouter: impl Layouter<Fp>,
+        value: u64,
+    ) -> Result<Cell, Error> {
         layouter.assign_region(
             || "hash domain",
             |mut region| {
@@ -166,6 +170,27 @@ impl Config {
         layouter.assign_region(
             || "note witness",
             |mut region| region.assign_advice(|| "note witness", self.witness, 0, || value),
+        )
+    }
+
+    pub(super) fn merkle_parent(
+        &self,
+        mut layouter: impl Layouter<Fp>,
+        domain: u64,
+        child: Cell,
+        sibling: Value<Fp>,
+        is_right: Value<bool>,
+    ) -> Result<Cell, Error> {
+        let swap = CondSwapChip::construct(self.swap.clone());
+        let (left, right) = swap.swap(
+            layouter.namespace(|| "path position"),
+            (child, sibling),
+            is_right,
+        )?;
+        let domain = self.domain(layouter.namespace(|| "node domain"), domain)?;
+        self.hash(
+            layouter.namespace(|| "Merkle parent"),
+            [domain, left, right],
         )
     }
 
@@ -243,16 +268,12 @@ impl Circuit<Fp> for LocalBundle {
                 layouter.namespace(|| "new note nullifier"),
                 [domain, secret, cm.clone()],
             )?;
-            let swap = CondSwapChip::construct(config.swap.clone());
-            let (left, right) = swap.swap(
-                layouter.namespace(|| "path position"),
-                (cm, spend.sibling),
-                spend.is_right,
-            )?;
-            let domain = config.domain(layouter.namespace(|| "node domain"), NODE_DOMAIN)?;
-            let root = config.hash(
+            let root = config.merkle_parent(
                 layouter.namespace(|| "note membership"),
-                [domain, left, right],
+                NODE_DOMAIN,
+                cm,
+                spend.sibling,
+                spend.is_right,
             )?;
             layouter.constrain_instance(root.cell(), config.public, row)?;
             layouter.constrain_instance(nf.cell(), config.public, row + 1)?;

@@ -2,10 +2,10 @@
 
 This crate exercises the ZIP 2005 one-note recovery circuit with public
 Orchard note and key derivations. The circuit opens a legacy note, checks
-its 32-level BLAKE3 membership path, and binds the nullifier, candidate
+its 32-level Poseidon membership path, and binds the nullifier, candidate
 output commitment, and value balance. The fixture covers both recovery key
 branches and both address scopes. The circuit and proof fixtures use the
-37-query, three-fold FRI profile at `k = 18`.
+37-query, three-fold FRI profile at `k = 17`.
 
 Run the suite from the Halo 2 checkout.
 
@@ -26,5 +26,6 @@ under `tests/fixtures`. Generate replacements with
 `IRONWOOD_FRI_FIXTURE_DIR` or a directory under the system temporary
 directory.
 
-The signature-of-knowledge security of the recovery proof remains a proof
-obligation for deployment.
+The Poseidon tree's collapsing property and the signature-of-knowledge
+security of the recovery proof remain proof obligations for deployment.
+[ZIP 2005](https://zips.z.cash/zip-2005#repairing-the-note-commitment-merkle-tree)
