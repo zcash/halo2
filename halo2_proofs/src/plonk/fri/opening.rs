@@ -15,7 +15,8 @@ use super::{
 };
 use ff::Field;
 
-mod codec;
+#[path = "opening_encoding.rs"]
+mod opening_encoding;
 
 pub(super) const FOLD_LOG: u32 = 3;
 pub(super) const ARITY: usize = 1 << FOLD_LOG;

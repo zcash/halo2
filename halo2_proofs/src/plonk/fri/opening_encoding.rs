@@ -1,3 +1,5 @@
+//! Encoding of the batched FRI opening proof and its Merkle paths.
+
 use super::{
     Digest, FoldOpening, FriParameters, MerkleOpening, OpeningProof, Openings, ARITY, FOLD_LOG,
 };

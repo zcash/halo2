@@ -39,7 +39,8 @@ use crate::plonk::fri::{
     Entropy, EvaluationClaim, FriParameters, Lde, OpeningProof,
 };
 
-mod codec;
+#[path = "proof_encoding.rs"]
+mod proof_encoding;
 
 /// Verifier data for a synthesized fixture.
 #[derive(Debug)]
@@ -244,6 +245,7 @@ impl ConstraintValue for QuotientExpression {
 
 /// The start of a key's encoding, and the version of what follows it.
 const KEY_MAGIC: &[u8; 8] = b"H2FRIKEY";
+const DESCRIPTION_MAGIC: &[u8; 8] = b"H2FRID01";
 const KEY_VERSION: usize = 1;
 const KEY_LOG_DERIVATIVE_VERSION: usize = 2;
 const KEY_CONTEXT: &str = "Halo 2 PLONK key v2";
@@ -385,6 +387,18 @@ impl ReferenceKey {
     /// with the same digest accept the same proofs.
     pub fn digest(&self) -> [u8; 64] {
         self.binding
+    }
+
+    /// Encode the constraint program and a fingerprint of the complete key.
+    ///
+    /// The fingerprint also binds the FRI profile, fixed columns, and copy
+    /// permutation. This description can be pinned as a test fixture.
+    pub fn circuit_description(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.put(DESCRIPTION_MAGIC);
+        bytes.put(&self.digest());
+        self.cs.encode(&mut bytes);
+        bytes
     }
 
     #[cfg(test)]
