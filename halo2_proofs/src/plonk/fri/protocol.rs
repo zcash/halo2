@@ -5,7 +5,7 @@
 //! prover's assignments. The opening layer reveals sampled values and this
 //! module is for synthetic witnesses.
 
-use core::ops::{Add, Mul, Neg, Range, Sub};
+use core::ops::Range;
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -31,7 +31,7 @@ use crate::{
 };
 
 use crate::plonk::fri::constraints::{
-    ConstraintValue, Constraints, Expression, Reader, Sink, FIELD_BYTES,
+    ConstraintValue, Constraints, Degree, Expression, Reader, Sink, FIELD_BYTES,
 };
 
 use crate::plonk::fri::{
@@ -242,52 +242,6 @@ impl ConstraintValue for QuotientExpression {
     }
 }
 
-/// A bound on a degree. Sums take the larger bound and products add them.
-#[derive(Clone, Copy)]
-struct Degree(usize);
-
-impl Add for Degree {
-    type Output = Self;
-    fn add(self, other: Self) -> Self {
-        Self(self.0.max(other.0))
-    }
-}
-
-impl Sub for Degree {
-    type Output = Self;
-    fn sub(self, other: Self) -> Self {
-        self + other
-    }
-}
-
-impl Mul for Degree {
-    type Output = Self;
-    #[allow(clippy::suspicious_arithmetic_impl)]
-    fn mul(self, other: Self) -> Self {
-        Self(self.0 + other.0)
-    }
-}
-
-impl Mul<Fp> for Degree {
-    type Output = Self;
-    fn mul(self, _: Fp) -> Self {
-        self
-    }
-}
-
-impl Neg for Degree {
-    type Output = Self;
-    fn neg(self) -> Self {
-        self
-    }
-}
-
-impl ConstraintValue for Degree {
-    fn literal(_: Fp) -> Self {
-        Self(0)
-    }
-}
-
 /// The start of a key's encoding, and the version of what follows it.
 const KEY_MAGIC: &[u8; 8] = b"H2FRIKEY";
 const KEY_VERSION: usize = 1;
@@ -411,7 +365,11 @@ impl ReferenceKey {
     /// Read a key from its canonical encoding, without a circuit.
     ///
     /// The key is trusted configuration. Authenticate it against the
-    /// intended circuit and parameters using [`Self::digest`].
+    /// intended circuit and parameters using [`Self::digest`]. That check
+    /// comes after this one, so the constraints have to name every advice
+    /// and instance column and reach the degree that the encoding declares,
+    /// and a fixed or a copy column has to carry its rows. The length of the
+    /// encoding then bounds the work of reading it and the size of the key.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         Self::assemble(KeyParts::decode(bytes)?)
     }
@@ -549,12 +507,15 @@ impl ReferenceKey {
             quotient_limits: QuotientLimits::default(),
             quotient_workspace: QuotientWorkspaces::default(),
         };
+        // The quotient has to fit the chunks that the verifier expects. Both
+        // checks come before the opening schedule, which holds every column.
+        if !key.masks_cover(params) || key.quotient_coefficient_bound() > key.quotient_proof_len() {
+            return None;
+        }
         if lookup_argument == LookupArgument::LogDerivative {
             key.used_rotations = Some(key.collect_used_rotations());
         }
-        // The quotient has to fit the chunks that the verifier expects.
-        (key.masks_cover(params) && key.quotient_coefficient_bound() <= key.quotient_proof_len())
-            .then_some(key)
+        Some(key)
     }
 
     /// The parts that the encoding carries, copied out of the key.
@@ -1913,19 +1874,23 @@ mod soundness {
         (fixture, instances)
     }
 
-    #[test]
-    fn log_derivative_lookup_round_trip() {
-        let (valid, instances) = fixture(3, 9, 9);
+    /// The fixture's key with logarithmic-derivative lookups.
+    fn log_derivative_key() -> ReferenceKey {
         let params = FriParameters::new(ROW_LOG + 1, BLOWUP_LOG, QUERY_COUNT).unwrap();
-        let key = ReferenceKey::from_fixture(
-            &valid,
+        ReferenceKey::from_fixture(
+            &fixture(3, 9, 9).0,
             params,
             1 << ROW_LOG,
             1 << ROW_LOG,
             LookupArgument::LogDerivative,
         )
-        .unwrap();
-        let key = ReferenceKey::from_bytes(&key.to_bytes()).unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn log_derivative_lookup_round_trip() {
+        let (valid, instances) = fixture(3, 9, 9);
+        let key = ReferenceKey::from_bytes(&log_derivative_key().to_bytes()).unwrap();
         assert_eq!(key.proof_widths()[1], 0);
         let proof = key.prove_fixture(&valid, &instances).unwrap();
         let proof = key.read_proof(&instances, &proof.to_bytes()).unwrap();
@@ -1936,6 +1901,62 @@ mod soundness {
         assert!(key
             .prove_checked_fixture(&outside_table, &instances)
             .is_none());
+    }
+
+    /// A key's encoding has to pay for what the key holds. Advice and
+    /// instance columns, the degree and the rows carry no data of their own,
+    /// so the constraints and the other columns have to bound them.
+    #[test]
+    fn rejects_keys_that_declare_more_than_their_encoding_backs() {
+        let key = log_derivative_key();
+        let encode = |edit: &dyn Fn(&mut KeyParts)| {
+            let mut parts = key.parts();
+            edit(&mut parts);
+            let mut bytes = Vec::new();
+            parts.encode(&mut bytes);
+            bytes
+        };
+        assert!(ReferenceKey::from_bytes(&encode(&|_| {})).is_some());
+        for unread in [1, 1 << 20] {
+            let bytes = encode(&|parts| parts.cs.num_advice_columns += unread);
+            assert!(ReferenceKey::from_bytes(&bytes).is_none());
+            let bytes = encode(&|parts| parts.cs.num_instance_columns += unread);
+            assert!(ReferenceKey::from_bytes(&bytes).is_none());
+        }
+        assert_eq!(key.cs.degree, key.cs.required_degree());
+        assert!(ReferenceKey::from_bytes(&encode(&|parts| parts.cs.degree += 1)).is_none());
+
+        // A key of 72 bytes with no constraints and no columns, whatever
+        // number of rows it declares. Each row used to cost the decoder an
+        // allocation.
+        let hollow = |row_log: u32| {
+            let mut bytes = Vec::new();
+            KeyParts {
+                row_log,
+                active_rows: (1 << row_log) - 6,
+                lookup_argument: LookupArgument::LogDerivative,
+                params: FriParameters::new(row_log + 1, BLOWUP_LOG, QUERY_COUNT).unwrap(),
+                column_mask_len: 1 << row_log,
+                quotient_mask_len: 1 << row_log,
+                cs: Constraints {
+                    degree: 3,
+                    num_fixed_columns: 0,
+                    num_advice_columns: 0,
+                    num_instance_columns: 0,
+                    copy_columns: Vec::new(),
+                    gates: Vec::new(),
+                    lookups: Vec::new(),
+                },
+                fixed: Vec::new(),
+                permutation: Vec::new(),
+            }
+            .encode(&mut bytes);
+            bytes
+        };
+        for row_log in [ROW_LOG, 20] {
+            assert_eq!(hollow(row_log).len(), 72);
+            assert!(ReferenceKey::from_bytes(&hollow(row_log)).is_none());
+        }
     }
 
     #[test]

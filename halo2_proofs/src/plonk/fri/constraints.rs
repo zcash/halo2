@@ -38,6 +38,52 @@ impl ConstraintValue for Fp {
     }
 }
 
+/// A bound on a degree. Sums take the larger bound and products add them.
+#[derive(Clone, Copy)]
+pub(crate) struct Degree(pub(crate) usize);
+
+impl Add for Degree {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+}
+
+impl Sub for Degree {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        self + other
+    }
+}
+
+impl Mul for Degree {
+    type Output = Self;
+    #[allow(clippy::suspicious_arithmetic_impl)]
+    fn mul(self, other: Self) -> Self {
+        Self(self.0.saturating_add(other.0))
+    }
+}
+
+impl Mul<Fp> for Degree {
+    type Output = Self;
+    fn mul(self, _: Fp) -> Self {
+        self
+    }
+}
+
+impl Neg for Degree {
+    type Output = Self;
+    fn neg(self) -> Self {
+        self
+    }
+}
+
+impl ConstraintValue for Degree {
+    fn literal(_: Fp) -> Self {
+        Self(0)
+    }
+}
+
 /// A destination for the bytes of an encoding.
 pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8]);
@@ -380,23 +426,66 @@ impl Constraints {
         }
     }
 
-    /// Whether every column that the constraints name exists, each lookup
-    /// pairs its inputs with table columns, and the copy argument has room
-    /// for at least one column in a product.
+    /// Whether every column that the constraints name exists, they name
+    /// every advice and instance column, some column carries a value for
+    /// each row, each lookup pairs its inputs with table columns, and the
+    /// degree is one that the constraints can use.
+    ///
+    /// An encoding carries the rows of its fixed columns and of its copy
+    /// permutation, and nothing for an advice or an instance column. The
+    /// degree sets the size of the quotient's domain. Were any of these free
+    /// to exceed what the rest of the encoding calls for, a short encoding
+    /// could make a key of any size.
     pub(crate) fn is_consistent(&self) -> bool {
-        let exists = |kind, column| column < self.column_count(kind);
-        self.degree >= 3
-            && self
-                .copy_columns
-                .iter()
-                .all(|&(kind, column)| exists(kind, column))
-            && self
-                .expressions()
-                .flat_map(Expression::queries)
-                .all(|(kind, column, _)| exists(kind, column))
+        let queried = self
+            .expressions()
+            .flat_map(Expression::queries)
+            .map(|(kind, column, _)| (kind, column));
+        let mut unbacked = BTreeSet::new();
+        let exist = self
+            .copy_columns
+            .iter()
+            .copied()
+            .chain(queried)
+            .all(|(kind, column)| {
+                if kind != Any::Fixed {
+                    unbacked.insert((kind_tag(kind), column));
+                }
+                column < self.column_count(kind)
+            });
+        let declared = self
+            .num_advice_columns
+            .checked_add(self.num_instance_columns);
+        // The copy argument needs at least one column in a product.
+        (3..=self.required_degree()).contains(&self.degree)
+            && exist
+            && declared == Some(unbacked.len())
+            && (self.num_fixed_columns != 0 || !self.copy_columns.is_empty())
             && self.lookups.iter().all(|lookup| {
                 !lookup.inputs.is_empty() && lookup.inputs.len() == lookup.table.len()
             })
+    }
+
+    /// The degree that Halo 2 gives these constraints, with every column of
+    /// degree one: the largest of the copy argument's three, of each gate,
+    /// and of each lookup's product of its widest input and table entries
+    /// with two more factors.
+    pub(crate) fn required_degree(&self) -> usize {
+        let degree = |expression: &Expression| {
+            let Degree(degree) = expression.evaluate(&mut Vec::new(), &|_, _, _| Degree(1));
+            degree
+        };
+        let widest =
+            |expressions: &[Expression]| expressions.iter().map(degree).max().unwrap_or(0).max(1);
+        let lookups = self
+            .lookups
+            .iter()
+            .map(|lookup| 2 + widest(&lookup.inputs) + widest(&lookup.table));
+        self.gates
+            .iter()
+            .map(degree)
+            .chain(lookups)
+            .fold(3, usize::max)
     }
 
     pub(crate) fn encode(&self, sink: &mut impl Sink) {
