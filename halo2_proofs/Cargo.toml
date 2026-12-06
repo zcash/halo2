@@ -106,6 +106,8 @@ nightly = [
 unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
+# Experimental PLONK backend over Pallas with Merkle/FRI commitments.
+unstable-plonk-fri = []
 # Add flags for in-development features above this line.
 
 [lib]
