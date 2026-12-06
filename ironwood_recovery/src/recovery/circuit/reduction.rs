@@ -11,7 +11,11 @@ use halo2_proofs::{
     poly::Rotation,
 };
 
-use super::{hash::DIGEST_WORDS, Cell, Fp, FIELD_BYTES, WORD_BYTES};
+use super::{
+    hash::DIGEST_WORDS,
+    witness::{self, Witness},
+    Cell, Fp, FIELD_BYTES, WORD_BYTES,
+};
 
 const SCALAR_WORDS: usize = FIELD_BYTES / WORD_BYTES;
 const QUOTIENT_WORDS: usize = DIGEST_WORDS - SCALAR_WORDS + 1;
@@ -160,9 +164,9 @@ impl ReductionConfig {
             .as_ref()
             .map(|remainder| words::<SCALAR_WORDS>(&(&max - remainder)));
         let remainder = remainder.as_ref().map(words::<SCALAR_WORDS>);
-        let q = self.witness_words(&mut layouter, quotient)?;
-        let r = self.witness_words(&mut layouter, remainder)?;
-        let c = self.witness_words(&mut layouter, complement)?;
+        let q = self.witness_words(&mut layouter, "quotient limb", quotient)?;
+        let r = self.witness_words(&mut layouter, "remainder limb", remainder)?;
+        let c = self.witness_words(&mut layouter, "complement limb", complement)?;
 
         // Digest = q * pallas_scalar_modulus + r, by radix-2^64 long multiplication.
         let modulus_words = words::<SCALAR_WORDS>(&modulus);
@@ -234,7 +238,7 @@ impl ReductionConfig {
                     value = value + limb.value().map(|limb| *limb * weight);
                     weight *= radix();
                 }
-                region.assign_advice(|| "field element", self.target, 0, || value)
+                region.witness(|| "field element", self.target, 0, || value)
             },
         )
     }
@@ -251,7 +255,7 @@ impl ReductionConfig {
                 self.sum.enable(&mut region, 0)?;
                 a.copy_advice(|| "left", &mut region, self.terms[0], 0)?;
                 b.copy_advice(|| "right", &mut region, self.terms[1], 0)?;
-                region.assign_advice(
+                region.witness(
                     || "sum",
                     self.target,
                     0,
@@ -271,7 +275,7 @@ impl ReductionConfig {
             |mut region| {
                 self.nonzero.enable(&mut region, 0)?;
                 value.copy_advice(|| "original", &mut region, self.terms[0], 0)?;
-                region.assign_advice(
+                region.witness(
                     || "inverse",
                     self.terms[1],
                     0,
@@ -311,7 +315,7 @@ impl ReductionConfig {
                             .zip(set.value().copied())
                             .zip(bit.value().copied())
                             .map(|((clear, set), bit)| clear + bit * (set - clear));
-                        region.assign_advice(|| "chosen", self.target, row, || value)
+                        region.witness(|| "chosen", self.target, row, || value)
                     })
                     .collect()
             },
@@ -326,6 +330,7 @@ impl ReductionConfig {
     ) -> Result<Vec<Cell>, Error> {
         let limbs = self.witness_words(
             &mut layouter,
+            "canonical limb",
             value.value().map(|value| {
                 let bytes = value.to_repr();
                 core::array::from_fn::<_, SCALAR_WORDS, _>(|i| {
@@ -403,7 +408,7 @@ impl ReductionConfig {
                         self.bit.enable(&mut region, row)?;
                         pair[0].copy_advice(|| "sum", &mut region, self.terms[0], row)?;
                         pair[1].copy_advice(|| "next sum", &mut region, self.terms[1], row)?;
-                        bits.push(region.assign_advice(
+                        bits.push(region.witness(
                             || "decomposition bit",
                             self.target,
                             row,
@@ -416,11 +421,15 @@ impl ReductionConfig {
         )
     }
 
+    /// Witness 64-bit limbs with their range checks. `site` names them for a
+    /// test that replaces one.
     pub(super) fn witness_words<const N: usize>(
         &self,
         layouter: &mut impl Layouter<Fp>,
+        site: &'static str,
         words: Value<[u64; N]>,
     ) -> Result<Vec<Cell>, Error> {
+        let words = witness::limbs(site, words);
         layouter.assign_region(
             || "range-checked scalar reduction limbs",
             |mut region| {
@@ -495,7 +504,7 @@ impl ReductionConfig {
                         )?;
                     }
                     let next = total.map(|total| total * inverse);
-                    carry = region.assign_advice(|| "next carry", self.carry, i + 1, || next)?;
+                    carry = region.witness(|| "limb carry", self.carry, i + 1, || next)?;
                     carries.push(carry.clone());
                 }
                 region.constrain_constant(carry.cell(), Fp::ZERO)?;

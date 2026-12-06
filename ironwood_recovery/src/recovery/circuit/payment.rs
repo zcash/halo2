@@ -28,7 +28,7 @@ use orchard::{
     value::{NoteValue, Sign, ValueSum},
 };
 
-use super::{Cell, Fp};
+use super::{witness::Witness, Cell, Fp};
 
 /// Private domains for the test relation. All hash calls have a fixed length.
 const OWNER_DOMAIN: u64 = 1;
@@ -169,7 +169,7 @@ impl Config {
     ) -> Result<Cell, Error> {
         layouter.assign_region(
             || "note witness",
-            |mut region| region.assign_advice(|| "note witness", self.witness, 0, || value),
+            |mut region| region.witness(|| "note witness", self.witness, 0, || value),
         )
     }
 
@@ -394,7 +394,7 @@ impl BalanceConfig {
                     let output = copy_or_zero(&mut region, self.output, row, outputs.get(row))?;
                     let next_sum =
                         sum.value().copied() + input.value().copied() - output.value().copied();
-                    sum = region.assign_advice(|| "running sum", self.sum, row + 1, || next_sum)?;
+                    sum = region.witness(|| "running sum", self.sum, row + 1, || next_sum)?;
                 }
                 Ok(sum)
             },
@@ -569,9 +569,7 @@ mod balance_tests {
                         values
                             .iter()
                             .enumerate()
-                            .map(|(row, &value)| {
-                                region.assign_advice(|| "value", column, row, || value)
-                            })
+                            .map(|(row, &value)| region.witness(|| "value", column, row, || value))
                             .collect::<Result<Vec<_>, _>>()
                     };
                     Ok((

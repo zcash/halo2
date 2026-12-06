@@ -5,7 +5,9 @@
 
 use alloc::{vec, vec::Vec};
 
-use super::{reduction::ReductionConfig, Cell, Fp, Scalar, FIELD_BYTES, WORD_BYTES};
+use super::{
+    reduction::ReductionConfig, witness::Witness, Cell, Fp, Scalar, FIELD_BYTES, WORD_BYTES,
+};
 use crate::recovery::PRF_EXPAND_PERSONALIZATION;
 use ff::PrimeField;
 use group::GroupEncoding;
@@ -246,15 +248,25 @@ impl<'r, 'a> Hasher<'r, 'a> {
     }
 
     pub(super) fn assign_preimage(&mut self, preimage: &[Value<u8>]) -> Result<Vec<Cell>, Error> {
-        let mut nibbles = Vec::with_capacity(preimage.len() * NIBBLES_PER_BYTE);
-        for byte in preimage {
+        self.assign_nibbles("preimage nibble", preimage)
+    }
+
+    /// Assign the nibbles of each byte, low nibble first, as range-checked
+    /// cells that nothing yet ties to another cell.
+    fn assign_nibbles(
+        &mut self,
+        annotation: &'static str,
+        bytes: &[Value<u8>],
+    ) -> Result<Vec<Cell>, Error> {
+        let mut nibbles = Vec::with_capacity(bytes.len() * NIBBLES_PER_BYTE);
+        for byte in bytes {
             for i in 0..NIBBLES_PER_BYTE {
                 let shift = i * NIBBLE_BITS;
                 let limb = |byte: u8| (u64::from(byte) >> shift) % RADIX;
                 self.config.range.enable(self.region, self.row)?;
                 let value = byte.map(limb).map(Fp::from);
-                nibbles.push(self.region.assign_advice(
-                    || "preimage nibble",
+                nibbles.push(self.region.witness(
+                    || annotation,
                     self.config.nibble,
                     self.row,
                     || value,
@@ -275,7 +287,7 @@ impl<'r, 'a> Hasher<'r, 'a> {
             let bytes = word.value().map(|value| -> [u8; WORD_BYTES] {
                 value.to_repr()[..WORD_BYTES].try_into().unwrap()
             });
-            let nibbles = self.assign_preimage(&bytes.transpose_array())?;
+            let nibbles = self.assign_nibbles("encoded nibble", &bytes.transpose_array())?;
             let packed = self.pack::<NIBBLES>(nibbles.as_slice().try_into().unwrap())?;
             self.region.constrain_equal(word.cell(), packed.cell())?;
             encoding.extend(nibbles);
@@ -304,14 +316,14 @@ impl<'r, 'a> Hasher<'r, 'a> {
             y[i].copy_advice(|| "right", self.region, self.config.right, row)?;
             extra[i].copy_advice(|| "third summand", self.region, self.config.aux, row)?;
             let total = digit(&x[i]) + digit(&y[i]) + digit(&extra[i]) + digit(&carry);
-            result.push(self.region.assign_advice(
+            result.push(self.region.witness(
                 || "sum nibble",
                 self.config.nibble,
                 row,
                 || total.map(|n| Fp::from(n % RADIX)),
             )?);
             self.row += 1;
-            carry = self.region.assign_advice(
+            carry = self.region.witness(
                 || "next carry",
                 self.config.carry,
                 self.row,
@@ -337,13 +349,13 @@ impl<'r, 'a> Hasher<'r, 'a> {
             a[i].copy_advice(|| "left", self.region, self.config.left, row)?;
             b[i].copy_advice(|| "right", self.region, self.config.right, row)?;
             let value = digit(&a[i]).zip(digit(&b[i])).map(|(a, b)| a ^ b);
-            xor.push(self.region.assign_advice(
+            xor.push(self.region.witness(
                 || "XOR",
                 self.config.nibble,
                 row,
                 || value.map(Fp::from),
             )?);
-            high.push(self.region.assign_advice(
+            high.push(self.region.witness(
                 || "high bit",
                 self.config.high,
                 row,
@@ -360,7 +372,7 @@ impl<'r, 'a> Hasher<'r, 'a> {
                 self.config.rotate.enable(self.region, row)?;
                 let value = digit(&xor[i]) * Value::known(2) + digit(previous)
                     - digit(&high[i]) * Value::known(RADIX);
-                rotated.push(self.region.assign_advice(
+                rotated.push(self.region.witness(
                     || "rotated nibble",
                     self.config.rotated,
                     row,
@@ -449,12 +461,9 @@ impl<'r, 'a> Hasher<'r, 'a> {
             let value =
                 acc.value().copied() * Value::known(Fp::from(RADIX)) + limb.value().copied();
             self.row += 1;
-            acc = self.region.assign_advice(
-                || "packed word",
-                self.config.packed,
-                self.row,
-                || value,
-            )?;
+            acc = self
+                .region
+                .witness(|| "packed word", self.config.packed, self.row, || value)?;
         }
         self.row += 1;
         Ok(acc)

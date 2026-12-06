@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use super::{Cell, Fp};
+use super::{
+    witness::{self, Witness},
+    Cell, Fp,
+};
 use ff::PrimeField;
 use group::{Curve, CurveAffine as _, Group};
 use halo2_gadgets::{
@@ -181,18 +184,21 @@ impl CompleteCurve {
                             )?;
                         }
                     }
-                    region.assign_advice(|| "symbol", self.bit, 1, || value)
+                    region.witness(|| "symbol", self.bit, 1, || value)
                 },
             )?;
             let generator = CurvePoint::new(
                 chip.clone(),
                 layouter.namespace(|| "Sinsemilla generator"),
-                index.value().map(|value| {
-                    let repr = value.to_repr();
-                    let index = usize::from(u16::from_le_bytes(repr[..2].try_into().unwrap()));
-                    let (x, y) = SINSEMILLA_S[index];
-                    pallas::Affine::from_xy(x, y).unwrap()
-                }),
+                witness::point(
+                    "Sinsemilla generator",
+                    index.value().map(|value| {
+                        let repr = value.to_repr();
+                        let index = usize::from(u16::from_le_bytes(repr[..2].try_into().unwrap()));
+                        let (x, y) = SINSEMILLA_S[index];
+                        pallas::Affine::from_xy(x, y).unwrap()
+                    }),
+                ),
             )?;
             layouter.assign_region(
                 || "bind Sinsemilla generator lookup",
@@ -251,13 +257,16 @@ impl CompleteCurve {
         for bit in bits.iter().rev() {
             let selected = self.point(
                 layouter.namespace(|| "select variable base"),
-                bit.value().zip(base.inner().point()).map(|(bit, base)| {
-                    if *bit == Fp::one() {
-                        base
-                    } else {
-                        pallas::Affine::identity()
-                    }
-                }),
+                witness::point(
+                    "selected variable base",
+                    bit.value().zip(base.inner().point()).map(|(bit, base)| {
+                        if *bit == Fp::one() {
+                            base
+                        } else {
+                            pallas::Affine::identity()
+                        }
+                    }),
+                ),
             )?;
             layouter.assign_region(
                 || "bind selected point",
@@ -306,13 +315,16 @@ impl CompleteCurve {
             let point = CurvePoint::new(
                 chip.clone(),
                 layouter.namespace(|| "selected fixed point"),
-                bit.value().map(|bit| {
-                    if *bit == Fp::one() {
-                        base
-                    } else {
-                        pallas::Affine::identity()
-                    }
-                }),
+                witness::point(
+                    "selected fixed point",
+                    bit.value().map(|bit| {
+                        if *bit == Fp::one() {
+                            base
+                        } else {
+                            pallas::Affine::identity()
+                        }
+                    }),
+                ),
             )?;
             layouter.assign_region(
                 || "bind the selected fixed point",

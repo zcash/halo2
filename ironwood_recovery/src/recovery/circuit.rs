@@ -12,6 +12,7 @@ mod payment;
 mod proof;
 mod reduction;
 mod rigidity;
+mod witness;
 
 use alloc::{vec, vec::Vec};
 
@@ -176,7 +177,7 @@ impl Circuit<Fp> for RecoveryNoteOpening {
         });
         let given_ak = curve.point(
             layouter.namespace(|| "quantum FVK ak"),
-            given.map(|(ak, _)| ak),
+            witness::point("given ak", given.map(|(ak, _)| ak)),
         )?;
         let given_nk = payment.load(
             layouter.namespace(|| "quantum FVK nk"),
@@ -210,7 +211,7 @@ impl Circuit<Fp> for RecoveryNoteOpening {
             .zip(derived_ak.inner().point())
             .zip(given_ak.inner().point())
             .map(|((quantum, derived), given)| if quantum { given } else { derived });
-        let ak = curve.point(layouter.namespace(|| "ak"), chosen_ak)?;
+        let ak = curve.point(layouter.namespace(|| "ak"), witness::point("ak", chosen_ak))?;
         layouter.assign_region(
             || "bind ak to its branch",
             |mut region| {
@@ -235,7 +236,7 @@ impl Circuit<Fp> for RecoveryNoteOpening {
                 u64::from_le_bytes(word.try_into().unwrap())
             })
         });
-        let alpha = reduction.witness_words::<FIELD_WORDS>(&mut layouter, alpha)?;
+        let alpha = reduction.witness_words::<FIELD_WORDS>(&mut layouter, "alpha limb", alpha)?;
         let alpha = reduction.limb_bits(layouter.namespace(|| "alpha bits"), &alpha)?;
         let randomizer = curve.multiply(
             layouter.namespace(|| "spend authorization randomizer"),
@@ -314,7 +315,10 @@ impl Circuit<Fp> for RecoveryNoteOpening {
                 pallas::Affine::from_bytes(&bytes.try_into().unwrap())
                     .unwrap_or(pallas::Affine::identity())
             });
-        let gd = curve.point(layouter.namespace(|| "diversified base"), gd)?;
+        let gd = curve.point(
+            layouter.namespace(|| "diversified base"),
+            witness::point("diversified base", gd),
+        )?;
         bind_point_encoding(
             &reduction,
             layouter.namespace(|| "bind gd"),
