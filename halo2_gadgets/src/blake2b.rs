@@ -16,6 +16,20 @@ use pasta_curves::pallas;
 
 type Cell = AssignedCell<pallas::Base, pallas::Base>;
 
+/// A cell constrained to hold one nibble (a value from 0 through 15).
+///
+/// The field is private so callers can only obtain a nibble from the hasher's
+/// range-checked assignments or constants. This is the input type for [`Blake2bHasher::hash`].
+#[derive(Clone, Debug)]
+pub struct CheckedNibble(Cell);
+
+impl CheckedNibble {
+    /// The assigned cell, for binding this nibble to another circuit value.
+    pub fn cell(&self) -> &Cell {
+        &self.0
+    }
+}
+
 const WORD_BYTES: usize = std::mem::size_of::<u64>();
 
 /// BLAKE2b parameters from RFC 7693, Sections 2.1, 2.6 and 2.7.
@@ -252,22 +266,30 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         })
     }
 
-    /// The nibbles of a constant word, least significant first.
-    pub fn constant<const N: usize>(&self, word: u64) -> Word<N> {
+    fn constant_word<const N: usize>(&self, word: u64) -> Word<N> {
         core::array::from_fn(|i| {
             let digit = (word >> (i * NIBBLE_BITS)) % RADIX;
             self.constants[digit as usize].clone()
         })
     }
 
+    /// The checked nibbles of a constant word, least significant first.
+    pub fn constant<const N: usize>(&self, word: u64) -> [CheckedNibble; N] {
+        self.constant_word(word).map(CheckedNibble)
+    }
+
     /// The nibbles of a constant byte of a preimage, such as a domain separator.
-    pub fn constant_byte(&self, byte: u8) -> Word<NIBBLES_PER_BYTE> {
+    pub fn constant_byte(&self, byte: u8) -> [CheckedNibble; NIBBLES_PER_BYTE] {
         self.constant(u64::from(byte))
     }
 
     /// Assign the range-checked nibbles of preimage bytes, low nibble first.
-    pub fn assign_preimage(&mut self, preimage: &[Value<u8>]) -> Result<Vec<Cell>, Error> {
-        self.assign_nibbles("preimage nibble", preimage)
+    pub fn assign_preimage(&mut self, preimage: &[Value<u8>]) -> Result<Vec<CheckedNibble>, Error> {
+        Ok(self
+            .assign_nibbles("preimage nibble", preimage)?
+            .into_iter()
+            .map(CheckedNibble)
+            .collect())
     }
 
     /// Assign the nibbles of each byte, low nibble first, as range-checked
@@ -300,16 +322,16 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
     pub fn encode_words<'w>(
         &mut self,
         words: impl Iterator<Item = &'w Cell>,
-    ) -> Result<Vec<Cell>, Error> {
+    ) -> Result<Vec<CheckedNibble>, Error> {
         let mut encoding = Vec::new();
         for word in words {
             let bytes = word.value().map(|value| -> [u8; WORD_BYTES] {
                 value.to_repr()[..WORD_BYTES].try_into().unwrap()
             });
             let nibbles = self.assign_nibbles("encoded nibble", &bytes.transpose_array())?;
-            let packed = self.pack::<NIBBLES>(nibbles.as_slice().try_into().unwrap())?;
+            let packed = self.pack_word::<NIBBLES>(nibbles.as_slice().try_into().unwrap())?;
             self.region.constrain_equal(word.cell(), packed.cell())?;
-            encoding.extend(nibbles);
+            encoding.extend(nibbles.into_iter().map(CheckedNibble));
         }
         Ok(encoding)
     }
@@ -423,7 +445,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         y: &Word<N>,
         rotations: [usize; 4],
     ) -> Result<(), Error> {
-        let zero = self.constant(0);
+        let zero = self.constant_word(0);
         (v[a], v[d]) = self.add_and_xor([&v[a], &v[b], x], &v[d], rotations[0])?;
         (v[c], v[b]) = self.add_and_xor([&v[c], &v[d], &zero], &v[b], rotations[1])?;
         (v[a], v[d]) = self.add_and_xor([&v[a], &v[b], y], &v[d], rotations[2])?;
@@ -444,7 +466,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
             iv[6] = !iv[6];
         }
         let mut v = Vec::from(&*h);
-        v.extend(iv.map(|word| self.constant(word)));
+        v.extend(iv.map(|word| self.constant_word(word)));
         for round in 0..ROUNDS {
             let order = SIGMA[round % SIGMA.len()];
             for (positions, words) in MIX_COLUMNS.into_iter().zip(order.as_chunks::<2>().0) {
@@ -465,7 +487,11 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
     }
 
     /// Pack little-endian nibbles into the word that they encode.
-    pub fn pack<const N: usize>(&mut self, word: &Word<N>) -> Result<Cell, Error> {
+    pub fn pack<const N: usize>(&mut self, word: &[CheckedNibble; N]) -> Result<Cell, Error> {
+        self.pack_word(&word.clone().map(|nibble| nibble.0))
+    }
+
+    fn pack_word<const N: usize>(&mut self, word: &Word<N>) -> Result<Cell, Error> {
         let mut acc = self.constants[0].copy_advice(
             || "initial packed word",
             self.region,
@@ -492,15 +518,19 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
     }
 
     /// Hash the nibbles of `preimage` under `personalization`, and return the digest as
-    /// eight 64-bit words. The preimage must not be empty.
+    /// eight 64-bit words. The preimage must contain a nonzero, even number of
+    /// checked nibbles, in least-significant-first order within each byte.
     pub fn hash(
         &mut self,
         personalization: &[u8; PERSONALIZATION_BYTES],
-        preimage: &[Cell],
+        preimage: &[CheckedNibble],
     ) -> Result<Vec<Cell>, Error> {
+        if preimage.is_empty() || preimage.len() % NIBBLES_PER_BYTE != 0 {
+            return Err(Error::Synthesis);
+        }
         let bytes = preimage.len() / NIBBLES_PER_BYTE;
         let word_count = bytes.div_ceil(BLOCK_BYTES) * BLOCK_WORDS;
-        let mut message = preimage.to_vec();
+        let mut message: Vec<Cell> = preimage.iter().map(|nibble| nibble.0.clone()).collect();
         message.resize(word_count * NIBBLES, self.constants[0].clone());
         let message = message.as_chunks::<NIBBLES>().0;
         let mut initial = IV;
@@ -511,7 +541,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         {
             *word ^= u64::from_le_bytes(*personalization);
         }
-        let mut h: [Word; DIGEST_WORDS] = initial.map(|word| self.constant(word));
+        let mut h: [Word; DIGEST_WORDS] = initial.map(|word| self.constant_word(word));
         let blocks = message.as_chunks::<BLOCK_WORDS>().0;
         let last = blocks.len() - 1;
         for (index, block) in blocks.iter().enumerate() {
@@ -522,7 +552,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
                 index == last,
             )?;
         }
-        h.iter().map(|word| self.pack(word)).collect()
+        h.iter().map(|word| self.pack_word(word)).collect()
     }
 }
 
@@ -542,13 +572,15 @@ mod tests {
     use super::*;
 
     const PERSONALIZATION: &[u8; PERSONALIZATION_BYTES] = b"halo2:BLAKE2b-ok";
-    // One block, and two blocks of which the second is partial.
+    // A partial block, an exact full block, and two blocks with a partial tail.
     const ONE_BLOCK: usize = 65;
+    const EXACT_BLOCK: usize = BLOCK_BYTES;
     const TWO_BLOCKS: usize = BLOCK_BYTES + 41;
     const ROW_LOG: u32 = 15;
 
     struct HashCircuit {
         preimage: Vec<Value<u8>>,
+        expose_digest: bool,
     }
 
     impl Circuit<pallas::Base> for HashCircuit {
@@ -558,6 +590,7 @@ mod tests {
         fn without_witnesses(&self) -> Self {
             Self {
                 preimage: vec![Value::unknown(); self.preimage.len()],
+                expose_digest: self.expose_digest,
             }
         }
 
@@ -583,8 +616,10 @@ mod tests {
                     hasher.hash(PERSONALIZATION, &preimage)
                 },
             )?;
-            for (row, word) in words.iter().enumerate() {
-                layouter.constrain_instance(word.cell(), digest, row)?;
+            if self.expose_digest {
+                for (row, word) in words.iter().enumerate() {
+                    layouter.constrain_instance(word.cell(), digest, row)?;
+                }
             }
             Ok(())
         }
@@ -592,7 +627,7 @@ mod tests {
 
     #[test]
     fn hashes_like_blake2b() {
-        for len in [ONE_BLOCK, TWO_BLOCKS] {
+        for len in [ONE_BLOCK, EXACT_BLOCK, TWO_BLOCKS] {
             let preimage: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
             let expected = blake2b_simd::Params::new()
                 .personal(PERSONALIZATION)
@@ -606,6 +641,7 @@ mod tests {
                 .collect();
             let circuit = HashCircuit {
                 preimage: preimage.into_iter().map(Value::known).collect(),
+                expose_digest: true,
             };
             MockProver::run(ROW_LOG, &circuit, vec![words.clone()])
                 .unwrap()
@@ -616,6 +652,30 @@ mod tests {
                 .unwrap()
                 .verify()
                 .is_err());
+        }
+    }
+
+    #[cfg(feature = "test-dependencies")]
+    #[test]
+    fn rejects_lies_about_hash_intermediates() {
+        use crate::utilities::rigidity::{self, Lie};
+
+        let circuit = HashCircuit {
+            preimage: (0..ONE_BLOCK)
+                .map(|i| Value::known((i * 37 + 11) as u8))
+                .collect(),
+            expose_digest: false,
+        };
+        let (honest, sites) =
+            rigidity::sites(|| MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap());
+        honest.assert_satisfied();
+        for site in ["sum nibble", "XOR", "rotated nibble", "packed word"] {
+            let index = sites.iter().position(|name| name == site).unwrap();
+            let (prover, lie) = rigidity::lie(index, || {
+                MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap()
+            });
+            assert!(matches!(lie, Some(Lie::Cell { .. })), "{site}");
+            assert!(prover.verify().is_err(), "{site} accepted a changed value");
         }
     }
 }

@@ -6,22 +6,28 @@
 //! witnessed point with a lookup or a gate, and adds it to an accumulator.
 
 use super::{CompleteAddChip, CompleteAddConfig, EccPoint};
-use crate::utilities::rigidity::{self, Witness};
-use ff::PrimeField;
+use crate::utilities::{
+    reduction::CheckedBit,
+    rigidity::{self, Witness},
+};
+use ff::{Field, PrimeField};
 use group::{Curve, CurveAffine as _, Group};
 use halo2_proofs::{
-    circuit::{AssignedCell, Layouter, Value},
-    plonk::{Advice, Column, ConstraintSystem, Error, Fixed, Selector, TableColumn},
+    circuit::{Layouter, Value},
+    plonk::{
+        Advice, Assigned, Column, ConstraintSystem, Error, Expression, Fixed, Selector, TableColumn,
+    },
     poly::Rotation,
 };
 use pasta_curves::{arithmetic::CurveAffine as _, pallas};
 use sinsemilla::{K, SINSEMILLA_S};
 
-type Cell = AssignedCell<pallas::Base, pallas::Base>;
-
 // Complete addition reads the coordinates of two points and five hints.
 const COORDINATES: usize = 4;
 const HINTS: usize = 5;
+/// Two scalar bits per fixed-base window keep selection at degree four.
+const FIXED_WINDOW_BITS: usize = 2;
+const FIXED_WINDOW_VALUES: usize = 1 << FIXED_WINDOW_BITS;
 
 /// Configuration of the complete-addition Sinsemilla and scalar-multiplication chip.
 #[derive(Clone, Debug)]
@@ -34,8 +40,8 @@ pub struct CompleteCurveConfig {
     select_variable: Selector,
     bit: Column<Advice>,
     point: [Column<Advice>; 2],
-    base: [Column<Fixed>; 2],
-    select: Selector,
+    fixed_window: [[Column<Fixed>; 2]; FIXED_WINDOW_VALUES],
+    select_fixed_window: Selector,
 }
 
 impl CompleteCurveConfig {
@@ -49,17 +55,29 @@ impl CompleteCurveConfig {
         let generator_table = std::array::from_fn(|_| meta.lookup_table_column());
         let bit = advices[0];
         let point = [advices[1], advices[2]];
-        let base: [Column<Fixed>; 2] = std::array::from_fn(|_| meta.fixed_column());
-        let select = meta.selector();
-        meta.create_gate("select a fixed doubling or identity", |meta| {
-            let q = meta.query_selector(select);
-            let bit = meta.query_advice(bit, Rotation::cur());
+        let fixed_window = std::array::from_fn(|_| std::array::from_fn(|_| meta.fixed_column()));
+        let select_fixed_window = meta.selector();
+        meta.create_gate("select a fixed-base window", |meta| {
+            let q = meta.query_selector(select_fixed_window);
+            let low = meta.query_advice(bit, Rotation::cur());
+            let high = meta.query_advice(advices[3], Rotation::cur());
+            let one = Expression::Constant(pallas::Base::ONE);
+            let choices = [one.clone() - low.clone(), low];
+            let halves = [one - high.clone(), high];
             point
                 .into_iter()
-                .zip(base)
-                .map(|(result, base)| {
-                    let result = meta.query_advice(result, Rotation::cur());
-                    q.clone() * (result - bit.clone() * meta.query_fixed(base))
+                .enumerate()
+                .map(|(coordinate, column)| {
+                    let selected = meta.query_advice(column, Rotation::cur());
+                    let expected = fixed_window.iter().enumerate().fold(
+                        Expression::Constant(pallas::Base::ZERO),
+                        |sum, (digit, columns)| {
+                            sum + choices[digit & 1].clone()
+                                * halves[digit >> 1].clone()
+                                * meta.query_fixed(columns[coordinate])
+                        },
+                    );
+                    q.clone() * (selected - expected)
                 })
                 .collect::<Vec<_>>()
         });
@@ -111,8 +129,8 @@ impl CompleteCurveConfig {
             select_variable,
             bit,
             point,
-            base,
-            select,
+            fixed_window,
+            select_fixed_window,
         }
     }
 
@@ -157,20 +175,27 @@ impl CompleteCurveConfig {
         )
     }
 
-    /// Hash the message bits from the initial point `q` of a Sinsemilla domain,
-    /// evaluating the two additions of every step completely. The caller constrains the
-    /// message cells to be bits.
+    /// Hash checked message bits from the initial point `q` of a Sinsemilla domain,
+    /// evaluating both additions of each step completely.
+    ///
+    /// The specified Sinsemilla hash returns `⊥` if an operand is the identity or
+    /// if two operands have the same x-coordinate at either addition. This gadget
+    /// instead returns the mathematical group sum in those cases, which may be
+    /// the identity. This difference is intentional: an adversary who can solve
+    /// Pallas discrete logarithms could find exceptional inputs, and incomplete
+    /// addition constraints would leave their outputs underconstrained. Honest
+    /// Sinsemilla inputs hit an exceptional case with negligible probability.
     pub fn sinsemilla_hash(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         q: pallas::Affine,
-        message: &[Cell],
+        message: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
         let mut acc = self
             .chip()
             .witness_point_from_constant(layouter.namespace(|| "Sinsemilla Q"), q)?;
         for bits in message.chunks(K) {
-            let index = layouter.assign_region(
+            let generator = layouter.assign_region(
                 || "Sinsemilla symbol",
                 |mut region| {
                     self.pack.enable(&mut region, 0)?;
@@ -189,30 +214,38 @@ impl CompleteCurveConfig {
                             )?;
                         }
                     }
-                    region.witness(|| "symbol", self.bit, 1, || value)
-                },
-            )?;
-            let generator = self.point(
-                layouter.namespace(|| "Sinsemilla generator"),
-                rigidity::point(
-                    "Sinsemilla generator",
-                    index.value().map(|value| {
-                        let repr = value.to_repr();
-                        let index = usize::from(u16::from_le_bytes(repr[..2].try_into().unwrap()));
-                        let (x, y) = SINSEMILLA_S[index];
-                        pallas::Affine::from_xy(x, y).unwrap()
-                    }),
-                ),
-            )?;
-            layouter.assign_region(
-                || "bind Sinsemilla generator lookup",
-                |mut region| {
-                    self.lookup.enable(&mut region, 0)?;
-                    index.copy_advice(|| "symbol", &mut region, self.bit, 0)?;
-                    for (cell, column) in [generator.x(), generator.y()].iter().zip(self.point) {
-                        cell.copy_advice(|| "generator coordinate", &mut region, column, 0)?;
-                    }
-                    Ok(())
+                    let index = region.witness(|| "symbol", self.bit, 1, || value)?;
+                    let generator = rigidity::point(
+                        "Sinsemilla generator",
+                        index.value().map(|value| {
+                            let repr = value.to_repr();
+                            let index =
+                                usize::from(u16::from_le_bytes(repr[..2].try_into().unwrap()));
+                            let (x, y) =
+                                SINSEMILLA_S.get(index).copied().unwrap_or(SINSEMILLA_S[0]);
+                            pallas::Affine::from_xy(x, y).unwrap()
+                        }),
+                    );
+                    let coordinates = generator.map(|point| {
+                        let xy = point.coordinates().unwrap();
+                        (Assigned::from(*xy.x()), Assigned::from(*xy.y()))
+                    });
+                    // The lookup binds both coordinates to the symbol, so the
+                    // generator needs no separate on-curve witness row.
+                    self.lookup.enable(&mut region, 1)?;
+                    let x = region.assign_advice(
+                        || "generator x",
+                        self.point[0],
+                        1,
+                        || coordinates.as_ref().map(|(x, _)| *x),
+                    )?;
+                    let y = region.assign_advice(
+                        || "generator y",
+                        self.point[1],
+                        1,
+                        || coordinates.as_ref().map(|(_, y)| *y),
+                    )?;
+                    Ok(EccPoint::from_coordinates_unchecked(x, y))
                 },
             )?;
             let sum = self.add(
@@ -231,7 +264,7 @@ impl CompleteCurveConfig {
         mut layouter: impl Layouter<pallas::Base>,
         hash: &EccPoint,
         r: pallas::Affine,
-        randomness: &[Cell],
+        randomness: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
         let blind = self.multiply(layouter.namespace(|| "Sinsemilla blinding"), r, randomness)?;
         self.add(
@@ -248,8 +281,8 @@ impl CompleteCurveConfig {
         mut layouter: impl Layouter<pallas::Base>,
         q: pallas::Affine,
         r: pallas::Affine,
-        message: &[Cell],
-        randomness: &[Cell],
+        message: &[CheckedBit],
+        randomness: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
         let hash = self.sinsemilla_hash(layouter.namespace(|| "Sinsemilla hash"), q, message)?;
         self.blind(layouter, &hash, r, randomness)
@@ -283,14 +316,14 @@ impl CompleteCurveConfig {
             .witness_point_from_constant(layouter, pallas::Affine::identity())
     }
 
-    /// Complete double-and-add using the already constrained binary scalar.
+    /// Complete double-and-add using a checked little-endian binary scalar.
     pub fn multiply_variable(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         base: &EccPoint,
-        bits: &[Cell],
+        bits: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
-        let mut acc = self.identity(layouter.namespace(|| "identity"))?;
+        let mut acc = None;
         for bit in bits.iter().rev() {
             let selected = self.point(
                 layouter.namespace(|| "select variable base"),
@@ -323,67 +356,115 @@ impl CompleteCurveConfig {
                     Ok(())
                 },
             )?;
-            let doubled = self.add(layouter.namespace(|| "double"), &acc, &acc)?;
-            acc = self.add(layouter.namespace(|| "add"), &doubled, &selected)?;
+            acc = Some(match acc {
+                Some(acc) => {
+                    let doubled = self.add(layouter.namespace(|| "double"), &acc, &acc)?;
+                    self.add(layouter.namespace(|| "add"), &doubled, &selected)?
+                }
+                None => selected,
+            });
         }
-        Ok(acc)
+        match acc {
+            Some(acc) => Ok(acc),
+            None => self.identity(layouter.namespace(|| "identity")),
+        }
     }
 
-    /// Multiply a fixed generator by the bound little-endian scalar bits.
+    /// Multiply a fixed generator by checked little-endian scalar bits, selecting
+    /// one precomputed multiple for each two-bit window.
     pub fn multiply(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         generator: pallas::Affine,
-        bits: &[Cell],
+        bits: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
-        let mut acc = self.identity(layouter.namespace(|| "identity"))?;
+        let mut acc = None;
         let mut power = pallas::Point::from(generator);
-        for bit in bits {
-            let base = power.to_affine();
-            let point = self.point(
-                layouter.namespace(|| "selected fixed point"),
-                rigidity::point(
-                    "selected fixed point",
-                    bit.value().map(|bit| {
-                        if *bit == pallas::Base::one() {
-                            base
-                        } else {
-                            pallas::Affine::identity()
-                        }
-                    }),
-                ),
-            )?;
-            layouter.assign_region(
-                || "bind the selected fixed point",
+        for window in bits.chunks(FIXED_WINDOW_BITS) {
+            let twice = power.double();
+            let multiples = [pallas::Point::identity(), power, twice, power + twice]
+                .map(|point| point.to_affine());
+            let digit =
+                window
+                    .iter()
+                    .enumerate()
+                    .fold(Value::known(0usize), |digit, (position, bit)| {
+                        digit.zip(bit.value()).map(|(digit, bit)| {
+                            digit + (usize::from(*bit == pallas::Base::ONE) << position)
+                        })
+                    });
+            let selected =
+                rigidity::point("selected fixed point", digit.map(|digit| multiples[digit]));
+            let point = layouter.assign_region(
+                || "select fixed-base window",
                 |mut region| {
-                    self.select.enable(&mut region, 0)?;
-                    bit.copy_advice(|| "scalar bit", &mut region, self.bit, 0)?;
-                    let xy = base.coordinates().unwrap();
-                    let coordinates = [*xy.x(), *xy.y()];
-                    for ((cell, column), (value, base)) in [point.x(), point.y()]
-                        .iter()
-                        .zip(self.point)
-                        .zip(coordinates.into_iter().zip(self.base))
-                    {
-                        region.assign_fixed(
-                            || "fixed base coordinate",
-                            base,
-                            0,
-                            || Value::known(value),
-                        )?;
-                        cell.copy_advice(|| "selected coordinate", &mut region, column, 0)?;
+                    self.select_fixed_window.enable(&mut region, 0)?;
+                    for (bit, column) in window.iter().zip([self.bit, self.pack_columns[3]]) {
+                        bit.copy_advice(|| "scalar bit", &mut region, column, 0)?;
                     }
-                    Ok(())
+                    if window.len() < FIXED_WINDOW_BITS {
+                        region.assign_advice_from_constant(
+                            || "padding scalar bit",
+                            self.pack_columns[3],
+                            0,
+                            pallas::Base::ZERO,
+                        )?;
+                    }
+                    for (point, columns) in multiples.iter().zip(self.fixed_window) {
+                        let coordinates = Option::from(point.coordinates()).map_or(
+                            [pallas::Base::ZERO; 2],
+                            |xy: pasta_curves::arithmetic::Coordinates<pallas::Affine>| {
+                                [*xy.x(), *xy.y()]
+                            },
+                        );
+                        for (coordinate, column) in coordinates.into_iter().zip(columns) {
+                            region.assign_fixed(
+                                || "fixed-base window coordinate",
+                                column,
+                                0,
+                                || Value::known(coordinate),
+                            )?;
+                        }
+                    }
+                    let coordinates = selected.map(|point| {
+                        Option::from(point.coordinates()).map_or(
+                            (Assigned::Zero, Assigned::Zero),
+                            |xy: pasta_curves::arithmetic::Coordinates<pallas::Affine>| {
+                                ((*xy.x()).into(), (*xy.y()).into())
+                            },
+                        )
+                    });
+                    let x = region.assign_advice(
+                        || "selected x",
+                        self.point[0],
+                        0,
+                        || coordinates.as_ref().map(|(x, _)| *x),
+                    )?;
+                    let y = region.assign_advice(
+                        || "selected y",
+                        self.point[1],
+                        0,
+                        || coordinates.as_ref().map(|(_, y)| *y),
+                    )?;
+                    // The checked bits and fixed coordinates make this a valid
+                    // point (or the identity) without an extra curve-check row.
+                    Ok(EccPoint::from_coordinates_unchecked(x, y))
                 },
             )?;
-            acc = self.add(
-                layouter.namespace(|| "complete scalar addition"),
-                &acc,
-                &point,
-            )?;
-            power = power.double();
+            acc = Some(match acc {
+                Some(acc) => self.add(
+                    layouter.namespace(|| "complete scalar addition"),
+                    &acc,
+                    &point,
+                )?,
+                None => point,
+            });
+            power = power.double().double();
         }
-        Ok(acc)
+        match acc {
+            Some(acc) => Ok(acc),
+            None => self.identity(layouter.namespace(|| "identity")),
+        }
     }
 }
 
@@ -398,11 +479,15 @@ mod tests {
     use sinsemilla::CommitDomain;
 
     use super::*;
+    use crate::utilities::reduction::ReductionConfig;
 
     const ROW_LOG: u32 = 12;
     /// A message that ends in a partial Sinsemilla symbol.
     const MESSAGE_BITS: usize = 2 * K + K / 2;
     const SCALAR_BITS: usize = 255;
+    const WORD_BITS: usize = u64::BITS as usize;
+    /// Four 64-bit words hold a full-width Pallas scalar.
+    const SCALAR_WORDS: usize = SCALAR_BITS.div_ceil(WORD_BITS);
     const DOMAIN: &str = "halo2:test-CompleteCurve";
 
     fn bits<F: PrimeFieldBits>(value: F, len: usize) -> Vec<bool> {
@@ -414,16 +499,35 @@ mod tests {
         pallas::Scalar::from_uniform_bytes(&[seed; 64])
     }
 
+    fn words(bits: &[bool]) -> [u64; SCALAR_WORDS] {
+        assert!(bits.len() <= SCALAR_WORDS * WORD_BITS);
+        let mut words = [0; SCALAR_WORDS];
+        for (index, bit) in bits.iter().enumerate() {
+            if *bit {
+                words[index / WORD_BITS] |= 1 << (index % WORD_BITS);
+            }
+        }
+        words
+    }
+
+    fn coordinates(point: pallas::Affine) -> [pallas::Base; 2] {
+        Option::from(point.coordinates()).map_or(
+            [pallas::Base::ZERO; 2],
+            |xy: pasta_curves::arithmetic::Coordinates<pallas::Affine>| [*xy.x(), *xy.y()],
+        )
+    }
+
     /// Commits to a message, and multiplies a variable base by a scalar.
     struct CurveCircuit {
         message: Vec<bool>,
         randomness: Vec<bool>,
         base: pallas::Affine,
         scalar: Vec<bool>,
+        expose_outputs: bool,
     }
 
     impl Circuit<pallas::Base> for CurveCircuit {
-        type Config = (CompleteCurveConfig, Column<Advice>, Column<Instance>);
+        type Config = (CompleteCurveConfig, ReductionConfig, Column<Instance>);
         type FloorPlanner = SimpleFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
@@ -441,34 +545,23 @@ mod tests {
             }
             (
                 CompleteCurveConfig::configure(meta, advices),
-                advices[0],
+                ReductionConfig::configure(meta),
                 outputs,
             )
         }
 
         fn synthesize(
             &self,
-            (config, column, outputs): Self::Config,
+            (config, reduction, outputs): Self::Config,
             mut layouter: impl Layouter<pallas::Base>,
         ) -> Result<(), Error> {
             config.load(&mut layouter)?;
             let mut assign = |name: &'static str, bits: &[bool]| {
-                layouter.assign_region(
-                    || name,
-                    |mut region| {
-                        bits.iter()
-                            .enumerate()
-                            .map(|(row, bit)| {
-                                region.assign_advice(
-                                    || name,
-                                    column,
-                                    row,
-                                    || Value::known(pallas::Base::from(u64::from(*bit))),
-                                )
-                            })
-                            .collect::<Result<Vec<_>, _>>()
-                    },
-                )
+                let limbs =
+                    reduction.witness_words(&mut layouter, name, Value::known(words(bits)))?;
+                let mut checked = reduction.limb_bits(layouter.namespace(|| name), &limbs)?;
+                checked.truncate(bits.len());
+                Ok::<_, Error>(checked)
             };
             let message = assign("message", &self.message)?;
             let randomness = assign("randomness", &self.randomness)?;
@@ -485,11 +578,13 @@ mod tests {
             let base = config.point(layouter.namespace(|| "base"), Value::known(self.base))?;
             let product =
                 config.multiply_variable(layouter.namespace(|| "multiply"), &base, &scalar)?;
-            for (row, cell) in [commitment.x(), commitment.y(), product.x(), product.y()]
-                .iter()
-                .enumerate()
-            {
-                layouter.constrain_instance(cell.cell(), outputs, row)?;
+            if self.expose_outputs {
+                for (row, cell) in [commitment.x(), commitment.y(), product.x(), product.y()]
+                    .iter()
+                    .enumerate()
+                {
+                    layouter.constrain_instance(cell.cell(), outputs, row)?;
+                }
             }
             Ok(())
         }
@@ -508,10 +603,6 @@ mod tests {
             .unwrap()
             .to_affine();
         let product = (base * multiplier).to_affine();
-        let coordinates = |point: pallas::Affine| {
-            let xy = point.coordinates().unwrap();
-            [*xy.x(), *xy.y()]
-        };
         let mut expected: Vec<pallas::Base> = coordinates(commitment)
             .into_iter()
             .chain(coordinates(product))
@@ -522,6 +613,7 @@ mod tests {
             randomness: bits(rcm, SCALAR_BITS),
             base,
             scalar: bits(multiplier, SCALAR_BITS),
+            expose_outputs: true,
         };
         MockProver::run(ROW_LOG, &circuit, vec![expected.clone()])
             .unwrap()
@@ -532,5 +624,214 @@ mod tests {
             .unwrap()
             .verify()
             .is_err());
+    }
+
+    #[test]
+    fn accepts_zero_scalars_and_identity_base() {
+        let message = vec![false; MESSAGE_BITS];
+        let domain = CommitDomain::new(DOMAIN);
+        for (rcm, base, multiplier) in [
+            (pallas::Scalar::ZERO, pallas::Point::generator(), scalar(2)),
+            (scalar(1), pallas::Point::generator(), pallas::Scalar::ZERO),
+            (scalar(1), pallas::Point::identity(), scalar(2)),
+        ] {
+            let commitment = domain
+                .commit(message.iter().copied(), &rcm)
+                .unwrap()
+                .to_affine();
+            let product = (base * multiplier).to_affine();
+            let expected = coordinates(commitment)
+                .into_iter()
+                .chain(coordinates(product))
+                .collect();
+            let circuit = CurveCircuit {
+                message: message.clone(),
+                randomness: bits(rcm, SCALAR_BITS),
+                base: base.to_affine(),
+                scalar: bits(multiplier, SCALAR_BITS),
+                expose_outputs: true,
+            };
+            MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .assert_satisfied();
+        }
+    }
+
+    /// Isolate fixed-base multiplication, including a final partial window.
+    struct FixedMulCircuit {
+        generator: pallas::Affine,
+        scalar_bits: Vec<bool>,
+    }
+
+    impl Circuit<pallas::Base> for FixedMulCircuit {
+        type Config = (CompleteCurveConfig, ReductionConfig, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self {
+                generator: self.generator,
+                scalar_bits: vec![false; self.scalar_bits.len()],
+            }
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let result = meta.instance_column();
+            meta.enable_equality(result);
+            let advices = std::array::from_fn(|_| meta.advice_column());
+            for advice in advices {
+                meta.enable_equality(advice);
+            }
+            (
+                CompleteCurveConfig::configure(meta, advices),
+                ReductionConfig::configure(meta),
+                result,
+            )
+        }
+
+        fn synthesize(
+            &self,
+            (curve, reduction, result): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            curve.load(&mut layouter)?;
+            let words = reduction.witness_words(
+                &mut layouter,
+                "fixed scalar",
+                Value::known(words(&self.scalar_bits)),
+            )?;
+            let mut bits =
+                reduction.limb_bits(layouter.namespace(|| "fixed scalar bits"), &words)?;
+            bits.truncate(self.scalar_bits.len());
+            let product = curve.multiply(
+                layouter.namespace(|| "fixed multiplication"),
+                self.generator,
+                &bits,
+            )?;
+            layouter.constrain_instance(product.x().cell(), result, 0)?;
+            layouter.constrain_instance(product.y().cell(), result, 1)
+        }
+    }
+
+    #[test]
+    fn windowed_fixed_multiplication_matches_group() {
+        let generator = pallas::Point::generator();
+        let full = scalar(2);
+        for (base, bits) in [
+            (generator, vec![]),
+            (generator, vec![false]),
+            (generator, vec![true]),
+            (generator, vec![false, true]),
+            (generator, vec![true, true]),
+            (generator, bits(full, SCALAR_BITS)),
+            (pallas::Point::identity(), bits(full, SCALAR_BITS)),
+        ] {
+            let multiplier = bits.iter().rev().fold(pallas::Scalar::ZERO, |acc, bit| {
+                acc.double() + pallas::Scalar::from(u64::from(*bit))
+            });
+            let expected = coordinates((base * multiplier).to_affine()).to_vec();
+            let circuit = FixedMulCircuit {
+                generator: base.to_affine(),
+                scalar_bits: bits,
+            };
+            MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .assert_satisfied();
+        }
+    }
+
+    /// One zero Sinsemilla symbol, with an arbitrary initial point.
+    struct OneSymbolCircuit {
+        q: pallas::Affine,
+    }
+
+    impl Circuit<pallas::Base> for OneSymbolCircuit {
+        type Config = (CompleteCurveConfig, ReductionConfig, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self { q: self.q }
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let result = meta.instance_column();
+            meta.enable_equality(result);
+            let advices = std::array::from_fn(|_| meta.advice_column());
+            for advice in advices {
+                meta.enable_equality(advice);
+            }
+            (
+                CompleteCurveConfig::configure(meta, advices),
+                ReductionConfig::configure(meta),
+                result,
+            )
+        }
+
+        fn synthesize(
+            &self,
+            (curve, reduction, result): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            curve.load(&mut layouter)?;
+            let words =
+                reduction.witness_words(&mut layouter, "zero symbol", Value::known([0u64]))?;
+            let bits = reduction.limb_bits(layouter.namespace(|| "symbol bits"), &words)?;
+            let point = curve.sinsemilla_hash(
+                layouter.namespace(|| "complete Sinsemilla"),
+                self.q,
+                &bits[..K],
+            )?;
+            layouter.constrain_instance(point.x().cell(), result, 0)?;
+            layouter.constrain_instance(point.y().cell(), result, 1)
+        }
+    }
+
+    #[test]
+    fn complete_sinsemilla_defines_exceptional_cases() {
+        let (x, y) = SINSEMILLA_S[0];
+        let generator = pallas::Affine::from_xy(x, y).unwrap();
+        let generator = pallas::Point::from(generator);
+        let half = pallas::Scalar::from(2).invert().unwrap();
+        // Identity Q, opposite first addends, and opposite second addends.
+        // In the last case the complete result itself is the identity.
+        for q in [pallas::Point::identity(), -generator, -(generator * half)] {
+            let expected = coordinates((q + generator + q).to_affine()).to_vec();
+            let circuit = OneSymbolCircuit { q: q.to_affine() };
+            MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .assert_satisfied();
+        }
+    }
+
+    #[cfg(feature = "test-dependencies")]
+    #[test]
+    fn rejects_lies_about_curve_intermediates() {
+        use crate::utilities::rigidity::{self, Lie};
+
+        let circuit = CurveCircuit {
+            message: (0..MESSAGE_BITS).map(|i| i % 2 == 0).collect(),
+            randomness: bits(scalar(1), SCALAR_BITS),
+            base: pallas::Point::generator().to_affine(),
+            scalar: bits(scalar(2), SCALAR_BITS),
+            expose_outputs: false,
+        };
+        let (honest, sites) =
+            rigidity::sites(|| MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap());
+        honest.assert_satisfied();
+        for site in [
+            "Sinsemilla generator",
+            "selected fixed point",
+            "selected variable base",
+        ] {
+            let index = sites.iter().position(|name| name == site).unwrap();
+            let (prover, lie) = rigidity::lie(index, || {
+                MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap()
+            });
+            assert!(matches!(lie, Some(Lie::Gadget)), "{site}");
+            assert!(prover.verify().is_err(), "{site} accepted a changed point");
+        }
     }
 }
