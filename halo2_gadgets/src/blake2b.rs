@@ -100,6 +100,8 @@ pub struct Blake2bConfig {
     carry: Column<Advice>,
     rotated: Column<Advice>,
     packed: Column<Advice>,
+    #[cfg(feature = "unstable-plonk-bitz")]
+    binary_capture: Option<[Column<Advice>; 2]>,
     truth_table: [TableColumn; 4],
     range: Selector,
     xor: Selector,
@@ -119,7 +121,42 @@ impl Blake2bConfig {
 
     /// A separate set of advice columns that shares the XOR and range table.
     pub fn second_lane(&self, meta: &mut ConstraintSystem<pallas::Base>) -> Self {
-        Self::configure_lane(meta, self.truth_table)
+        Self {
+            #[cfg(feature = "unstable-plonk-bitz")]
+            binary_capture: self.binary_capture,
+            ..Self::configure_lane(meta, self.truth_table)
+        }
+    }
+
+    /// Configure this lane and its subsequent lanes to delegate hashes to BitZ.
+    ///
+    /// In capture mode the gadget assigns the digest but does not constrain the
+    /// BLAKE2b rounds. For each captured call, the caller must use a
+    /// [`BinaryCircuitBuilder`] to implement BLAKE2b with that call's personalization.
+    /// Use [`bind`] to tie the input and output wires to the preimage nibbles and
+    /// all eight digest words in the columns returned by [`Self::binary_capture`].
+    /// Pass the resulting binary circuit to [`Key::from_circuit_with_binary`] at keygen.
+    /// Without these checks, the digest is not constrained to be the hash of the input.
+    ///
+    /// [`BinaryCircuitBuilder`]: halo2_proofs::plonk::bitz::BinaryCircuitBuilder
+    /// [`bind`]: halo2_proofs::plonk::bitz::BinaryCircuitBuilder::bind
+    /// [`Key::from_circuit_with_binary`]:
+    ///     halo2_proofs::plonk::bitz::Key::from_circuit_with_binary
+    #[cfg(feature = "unstable-plonk-bitz")]
+    pub fn with_binary_capture(mut self, meta: &mut ConstraintSystem<pallas::Base>) -> Self {
+        let columns = core::array::from_fn(|_| meta.advice_column());
+        for column in columns {
+            meta.enable_equality(column);
+        }
+        self.binary_capture = Some(columns);
+        self
+    }
+
+    /// Return the columns for the preimage nibbles and the eight digest words.
+    /// Both begin at the same row, and successive calls have a gap in the input column.
+    #[cfg(feature = "unstable-plonk-bitz")]
+    pub fn binary_capture(&self) -> Option<[Column<Advice>; 2]> {
+        self.binary_capture
     }
 
     fn configure_lane(
@@ -193,6 +230,8 @@ impl Blake2bConfig {
             carry,
             rotated,
             packed,
+            #[cfg(feature = "unstable-plonk-bitz")]
+            binary_capture: None,
             truth_table,
             range,
             xor,
@@ -517,6 +556,58 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         Ok(acc)
     }
 
+    #[cfg(feature = "unstable-plonk-bitz")]
+    fn capture_hash(
+        &mut self,
+        [inputs, outputs]: [Column<Advice>; 2],
+        personalization: &[u8; PERSONALIZATION_BYTES],
+        preimage: &[CheckedNibble],
+    ) -> Result<Vec<Cell>, Error> {
+        let start = self.row;
+        for (index, nibble) in preimage.iter().enumerate() {
+            nibble.cell().copy_advice(
+                || "binary BLAKE2b input nibble",
+                self.region,
+                inputs,
+                start + index,
+            )?;
+        }
+        let bytes = preimage
+            .as_chunks::<NIBBLES_PER_BYTE>()
+            .0
+            .iter()
+            .map(|[low, high]| {
+                digit(low.cell())
+                    .zip(digit(high.cell()))
+                    .map(|(low, high)| (low | (high << NIBBLE_BITS)) as u8)
+            })
+            .collect::<Value<Vec<_>>>();
+        let digest = bytes.map(|bytes| {
+            let hash = blake2b_simd::Params::new()
+                .personal(personalization)
+                .hash(&bytes);
+            core::array::from_fn::<_, DIGEST_WORDS, _>(|word| {
+                u64::from_le_bytes(
+                    hash.as_bytes()[word * WORD_BYTES..][..WORD_BYTES]
+                        .try_into()
+                        .unwrap(),
+                )
+            })
+        });
+        // The gap lets the key compiler distinguish calls in the same region.
+        self.row += preimage.len().max(DIGEST_WORDS) + 1;
+        (0..DIGEST_WORDS)
+            .map(|word| {
+                self.region.witness(
+                    || "binary BLAKE2b digest word",
+                    outputs,
+                    start + word,
+                    || digest.map(|words| pallas::Base::from(words[word])),
+                )
+            })
+            .collect()
+    }
+
     /// Hash the nibbles of `preimage` under `personalization`, and return the digest as
     /// eight 64-bit words. The preimage must contain a nonzero, even number of
     /// checked nibbles, in least-significant-first order within each byte.
@@ -528,6 +619,11 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         if preimage.is_empty() || preimage.len() % NIBBLES_PER_BYTE != 0 {
             return Err(Error::Synthesis);
         }
+        #[cfg(feature = "unstable-plonk-bitz")]
+        if let Some(columns) = self.config.binary_capture {
+            return self.capture_hash(columns, personalization, preimage);
+        }
+
         let bytes = preimage.len() / NIBBLES_PER_BYTE;
         let word_count = bytes.div_ceil(BLOCK_BYTES) * BLOCK_WORDS;
         let mut message: Vec<Cell> = preimage.iter().map(|nibble| nibble.0.clone()).collect();
