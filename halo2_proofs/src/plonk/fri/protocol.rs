@@ -1251,10 +1251,14 @@ impl ReferenceKey {
         self.prove_checked_fixture(fixture, instances)
     }
 
-    /// Prove a fixture that the caller has checked with
-    /// [`MockProver::verify`]. A test that times the prover calls this after
-    /// its own check.
-    pub(crate) fn prove_checked_fixture(
+    /// Prove a fixture without running [`MockProver::verify`] again.
+    ///
+    /// The caller must first check the exact fixture with
+    /// [`MockProver::verify`]. This entry point is for measuring proof
+    /// generation separately from the mock check; it can produce an invalid
+    /// proof if given an unsatisfied fixture. Use [`Self::prove_fixture`] when
+    /// the caller has not checked the fixture already.
+    pub fn prove_checked_fixture(
         &self,
         fixture: &MockProver<Fp>,
         instances: &[Vec<Fp>],
