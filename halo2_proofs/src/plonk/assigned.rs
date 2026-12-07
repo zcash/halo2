@@ -397,33 +397,25 @@ impl<F: VartimeField> Assigned<F> {
 pub(crate) fn evaluate_columns_vartime<F: VartimeField>(
     assigned: Vec<Vec<Assigned<F>>>,
 ) -> Vec<Vec<F>> {
-    let mut assigned_denominators: Vec<_> = assigned
+    let mut denominators: Vec<_> = assigned
         .iter()
-        .map(|f| {
-            f.iter()
-                .map(|value| value.denominator())
-                .collect::<Vec<_>>()
-        })
+        .flatten()
+        .filter_map(Assigned::denominator)
         .collect();
-
-    assigned_denominators
-        .iter_mut()
-        .flat_map(|f| {
-            f.iter_mut()
-                // If the denominator is trivial, we can skip it, reducing the
-                // size of the batch inversion.
-                .filter_map(|d| d.as_mut())
-        })
-        .batch_invert_vartime();
-
+    if !denominators.is_empty() {
+        denominators.iter_mut().batch_invert_vartime();
+    }
+    let mut inverses = denominators.into_iter();
     assigned
-        .iter()
-        .zip(assigned_denominators)
-        .map(|(column, inv_denoms)| {
+        .into_iter()
+        .map(|column| {
             column
-                .iter()
-                .zip(inv_denoms.into_iter().map(|d| d.unwrap_or(F::ONE)))
-                .map(|(a, inv_den)| a.numerator() * inv_den)
+                .into_iter()
+                .map(|value| match value {
+                    Assigned::Zero => F::ZERO,
+                    Assigned::Trivial(value) => value,
+                    Assigned::Rational(numerator, _) => numerator * inverses.next().unwrap(),
+                })
                 .collect()
         })
         .collect()
