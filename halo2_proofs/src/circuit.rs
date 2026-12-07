@@ -102,6 +102,16 @@ pub struct Cell {
 }
 
 impl Cell {
+    /// A cell of region 0, for tests that call a backend directly.
+    #[cfg(test)]
+    pub(crate) fn for_test(column: Column<Advice>, row_offset: usize) -> Self {
+        Cell {
+            region_index: RegionIndex(0),
+            row_offset,
+            column: column.into(),
+        }
+    }
+
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         *self.region_index == *other.region_index
             && self.row_offset == other.row_offset

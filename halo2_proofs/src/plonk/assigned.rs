@@ -1,7 +1,7 @@
 use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use group::ff::Field;
-use pasta_curves::arithmetic::VartimeField;
+use pasta_curves::arithmetic::{VartimeBatchInvert, VartimeField};
 
 /// A value assigned to a cell within a circuit.
 ///
@@ -392,12 +392,78 @@ impl<F: VartimeField> Assigned<F> {
     }
 }
 
+/// Evaluate assigned columns in column and row order, batching rational
+/// denominators across columns.
+pub(crate) fn evaluate_columns_vartime<F: VartimeField>(
+    assigned: Vec<Vec<Assigned<F>>>,
+) -> Vec<Vec<F>> {
+    let mut assigned_denominators: Vec<_> = assigned
+        .iter()
+        .map(|f| {
+            f.iter()
+                .map(|value| value.denominator())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    assigned_denominators
+        .iter_mut()
+        .flat_map(|f| {
+            f.iter_mut()
+                // If the denominator is trivial, we can skip it, reducing the
+                // size of the batch inversion.
+                .filter_map(|d| d.as_mut())
+        })
+        .batch_invert_vartime();
+
+    assigned
+        .iter()
+        .zip(assigned_denominators)
+        .map(|(column, inv_denoms)| {
+            column
+                .iter()
+                .zip(inv_denoms.into_iter().map(|d| d.unwrap_or(F::ONE)))
+                .map(|(a, inv_den)| a.numerator() * inv_den)
+                .collect()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use group::ff::Field;
     use pasta_curves::Fp;
 
-    use super::Assigned;
+    use super::{evaluate_columns_vartime, Assigned};
+
+    #[test]
+    fn batch_evaluation_preserves_order_and_zero_denominators() {
+        let columns = vec![
+            vec![
+                Assigned::Zero,
+                Assigned::Rational(Fp::from(6), Fp::from(2)),
+                Assigned::Rational(Fp::from(5), Fp::ZERO),
+            ],
+            vec![
+                Assigned::Trivial(Fp::from(7)),
+                Assigned::Rational(Fp::from(20), Fp::from(4)),
+            ],
+        ];
+        let expected: Vec<Vec<_>> = columns
+            .iter()
+            .map(|column| column.iter().map(|value| value.evaluate()).collect())
+            .collect();
+        assert_eq!(evaluate_columns_vartime(columns), expected);
+    }
+
+    #[test]
+    fn batch_evaluation_without_rationals_skips_inversion() {
+        let columns = vec![vec![Assigned::Zero, Assigned::Trivial(Fp::from(3))]];
+        assert_eq!(
+            evaluate_columns_vartime(columns),
+            vec![vec![Fp::ZERO, Fp::from(3)]]
+        );
+    }
     // We use (numerator, denominator) in the comments below to denote a rational.
     #[test]
     fn add_trivial_to_inv0_rational() {
