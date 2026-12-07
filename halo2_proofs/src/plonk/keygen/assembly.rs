@@ -1,60 +1,56 @@
 use std::ops::Range;
 
 use ff::Field;
+use pasta_curves::arithmetic::VartimeField;
 
 use super::super::{
+    assigned::evaluate_columns_vartime,
     circuit::{
         Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
         Selector,
     },
-    permutation, Assigned, Error, LagrangeCoeff, Polynomial,
+    permutation, Assigned, Error,
 };
-use crate::{
-    arithmetic::CurveAffine,
-    circuit::Value,
-    poly::{batch_invert_assigned, commitment::Params, EvaluationDomain},
-};
+use crate::circuit::Value;
 
 /// Assembly to be used in circuit synthesis.
 #[derive(Debug)]
 pub(super) struct Assembly<F: Field> {
     pub(super) k: u32,
-    pub(super) fixed: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
+    pub(super) fixed: Vec<Vec<Assigned<F>>>,
     pub(super) permutation: permutation::keygen::Assembly,
     pub(super) selectors: Vec<Vec<bool>>,
     // A range of available rows for assignment and copies.
     pub(super) usable_rows: Range<usize>,
-    pub(super) _marker: std::marker::PhantomData<F>,
 }
 
 pub(in crate::plonk) struct Assembled<F: Field> {
     pub(in crate::plonk) cs: ConstraintSystem<F>,
-    pub(in crate::plonk) fixed: Vec<Polynomial<F, LagrangeCoeff>>,
-    pub(in crate::plonk) permutation: permutation::keygen::Assembly,
+    pub(in crate::plonk) fixed: Vec<Vec<F>>,
+    pub(in crate::plonk) permutation: permutation::keygen::Mapping,
 }
 
-pub(in crate::plonk) fn assemble<C, ConcreteCircuit>(
-    params: &Params<C>,
-    domain: &EvaluationDomain<C::Scalar>,
-    cs: ConstraintSystem<C::Scalar>,
+pub(in crate::plonk) fn assemble<F, ConcreteCircuit>(
+    k: u32,
+    cs: ConstraintSystem<F>,
     config: ConcreteCircuit::Config,
     circuit: &ConcreteCircuit,
-) -> Result<Assembled<C::Scalar>, Error>
+) -> Result<Assembled<F>, Error>
 where
-    C: CurveAffine,
-    ConcreteCircuit: Circuit<C::Scalar>,
+    F: VartimeField,
+    ConcreteCircuit: Circuit<F>,
 {
-    if (params.n as usize) < cs.minimum_rows() {
-        return Err(Error::not_enough_rows_available(params.k));
+    let rows = 1usize.checked_shl(k).ok_or(Error::BoundsFailure)?;
+    if rows < cs.minimum_rows() {
+        return Err(Error::not_enough_rows_available(k));
     }
 
-    let mut assembly: Assembly<C::Scalar> = Assembly {
-        k: params.k,
-        fixed: vec![domain.empty_lagrange_assigned(); cs.num_fixed_columns],
-        permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
-        selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
-        usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
-        _marker: std::marker::PhantomData,
+    let mut assembly: Assembly<F> = Assembly {
+        k,
+        fixed: vec![vec![Assigned::Zero; rows]; cs.num_fixed_columns],
+        permutation: permutation::keygen::Assembly::new(rows, &cs.permutation),
+        selectors: vec![vec![false; rows]; cs.num_selectors],
+        usable_rows: 0..rows - (cs.blinding_factors() + 1),
     };
 
     // Synthesize the circuit to obtain URS
@@ -65,18 +61,14 @@ where
         cs.constants.clone(),
     )?;
 
-    let mut fixed = batch_invert_assigned(assembly.fixed);
+    let mut fixed = evaluate_columns_vartime(assembly.fixed);
     let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
-    fixed.extend(
-        selector_polys
-            .into_iter()
-            .map(|poly| domain.lagrange_from_vec(poly)),
-    );
+    fixed.extend(selector_polys);
 
     Ok(Assembled {
         cs,
         fixed,
-        permutation: assembly.permutation,
+        permutation: assembly.permutation.into_mapping(),
     })
 }
 

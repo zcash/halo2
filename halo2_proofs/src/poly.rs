@@ -3,10 +3,7 @@
 //! the committed polynomials at arbitrary points.
 
 use crate::arithmetic::parallelize;
-use crate::plonk::Assigned;
-
 use group::ff::Field;
-use pasta_curves::arithmetic::{VartimeBatchInvert, VartimeField};
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -130,53 +127,6 @@ impl<F, B> Polynomial<F, B> {
     /// coefficients used to describe it.
     pub fn num_coeffs(&self) -> usize {
         self.values.len()
-    }
-}
-
-pub(crate) fn batch_invert_assigned<F: VartimeField>(
-    assigned: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
-) -> Vec<Polynomial<F, LagrangeCoeff>> {
-    let mut assigned_denominators: Vec<_> = assigned
-        .iter()
-        .map(|f| {
-            f.iter()
-                .map(|value| value.denominator())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    assigned_denominators
-        .iter_mut()
-        .flat_map(|f| {
-            f.iter_mut()
-                // If the denominator is trivial, we can skip it, reducing the
-                // size of the batch inversion.
-                .filter_map(|d| d.as_mut())
-        })
-        .batch_invert_vartime();
-
-    assigned
-        .iter()
-        .zip(assigned_denominators)
-        .map(|(poly, inv_denoms)| poly.invert(inv_denoms.into_iter().map(|d| d.unwrap_or(F::ONE))))
-        .collect()
-}
-
-impl<F: Field> Polynomial<Assigned<F>, LagrangeCoeff> {
-    pub(crate) fn invert(
-        &self,
-        inv_denoms: impl ExactSizeIterator<Item = F>,
-    ) -> Polynomial<F, LagrangeCoeff> {
-        assert_eq!(inv_denoms.len(), self.values.len());
-        Polynomial {
-            values: self
-                .values
-                .iter()
-                .zip(inv_denoms)
-                .map(|(a, inv_den)| a.numerator() * inv_den)
-                .collect(),
-            _marker: self._marker,
-        }
     }
 }
 

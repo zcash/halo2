@@ -3,10 +3,12 @@ use rand_core::Rng;
 use std::iter;
 
 use super::{
+    assigned,
     circuit::{Circuit, ConstraintSystem},
     lookup, permutation, vanishing, ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX,
     ChallengeY, Error, ProvingKey,
 };
+use crate::transcript::{EncodedChallenge, TranscriptWrite};
 use crate::{
     arithmetic::{eval_polynomial, CurveAffine, CurveExt},
     poly::{
@@ -15,10 +17,6 @@ use crate::{
         multiopen::{self, ProverQuery},
         Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial,
     },
-};
-use crate::{
-    poly::batch_invert_assigned,
-    transcript::{EncodedChallenge, TranscriptWrite},
 };
 
 pub(in crate::plonk) mod witness;
@@ -137,15 +135,18 @@ pub fn create_proof<
             let unusable_rows_start = params.n as usize - (meta.blinding_factors() + 1);
 
             let witness = witness::synthesize_advice_columns(
-                params,
-                domain,
-                meta,
+                params.k,
                 circuit,
                 instances,
                 config.clone(),
+                meta.constants.clone(),
+                meta.num_advice_columns,
                 unusable_rows_start,
             )?;
-            let mut advice = batch_invert_assigned(witness);
+            let mut advice: Vec<_> = assigned::evaluate_columns_vartime(witness)
+                .into_iter()
+                .map(|column| domain.lagrange_from_vec(column))
+                .collect();
 
             // Add blinding factors to advice columns
             for advice in &mut advice {

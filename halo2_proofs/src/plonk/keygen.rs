@@ -54,7 +54,12 @@ where
         cs,
         fixed,
         permutation,
-    } = assembly::assemble(params, &domain, cs, config, circuit)?;
+    } = assembly::assemble(params.k, cs, config, circuit)?;
+
+    let fixed: Vec<_> = fixed
+        .into_iter()
+        .map(|column| domain.lagrange_from_vec(column))
+        .collect();
 
     let permutation_vk = permutation.build_vk(params, &domain, &cs.permutation);
 
@@ -94,7 +99,12 @@ where
         cs,
         fixed,
         permutation,
-    } = assembly::assemble(params, &vk.domain, cs, config, circuit)?;
+    } = assembly::assemble(params.k, cs, config, circuit)?;
+
+    let fixed: Vec<_> = fixed
+        .into_iter()
+        .map(|column| vk.domain.lagrange_from_vec(column))
+        .collect();
 
     let fixed_polys: Vec<_> = fixed
         .iter()
