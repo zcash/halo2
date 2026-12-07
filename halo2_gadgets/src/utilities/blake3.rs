@@ -5,6 +5,9 @@ use crate::blake2b::{
 };
 use halo2_proofs::plonk::Error;
 
+#[cfg(feature = "unstable-plonk-bitz")]
+pub mod binary;
+
 const WORD_BITS: usize = u32::BITS as usize;
 const WORD_NIBBLES: usize = WORD_BITS / NIBBLE_BITS;
 const CV_WORDS: usize = 8;
