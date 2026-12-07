@@ -1,6 +1,6 @@
 #![allow(clippy::int_plus_one)]
 
-mod assembly;
+pub(in crate::plonk) mod assembly;
 
 use ff::{Field, FromUniformBytes};
 use pasta_curves::arithmetic::CurveExt;
@@ -54,6 +54,7 @@ where
         cs,
         fixed,
         permutation,
+        ..
     } = assembly::assemble(params.k, cs, config, circuit)?;
 
     let fixed: Vec<_> = fixed
@@ -99,6 +100,8 @@ where
         cs,
         fixed,
         permutation,
+        usable_rows,
+        rows,
     } = assembly::assemble(params.k, cs, config, circuit)?;
 
     let fixed: Vec<_> = fixed
@@ -137,7 +140,8 @@ where
     // Compute l_last(X) which evaluates to 1 on the first inactive row (just
     // before the blinding factors) and 0 otherwise over the domain
     let mut l_last = vk.domain.empty_lagrange();
-    l_last[params.n as usize - cs.blinding_factors() - 1] = C::Scalar::ONE;
+    l_last[usable_rows.end] = C::Scalar::ONE;
+    debug_assert_eq!(rows, params.n as usize);
     let l_last = vk.domain.lagrange_to_coeff(l_last);
     let l_last = vk.domain.coeff_to_extended(l_last);
 
