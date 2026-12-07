@@ -21,7 +21,7 @@ type Cell = AssignedCell<pallas::Base, pallas::Base>;
 /// The field is private so callers can only obtain a nibble from the hasher's
 /// range-checked assignments or constants. This is the input type for [`Blake2bHasher::hash`].
 #[derive(Clone, Debug)]
-pub struct CheckedNibble(Cell);
+pub struct CheckedNibble(pub(crate) Cell);
 
 impl CheckedNibble {
     /// The assigned cell, for binding this nibble to another circuit value.
@@ -55,7 +55,7 @@ const SIGMA: [[usize; 16]; 10] = [
     [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
     [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
 ];
-const MIX_COLUMNS: [[usize; 4]; 8] = [
+pub(crate) const MIX_COLUMNS: [[usize; 4]; 8] = [
     [0, 4, 8, 12],
     [1, 5, 9, 13],
     [2, 6, 10, 14],
@@ -75,7 +75,7 @@ const PARAMETER_WORD: u64 = 0x0101_0040; // Fanout 1, depth 1, no key, 64-byte d
 /// The personalization fills the last two words of the parameter block.
 pub const PERSONALIZATION_BYTES: usize = 2 * WORD_BYTES;
 
-const NIBBLE_BITS: usize = 4;
+pub(crate) const NIBBLE_BITS: usize = 4;
 const RADIX: u64 = 1 << NIBBLE_BITS;
 /// The number of nibbles in a 64-bit word.
 pub const NIBBLES: usize = u64::BITS as usize / NIBBLE_BITS;
@@ -83,7 +83,7 @@ pub const NIBBLES: usize = u64::BITS as usize / NIBBLE_BITS;
 pub const NIBBLES_PER_BYTE: usize = u8::BITS as usize / NIBBLE_BITS;
 const HIGH_BIT_SHIFT: usize = NIBBLE_BITS - 1;
 
-type Word<const N: usize = NIBBLES> = [Cell; N];
+pub(crate) type Word<const N: usize = NIBBLES> = [Cell; N];
 
 /// Configuration of one lane of the BLAKE2b chip.
 ///
@@ -266,7 +266,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         })
     }
 
-    fn constant_word<const N: usize>(&self, word: u64) -> Word<N> {
+    pub(crate) fn constant_word<const N: usize>(&self, word: u64) -> Word<N> {
         core::array::from_fn(|i| {
             let digit = (word >> (i * NIBBLE_BITS)) % RADIX;
             self.constants[digit as usize].clone()
@@ -378,7 +378,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         Ok((sum, mixed))
     }
 
-    fn xor_rotated_right<const N: usize>(
+    pub(crate) fn xor_rotated_right<const N: usize>(
         &mut self,
         a: &Word<N>,
         b: &Word<N>,
@@ -437,7 +437,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         }
     }
 
-    fn mix<const N: usize>(
+    pub(crate) fn mix<const N: usize>(
         &mut self,
         v: &mut [Word<N>],
         [a, b, c, d]: [usize; 4],
