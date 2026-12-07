@@ -2,14 +2,54 @@ use ff::Field;
 use std::ops::RangeTo;
 
 use super::super::{
-    circuit::{Advice, Any, Assignment, Column, Fixed, Instance, Selector},
+    circuit::{
+        Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
+        Selector,
+    },
     Error,
 };
 use crate::{
+    arithmetic::CurveAffine,
     circuit::Value,
     plonk::Assigned,
-    poly::{LagrangeCoeff, Polynomial},
+    poly::{commitment::Params, EvaluationDomain, LagrangeCoeff, Polynomial},
 };
+
+pub(in crate::plonk) fn synthesize_advice_columns<'a, C, ConcreteCircuit>(
+    params: &Params<C>,
+    domain: &EvaluationDomain<C::Scalar>,
+    meta: &ConstraintSystem<C::Scalar>,
+    circuit: &ConcreteCircuit,
+    instances: &'a [&'a [C::Scalar]],
+    config: ConcreteCircuit::Config,
+    unusable_rows_start: usize,
+) -> Result<Vec<Polynomial<Assigned<C::Scalar>, LagrangeCoeff>>, Error>
+where
+    C: CurveAffine,
+    ConcreteCircuit: Circuit<C::Scalar>,
+{
+    let mut witness = WitnessCollection {
+        k: params.k,
+        advice: vec![domain.empty_lagrange_assigned(); meta.num_advice_columns],
+        instances,
+        // The prover will not be allowed to assign values to advice
+        // cells that exist within inactive rows, which include some
+        // number of blinding factors and an extra row for use in the
+        // permutation argument.
+        usable_rows: ..unusable_rows_start,
+        _marker: std::marker::PhantomData,
+    };
+
+    // Synthesize the circuit to obtain the witness and other information.
+    ConcreteCircuit::FloorPlanner::synthesize(
+        &mut witness,
+        circuit,
+        config,
+        meta.constants.clone(),
+    )?;
+
+    Ok(witness.advice)
+}
 
 pub(super) struct WitnessCollection<'a, F: Field> {
     pub(super) k: u32,

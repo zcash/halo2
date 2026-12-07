@@ -3,7 +3,7 @@ use rand_core::Rng;
 use std::iter;
 
 use super::{
-    circuit::{Circuit, ConstraintSystem, FloorPlanner},
+    circuit::{Circuit, ConstraintSystem},
     lookup, permutation, vanishing, ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX,
     ChallengeY, Error, ProvingKey,
 };
@@ -22,8 +22,6 @@ use crate::{
 };
 
 pub(in crate::plonk) mod witness;
-
-use self::witness::WitnessCollection;
 
 /// This creates a proof for the provided `circuit` when given the public
 /// parameters `params` and the proving key [`ProvingKey`] that was
@@ -138,27 +136,16 @@ pub fn create_proof<
         .map(|(circuit, instances)| -> Result<AdviceSingle<C>, Error> {
             let unusable_rows_start = params.n as usize - (meta.blinding_factors() + 1);
 
-            let mut witness = WitnessCollection {
-                k: params.k,
-                advice: vec![domain.empty_lagrange_assigned(); meta.num_advice_columns],
-                instances,
-                // The prover will not be allowed to assign values to advice
-                // cells that exist within inactive rows, which include some
-                // number of blinding factors and an extra row for use in the
-                // permutation argument.
-                usable_rows: ..unusable_rows_start,
-                _marker: std::marker::PhantomData,
-            };
-
-            // Synthesize the circuit to obtain the witness and other information.
-            ConcreteCircuit::FloorPlanner::synthesize(
-                &mut witness,
+            let witness = witness::synthesize_advice_columns(
+                params,
+                domain,
+                meta,
                 circuit,
+                instances,
                 config.clone(),
-                meta.constants.clone(),
+                unusable_rows_start,
             )?;
-
-            let mut advice = batch_invert_assigned(witness.advice);
+            let mut advice = batch_invert_assigned(witness);
 
             // Add blinding factors to advice columns
             for advice in &mut advice {

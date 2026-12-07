@@ -1,19 +1,17 @@
 #![allow(clippy::int_plus_one)]
 
 mod assembly;
-use assembly::Assembly;
 
 use ff::{Field, FromUniformBytes};
 use pasta_curves::arithmetic::CurveExt;
 
 use super::{
-    circuit::{Circuit, ConstraintSystem, FloorPlanner},
-    permutation, Error, ProvingKey, VerifyingKey,
+    circuit::{Circuit, ConstraintSystem},
+    Error, ProvingKey, VerifyingKey,
 };
 use crate::{
     arithmetic::CurveAffine,
     poly::{
-        batch_invert_assigned,
         commitment::{Blind, Params},
         EvaluationDomain,
     },
@@ -52,38 +50,13 @@ where
 {
     let (domain, cs, config) = create_domain::<C, ConcreteCircuit>(params);
 
-    if (params.n as usize) < cs.minimum_rows() {
-        return Err(Error::not_enough_rows_available(params.k));
-    }
+    let assembly::Assembled {
+        cs,
+        fixed,
+        permutation,
+    } = assembly::assemble(params, &domain, cs, config, circuit)?;
 
-    let mut assembly: Assembly<C::Scalar> = Assembly {
-        k: params.k,
-        fixed: vec![domain.empty_lagrange_assigned(); cs.num_fixed_columns],
-        permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
-        selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
-        usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
-        _marker: std::marker::PhantomData,
-    };
-
-    // Synthesize the circuit to obtain URS
-    ConcreteCircuit::FloorPlanner::synthesize(
-        &mut assembly,
-        circuit,
-        config,
-        cs.constants.clone(),
-    )?;
-
-    let mut fixed = batch_invert_assigned(assembly.fixed);
-    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
-    fixed.extend(
-        selector_polys
-            .into_iter()
-            .map(|poly| domain.lagrange_from_vec(poly)),
-    );
-
-    let permutation_vk = assembly
-        .permutation
-        .build_vk(params, &domain, &cs.permutation);
+    let permutation_vk = permutation.build_vk(params, &domain, &cs.permutation);
 
     let fixed_commitments = fixed
         .iter()
@@ -117,34 +90,11 @@ where
 
     let cs = cs;
 
-    if (params.n as usize) < cs.minimum_rows() {
-        return Err(Error::not_enough_rows_available(params.k));
-    }
-
-    let mut assembly: Assembly<C::Scalar> = Assembly {
-        k: params.k,
-        fixed: vec![vk.domain.empty_lagrange_assigned(); cs.num_fixed_columns],
-        permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
-        selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
-        usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
-        _marker: std::marker::PhantomData,
-    };
-
-    // Synthesize the circuit to obtain URS
-    ConcreteCircuit::FloorPlanner::synthesize(
-        &mut assembly,
-        circuit,
-        config,
-        cs.constants.clone(),
-    )?;
-
-    let mut fixed = batch_invert_assigned(assembly.fixed);
-    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
-    fixed.extend(
-        selector_polys
-            .into_iter()
-            .map(|poly| vk.domain.lagrange_from_vec(poly)),
-    );
+    let assembly::Assembled {
+        cs,
+        fixed,
+        permutation,
+    } = assembly::assemble(params, &vk.domain, cs, config, circuit)?;
 
     let fixed_polys: Vec<_> = fixed
         .iter()
@@ -156,9 +106,7 @@ where
         .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
         .collect();
 
-    let permutation_pk = assembly
-        .permutation
-        .build_pk(params, &vk.domain, &cs.permutation);
+    let permutation_pk = permutation.build_pk(params, &vk.domain, &cs.permutation);
 
     // Compute l_0(X)
     // TODO: this can be done more efficiently

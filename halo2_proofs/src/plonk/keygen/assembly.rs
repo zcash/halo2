@@ -3,10 +3,17 @@ use std::ops::Range;
 use ff::Field;
 
 use super::super::{
-    circuit::{Advice, Any, Assignment, Column, Fixed, Instance, Selector},
+    circuit::{
+        Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
+        Selector,
+    },
     permutation, Assigned, Error, LagrangeCoeff, Polynomial,
 };
-use crate::circuit::Value;
+use crate::{
+    arithmetic::CurveAffine,
+    circuit::Value,
+    poly::{batch_invert_assigned, commitment::Params, EvaluationDomain},
+};
 
 /// Assembly to be used in circuit synthesis.
 #[derive(Debug)]
@@ -18,6 +25,59 @@ pub(super) struct Assembly<F: Field> {
     // A range of available rows for assignment and copies.
     pub(super) usable_rows: Range<usize>,
     pub(super) _marker: std::marker::PhantomData<F>,
+}
+
+pub(in crate::plonk) struct Assembled<F: Field> {
+    pub(in crate::plonk) cs: ConstraintSystem<F>,
+    pub(in crate::plonk) fixed: Vec<Polynomial<F, LagrangeCoeff>>,
+    pub(in crate::plonk) permutation: permutation::keygen::Assembly,
+}
+
+pub(in crate::plonk) fn assemble<C, ConcreteCircuit>(
+    params: &Params<C>,
+    domain: &EvaluationDomain<C::Scalar>,
+    cs: ConstraintSystem<C::Scalar>,
+    config: ConcreteCircuit::Config,
+    circuit: &ConcreteCircuit,
+) -> Result<Assembled<C::Scalar>, Error>
+where
+    C: CurveAffine,
+    ConcreteCircuit: Circuit<C::Scalar>,
+{
+    if (params.n as usize) < cs.minimum_rows() {
+        return Err(Error::not_enough_rows_available(params.k));
+    }
+
+    let mut assembly: Assembly<C::Scalar> = Assembly {
+        k: params.k,
+        fixed: vec![domain.empty_lagrange_assigned(); cs.num_fixed_columns],
+        permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
+        selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
+        usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
+        _marker: std::marker::PhantomData,
+    };
+
+    // Synthesize the circuit to obtain URS
+    ConcreteCircuit::FloorPlanner::synthesize(
+        &mut assembly,
+        circuit,
+        config,
+        cs.constants.clone(),
+    )?;
+
+    let mut fixed = batch_invert_assigned(assembly.fixed);
+    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
+    fixed.extend(
+        selector_polys
+            .into_iter()
+            .map(|poly| domain.lagrange_from_vec(poly)),
+    );
+
+    Ok(Assembled {
+        cs,
+        fixed,
+        permutation: assembly.permutation,
+    })
 }
 
 impl<F: Field> Assignment<F> for Assembly<F> {
