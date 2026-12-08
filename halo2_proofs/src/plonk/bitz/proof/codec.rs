@@ -34,7 +34,7 @@ impl Proof {
             bytes.extend_from_slice(&(u32::try_from(stream.len()).unwrap()).to_le_bytes());
             bytes.extend_from_slice(stream);
         }
-        if std::env::var_os("IRONWOOD_FULL_BITZ_CENSUS").is_some() {
+        if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
             println!(
                 "proof census checks={checks} arithmetic_reduction={} shared_opening={} total={}",
                 stream_bytes(&self.opening.reduction),

@@ -3,11 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::plonk::{Any, ConstraintSystem, Expression};
+use crate::plonk::{keygen::assembly::Assembled, Any, Expression};
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
+use crate::plonk::bitz::InstanceShape;
+
 pub type Cell = u32;
+/// A fixture cell's advice column and row.
+pub type CellAddress = (usize, usize);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Atom {
     Const(Fp),
@@ -196,18 +201,22 @@ pub struct Layout {
 
 impl Layout {
     pub(crate) fn compile(
-        cs: &ConstraintSystem<Fp>,
-        rows: usize,
-        active: usize,
-        fixed: &[Vec<Fp>],
-        perm: &[Vec<(usize, usize)>],
+        data: &Assembled<Fp>,
+        instance: Option<&InstanceShape>,
     ) -> Result<Self, &'static str> {
+        let cs = &data.cs;
+        let rows = data.rows;
+        let active = data.usable_rows.end;
+        let perm = &data.permutation.0;
+        if instance.is_some_and(|shape| !shape.fits(cs.num_instance_columns, rows)) {
+            return Err("unexpected instance layout");
+        }
         let advice_len = cs.num_advice_columns * rows;
         let cell_count = advice_len + cs.num_instance_columns * rows;
         let field = |kind: Any, index: usize, row: usize| match kind {
             Any::Advice => Atom::Cell((index * rows + row) as Cell),
             Any::Instance => Atom::Cell((advice_len + index * rows + row) as Cell),
-            Any::Fixed => Atom::Const(fixed[index][row]),
+            Any::Fixed => Atom::Const(data.fixed[index][row]),
         };
         let mut aliases: Vec<_> = (0..cell_count).map(|i| Atom::Cell(i as Cell)).collect();
         let copy_columns = cs.permutation.get_columns();
@@ -268,7 +277,7 @@ impl Layout {
             expr.evaluate(
                 &Expr::constant,
                 &|_| unreachable!("compressed selectors"),
-                &|query| Expr::constant(fixed[query.column_index][at(query.rotation.0)]),
+                &|query| Expr::constant(data.fixed[query.column_index][at(query.rotation.0)]),
                 &|query| Expr::Atom(aliases[query.column_index * rows + at(query.rotation.0)]),
                 &|query| {
                     Expr::Atom(Atom::Cell(
@@ -359,6 +368,15 @@ impl Layout {
             if let Some((cell, mask)) = gate.range() {
                 let high = u16::BITS - mask.leading_zeros() - 1;
                 widths[cell as usize] = widths[cell as usize].min(high_bits(u64::from(high)));
+            }
+        }
+        // Declared public inputs bound their cells and zero the unused domain rows.
+        if let Some(instance) = instance {
+            for column in 0..cs.num_instance_columns {
+                for row in 0..rows {
+                    let index = advice_len + column * rows + row;
+                    widths[index] = widths[index].min(instance.width(column, row));
+                }
             }
         }
         propagate_narrow_words(&gates, &mut widths);

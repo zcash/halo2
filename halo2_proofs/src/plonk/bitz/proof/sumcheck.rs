@@ -46,7 +46,7 @@ pub(super) fn sample_eq(transcript: &mut Blake3Transcript, log: usize) -> Vec<Fp
 fn work(transcript: &mut Blake3Transcript) -> blake3::Hasher {
     let mut seed = [0; 32];
     transcript.fill_sampling_bytes(&mut seed);
-    let mut work = blake3::Hasher::new_derive_key("zcash/ironwood-blake3-bitz-joinsplit/work/v1");
+    let mut work = blake3::Hasher::new_derive_key("zcash/halo2-blake3-bitz/work/v1");
     work.update(&seed);
     work
 }
@@ -254,7 +254,7 @@ pub(super) fn prove_dot<S: SumcheckField>(
         point.push(at);
     }
     if claim != left[0] * right[0] {
-        return Err("batched JoinSplit constraints fail");
+        return Err("batched constraints fail");
     }
     Ok((rounds, point, [left[0], right[0]]))
 }
