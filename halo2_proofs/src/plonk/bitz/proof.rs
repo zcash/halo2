@@ -34,11 +34,10 @@ use crate::plonk::bitz::{
     transcript::Blake3Transcript,
 };
 
-const ACTION_DOMAIN: &[u8] = b"zcash/ironwood-bitz-action/native-pallas/v1";
-
 /// A compiled circuit relation and opening profile.
 pub struct Key {
     relation: Relation,
+    domain: &'static [u8],
     factored: Option<factored_sumcheck::Layout>,
     chunks: BitChunks,
     digest: [u8; 32],
@@ -98,17 +97,18 @@ impl fmt::Debug for Proof {
 }
 
 impl Key {
-    /// Compile a circuit from native static synthesis.
+    /// Compile a circuit from native static synthesis with a caller-selected transcript domain.
     pub fn from_circuit<C: Circuit<Fp>>(
         k: u32,
         circuit: &C,
+        domain: &'static [u8],
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
         let relation = Relation::compile(&data)?;
-        Self::from_relation(relation, profile)
+        Self::from_relation(relation, domain, profile)
     }
 
     /// Return the digest of the compiled circuit relation.
@@ -126,6 +126,7 @@ impl Key {
 
     pub(super) fn from_relation(
         relation: Relation,
+        domain: &'static [u8],
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
         let log = arity(relation.bits).max(20);
@@ -156,6 +157,7 @@ impl Key {
         }
         Ok(Self {
             relation,
+            domain,
             factored,
             chunks,
             digest,
@@ -424,7 +426,7 @@ impl Key {
 
     fn transcript(&self, instance: &[&[Fp]], root: Root, binding: &Binding) -> Blake3Transcript {
         let mut transcript = Blake3Transcript::new();
-        transcript.absorb_slice(ACTION_DOMAIN);
+        transcript.absorb_slice(self.domain);
         transcript.absorb_slice(&self.digest);
         transcript.absorb_slice(&(self.shape.log_rows() as u64).to_le_bytes());
         for column in instance {
@@ -519,7 +521,7 @@ impl Batch {
 }
 
 fn stage(name: &str) {
-    if std::env::var_os("IRONWOOD_FULL_BITZ_TRACE").is_some() {
+    if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
         eprintln!("full_bitz completed {name}");
     }
 }
@@ -529,7 +531,7 @@ fn debug_error(error: impl std::fmt::Debug) -> String {
 }
 
 fn relation_digest(relation: &Relation) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("zcash/ironwood-recovery-bitz/native-pallas-key/v1");
+    let mut h = blake3::Hasher::new_derive_key("zcash/halo2-bitz/native-pallas-key/v1");
     let number = |h: &mut blake3::Hasher, x: usize| {
         h.update(&(x as u64).to_le_bytes());
     };
@@ -698,11 +700,15 @@ mod tests {
             query_grinding: 0,
             final_log: 0,
         };
-        let key = Key::from_circuit(4, &circuit, profile).unwrap();
+        let key = Key::from_circuit(4, &circuit, b"test circuit", profile).unwrap();
         let proof = key.prove_circuit(&circuit, instance).unwrap();
         assert!(key.verify(instance, &proof));
         let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
         assert!(key.verify(instance, &decoded));
+
+        let other_key = Key::from_circuit(4, &circuit, b"other test circuit", profile).unwrap();
+        assert_eq!(key.circuit_digest(), other_key.circuit_digest());
+        assert!(!other_key.verify(instance, &proof));
 
         let invalid = [Fp::ZERO, Fp::ZERO, Fp::from(4)];
         assert!(!key.verify(&[&invalid], &proof));
