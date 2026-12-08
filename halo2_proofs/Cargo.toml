@@ -61,6 +61,7 @@ rand = { workspace = true, optional = true }
 rand_core.workspace = true
 tracing.workspace = true
 blake2b_simd.workspace = true
+blake3 = { workspace = true, optional = true }
 maybe-rayon.workspace = true
 
 # Developer tooling dependencies
@@ -106,6 +107,8 @@ nightly = [
 unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
+# Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
+unstable-plonk-bitz = ["dep:blake3"]
 # Add flags for in-development features above this line.
 
 [lib]
