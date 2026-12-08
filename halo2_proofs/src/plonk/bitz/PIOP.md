@@ -11,7 +11,7 @@ sequenceDiagram
     Note over P,V: Compiled relation key and public instance
     P->>V: Witness Merkle root and binding evaluations
     Note over P,V: Derive circuit challenges with Fiat-Shamir
-    P->>V: Pallas gate and bit sumcheck messages
+    P->>V: Pallas gate, lookup, and bit sumcheck messages
     Note right of V: Check claimed Pallas evaluation
     P->>V: Integer folds and GKR product checks
     P->>V: Binary sumcheck and ring-switch slice claims
@@ -35,15 +35,23 @@ The binding evaluations are claims at points derived from the root. BEEP authent
 </details>
 
 <details>
-<summary>Pallas gate and bit sumchecks</summary>
+<summary>Pallas gate, lookup, and bit sumchecks</summary>
 
 | Prover | Verifier |
 | --- | --- |
-| Randomly batches circuit equations. Reduces products with sumcheck. Projects the terminal claims onto the packed witness bits. Sends the bit sumcheck rounds and the claimed witness evaluation $v = W_p(r)$. | Replays the product sumcheck. Recomputes the public bit weights. At the bit sumcheck endpoint, checks that the weight evaluation at $r$ times $v$ gives the reduced claim. |
+| Randomly batches circuit equations. Reduces products with sumcheck and proves indexed lookups where present. Projects the terminal claims onto the packed witness bits. Sends the bit sumcheck rounds and the claimed witness evaluation $v = W_p(r)$. | Replays the product and lookup reductions. Recomputes the public bit weights. At the bit sumcheck endpoint, checks that the weight evaluation at $r$ times $v$ gives the reduced claim. |
 
 Here $W_p$ is the multilinear extension of the witness bits over Pallas. The later opening binds $v$ to the committed bits.
 
-[Circuit proof and verifier](proof.rs) · [Bit sumcheck](proof/bit_sumcheck.rs)
+Key generation recognizes two fixed table formats with declared key positions:
+`(index, x, y)` with exactly `[0]`, and `(1, index, x, y)` with exactly `[0, 1]`
+and an additional all-zero disabled row. The declaration only selects a candidate:
+all tuples are validated, and every ten-bit index must occur exactly once. The
+proof uses the circuit's own `x` and `y` values. Lookup inputs share a group only
+when both the complete tuple sets and declared key positions match. Unkeyed
+lookups, other declarations, and other tables keep their existing membership checks.
+
+[Circuit proof and verifier](proof.rs) · [Bit sumcheck](proof/bit_sumcheck.rs) · [Indexed lookup reduction](proof/lookup.rs)
 
 </details>
 
