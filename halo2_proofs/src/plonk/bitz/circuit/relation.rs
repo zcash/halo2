@@ -6,6 +6,8 @@ use crate::plonk::keygen::assembly::Assembled;
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
+use crate::plonk::bitz::InstanceShape;
+
 use super::layout::{self, Atom, Cell, Expr, Layout};
 
 type Var = u32;
@@ -271,6 +273,7 @@ pub(crate) struct Relation {
     pub(crate) slots: Vec<Slot>,
     pub(crate) public: Vec<(usize, Cell)>,
     pub(crate) bits: usize,
+    pub(crate) instance_shape: Option<InstanceShape>,
     pub(crate) instance_columns: usize,
     pub(crate) rows: usize,
     pub(crate) usable_rows_end: usize,
@@ -287,8 +290,11 @@ struct Compiler {
 }
 
 impl Relation {
-    pub(crate) fn compile(data: &Assembled<Fp>) -> Result<Self, &'static str> {
-        let layout = Layout::compile(data)?;
+    pub(crate) fn compile(
+        data: &Assembled<Fp>,
+        instance_shape: Option<InstanceShape>,
+    ) -> Result<Self, &'static str> {
+        let layout = Layout::compile(data, instance_shape.as_ref())?;
         let mut c = Compiler {
             sources: vec![None; layout.widths.len()],
             views: BTreeMap::new(),
@@ -301,6 +307,7 @@ impl Relation {
                 slots: Vec::new(),
                 public: Vec::new(),
                 bits: 0,
+                instance_shape,
                 instance_columns: data.cs.num_instance_columns,
                 rows: layout.rows,
                 usable_rows_end: layout.active,
@@ -349,6 +356,16 @@ impl Relation {
         Ok(c.relation)
     }
 
+    /// Check public-input dimensions and any declared lengths and value bounds.
+    pub(crate) fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
+        instance.len() == self.instance_columns
+            && instance.iter().all(|column| column.len() <= self.rows)
+            && self
+                .instance_shape
+                .as_ref()
+                .is_none_or(|shape| shape.accepts(instance))
+    }
+
     pub(crate) fn public_cell(&self, instance: &[&[Fp]], cell: Cell) -> Fp {
         let index = cell as usize - self.advice_len;
         instance[index / self.rows]
@@ -362,9 +379,7 @@ impl Relation {
         advice: &[Vec<Fp>],
         instance: &[&[Fp]],
     ) -> Result<(Packed, Vec<Fp>), &'static str> {
-        if instance.len() != self.instance_columns
-            || instance.iter().any(|column| column.len() > self.rows)
-        {
+        if !self.accepts_instance(instance) {
             return Err("wrong instance columns");
         }
         if advice.len() != self.advice_len / self.rows
