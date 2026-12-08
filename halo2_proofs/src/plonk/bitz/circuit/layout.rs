@@ -3,11 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::plonk::{Any, ConstraintSystem, Expression};
+use crate::plonk::{keygen::assembly::Assembled, Any, Expression};
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
 pub type Cell = u32;
+/// A fixture cell's advice column and row.
+pub type CellAddress = (usize, usize);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Atom {
     Const(Fp),
@@ -195,19 +198,17 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub(crate) fn compile(
-        cs: &ConstraintSystem<Fp>,
-        rows: usize,
-        active: usize,
-        fixed: &[Vec<Fp>],
-        perm: &[Vec<(usize, usize)>],
-    ) -> Result<Self, &'static str> {
+    pub(crate) fn compile(data: &Assembled<Fp>) -> Result<Self, &'static str> {
+        let cs = &data.cs;
+        let rows = data.rows;
+        let active = data.usable_rows.end;
+        let perm = &data.permutation.0;
         let advice_len = cs.num_advice_columns * rows;
         let cell_count = advice_len + cs.num_instance_columns * rows;
         let field = |kind: Any, index: usize, row: usize| match kind {
             Any::Advice => Atom::Cell((index * rows + row) as Cell),
             Any::Instance => Atom::Cell((advice_len + index * rows + row) as Cell),
-            Any::Fixed => Atom::Const(fixed[index][row]),
+            Any::Fixed => Atom::Const(data.fixed[index][row]),
         };
         let mut aliases: Vec<_> = (0..cell_count).map(|i| Atom::Cell(i as Cell)).collect();
         let copy_columns = cs.permutation.get_columns();
@@ -268,7 +269,7 @@ impl Layout {
             expr.evaluate(
                 &Expr::constant,
                 &|_| unreachable!("compressed selectors"),
-                &|query| Expr::constant(fixed[query.column_index][at(query.rotation.0)]),
+                &|query| Expr::constant(data.fixed[query.column_index][at(query.rotation.0)]),
                 &|query| Expr::Atom(aliases[query.column_index * rows + at(query.rotation.0)]),
                 &|query| {
                     Expr::Atom(Atom::Cell(

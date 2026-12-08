@@ -7,6 +7,10 @@ mod sumcheck;
 
 use std::fmt;
 
+use crate::plonk::{
+    assigned::evaluate_columns_vartime, keygen::assembly::assemble,
+    prover::witness::synthesize_advice_columns, Circuit, ConstraintSystem,
+};
 use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
@@ -94,12 +98,36 @@ impl fmt::Debug for Proof {
 }
 
 impl Key {
+    /// Compile a circuit from native static synthesis.
+    pub fn from_circuit<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        let mut cs = ConstraintSystem::default();
+        let config = C::configure(&mut cs);
+        let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
+        let relation = Relation::compile(&data)?;
+        Self::from_relation(relation, profile)
+    }
+
     /// Return the digest of the compiled circuit relation.
     pub fn circuit_digest(&self) -> [u8; 32] {
         self.digest
     }
 
-    fn from_relation(relation: Relation, profile: OpeningProfile<'_>) -> Result<Self, String> {
+    /// Check the number of public-input columns and their row bounds.
+    pub fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
+        instance.len() == self.relation.instance_columns
+            && instance
+                .iter()
+                .all(|column| column.len() <= self.relation.rows)
+    }
+
+    pub(super) fn from_relation(
+        relation: Relation,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
         let log = arity(relation.bits).max(20);
         let (shape, beep) = Self::opening_profile(log, profile)?;
         let digest = relation_digest(&relation);
@@ -181,7 +209,39 @@ impl Key {
         Ok((shape, policy))
     }
 
-    fn prove_inner(&self, advice: &[Vec<Fp>], instance: &[Vec<Fp>]) -> Result<Proof, String> {
+    /// Synthesize and prove a circuit with the layout used to construct this key.
+    pub fn prove_circuit<C: Circuit<Fp>>(
+        &self,
+        circuit: &C,
+        instance: &[&[Fp]],
+    ) -> Result<Proof, String> {
+        self.prove_inner(&self.circuit_advice(circuit, instance)?, instance)
+    }
+
+    fn circuit_advice<C: Circuit<Fp>>(
+        &self,
+        circuit: &C,
+        instance: &[&[Fp]],
+    ) -> Result<Vec<Vec<Fp>>, String> {
+        if !self.accepts_instance(instance) {
+            return Err("wrong instance or advice shape".into());
+        }
+        let mut cs = ConstraintSystem::default();
+        let config = C::configure(&mut cs);
+        let advice = synthesize_advice_columns(
+            self.relation.rows.trailing_zeros(),
+            circuit,
+            instance,
+            config,
+            cs.constants,
+            cs.num_advice_columns,
+            self.relation.usable_rows_end,
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(evaluate_columns_vartime(advice))
+    }
+
+    fn prove_inner(&self, advice: &[Vec<Fp>], instance: &[&[Fp]]) -> Result<Proof, String> {
         let (mut witness, values) = self.relation.witness(advice, instance)?;
         stage("witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
@@ -267,7 +327,15 @@ impl Key {
         })
     }
 
-    fn verify_inner(&self, instance: &[Vec<Fp>], proof: &Proof) -> Option<()> {
+    /// Verify a proof against the circuit's public inputs.
+    pub fn verify(&self, instance: &[&[Fp]], proof: &Proof) -> bool {
+        self.verify_inner(instance, proof).is_some()
+    }
+
+    fn verify_inner(&self, instance: &[&[Fp]], proof: &Proof) -> Option<()> {
+        if !self.accepts_instance(instance) {
+            return None;
+        }
         let mut transcript = self.transcript(instance, proof.root, &proof.witness_binding);
         check_work(&mut transcript, proof.batch_nonce)?;
         let mut batch = self.batch(instance, &mut transcript);
@@ -354,13 +422,14 @@ impl Key {
         }
     }
 
-    fn transcript(&self, instance: &[Vec<Fp>], root: Root, binding: &Binding) -> Blake3Transcript {
+    fn transcript(&self, instance: &[&[Fp]], root: Root, binding: &Binding) -> Blake3Transcript {
         let mut transcript = Blake3Transcript::new();
         transcript.absorb_slice(ACTION_DOMAIN);
         transcript.absorb_slice(&self.digest);
         transcript.absorb_slice(&(self.shape.log_rows() as u64).to_le_bytes());
         for column in instance {
-            for value in column {
+            transcript.absorb_slice(&(column.len() as u64).to_le_bytes());
+            for value in *column {
                 transcript.absorb_slice(value.to_repr().as_ref());
             }
         }
@@ -370,7 +439,7 @@ impl Key {
         transcript
     }
 
-    fn batch(&self, instance: &[Vec<Fp>], transcript: &mut Blake3Transcript) -> Batch {
+    fn batch(&self, instance: &[&[Fp]], transcript: &mut Blake3Transcript) -> Batch {
         let relation = &self.relation;
         let equations = sample_eq(transcript, arity(relation.equations.len()));
         let mut words = vec![Fp::ZERO; relation.slots.len()];
@@ -472,6 +541,7 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
         relation.equations.len(),
         relation.products.len(),
         relation.public.len(),
+        relation.instance_columns,
     ] {
         number(&mut h, n);
     }
@@ -514,6 +584,130 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        circuit::{Layouter, SimpleFloorPlanner, Value as CircuitValue},
+        plonk::{
+            Advice, Assigned, Column, ConstraintSystem, Error, Expression, Instance, Selector,
+        },
+        poly::Rotation,
+    };
+
+    #[derive(Clone)]
+    struct StaticConfig {
+        advice: Column<Advice>,
+        public: Column<Instance>,
+        selector: Selector,
+        fixed: Column<crate::plonk::Fixed>,
+    }
+
+    struct StaticCircuit;
+
+    impl Circuit<Fp> for StaticCircuit {
+        type Config = StaticConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self
+        }
+
+        fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let config = StaticConfig {
+                advice: cs.advice_column(),
+                public: cs.instance_column(),
+                selector: cs.selector(),
+                fixed: cs.fixed_column(),
+            };
+            cs.enable_equality(config.advice);
+            cs.enable_equality(config.public);
+            cs.enable_equality(config.fixed);
+            cs.enable_constant(config.fixed);
+            cs.create_gate("fixed sum", |meta| {
+                let q = meta.query_selector(config.selector);
+                let a = meta.query_advice(config.advice, Rotation::cur());
+                let f = meta.query_fixed(config.fixed);
+                let witness = meta.query_advice(config.advice, Rotation::next());
+                [
+                    q.clone() * (a - f),
+                    q * (witness.clone() * witness - Expression::Constant(Fp::from(4))),
+                ]
+            });
+            config
+        }
+
+        fn synthesize(
+            &self,
+            config: StaticConfig,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            let cell = layouter.assign_region(
+                || "static rows",
+                |mut region| {
+                    config.selector.enable(&mut region, 0)?;
+                    let fixed = region.assign_fixed(
+                        || "rational fixed",
+                        config.fixed,
+                        0,
+                        || CircuitValue::known(Assigned::Rational(Fp::from(6), Fp::from(2))),
+                    )?;
+                    let advice = region.assign_advice_from_constant(
+                        || "constant advice",
+                        config.advice,
+                        0,
+                        Fp::from(3),
+                    )?;
+                    region.assign_advice(
+                        || "square root",
+                        config.advice,
+                        1,
+                        || CircuitValue::known(Fp::from(2)),
+                    )?;
+                    region.constrain_equal(fixed.cell(), advice.cell())?;
+                    Ok(advice)
+                },
+            )?;
+            layouter.constrain_instance(cell.cell(), config.public, 2)
+        }
+    }
+
+    #[test]
+    fn circuit_layout_reports_assigned_advice_locations() {
+        let circuit = StaticCircuit;
+        let mut locations = Vec::new();
+        crate::plonk::bitz::CircuitLayout::from_circuit(4, &circuit, |index, name, address| {
+            locations.push((index, name.to_owned(), address));
+        })
+        .unwrap();
+        assert_eq!(
+            locations,
+            [
+                (0, "static rows".to_owned(), (0, 0)),
+                (0, "static rows".to_owned(), (0, 1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_circuit_proof_round_trip_and_invalid_input() {
+        let circuit = StaticCircuit;
+        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
+        let instance: &[&[Fp]] = &[&column];
+        let profile = OpeningProfile {
+            ladder: "beep:6-8",
+            row_log: None,
+            recursive_k: 3,
+            query_grinding: 0,
+            final_log: 0,
+        };
+        let key = Key::from_circuit(4, &circuit, profile).unwrap();
+        let proof = key.prove_circuit(&circuit, instance).unwrap();
+        assert!(key.verify(instance, &proof));
+        let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
+        assert!(key.verify(instance, &decoded));
+
+        let invalid = [Fp::ZERO, Fp::ZERO, Fp::from(4)];
+        assert!(!key.verify(&[&invalid], &proof));
+        assert!(key.prove_circuit(&circuit, &[&[Fp::from(3)]]).is_err());
+    }
 
     #[test]
     fn opening_digits_reconstruct_the_pallas_residue() {
