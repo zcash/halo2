@@ -1,0 +1,472 @@
+//! Specialize Halo2 gates and lookups at each active row. Resolve a copy
+//! cycle to a single wire, including its fixed and instance endpoints.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::plonk::{Any, ConstraintSystem, Expression};
+use ff::{Field, PrimeField};
+use pasta_curves::pallas::Base as Fp;
+
+pub type Cell = u32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atom {
+    Const(Fp),
+    Cell(Cell),
+}
+
+#[derive(Debug)]
+pub enum Expr {
+    Atom(Atom),
+    Neg(Box<Self>),
+    Add(Box<Self>, Box<Self>),
+    Mul(Box<Self>, Box<Self>),
+    Scale(Fp, Box<Self>),
+}
+
+impl Expr {
+    fn constant(value: Fp) -> Self {
+        Self::Atom(Atom::Const(value))
+    }
+
+    fn neg(value: Self) -> Self {
+        match value {
+            Self::Atom(Atom::Const(value)) => Self::constant(-value),
+            Self::Neg(inner) => *inner,
+            value => Self::Neg(Box::new(value)),
+        }
+    }
+
+    fn scale(value: Self, factor: Fp) -> Self {
+        if factor == Fp::ZERO {
+            return Self::constant(Fp::ZERO);
+        }
+        if factor == Fp::ONE {
+            return value;
+        }
+        if factor == -Fp::ONE {
+            return Self::neg(value);
+        }
+        match value {
+            Self::Atom(Atom::Const(value)) => Self::constant(value * factor),
+            Self::Scale(current, inner) => Self::scale(*inner, current * factor),
+            value => Self::Scale(factor, Box::new(value)),
+        }
+    }
+
+    fn add(a: Self, b: Self) -> Self {
+        match (a, b) {
+            (Self::Atom(Atom::Const(a)), Self::Atom(Atom::Const(b))) => Self::constant(a + b),
+            (Self::Atom(Atom::Const(c)), value) | (value, Self::Atom(Atom::Const(c)))
+                if c == Fp::ZERO =>
+            {
+                value
+            }
+            (a, b) => Self::Add(Box::new(a), Box::new(b)),
+        }
+    }
+
+    fn mul(a: Self, b: Self) -> Self {
+        match (a, b) {
+            (Self::Atom(Atom::Const(c)), value) | (value, Self::Atom(Atom::Const(c))) => {
+                Self::scale(value, c)
+            }
+            (a, b) => Self::Mul(Box::new(a), Box::new(b)),
+        }
+    }
+
+    fn constant_value(&self) -> Option<Fp> {
+        match *self {
+            Self::Atom(Atom::Const(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn atom(&self) -> Option<Atom> {
+        match *self {
+            Self::Atom(atom) => Some(atom),
+            _ => None,
+        }
+    }
+
+    fn affine(&self, scale: Fp, constant: &mut Fp, terms: &mut BTreeMap<Cell, Fp>) -> Option<()> {
+        match self {
+            Self::Atom(Atom::Const(c)) => *constant += scale * c,
+            Self::Atom(Atom::Cell(cell)) => *terms.entry(*cell).or_insert(Fp::ZERO) += scale,
+            Self::Neg(inner) => inner.affine(-scale, constant, terms)?,
+            Self::Scale(c, inner) => inner.affine(scale * c, constant, terms)?,
+            Self::Add(a, b) => {
+                a.affine(scale, constant, terms)?;
+                b.affine(scale, constant, terms)?;
+            }
+            Self::Mul(..) => return None,
+        }
+        Some(())
+    }
+
+    fn range_factors(&self, limits: &mut Option<(Cell, u16)>) -> Option<()> {
+        match self {
+            Self::Mul(a, b) => {
+                a.range_factors(limits)?;
+                b.range_factors(limits)?;
+            }
+            Self::Neg(inner) | Self::Scale(_, inner) => inner.range_factors(limits)?,
+            factor => {
+                let mut constant = Fp::ZERO;
+                let mut terms = BTreeMap::new();
+                factor.affine(Fp::ONE, &mut constant, &mut terms)?;
+                let (&cell, &coef) = terms.first_key_value()?;
+                if terms.len() != 1 {
+                    return None;
+                }
+                let root = if coef == Fp::ONE {
+                    -constant
+                } else if coef == -Fp::ONE {
+                    constant
+                } else {
+                    return None;
+                };
+                let root = unsigned_64(root).filter(|root| *root <= 15)?;
+                match limits {
+                    Some((other, _)) if cell != *other => return None,
+                    Some((_, mask)) => *mask |= 1 << root,
+                    None => *limits = Some((cell, 1 << root)),
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub fn range(&self) -> Option<(Cell, u16)> {
+        let mut range = None;
+        self.range_factors(&mut range)?;
+        range
+    }
+
+    /// Recognize the running-sum check f*(1-f)=0 after specializing the
+    /// selector and the fixed or copied cells.
+    pub fn boolean_affine(&self) -> Option<(Fp, Vec<(Cell, Fp)>)> {
+        let (a, b) = match self {
+            Self::Mul(a, b) => (a, b),
+            Self::Neg(expr) | Self::Scale(_, expr) => return expr.boolean_affine(),
+            _ => return None,
+        };
+        let parse = |expr: &Self| {
+            let mut constant = Fp::ZERO;
+            let mut terms = BTreeMap::new();
+            expr.affine(Fp::ONE, &mut constant, &mut terms)?;
+            terms.retain(|_, c| *c != Fp::ZERO);
+            Some((constant, terms))
+        };
+        let (constant, terms) = parse(a)?;
+        let (other_constant, other_terms) = parse(b)?;
+        if constant + other_constant != Fp::ONE
+            || terms.len() != other_terms.len()
+            || terms
+                .iter()
+                .zip(&other_terms)
+                .any(|((a, c), (b, d))| a != b || *c + *d != Fp::ZERO)
+        {
+            return None;
+        }
+        Some((constant, terms.into_iter().collect()))
+    }
+}
+
+pub struct Lookup {
+    pub table: Vec<Vec<Fp>>,
+    pub inputs: Vec<Vec<Expr>>,
+}
+
+impl Lookup {
+    pub fn column_widths(&self) -> Vec<u8> {
+        (0..self.table[0].len())
+            .map(|i| self.table.iter().map(|row| bits(row[i])).max().unwrap())
+            .collect()
+    }
+}
+
+pub struct Layout {
+    pub gates: Vec<(usize, Expr)>,
+    pub lookups: Vec<Lookup>,
+    pub widths: Vec<u8>,
+    pub rows: usize,
+    pub active: usize,
+    pub advice_len: usize,
+}
+
+impl Layout {
+    pub(crate) fn compile(
+        cs: &ConstraintSystem<Fp>,
+        rows: usize,
+        active: usize,
+        fixed: &[Vec<Fp>],
+        perm: &[Vec<(usize, usize)>],
+    ) -> Result<Self, &'static str> {
+        let advice_len = cs.num_advice_columns * rows;
+        let cell_count = advice_len + cs.num_instance_columns * rows;
+        let field = |kind: Any, index: usize, row: usize| match kind {
+            Any::Advice => Atom::Cell((index * rows + row) as Cell),
+            Any::Instance => Atom::Cell((advice_len + index * rows + row) as Cell),
+            Any::Fixed => Atom::Const(fixed[index][row]),
+        };
+        let mut aliases: Vec<_> = (0..cell_count).map(|i| Atom::Cell(i as Cell)).collect();
+        let copy_columns = cs.permutation.get_columns();
+        let mut seen = vec![false; copy_columns.len() * rows];
+        let mut gates = Vec::new();
+        for (column, mapping) in perm.iter().enumerate() {
+            for (row, &target) in mapping.iter().enumerate() {
+                let start = (column, row);
+                if target == start || seen[column * rows + row] {
+                    continue;
+                }
+                let mut current = start;
+                let mut advice = Vec::new();
+                let mut public = Vec::new();
+                let mut constant = None;
+                loop {
+                    let (column, row) = current;
+                    if std::mem::replace(&mut seen[column * rows + row], true) || row >= active {
+                        return Err("invalid active copy cycle");
+                    }
+                    let copy_column = copy_columns[column];
+                    let kind = *copy_column.column_type();
+                    match field(kind, copy_column.index(), row) {
+                        Atom::Cell(cell) if kind == Any::Advice => advice.push(cell),
+                        Atom::Cell(cell) => public.push(cell),
+                        Atom::Const(value) => {
+                            if constant.replace(value).is_some_and(|other| value != other) {
+                                return Err("fixed cells disagree");
+                            }
+                        }
+                    }
+                    current = perm[column][row];
+                    if current == start {
+                        break;
+                    }
+                }
+                let head = match constant {
+                    Some(value) => Atom::Const(value),
+                    None => Atom::Cell(*public.first().or_else(|| advice.first()).unwrap()),
+                };
+                for cell in advice {
+                    aliases[cell as usize] = head;
+                }
+                for cell in public {
+                    let value = Atom::Cell(cell);
+                    if value != head {
+                        gates.push((
+                            usize::MAX,
+                            Expr::add(Expr::Atom(value), Expr::neg(Expr::Atom(head))),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let specialize = |expr: &Expression<Fp>, row| {
+            let at = |rotation| (row as i64 + i64::from(rotation)).rem_euclid(rows as i64) as usize;
+            expr.evaluate(
+                &Expr::constant,
+                &|_| unreachable!("compressed selectors"),
+                &|query| Expr::constant(fixed[query.column_index][at(query.rotation.0)]),
+                &|query| Expr::Atom(aliases[query.column_index * rows + at(query.rotation.0)]),
+                &|query| {
+                    Expr::Atom(Atom::Cell(
+                        (advice_len + query.column_index * rows + at(query.rotation.0)) as Cell,
+                    ))
+                },
+                &Expr::neg,
+                &Expr::add,
+                &Expr::mul,
+                &Expr::scale,
+            )
+        };
+        for row in 0..active {
+            for (id, gate) in cs
+                .gates
+                .iter()
+                .flat_map(|gate| gate.polynomials())
+                .enumerate()
+            {
+                let expression = specialize(gate, row);
+                match expression.constant_value() {
+                    Some(c) if c == Fp::ZERO => {}
+                    Some(_) => return Err("constant gate fails"),
+                    None => gates.push((id, expression)),
+                }
+            }
+        }
+        let mut groups: BTreeMap<Vec<Vec<[u8; 32]>>, Vec<Vec<Expr>>> = BTreeMap::new();
+        for lookup in &cs.lookups {
+            let mut table = BTreeSet::new();
+            for row in 0..active {
+                let values = lookup
+                    .table_expressions
+                    .iter()
+                    .map(|expr| specialize(expr, row).constant_value().map(|c| c.to_repr()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("private table")?;
+                table.insert(values);
+            }
+            let key: Vec<_> = table.iter().cloned().collect();
+            let inputs = groups.entry(key).or_default();
+            for row in 0..active {
+                let values = lookup
+                    .input_expressions
+                    .iter()
+                    .map(|expr| specialize(expr, row))
+                    .collect::<Vec<_>>();
+                let constants = values
+                    .iter()
+                    .map(|expr| expr.constant_value().map(|value| value.to_repr()))
+                    .collect::<Option<Vec<_>>>();
+                if let Some(constants) = constants {
+                    if !table.contains(&constants) {
+                        return Err("constant lookup fails");
+                    }
+                } else {
+                    inputs.push(values);
+                }
+            }
+        }
+        let lookups: Vec<_> = groups
+            .into_iter()
+            .filter(|(_, inputs)| !inputs.is_empty())
+            .map(|(table, inputs)| Lookup {
+                table: table
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|encoded| Fp::from_repr_vartime(encoded).unwrap())
+                            .collect()
+                    })
+                    .collect(),
+                inputs,
+            })
+            .collect();
+        let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
+        for lookup in &lookups {
+            let widths_by_column = lookup.column_widths();
+            for input in &lookup.inputs {
+                for (expr, &width) in input.iter().zip(&widths_by_column) {
+                    if let Some(Atom::Cell(cell)) = expr.atom() {
+                        widths[cell as usize] = widths[cell as usize].min(width);
+                    }
+                }
+            }
+        }
+        for (_, gate) in &gates {
+            if let Some((cell, mask)) = gate.range() {
+                let high = u16::BITS - mask.leading_zeros() - 1;
+                widths[cell as usize] = widths[cell as usize].min(high_bits(u64::from(high)));
+            }
+        }
+        propagate_narrow_words(&gates, &mut widths);
+        Ok(Self {
+            gates,
+            lookups,
+            widths,
+            rows,
+            active,
+            advice_len,
+        })
+    }
+}
+
+fn propagate_narrow_words(gates: &[(usize, Expr)], widths: &mut [u8]) {
+    // BLAKE2b's packing rows express a wider word as a nonnegative
+    // bounded sum of earlier nibbles. Infer those widths from the equality.
+    let mut rows = Vec::new();
+    for (_, gate) in gates {
+        let (c, terms, upper) = if let Some((c, terms)) = gate.boolean_affine() {
+            (c, terms, 1)
+        } else {
+            let mut c = Fp::ZERO;
+            let mut terms = BTreeMap::new();
+            if gate.affine(Fp::ONE, &mut c, &mut terms).is_none() {
+                continue;
+            }
+            (c, terms.into_iter().collect(), 0)
+        };
+        let Some(c) = small_signed(c) else { continue };
+        let terms = terms
+            .into_iter()
+            .filter(|(_, coeff)| *coeff != Fp::ZERO)
+            .map(|(cell, coeff)| small_signed(coeff).map(|c| (cell, c)))
+            .collect::<Option<Vec<_>>>();
+        if let Some(terms) = terms {
+            if terms.len() <= 16 {
+                rows.push((c, terms, upper));
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        const INFER_WIDTH: u8 = 80;
+        for (constant, terms, upper) in &rows {
+            for &(cell, coefficient) in terms {
+                if coefficient.unsigned_abs() != 1
+                    || terms
+                        .iter()
+                        .any(|(other, _)| cell != *other && widths[*other as usize] > INFER_WIDTH)
+                {
+                    continue;
+                }
+                let (lo, hi) = terms.iter().filter(|(other, _)| cell != *other).fold(
+                    (i128::from(*constant), i128::from(*constant)),
+                    |(lo, hi), &(other, factor)| {
+                        let bound = (1i128 << widths[other as usize]) - 1;
+                        let delta = i128::from(factor) * bound;
+                        (lo + delta.min(0), hi + delta.max(0))
+                    },
+                );
+                let (lo, hi) = if coefficient == 1 {
+                    (-hi, i128::from(*upper) - lo)
+                } else {
+                    (lo - i128::from(*upper), hi)
+                };
+                if lo >= 0 && hi < (1i128 << INFER_WIDTH) {
+                    let inferred = (128 - hi.leading_zeros()) as u8;
+                    if inferred < widths[cell as usize] {
+                        widths[cell as usize] = inferred;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+pub fn bits(value: Fp) -> u8 {
+    let repr = value.to_repr();
+    repr.iter().rposition(|&byte| byte != 0).map_or(0, |i| {
+        (8 * i + (8 - repr[i].leading_zeros() as usize)) as u8
+    })
+}
+
+fn high_bits(value: u64) -> u8 {
+    (64 - value.leading_zeros()) as u8
+}
+
+fn unsigned_64(value: Fp) -> Option<u64> {
+    let bytes = value.to_repr();
+    bytes[8..]
+        .iter()
+        .all(|&byte| byte == 0)
+        .then(|| u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+}
+
+fn small_signed(value: Fp) -> Option<i64> {
+    let bound = u64::from(u32::MAX);
+    unsigned_64(value)
+        .filter(|c| *c <= bound)
+        .map(|c| c as i64)
+        .or_else(|| {
+            unsigned_64(-value)
+                .filter(|c| *c <= bound)
+                .map(|c| -(c as i64))
+        })
+}

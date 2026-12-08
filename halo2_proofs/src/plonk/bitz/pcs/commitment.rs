@@ -1,0 +1,423 @@
+//! Interleaved Reed–Solomon encoding on binary subspaces and BLAKE3
+//! multiproofs. A Merkle leaf contains all lanes at a single evaluation point.
+
+use std::sync::LazyLock;
+
+use maybe_rayon::prelude::*;
+
+use crate::plonk::bitz::binary_field::F128 as F;
+
+pub(in crate::plonk::bitz) type Hash = [u8; 32];
+
+#[derive(Clone, Copy)]
+pub(super) struct Code {
+    pub(super) message_log: usize,
+    pub(super) lanes_log: usize,
+    pub(super) log_inv_rate: usize,
+}
+
+impl Code {
+    pub(super) fn positions(self) -> usize {
+        1 << (self.message_log - self.lanes_log + self.log_inv_rate)
+    }
+
+    pub(super) fn lanes(self) -> usize {
+        1 << self.lanes_log
+    }
+
+    pub(super) fn commit(self, message: &[F]) -> Oracle {
+        assert_eq!(message.len(), 1 << self.message_log);
+        let log = self.message_log - self.lanes_log;
+        let basis = NovelBasis::new(log);
+        let twiddles = basis.twiddles(log);
+        let mut codeword = vec![F::ZERO; self.positions() * self.lanes()];
+        let transform = |coset: usize, block: &mut [F]| {
+            block.copy_from_slice(message);
+            let offset = F::from_bits((coset * (message.len() / self.lanes())) as u128);
+            basis.evaluate_coset(block, self.lanes(), offset, &twiddles);
+        };
+        #[cfg(feature = "multicore")]
+        codeword
+            .par_chunks_mut(message.len())
+            .enumerate()
+            .for_each(|(i, block)| transform(i, block));
+        #[cfg(not(feature = "multicore"))]
+        codeword
+            .chunks_mut(message.len())
+            .enumerate()
+            .for_each(|(i, block)| transform(i, block));
+
+        let mut levels = vec![hash_leaves(&codeword, self.lanes())];
+        while levels.last().unwrap().len() > 1 {
+            levels.push(hash_parents(levels.last().unwrap()));
+        }
+        Oracle { codeword, levels }
+    }
+}
+
+/// The normalized subspace polynomial S_i is zero on the span of
+/// 1, X, ..., X^(i-1), and S_i(X^i) is one. The basis polynomial with index j
+/// is the product of S_i over the set bits i of j.
+pub(super) struct NovelBasis {
+    normalizers: Vec<F>,
+    inverses: Vec<F>,
+}
+
+impl NovelBasis {
+    pub(super) fn new(log: usize) -> Self {
+        let mut normalizers = Vec::with_capacity(log);
+        for i in 0..log {
+            let mut value = F::from_bits(1 << i);
+            for &norm in &normalizers {
+                value *= value + norm;
+            }
+            normalizers.push(value);
+        }
+        let inverses = normalizers.iter().map(|v| v.inverse()).collect();
+        Self {
+            normalizers,
+            inverses,
+        }
+    }
+
+    pub(super) fn at(&self, log: usize, point: F) -> Vec<F> {
+        self.scaled_at(log, point, F::ONE)
+    }
+
+    pub(super) fn scaled_at(&self, log: usize, point: F, weight: F) -> Vec<F> {
+        let mut output = Vec::with_capacity(1 << log);
+        output.push(weight);
+        let mut value = point;
+        for i in 0..log {
+            let normalized = value * self.inverses[i];
+            for j in 0..output.len() {
+                output.push(output[j] * normalized);
+            }
+            value *= value + self.normalizers[i];
+        }
+        output
+    }
+
+    fn subspace(&self, i: usize, mut point: F) -> F {
+        for &norm in &self.normalizers[..i] {
+            point *= point + norm;
+        }
+        point * self.inverses[i]
+    }
+
+    fn twiddles(&self, log: usize) -> Vec<Vec<F>> {
+        (0..log)
+            .map(|i| {
+                let mut values = Vec::with_capacity(1 << (log - i - 1));
+                values.push(F::ZERO);
+                for bit in i + 1..log {
+                    let delta = self.subspace(i, F::from_bits(1 << bit));
+                    for j in 0..values.len() {
+                        values.push(values[j] + delta);
+                    }
+                }
+                values
+            })
+            .collect()
+    }
+
+    fn evaluate_coset(&self, values: &mut [F], lanes: usize, mut offset: F, twiddles: &[Vec<F>]) {
+        let shifts: Vec<_> = self
+            .normalizers
+            .iter()
+            .zip(&self.inverses)
+            .map(|(&norm, &inverse)| {
+                let shift = offset * inverse;
+                offset *= offset + norm;
+                shift
+            })
+            .collect();
+
+        // Combine consecutive butterflies so each four-lane group is read
+        // once per two stages. The cosets share the twiddles by linearity.
+        let mut stages = (0..twiddles.len()).rev();
+        while let Some(i) = stages.next() {
+            let block_width = lanes << (i + 1);
+            if let Some(j) = stages.next() {
+                let n = block_width / 4;
+                for (k, block) in values.chunks_exact_mut(block_width).enumerate() {
+                    let high = twiddles[i][k] + shifts[i];
+                    let low_left = twiddles[j][2 * k] + shifts[j];
+                    let low_right = twiddles[j][2 * k + 1] + shifts[j];
+                    let (left, right) = block.split_at_mut(2 * n);
+                    let (a, b) = left.split_at_mut(n);
+                    let (c, d) = right.split_at_mut(n);
+                    for k in 0..n {
+                        let upper_a = a[k] + c[k] * high;
+                        let upper_b = b[k] + d[k] * high;
+                        let upper_c = upper_a + c[k];
+                        let upper_d = upper_b + d[k];
+                        a[k] = upper_a + upper_b * low_left;
+                        b[k] = a[k] + upper_b;
+                        c[k] = upper_c + upper_d * low_right;
+                        d[k] = c[k] + upper_d;
+                    }
+                }
+            } else {
+                for (block, &twiddle) in values.chunks_exact_mut(block_width).zip(&twiddles[i]) {
+                    let (low, high) = block.split_at_mut(block_width / 2);
+                    let twiddle = twiddle + shifts[i];
+                    for (a, b) in low.iter_mut().zip(high) {
+                        *a += *b * twiddle;
+                        *b += *a;
+                    }
+                }
+            }
+        }
+    }
+}
+
+const NODE_DOMAIN: &str = "Halo2 BitZ codeword Merkle node v1";
+const LEAF_DOMAIN: &str = "Halo2 BitZ codeword Merkle leaf v1";
+static NODE_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key(NODE_DOMAIN));
+static LEAF_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key(LEAF_DOMAIN));
+
+fn hash_leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if matches!(lanes, 8 | 16) && codeword.len().is_multiple_of(4 * lanes) {
+        return batch::leaves(codeword, lanes);
+    }
+    codeword.par_chunks_exact(lanes).map(hash_leaf).collect()
+}
+
+fn hash_parents(children: &[Hash]) -> Vec<Hash> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if children.len().is_multiple_of(8) {
+        return batch::parents(children);
+    }
+    children
+        .par_chunks_exact(2)
+        .map(|pair| hash_node(&pair[0], &pair[1]))
+        .collect()
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod batch {
+    use super::{Hash, LazyLock, F, LEAF_DOMAIN, NODE_DOMAIN};
+    use crate::plonk::bitz::transcript::blake3_neon::DerivedKey;
+    use maybe_rayon::prelude::*;
+
+    static NODE_KEY: LazyLock<DerivedKey> = LazyLock::new(|| DerivedKey::new(NODE_DOMAIN));
+    static LEAF_KEY: LazyLock<DerivedKey> = LazyLock::new(|| DerivedKey::new(LEAF_DOMAIN));
+
+    pub(super) fn leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
+        let batches: Vec<_> = codeword
+            .par_chunks_exact(4 * lanes)
+            .map(|rows| {
+                LEAF_KEY.hash_four(lanes / 4, |word| {
+                    std::array::from_fn(|row| rows[row * lanes + word].bits())
+                })
+            })
+            .collect();
+        batches.into_flattened()
+    }
+
+    pub(super) fn parents(children: &[Hash]) -> Vec<Hash> {
+        let batches: Vec<_> = children
+            .par_chunks_exact(8)
+            .map(|pairs| {
+                NODE_KEY.hash_four(1, |word| {
+                    let start = (word % 2) * 16;
+                    std::array::from_fn(|i| {
+                        let child = &pairs[2 * i + word / 2];
+                        u128::from_le_bytes(child[start..start + 16].try_into().unwrap())
+                    })
+                })
+            })
+            .collect();
+        batches.into_flattened()
+    }
+}
+
+fn hash_node(left: &Hash, right: &Hash) -> Hash {
+    let mut block = [0; 64];
+    block[..32].copy_from_slice(left);
+    block[32..].copy_from_slice(right);
+    *NODE_HASHER.clone().update(&block).finalize().as_bytes()
+}
+
+pub(super) fn hash_leaf(row: &[F]) -> Hash {
+    let mut hash = LEAF_HASHER.clone();
+    let mut bytes = [0; 256];
+    for fields in row.chunks(16) {
+        for (&value, dst) in fields.iter().zip(bytes.chunks_exact_mut(16)) {
+            dst.copy_from_slice(&value.to_bytes());
+        }
+        hash.update(&bytes[..16 * fields.len()]);
+    }
+    *hash.finalize().as_bytes()
+}
+
+pub(super) struct Oracle {
+    pub(super) codeword: Vec<F>,
+    levels: Vec<Vec<Hash>>,
+}
+
+impl Oracle {
+    pub(super) fn root(&self) -> Hash {
+        self.levels.last().unwrap()[0]
+    }
+
+    pub(super) fn open(&self, positions: &[usize]) -> Vec<Hash> {
+        let mut siblings = Vec::new();
+        walk(
+            positions,
+            self.levels.len() - 1,
+            |level, position, paired| {
+                if !paired {
+                    siblings.push(self.levels[level][position ^ 1]);
+                }
+            },
+        );
+        siblings
+    }
+}
+
+/// Traverse sorted distinct positions from the leaves up. Each visited
+/// sibling pair contributes one parent, with the left child first if both
+/// children are present.
+fn walk(positions: &[usize], height: usize, mut visit: impl FnMut(usize, usize, bool)) {
+    let mut active = positions.to_vec();
+    for level in 0..height {
+        let mut i = 0;
+        let mut parents = Vec::with_capacity(active.len());
+        while let Some(&position) = active.get(i) {
+            let paired = position & 1 == 0 && active.get(i + 1) == Some(&(position + 1));
+            visit(level, position, paired);
+            parents.push(position / 2);
+            i += 1 + usize::from(paired);
+        }
+        active = parents;
+    }
+}
+
+pub(super) fn sibling_count(positions: &[usize], leaves: usize) -> usize {
+    let mut count = 0;
+    walk(positions, leaves.ilog2() as usize, |_, _, paired| {
+        count += usize::from(!paired);
+    });
+    count
+}
+
+pub(super) fn verify(
+    root: Hash,
+    leaves: usize,
+    positions: &[usize],
+    hashes: &[Hash],
+    siblings: &[Hash],
+) -> bool {
+    if positions.is_empty()
+        || positions.len() != hashes.len()
+        || positions.last().is_some_and(|&pos| pos >= leaves)
+        || !positions.windows(2).all(|w| w[0] < w[1])
+        || siblings.len() != sibling_count(positions, leaves)
+    {
+        return false;
+    }
+    let mut input: std::collections::VecDeque<_> = hashes.iter().copied().collect();
+    let mut siblings = siblings.iter();
+    walk(positions, leaves.ilog2() as usize, |_, position, paired| {
+        let hash = input.pop_front().unwrap();
+        let sibling = if paired {
+            input.pop_front().unwrap()
+        } else {
+            *siblings.next().unwrap()
+        };
+        let parent = if position & 1 == 0 {
+            hash_node(&hash, &sibling)
+        } else {
+            hash_node(&sibling, &hash)
+        };
+        input.push_back(parent);
+    });
+    input.front() == Some(&root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plonk::bitz::binary_field::dot;
+
+    #[test]
+    fn encoding_and_multiproofs() {
+        let code = Code {
+            message_log: 6,
+            lanes_log: 2,
+            log_inv_rate: 2,
+        };
+        let message: Vec<_> = (0..64).map(|i| F::from_bits(i * 193 + 71)).collect();
+        let oracle = code.commit(&message);
+        let basis = NovelBasis::new(4);
+        for position in 0..code.positions() {
+            let weights = basis.at(4, F::from_bits(position as u128));
+            for lane in 0..code.lanes() {
+                let coefficients: Vec<_> = message
+                    .iter()
+                    .skip(lane)
+                    .step_by(code.lanes())
+                    .copied()
+                    .collect();
+                assert_eq!(
+                    oracle.codeword[position * code.lanes() + lane],
+                    dot(&coefficients, &weights)
+                );
+            }
+        }
+        let positions = [0, 1, 3, 5, 17, 18, 19, 63];
+        let opened: Vec<_> = positions
+            .iter()
+            .map(|&pos| hash_leaf(&oracle.codeword[pos * 4..][..4]))
+            .collect();
+        let mut proof = oracle.open(&positions);
+        assert!(verify(
+            oracle.root(),
+            code.positions(),
+            &positions,
+            &opened,
+            &proof
+        ));
+        proof[0][0] ^= 1;
+        assert!(!verify(
+            oracle.root(),
+            code.positions(),
+            &positions,
+            &opened,
+            &proof
+        ));
+    }
+}
+#[test]
+fn batched_merkle_hashes_match_individual_hashes() {
+    for lanes in [8, 16] {
+        let codeword: Vec<_> = (0..16 * lanes)
+            .map(|i| F::from_bits((1 + i) as u128 * 0x9912_ab43_dc67_8fc2_aa52_1829))
+            .collect();
+        let leaves = hash_leaves(&codeword, lanes);
+        let expected: Vec<_> = codeword.chunks_exact(lanes).map(hash_leaf).collect();
+        assert_eq!(leaves, expected);
+        let parents: Vec<_> = leaves
+            .chunks_exact(2)
+            .map(|pair| hash_node(&pair[0], &pair[1]))
+            .collect();
+        assert_eq!(hash_parents(&leaves), parents);
+    }
+}
