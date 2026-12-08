@@ -1,5 +1,8 @@
 //! The Pallas PIOP checks the compiled circuit relation and opens its packed witness.
 
+mod binary;
+#[cfg(test)]
+mod binary_tests;
 mod bit_sumcheck;
 mod codec;
 mod factored_sumcheck;
@@ -19,6 +22,7 @@ use pasta_curves::pallas::Base as Fp;
 use crate::multicore::TheBestReduce;
 
 use self::{
+    binary::BinaryProof,
     bit_sumcheck::BitChunks,
     sumcheck::{
         absorb, arity, check_work, combine, eq_table, grind, prove_dot, replay, sample, sample_eq,
@@ -33,7 +37,7 @@ use crate::plonk::bitz::{
         ARITHMETIC_FOLDS, FIRST_FOLD_LOG, OPENING_RADIX,
     },
     transcript::Blake3Transcript,
-    InstanceShape,
+    BinaryCircuit, InstanceShape,
 };
 
 /// A compiled circuit relation and opening profile.
@@ -73,6 +77,7 @@ pub struct Proof {
     combine_nonce: u64,
     bits: Vec<Round>,
     evaluation: Fp,
+    binary: Option<BinaryProof>,
     opening: PairedProof,
 }
 
@@ -119,6 +124,22 @@ impl Key {
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
         Self::compile_circuit(k, circuit, domain, Some(instance_shape), profile)
+    }
+
+    /// Compile a circuit and binary gates that share one committed witness.
+    pub fn from_circuit_with_binary<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        let mut cs = ConstraintSystem::default();
+        let config = C::configure(&mut cs);
+        let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
+        let relation = Relation::compile_with_binary(&data, instance_shape, binary)?;
+        Self::from_relation(relation, domain, profile)
     }
 
     fn compile_circuit<C: Circuit<Fp>>(
@@ -241,6 +262,16 @@ impl Key {
         self.prove_inner(&self.circuit_advice(circuit, instance)?, instance)
     }
 
+    /// Prove the circuit and binary gates against one committed witness.
+    pub fn prove_circuit_with_binary<C: Circuit<Fp>>(
+        &self,
+        circuit: &C,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+    ) -> Result<Proof, String> {
+        self.prove_inner_with_binary(&self.circuit_advice(circuit, instance)?, instance, inputs)
+    }
+
     fn circuit_advice<C: Circuit<Fp>>(
         &self,
         circuit: &C,
@@ -265,7 +296,18 @@ impl Key {
     }
 
     fn prove_inner(&self, advice: &[Vec<Fp>], instance: &[&[Fp]]) -> Result<Proof, String> {
-        let (mut witness, values) = self.relation.witness(advice, instance)?;
+        self.prove_inner_with_binary(advice, instance, &[])
+    }
+
+    fn prove_inner_with_binary(
+        &self,
+        advice: &[Vec<Fp>],
+        instance: &[&[Fp]],
+        inputs: &[bool],
+    ) -> Result<Proof, String> {
+        let (mut witness, values) = self
+            .relation
+            .witness_with_binary(advice, instance, inputs)?;
         stage("witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
         let commitment = CommittedWitness::new(&self.beep, &witness);
@@ -290,8 +332,8 @@ impl Key {
                 layout.prove(terms, &batch.equations, &values, initial, &mut transcript)?;
             (ProductProof::Factored(proof), point)
         } else {
-            let mut left = vec![Fp::ZERO; terms.len()];
-            let mut right = vec![Fp::ZERO; terms.len()];
+            let mut left = vec![Fp::ZERO; terms.len().max(1)];
+            let mut right = vec![Fp::ZERO; terms.len().max(1)];
             left.par_iter_mut()
                 .zip(&mut right)
                 .zip(terms)
@@ -346,6 +388,19 @@ impl Key {
                 .prove(&weights, &witness, claim, &mut transcript)?;
         stage("bit sumcheck");
         absorb(&mut transcript, evaluation);
+        let (binary, binary_claim) = if self.relation.binary.bits != 0 {
+            let (proof, claim) = BinaryProof::prove(
+                &self.relation.binary,
+                self.relation.binary_start,
+                &witness,
+                &self.shape,
+                &mut transcript,
+            )?;
+            stage("binary sumcheck");
+            (Some(proof), Some(claim))
+        } else {
+            (None, None)
+        };
         let (weights, _, context) = self.opening(&point, &mut transcript);
         let opening = Opening {
             shape: self.shape,
@@ -355,7 +410,7 @@ impl Key {
             context,
             compact_work: !self.relation.lookups.is_empty(),
         }
-        .prove(&weights, None, &witness, &commitment)
+        .prove(&weights, binary_claim, &witness, &commitment)
         .ok_or("BitZ witness opening failed")?;
         stage("opening");
         Ok(Proof {
@@ -368,6 +423,7 @@ impl Key {
             combine_nonce,
             bits,
             evaluation,
+            binary,
             opening,
         })
     }
@@ -378,7 +434,10 @@ impl Key {
     }
 
     fn verify_inner(&self, instance: &[&[Fp]], proof: &Proof) -> Option<()> {
-        if !self.accepts_instance(instance) || self.relation.lookups.len() != proof.lookups.len() {
+        if !self.accepts_instance(instance)
+            || (self.relation.binary.bits != 0) != proof.binary.is_some()
+            || self.relation.lookups.len() != proof.lookups.len()
+        {
             return None;
         }
         let mut transcript = self.transcript(instance, proof.root, &proof.witness_binding);
@@ -397,7 +456,9 @@ impl Key {
                     initial,
                     &mut transcript,
                 )?;
-                if values[0] * values[1] != claim {
+                if values[0] * values[1] != claim
+                    || (self.relation.products.is_empty() && *values != [Fp::ZERO; 2])
+                {
                     return None;
                 }
                 for &value in values {
@@ -436,6 +497,15 @@ impl Key {
             return None;
         }
         absorb(&mut transcript, proof.evaluation);
+        let binary_claim = match &proof.binary {
+            Some(binary) => Some(binary.verify(
+                &self.relation.binary,
+                self.relation.binary_start,
+                &self.shape,
+                &mut transcript,
+            )?),
+            None => None,
+        };
         let (weights, columns, context) = self.opening(&point, &mut transcript);
         let folds = Opening {
             shape: self.shape,
@@ -445,7 +515,7 @@ impl Key {
             context,
             compact_work: !self.relation.lookups.is_empty(),
         }
-        .verify(&weights, None, &proof.opening)?;
+        .verify(&weights, binary_claim, &proof.opening)?;
         let radix = Fp::from_u128(OPENING_RADIX);
         let evaluation = columns
             .iter()
@@ -668,6 +738,11 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
     if let Some(instance_shape) = &relation.instance_shape {
         instance_shape.bind(&mut h);
     }
+    if relation.binary.bits != 0 {
+        h.update(b"binary circuit placement v1");
+        number(&mut h, relation.binary_start);
+        relation.binary.absorb(&mut h);
+    }
     *h.finalize().as_bytes()
 }
 
@@ -836,18 +911,44 @@ mod tests {
             final_log: 0,
         };
         let key = Key::from_circuit(4, &circuit, b"test circuit", profile).unwrap();
+        let other_domain_key =
+            Key::from_circuit(4, &circuit, b"other test circuit", profile).unwrap();
+        assert_eq!(key.circuit_digest(), other_domain_key.circuit_digest());
         let proof = key.prove_circuit(&circuit, instance).unwrap();
+        assert!(!other_domain_key.verify(instance, &proof));
         assert!(key.verify(instance, &proof));
         let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
         assert!(key.verify(instance, &decoded));
 
-        let other_key = Key::from_circuit(4, &circuit, b"other test circuit", profile).unwrap();
-        assert_eq!(key.circuit_digest(), other_key.circuit_digest());
-        assert!(!other_key.verify(instance, &proof));
-
         let invalid = [Fp::ZERO, Fp::ZERO, Fp::from(4)];
         assert!(!key.verify(&[&invalid], &proof));
         assert!(key.prove_circuit(&circuit, &[&[Fp::from(3)]]).is_err());
+        assert!(key
+            .prove_circuit_with_binary(&circuit, instance, &[true])
+            .is_err());
+
+        let mut builder = crate::plonk::bitz::BinaryCircuitBuilder::new();
+        builder.input().unwrap();
+        let binary_key = Key::from_circuit_with_binary(
+            4,
+            &circuit,
+            b"test circuit",
+            None,
+            builder.build(),
+            profile,
+        )
+        .unwrap();
+        assert_ne!(key.circuit_digest(), binary_key.circuit_digest());
+        assert!(!binary_key.verify(instance, &proof));
+        assert!(binary_key.prove_circuit(&circuit, instance).is_err());
+        assert!(binary_key
+            .prove_circuit_with_binary(&circuit, instance, &[true, false])
+            .is_err());
+        let mut extra = decoded;
+        extra.binary = BinaryProof::read(&mut &[0u8; 64][..], &binary_key.relation.binary);
+        assert!(extra.binary.is_some());
+        assert!(!key.verify(instance, &extra));
+        assert!(Proof::from_bytes(&key, &extra.to_bytes()).is_none());
     }
 
     #[test]

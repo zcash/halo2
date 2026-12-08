@@ -6,7 +6,7 @@ use crate::plonk::keygen::assembly::Assembled;
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
-use crate::plonk::bitz::InstanceShape;
+use crate::plonk::bitz::{BinaryCircuit, InstanceShape};
 
 use super::layout::{self, Atom, Cell, Expr, Layout};
 
@@ -343,6 +343,8 @@ pub(crate) struct Relation {
     pub(crate) slots: Vec<Slot>,
     pub(crate) public: Vec<(usize, Cell)>,
     pub(crate) bits: usize,
+    pub(crate) binary_start: usize,
+    pub(crate) binary: BinaryCircuit,
     pub(crate) instance_shape: Option<InstanceShape>,
     pub(crate) instance_columns: usize,
     pub(crate) rows: usize,
@@ -364,7 +366,25 @@ impl Relation {
         data: &Assembled<Fp>,
         instance_shape: Option<InstanceShape>,
     ) -> Result<Self, &'static str> {
-        let layout = Layout::compile(data, instance_shape.as_ref())?;
+        Self::compile_with_binary(data, instance_shape, BinaryCircuit::default())
+    }
+
+    pub(crate) fn compile_with_binary(
+        data: &Assembled<Fp>,
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+    ) -> Result<Self, &'static str> {
+        let mut layout = Layout::compile(data, instance_shape.as_ref())?;
+        let bindings = binary
+            .bindings
+            .iter()
+            .map(|binding| {
+                let atom = layout.resolve(binding.cell)?;
+                layout.bound(atom, binding.bits)?;
+                Ok((binding.start, binding.bits, atom))
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
+        layout.propagate_widths();
         let tables: Vec<_> = layout.lookups.iter().map(indexed_table).collect();
         let mut c = Compiler {
             sources: vec![None; layout.widths.len()],
@@ -379,6 +399,8 @@ impl Relation {
                 slots: Vec::new(),
                 public: Vec::new(),
                 bits: 0,
+                binary_start: 0,
+                binary,
                 instance_shape,
                 instance_columns: data.cs.num_instance_columns,
                 rows: layout.rows,
@@ -417,6 +439,7 @@ impl Relation {
         for (lookup, table) in layout.lookups.into_iter().zip(tables) {
             c.lookup(lookup, table)?;
         }
+        c.bind_binary(bindings)?;
         if c.relation.factored {
             c.relation.products.sort_by_key(|term| term.factors.len());
         }
@@ -446,10 +469,11 @@ impl Relation {
             .unwrap_or(Fp::ZERO)
     }
 
-    pub(crate) fn witness(
+    pub(crate) fn witness_with_binary(
         &self,
         advice: &[Vec<Fp>],
         instance: &[&[Fp]],
+        inputs: &[bool],
     ) -> Result<(Packed, Vec<Fp>), &'static str> {
         if !self.accepts_instance(instance) {
             return Err("wrong instance columns");
@@ -460,6 +484,15 @@ impl Relation {
             return Err("wrong advice columns");
         }
         let mut packed = Packed::new(self.bits);
+        for (index, bit) in self.binary.evaluate(inputs)?.into_iter().enumerate() {
+            packed.write(
+                WordShape {
+                    bit: self.binary_start + index,
+                    width: 1,
+                },
+                u64::from(bit),
+            )?;
+        }
         let mut values = vec![Fp::ZERO; self.slots.len()];
         let cell_value = |cell: Cell| {
             let index = cell as usize;
@@ -521,6 +554,48 @@ impl Relation {
 }
 
 impl Compiler {
+    fn bind_binary(&mut self, bindings: Vec<(usize, usize, Atom)>) -> Result<(), &'static str> {
+        let offset = self.relation.bits;
+        self.relation.binary_start = offset;
+        self.relation.bits = offset
+            .checked_add(self.relation.binary.bits)
+            .ok_or("binary witness too large")?;
+        for (start, width, atom) in bindings {
+            if start
+                .checked_add(width)
+                .is_none_or(|end| end > self.relation.binary.bits)
+            {
+                return Err("invalid binary binding interval");
+            }
+            let view = self.view(offset + start, width);
+            self.relation.steps.push(Step::Packed(view));
+            if width == Fp::NUM_BITS as usize {
+                self.canonical(Value::Var(view))?;
+            }
+            let value = self.read(atom)?;
+            self.emit(Poly::value(Value::Var(view)).add(Poly::value(value).scale(-Fp::ONE)))?;
+        }
+        Ok(())
+    }
+
+    /// Require a full-width binary integer to be the canonical field representative.
+    fn canonical(&mut self, value: Value) -> Result<(), &'static str> {
+        let mut modulus = (-Fp::ONE).to_repr();
+        modulus[0] = modulus[0].checked_add(1).expect("Pallas modulus low byte");
+        let mut less = Poly::value(Value::Constant(Fp::ZERO));
+        for i in 0..Fp::NUM_BITS as usize {
+            let x = Poly::value(self.bit(value, i));
+            let one_minus_x = Poly::value(Value::Constant(Fp::ONE)).add(x.clone().scale(-Fp::ONE));
+            let smaller = if modulus[i / 8] >> (i % 8) & 1 != 0 {
+                one_minus_x.add(self.multiply(x, less)?)
+            } else {
+                self.multiply(one_minus_x, less)?
+            };
+            less = Poly::value(Value::Var(self.assign(smaller, 1)?));
+        }
+        self.emit(less.add(Poly::value(Value::Constant(-Fp::ONE))))
+    }
+
     fn view(&mut self, bit: usize, width: usize) -> Var {
         let var = self.relation.slots.len().try_into().unwrap();
         self.relation.slots.push(Slot { bit, width });
@@ -841,6 +916,178 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plonk::{keygen::assembly::Assembly, Assignment, ConstraintSystem};
+
+    fn binary_data(public: bool) -> Assembled<Fp> {
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        cs.enable_equality(advice);
+        let instance = public.then(|| {
+            let column = cs.instance_column();
+            cs.enable_equality(column);
+            column
+        });
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        if let Some(instance) = instance {
+            assembly.copy(advice.into(), 0, instance.into(), 0).unwrap();
+        }
+        assembly.finish(cs)
+    }
+
+    fn bound_binary(width: usize, cell: layout::CellAddress) -> BinaryCircuit {
+        let mut builder = BinaryCircuit::builder();
+        let wires = (0..width)
+            .map(|_| builder.input().unwrap())
+            .collect::<Vec<_>>();
+        builder.bind(cell, &wires).unwrap();
+        builder.build()
+    }
+
+    fn satisfied(relation: &Relation, values: &[Fp], instance: &[&[Fp]]) -> bool {
+        let mut equations = relation
+            .equations
+            .iter()
+            .map(|equation| equation.constant + linear_value(&equation.linear, values))
+            .collect::<Vec<_>>();
+        for &(equation, cell) in &relation.public {
+            equations[equation] -= relation.public_cell(instance, cell);
+        }
+        for product in &relation.products {
+            equations[product.equation] += product
+                .factors
+                .forms()
+                .fold(product.factors.coefficient, |value, form| {
+                    value * linear_value(form, values)
+                });
+        }
+        equations.iter().all(|&value| value == Fp::ZERO)
+    }
+
+    #[test]
+    fn binary_bindings_resolve_aliases_and_require_exact_inputs() {
+        let data = binary_data(true);
+        let relation = Relation::compile_with_binary(&data, None, bound_binary(4, (0, 0))).unwrap();
+        let advice = vec![vec![Fp::ZERO; data.rows]];
+        let public = [Fp::from(13)];
+        let instance = [&public[..]];
+        let inputs = [true, false, true, true];
+        let (packed, values) = relation
+            .witness_with_binary(&advice, &instance, &inputs)
+            .unwrap();
+        assert_eq!(relation.public.len(), 1);
+        assert!(satisfied(&relation, &values, &instance));
+        for (index, bit) in inputs.into_iter().enumerate() {
+            assert_eq!(packed.bit(relation.binary_start + index), bit);
+        }
+        assert!(relation
+            .witness_with_binary(&advice, &instance, &inputs[..3])
+            .is_err());
+        assert!(relation
+            .witness_with_binary(&advice, &instance, &[false; 5])
+            .is_err());
+        let (_, values) = relation
+            .witness_with_binary(&advice, &instance, &[false; 4])
+            .unwrap();
+        assert!(!satisfied(&relation, &values, &instance));
+    }
+
+    #[test]
+    fn binary_binding_addresses_are_checked() {
+        let data = binary_data(false);
+        for cell in [
+            (1, 0),
+            (usize::MAX, 0),
+            (0, data.usable_rows.end),
+            (0, usize::MAX),
+        ] {
+            assert!(Relation::compile_with_binary(&data, None, bound_binary(1, cell)).is_err());
+        }
+    }
+
+    #[test]
+    fn binary_binding_widths_propagate_to_packed_preimages() {
+        let mut cs = ConstraintSystem::default();
+        let columns = [cs.advice_column(), cs.advice_column(), cs.advice_column()];
+        cs.create_gate("pack nibbles", |meta| {
+            let [lo, hi, word] =
+                columns.map(|column| meta.query_advice(column, crate::poly::Rotation::cur()));
+            vec![word - lo - hi * Fp::from(16)]
+        });
+        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let mut builder = BinaryCircuit::builder();
+        for column in 0..2 {
+            let wires = (0..4).map(|_| builder.input().unwrap()).collect::<Vec<_>>();
+            builder.bind((column, 0), &wires).unwrap();
+        }
+        let relation = Relation::compile_with_binary(&data, None, builder.build()).unwrap();
+        let word = relation
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Read(var, cell) if *cell as usize == 2 * data.rows => Some(*var),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(relation.slots[word as usize].width, 8);
+        let mut advice = vec![vec![Fp::ZERO; data.rows]; 3];
+        advice[0][0] = Fp::from(15);
+        advice[1][0] = Fp::from(15);
+        advice[2][0] = Fp::from(255);
+        let (_, values) = relation
+            .witness_with_binary(&advice, &[], &[true; 8])
+            .unwrap();
+        assert!(satisfied(&relation, &values, &[]));
+        advice[2][0] = Fp::from(256);
+        assert!(relation
+            .witness_with_binary(&advice, &[], &[true; 8])
+            .is_err());
+    }
+
+    #[test]
+    fn binary_bindings_check_fixed_alias_widths() {
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        let fixed = cs.fixed_column();
+        cs.enable_equality(advice);
+        cs.enable_equality(fixed);
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly
+            .assign_fixed(
+                || "fixed binding",
+                fixed,
+                0,
+                || crate::circuit::Value::known(Fp::from(16)),
+            )
+            .unwrap();
+        assembly.copy(advice.into(), 0, fixed.into(), 0).unwrap();
+        let data = assembly.finish(cs);
+        assert!(Relation::compile_with_binary(&data, None, bound_binary(4, (0, 0))).is_err());
+        let relation = Relation::compile_with_binary(&data, None, bound_binary(5, (0, 0))).unwrap();
+        let advice = vec![vec![Fp::ZERO; data.rows]];
+        let (_, values) = relation
+            .witness_with_binary(&advice, &[], &[false, false, false, false, true])
+            .unwrap();
+        assert!(satisfied(&relation, &values, &[]));
+    }
+
+    #[test]
+    fn full_width_binary_binding_rejects_modulus_alias() {
+        let data = binary_data(false);
+        let relation =
+            Relation::compile_with_binary(&data, None, bound_binary(Fp::NUM_BITS as usize, (0, 0)))
+                .unwrap();
+        let advice = vec![vec![Fp::ZERO; data.rows]];
+        let zero = vec![false; Fp::NUM_BITS as usize];
+        let (_, values) = relation.witness_with_binary(&advice, &[], &zero).unwrap();
+        assert!(satisfied(&relation, &values, &[]));
+        let mut modulus = (-Fp::ONE).to_repr();
+        modulus[0] += 1;
+        let inputs = (0..Fp::NUM_BITS as usize)
+            .map(|i| modulus[i / 8] >> (i % 8) & 1 != 0)
+            .collect::<Vec<_>>();
+        let (_, values) = relation.witness_with_binary(&advice, &[], &inputs).unwrap();
+        assert!(!satisfied(&relation, &values, &[]));
+    }
 
     fn table(kind: LookupKind, delta: u64) -> layout::Lookup {
         let mut table: Vec<_> = (0..1024u64)
