@@ -1062,17 +1062,35 @@ impl<F: Field> ConstraintSystem<F> {
         &mut self,
         table_map: impl FnOnce(&mut VirtualCells<'_, F>) -> Vec<(Expression<F>, TableColumn)>,
     ) -> usize {
+        self.lookup_with_key(|cells| {
+            table_map(cells)
+                .into_iter()
+                .map(|(input, table)| (input, table, false))
+                .collect()
+        })
+    }
+
+    /// Add a lookup, marking the columns that together identify a distinct table row.
+    ///
+    /// In each `(input, table, is_key)` entry, `true` marks part of the key. If all
+    /// entries are `false`, no key is declared. The declaration applies only to this
+    /// lookup, even when another lookup uses the same columns. All inputs must still
+    /// match one complete table tuple; the native lookup argument ignores the key.
+    pub fn lookup_with_key(
+        &mut self,
+        table_map: impl FnOnce(&mut VirtualCells<'_, F>) -> Vec<(Expression<F>, TableColumn, bool)>,
+    ) -> usize {
         let mut cells = VirtualCells::new(self);
         let table_map = table_map(&mut cells)
             .into_iter()
-            .map(|(input, table)| {
+            .map(|(input, table, is_key)| {
                 if input.contains_simple_selector() {
                     panic!("expression containing simple selector supplied to lookup argument");
                 }
 
                 let table = cells.query_fixed(table.inner());
 
-                (input, table)
+                (input, table, is_key)
             })
             .collect();
 
@@ -1543,5 +1561,119 @@ impl<'a, F: Field> VirtualCells<'a, F> {
             }
             Any::Instance => self.query_instance(Column::<Instance>::try_from(column).unwrap(), at),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConstraintSystem, Expression};
+    use ff::Field;
+    use pasta_curves::Fp;
+
+    use crate::poly::Rotation;
+
+    #[test]
+    fn lookup_key_positions_survive_selector_compression() {
+        fn configure(keyed: bool) -> ConstraintSystem<Fp> {
+            let mut meta = ConstraintSystem::default();
+            let advice = meta.advice_column();
+            let selector = meta.complex_selector();
+            let tables = [meta.lookup_table_column(), meta.lookup_table_column()];
+
+            for (index, keys) in [
+                [true, false, true],
+                [false, true, false],
+                [false, false, false],
+                [false, false, false],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let table_map = |cells: &mut super::VirtualCells<'_, Fp>| {
+                    let q = cells.query_selector(selector);
+                    let input = cells.query_advice(advice, Rotation::cur());
+                    vec![
+                        (q.clone() * input.clone(), tables[0]),
+                        (input.clone(), tables[1]),
+                        (q * input, tables[0]),
+                    ]
+                };
+                let lookup = if keyed && index != 2 {
+                    meta.lookup_with_key(|cells| {
+                        table_map(cells)
+                            .into_iter()
+                            .zip(keys)
+                            .map(|((input, table), is_key)| (input, table, is_key))
+                            .collect()
+                    })
+                } else {
+                    meta.lookup(table_map)
+                };
+                assert_eq!(lookup, index);
+            }
+            meta
+        }
+
+        let keyed = configure(true);
+        let unkeyed = configure(false);
+        let positions = |meta: &ConstraintSystem<Fp>| {
+            meta.lookups
+                .iter()
+                .map(|lookup| lookup.key_positions.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![vec![0, 2], vec![1], vec![], vec![]];
+        assert_eq!(positions(&keyed), expected);
+        assert_eq!(positions(&keyed.clone()), expected);
+        assert!(positions(&unkeyed).iter().all(Vec::is_empty));
+        assert_eq!(
+            format!("{:?}", keyed.pinned()),
+            format!("{:?}", unkeyed.pinned())
+        );
+        assert_eq!(
+            format!("{:#?}", keyed.pinned()),
+            format!("{:#?}", unkeyed.pinned())
+        );
+
+        let selectors = vec![vec![false, true, false, true]];
+        let (keyed, keyed_polys) = keyed.compress_selectors(selectors.clone());
+        let (unkeyed, unkeyed_polys) = unkeyed.compress_selectors(selectors);
+        assert_eq!(positions(&keyed), expected);
+        assert!(positions(&unkeyed).iter().all(Vec::is_empty));
+        assert_eq!(keyed_polys, unkeyed_polys);
+        assert_eq!(keyed_polys.len(), 1);
+        assert_eq!(
+            format!("{:?}", keyed.pinned()),
+            format!("{:?}", unkeyed.pinned())
+        );
+        assert_eq!(
+            format!("{:#?}", keyed.pinned()),
+            format!("{:#?}", unkeyed.pinned())
+        );
+        assert!(matches!(
+            &keyed.lookups[0].input_expressions[0],
+            Expression::Product(q, _) if matches!(q.as_ref(), Expression::Fixed(_))
+        ));
+    }
+
+    #[test]
+    fn lookup_key_metadata_preserves_native_pinned_debug() {
+        let mut meta = ConstraintSystem::<Fp>::default();
+        let table = meta.lookup_table_column();
+        meta.lookup_with_key(|_| vec![(Expression::Constant(Fp::ONE), table, true)]);
+
+        assert_eq!(
+            format!("{:?}", meta.pinned()),
+            concat!(
+                "PinnedConstraintSystem { num_fixed_columns: 1, num_advice_columns: 0, ",
+                "num_instance_columns: 0, num_selectors: 0, gates: [], advice_queries: [], ",
+                "instance_queries: [], fixed_queries: [(Column { index: 0, ",
+                "column_type: Fixed }, Rotation(0))], permutation: Argument { columns: [] }, ",
+                "lookups: [Argument { input_expressions: [Constant(",
+                "0x0000000000000000000000000000000000000000000000000000000000000001)], ",
+                "table_expressions: [Fixed { query_index: 0, column_index: 0, ",
+                "rotation: Rotation(0) }] }], constants: [], minimum_degree: None }",
+            ),
+        );
     }
 }
