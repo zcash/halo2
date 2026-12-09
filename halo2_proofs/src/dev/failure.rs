@@ -180,6 +180,11 @@ pub enum VerifyFailure {
         /// The polynomial constraint that is not satisfied.
         constraint: metadata::Constraint,
     },
+    /// A column referenced by a lookup table was never assigned a value.
+    TableColumnNotAssigned {
+        /// The fixed column backing the missing table column.
+        column: metadata::Column,
+    },
     /// A lookup input did not exist in its corresponding table.
     Lookup {
         /// The index of the lookup that is not satisfied. These indices are assigned in
@@ -265,6 +270,7 @@ impl fmt::Display for VerifyFailure {
                     "{constraint} is active on an unusable row - missing selector?"
                 )
             }
+            Self::TableColumnNotAssigned { column } => write!(f, "Lookup table column {column} was never assigned; did you forget to load the table?"),
             Self::Lookup {
                 lookup_index,
                 location,
