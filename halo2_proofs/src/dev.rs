@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::iter;
 use std::ops::{Add, Mul, Neg, Range};
 
 use ff::Field;
@@ -582,21 +581,31 @@ impl<F: VartimeField + Ord> MockProver<F> {
     pub fn verify(&self) -> Result<(), Vec<VerifyFailure>> {
         let n = self.n as i32;
 
-        let duplicate_assignments = self.regions.iter().enumerate().flat_map(|(index, region)| {
-            region
-                .cells
-                .chunk_by(|a, b| a == b)
-                .filter_map(move |writes| {
-                    (writes.len() > 1).then(|| {
-                        let (column, row) = writes[0];
-                        VerifyFailure::CellAssignedMultipleTimes {
+        let mut errors = Vec::new();
+        {
+            let mut owners = HashMap::new();
+            for (index, region) in self.regions.iter().enumerate() {
+                for writes in region.cells.chunk_by(|a, b| a == b) {
+                    let (column, row) = writes[0];
+                    let owner = *owners.entry((column, row)).or_insert(index);
+                    if owner != index {
+                        errors.push(VerifyFailure::CellAssignedInMultipleRegions {
+                            first_region: (owner, self.regions[owner].name.clone()).into(),
+                            other_region: (index, region.name.clone()).into(),
+                            column,
+                            row,
+                        });
+                    }
+                    if writes.len() > 1 {
+                        errors.push(VerifyFailure::CellAssignedMultipleTimes {
                             region: (index, region.name.clone()).into(),
                             column,
                             row,
-                        }
-                    })
-                })
-        });
+                        });
+                    }
+                }
+            }
+        }
 
         // Check that within each region, all cells used in instantiated gates have been
         // assigned to.
@@ -902,13 +911,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 })
         };
 
-        let mut errors: Vec<_> = iter::empty()
-            .chain(duplicate_assignments)
-            .chain(selector_errors)
-            .chain(gate_errors)
-            .chain(lookup_errors)
-            .chain(perm_errors)
-            .collect();
+        errors.extend(
+            selector_errors
+                .chain(gate_errors)
+                .chain(lookup_errors)
+                .chain(perm_errors),
+        );
         if errors.is_empty() {
             Ok(())
         } else {
