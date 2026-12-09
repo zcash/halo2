@@ -748,6 +748,31 @@ impl<F: VartimeField + Ord> MockProver<F> {
                     })
                 });
 
+        // A lookup into a table that was never loaded can succeed because unassigned
+        // fixed cells evaluate to zero. Check assignment before evaluating membership.
+        let table_columns: std::collections::BTreeSet<_> = self
+            .cs
+            .lookups
+            .iter()
+            .flat_map(|lookup| {
+                lookup.table_expressions.iter().map(|expr| match expr {
+                    // ConstraintSystem::lookup constructs the table side from TableColumns.
+                    Expression::Fixed(query) => self.cs.fixed_queries[query.index].0,
+                    _ => unreachable!("lookup tables consist of fixed column queries"),
+                })
+            })
+            .collect();
+        for column in table_columns {
+            if self.fixed[column.index()][self.usable_rows.clone()]
+                .iter()
+                .all(|cell| matches!(cell, CellValue::Unassigned))
+            {
+                errors.push(VerifyFailure::TableColumnNotAssigned {
+                    column: Column::<Any>::from(column).into(),
+                });
+            }
+        }
+
         // Check that all lookups exist in their respective tables.
         let lookup_errors =
             self.cs
@@ -1053,6 +1078,68 @@ mod tests {
                 offset: 1,
             }])
         );
+    }
+
+    #[test]
+    fn missing_lookup_table_columns() {
+        // A tuple lookup and a second lookup share the first table column. Both
+        // inputs are zero, so membership alone cannot detect a missing table.
+        struct Tables {
+            loaded: usize,
+        }
+
+        impl Circuit<Fp> for Tables {
+            type Config = [TableColumn; 2];
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    loaded: self.loaded,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let tables = [meta.lookup_table_column(), meta.lookup_table_column()];
+                let _unused = meta.lookup_table_column();
+                meta.lookup(|_| {
+                    tables
+                        .map(|col| (Expression::Constant(Fp::ZERO), col))
+                        .into()
+                });
+                meta.lookup(|_| vec![(Expression::Constant(Fp::ZERO), tables[0])]);
+                tables
+            }
+
+            fn synthesize(
+                &self,
+                tables: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                for column in tables.into_iter().take(self.loaded) {
+                    layouter.assign_table(
+                        || "zero table",
+                        |mut table| {
+                            table.assign_cell(|| "zero", column, 0, || Value::known(Fp::ZERO))
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+        }
+
+        for loaded in 0..=2 {
+            let prover = MockProver::run(4, &Tables { loaded }, vec![]).unwrap();
+            let missing: Vec<_> = (loaded..2)
+                .map(|index| VerifyFailure::TableColumnNotAssigned {
+                    column: (Any::Fixed, index).into(),
+                })
+                .collect();
+            if missing.is_empty() {
+                prover.assert_satisfied();
+            } else {
+                assert_eq!(prover.verify(), Err(missing));
+            }
+        }
     }
 
     #[test]
