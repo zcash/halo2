@@ -545,6 +545,7 @@ pub mod tests {
         ) -> Result<(), Error> {
             let column = config.advices[0];
 
+            let lookup_config = config.lookup_config;
             let short_config = config.mul_fixed_short.clone();
             let magnitude_sign = {
                 let magnitude = self.load_private(
@@ -561,9 +562,13 @@ pub mod tests {
                 )?
             };
 
-            short_config.assign(layouter, &magnitude_sign.inner, &Short)?;
+            short_config.assign(
+                layouter.namespace(|| "short scalar mul"),
+                &magnitude_sign.inner,
+                &Short,
+            )?;
 
-            Ok(())
+            lookup_config.load_range_check_table(&mut layouter)
         }
     }
 
@@ -901,7 +906,7 @@ pub mod tests {
 
             base.mul_sign(layouter.namespace(|| "[sign] base"), &sign)?;
 
-            Ok(())
+            config.lookup_config.load_range_check_table(&mut layouter)
         }
     }
 
