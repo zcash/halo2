@@ -186,6 +186,31 @@ impl Circuit<Fp> for ValidCircuit {
 }
 
 #[test]
+fn equal_writes_in_different_regions_are_an_error() {
+    use crate::plonk::Assignment;
+
+    let mut prover = MockProver::run(4, &ValidCircuit, vec![]).unwrap();
+    let column = Column::new(0, Advice);
+    // Replay the backend events of a planner that misplaced a second region. Even
+    // identical region names, identical values, and an existing equality constraint
+    // do not permit two regions to write the same physical cell.
+    prover.enter_region(|| "valid cell use");
+    prover
+        .assign_advice(|| "second writer", column, 0, || Value::known(Fp::from(5)))
+        .unwrap();
+    prover.exit_region();
+    assert_eq!(
+        prover.verify(),
+        Err(vec![VerifyFailure::CellAssignedInMultipleRegions {
+            first_region: (0, "valid cell use".to_owned()).into(),
+            other_region: (1, "valid cell use".to_owned()).into(),
+            column: column.into(),
+            row: 0,
+        }])
+    );
+}
+
+#[test]
 fn ordinary_gate_and_equality_cell_use_succeeds() {
     MockProver::run(4, &ValidCircuit, vec![])
         .unwrap()

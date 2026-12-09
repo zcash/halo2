@@ -11,7 +11,9 @@ and this project adheres to Rust's notion of
   once per advice or fixed cell written repeatedly within one region, including
   lookup-table regions and writes of the same value. This is a development
   check only; proof generation and verification are unchanged.
-  Downstream exhaustive matches on `VerifyFailure` must handle the new variant.
+  It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
+  regions write the same physical cell, even if their values agree.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
 
 ## [0.4.2] - 2026-11-26
 ### Added
