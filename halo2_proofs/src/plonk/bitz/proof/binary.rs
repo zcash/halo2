@@ -158,11 +158,16 @@ fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) ->
     eq_table(&point)
 }
 
-fn accumulate(coefficients: &mut [Gf], affine: &Affine, weight: Gf) -> Gf {
-    for &slot in &affine.slots {
+fn accumulate(
+    relation: &BinaryCircuit,
+    coefficients: &mut [Gf],
+    affine: &Affine,
+    weight: Gf,
+) -> Gf {
+    for slot in relation.slots(affine) {
         coefficients[slot as usize] += weight;
     }
-    if affine.constant {
+    if affine.constant() {
         weight
     } else {
         Gf::ZERO
@@ -181,14 +186,19 @@ fn project(
     let mut coefficients = vec![Gf::ZERO; relation.bits];
     for (gate, &weight) in relation.gates.iter().zip(weights) {
         coefficients[gate.output as usize] += weight;
-        target += accumulate(&mut coefficients, &gate.linear, weight);
+        target += accumulate(relation, &mut coefficients, &gate.linear, weight);
     }
     // Bind both terminal product evaluations, including the right gate weight.
     let eta_squared = eta * eta;
     for (&i, weight) in relation.products.iter().zip(eq_table(point)) {
         let [left, right] = relation.gates[i].product.as_ref().expect("product gate");
-        target += accumulate(&mut coefficients, left, eta * weight);
-        target += accumulate(&mut coefficients, right, eta_squared * weight * weights[i]);
+        target += accumulate(relation, &mut coefficients, left, eta * weight);
+        target += accumulate(
+            relation,
+            &mut coefficients,
+            right,
+            eta_squared * weight * weights[i],
+        );
     }
 
     // Project the contiguous binary slice into one factored term per column.

@@ -1,20 +1,22 @@
 //! Binary circuits built from affine forms and quadratic gates over bits.
 
-use std::sync::Arc;
+use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 
 use ff::PrimeField;
 use pasta_curves::Fp;
 
 use super::layout::CellAddress;
 
-/// An affine form over committed bits.
+mod span;
+use span::Span;
+
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Affine {
-    pub(crate) constant: bool,
-    pub(crate) slots: Vec<u32>,
+struct AffineBuilder {
+    constant: bool,
+    slots: Vec<u32>,
 }
 
-impl Affine {
+impl AffineBuilder {
     fn bit(slot: u32) -> Self {
         Self {
             constant: false,
@@ -33,11 +35,18 @@ impl Affine {
         }
         self
     }
+}
 
-    pub(crate) fn evaluate(&self, bits: &[bool]) -> bool {
-        self.slots
-            .iter()
-            .fold(self.constant, |sum, &slot| sum ^ bits[slot as usize])
+/// An affine form over committed bits, with slots relative to its base.
+#[derive(Clone, Debug)]
+pub(crate) struct Affine {
+    span: Span,
+    base: u32,
+}
+
+impl Affine {
+    pub(crate) fn constant(&self) -> bool {
+        self.span.constant()
     }
 }
 
@@ -47,7 +56,7 @@ impl Affine {
 /// any builder; all other wires can only be used with their original builder.
 #[derive(Clone, Debug, Default)]
 pub struct BinaryWire {
-    value: Affine,
+    value: AffineBuilder,
     owner: Option<Arc<()>>,
 }
 
@@ -55,7 +64,7 @@ impl BinaryWire {
     /// A constant bit that does not allocate a committed slot.
     pub fn constant(value: bool) -> Self {
         Self {
-            value: Affine {
+            value: AffineBuilder {
                 constant: value,
                 slots: Vec::new(),
             },
@@ -102,12 +111,26 @@ pub(crate) struct Binding {
 pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
     pub(crate) products: Vec<usize>,
+    offsets: Vec<u32>,
+    wide_spans: Vec<Range<usize>>,
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
 }
 
 impl BinaryCircuit {
+    pub(crate) fn slots(&self, affine: &Affine) -> impl ExactSizeIterator<Item = u32> + '_ {
+        let base = affine.base;
+        self.offsets[affine.span.range(&self.wide_spans)]
+            .iter()
+            .map(move |&offset| base + offset)
+    }
+
+    fn evaluate_affine(&self, affine: &Affine, bits: &[bool]) -> bool {
+        self.slots(affine)
+            .fold(affine.constant(), |sum, slot| sum ^ bits[slot as usize])
+    }
+
     /// Start building a binary circuit.
     pub fn builder() -> BinaryCircuitBuilder {
         BinaryCircuitBuilder::default()
@@ -143,21 +166,22 @@ impl BinaryCircuit {
         }
         for gate in &self.gates {
             let product = gate.product.as_ref().is_some_and(|[a, b]| {
-                let a = a.evaluate(&bits);
-                let b = b.evaluate(&bits);
+                let a = self.evaluate_affine(a, &bits);
+                let b = self.evaluate_affine(b, &bits);
                 record([a, b]);
                 a & b
             });
-            bits[gate.output as usize] = gate.linear.evaluate(&bits) ^ product;
+            bits[gate.output as usize] = self.evaluate_affine(&gate.linear, &bits) ^ product;
         }
         Ok(bits)
     }
 
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
         let affine = |hash: &mut blake3::Hasher, value: &Affine| {
-            hash.update(&[u8::from(value.constant)]);
-            hash.update(&(value.slots.len() as u64).to_le_bytes());
-            for slot in &value.slots {
+            hash.update(&[u8::from(value.constant())]);
+            let slots = self.slots(value);
+            hash.update(&(slots.len() as u64).to_le_bytes());
+            for slot in slots {
                 hash.update(&slot.to_le_bytes());
             }
         };
@@ -207,12 +231,45 @@ impl BinaryCircuit {
 pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
     owner: Arc<()>,
+    shared_forms: HashMap<u64, Range<usize>>,
 }
 
 impl BinaryCircuitBuilder {
     /// Construct an empty builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn store_affine(&mut self, mut expression: AffineBuilder) -> Affine {
+        let Some(base) = expression.slots.iter().copied().min() else {
+            return Affine {
+                span: Span::new(0..0, expression.constant, &mut self.circuit.wide_spans),
+                base: 0,
+            };
+        };
+        for slot in &mut expression.slots {
+            *slot -= base;
+        }
+        // Reuse a list only after comparing the full ordered offsets.
+        let fingerprint = self.shared_forms.hasher().hash_one(&expression.slots);
+        let existing = self
+            .shared_forms
+            .get(&fingerprint)
+            .filter(|range| self.circuit.offsets[(*range).clone()] == expression.slots)
+            .cloned();
+        let range = existing.unwrap_or_else(|| {
+            let start = self.circuit.offsets.len();
+            self.circuit.offsets.extend(expression.slots);
+            let range = start..self.circuit.offsets.len();
+            self.shared_forms
+                .entry(fingerprint)
+                .or_insert(range.clone());
+            range
+        });
+        Affine {
+            span: Span::new(range, expression.constant, &mut self.circuit.wide_spans),
+            base,
+        }
     }
 
     /// Number of slots allocated so far.
@@ -253,7 +310,7 @@ impl BinaryCircuitBuilder {
 
     fn wire(&self, slot: u32) -> BinaryWire {
         BinaryWire {
-            value: Affine::bit(slot),
+            value: AffineBuilder::bit(slot),
             owner: Some(self.owner.clone()),
         }
     }
@@ -314,6 +371,8 @@ impl BinaryCircuitBuilder {
         if product.is_some() {
             self.circuit.products.push(self.circuit.gates.len());
         }
+        let linear = self.store_affine(linear);
+        let product = product.map(|operands| operands.map(|form| self.store_affine(form)));
         self.circuit.gates.push(Gate {
             output,
             linear,
@@ -355,13 +414,35 @@ impl BinaryCircuitBuilder {
 
     /// Finish construction. All stored indices have already been checked.
     pub fn build(self) -> BinaryCircuit {
-        self.circuit
+        let mut circuit = self.circuit;
+        drop(self.shared_forms);
+        circuit.gates.shrink_to_fit();
+        circuit.products.shrink_to_fit();
+        circuit.offsets.shrink_to_fit();
+        circuit.wide_spans.shrink_to_fit();
+        circuit
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares_translated_affine_lists_in_wire_order() {
+        let mut builder = BinaryCircuit::builder();
+        let inputs: [_; 6] = core::array::from_fn(|_| builder.input().unwrap());
+        for (a, b) in [(0, 1), (2, 3), (5, 4)] {
+            let parity = inputs[a].clone().xor(&inputs[b]).unwrap();
+            builder.assign(parity, None).unwrap();
+        }
+        let circuit = builder.build();
+        assert_eq!(circuit.gates[0].linear.span, circuit.gates[1].linear.span);
+        assert_ne!(circuit.gates[1].linear.span, circuit.gates[2].linear.span);
+        for (gate, expected) in circuit.gates.iter().zip([[0, 1], [2, 3], [5, 4]]) {
+            assert!(circuit.slots(&gate.linear).eq(expected));
+        }
+    }
 
     #[test]
     fn empty_affine_and_product_circuits_evaluate() {
