@@ -16,8 +16,11 @@ and this project adheres to Rust's notion of
   copy constraints must still be applied separately.
 - `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
   once per advice or fixed cell written repeatedly within one region, including
-  lookup-table regions and writes of the same value. This is a development
-  check only; proof generation and verification are unchanged.
+  lookup-table regions and writes of the same value. An explicit
+  `AssignedCell::copy_advice` onto its own cell within the owning region is
+  exempt only when the value is unchanged; the original write is retained.
+  This is a development check only; proof generation and verification are
+  unchanged.
   It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
   regions write the same physical cell, even if their values agree.
   Downstream exhaustive matches on `VerifyFailure` must handle the new variants.

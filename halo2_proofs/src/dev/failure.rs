@@ -121,6 +121,10 @@ pub enum VerifyFailure {
         row: usize,
     },
     /// An advice or fixed cell was assigned more than once within one region.
+    ///
+    /// An explicit [`AssignedCell::copy_advice`](crate::circuit::AssignedCell::copy_advice)
+    /// onto its own cell is exempt only if the value is unchanged and the original
+    /// assignment belongs to this region.
     CellAssignedMultipleTimes {
         /// The region in which the assignments occurred.
         region: metadata::Region,

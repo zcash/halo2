@@ -53,7 +53,8 @@ struct Region {
     /// The selectors that have been enabled in this region. All other selectors are by
     /// construction not enabled.
     enabled_selectors: HashMap<Selector, Vec<usize>>,
-    /// One entry per advice or fixed assignment, sorted by (column, absolute row) on exit.
+    /// One entry per advice or fixed assignment, except redundant unchanged explicit
+    /// self-copies, sorted by (column, absolute row) on exit.
     cells: Vec<(Column<Any>, usize)>,
 }
 
@@ -381,8 +382,8 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         column: Column<Advice>,
         row: usize,
         to: V,
-        _: circuit::Cell,
-        _: Option<circuit::Cell>,
+        cell: circuit::Cell,
+        copied_from: Option<circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> circuit::Value<VR>,
@@ -394,17 +395,25 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        if let Some(region) = self.current_region.as_mut() {
-            region.update_extent(column.into(), row);
-            region.cells.push((column.into(), row));
-        }
-
-        *self
+        let assigned = self
             .advice
             .get_mut(column.index())
             .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? =
-            CellValue::Assigned(to().into_field().evaluate_vartime().assign()?);
+            .ok_or(Error::BoundsFailure)?;
+        let value = CellValue::Assigned(to().into_field().evaluate_vartime().assign()?);
+        let unchanged_self_copy =
+            copied_from.is_some_and(|source| source.is_same(&cell)) && *assigned == value;
+
+        if let Some(region) = self.current_region.as_mut() {
+            // Keep the original write for ownership and failure locations. Only omit a
+            // redundant, unchanged explicit self-copy already written in this region.
+            if !unchanged_self_copy || !region.cells.contains(&(column.into(), row)) {
+                region.update_extent(column.into(), row);
+                region.cells.push((column.into(), row));
+            }
+        }
+
+        *assigned = value;
 
         Ok(())
     }
