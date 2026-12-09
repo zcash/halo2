@@ -99,6 +99,14 @@ pub struct Cell {
     column: Column<Any>,
 }
 
+impl Cell {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        *self.region_index == *other.region_index
+            && self.row_offset == other.row_offset
+            && self.column == other.column
+    }
+}
+
 /// An assigned cell.
 #[derive(Clone, Debug)]
 pub struct AssignedCell<V, F: Field> {
