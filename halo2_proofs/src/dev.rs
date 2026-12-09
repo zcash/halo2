@@ -381,6 +381,8 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         column: Column<Advice>,
         row: usize,
         to: V,
+        _: circuit::Cell,
+        _: Option<circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> circuit::Value<VR>,

@@ -101,6 +101,8 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
         _: Column<Advice>,
         row: usize,
         _: V,
+        _: crate::circuit::Cell,
+        _: Option<crate::circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,

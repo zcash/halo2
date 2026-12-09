@@ -8,7 +8,7 @@ use std::{
 
 use super::{lookup, permutation, Assigned, Error};
 use crate::{
-    circuit::{Layouter, Region, Value},
+    circuit::{Cell, Layouter, Region, Value},
     poly::Rotation,
 };
 
@@ -379,13 +379,21 @@ pub trait Assignment<F: Field> {
     /// Returns the cell's value, if known.
     fn query_instance(&self, column: Column<Instance>, row: usize) -> Result<Value<F>, Error>;
 
-    /// Assign an advice column value (witness)
+    /// Assign an advice column value (witness).
+    ///
+    /// `cell` identifies the logical destination within its region; `column` and `row`
+    /// identify its physical location after floor planning. `copied_from` is the source
+    /// of an explicit advice copy, or `None` for other assignments (including constants
+    /// and instance values). These opaque cells are metadata, not equality constraints:
+    /// the caller must still apply any required copy constraint separately.
     fn assign_advice<V, VR, A, AR>(
         &mut self,
         annotation: A,
         column: Column<Advice>,
         row: usize,
         to: V,
+        cell: Cell,
+        copied_from: Option<Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,

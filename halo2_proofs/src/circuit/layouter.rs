@@ -51,13 +51,20 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
         offset: usize,
     ) -> Result<(), Error>;
 
-    /// Assign an advice column value (witness)
+    /// Assign an advice column value (witness).
+    ///
+    /// `copied_from` identifies the source of an explicit advice copy, or is `None` for
+    /// other assignments. Pass it unchanged to
+    /// [`Assignment::assign_advice`](crate::plonk::Assignment::assign_advice) along with
+    /// the logical destination returned here. It does not apply an equality constraint;
+    /// the caller must still constrain the cells separately.
     fn assign_advice<'v>(
         &'v mut self,
         annotation: &'v (dyn Fn() -> String + 'v),
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
+        copied_from: Option<Cell>,
     ) -> Result<Cell, Error>;
 
     /// Assigns a constant value to the column `advice` at `offset` within this region.
@@ -205,6 +212,7 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         column: Column<Advice>,
         offset: usize,
         _to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
+        _copied_from: Option<Cell>,
     ) -> Result<Cell, Error> {
         self.columns.insert(Column::<Any>::from(column).into());
         self.row_count = cmp::max(self.row_count, offset + 1);
@@ -224,7 +232,13 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         constant: Assigned<F>,
     ) -> Result<Cell, Error> {
         // The rest is identical to witnessing an advice cell.
-        self.assign_advice(annotation, column, offset, &mut || Value::known(constant))
+        self.assign_advice(
+            annotation,
+            column,
+            offset,
+            &mut || Value::known(constant),
+            None,
+        )
     }
 
     fn assign_advice_from_instance<'v>(

@@ -656,6 +656,8 @@ pub mod tests {
                 _: Column<Advice>,
                 _: usize,
                 _: V,
+                _: halo2_proofs::circuit::Cell,
+                _: Option<halo2_proofs::circuit::Cell>,
             ) -> Result<(), Error>
             where
                 V: FnOnce() -> Value<VR>,

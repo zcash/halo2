@@ -196,6 +196,8 @@ pub fn create_proof<
                     column: Column<Advice>,
                     row: usize,
                     to: V,
+                    _: crate::circuit::Cell,
+                    _: Option<crate::circuit::Cell>,
                 ) -> Result<(), Error>
                 where
                     V: FnOnce() -> Value<VR>,
