@@ -136,6 +136,15 @@ impl BinaryCircuit {
 
     /// Evaluate the gates using exactly one value for every allocated input.
     pub fn evaluate(&self, values: &[bool]) -> Result<Vec<bool>, &'static str> {
+        self.evaluate_recording_products(values, |_| {})
+    }
+
+    /// Record the operands of each product gate in construction order.
+    pub(crate) fn evaluate_recording_products(
+        &self,
+        values: &[bool],
+        mut record: impl FnMut([bool; 2]),
+    ) -> Result<Vec<bool>, &'static str> {
         if values.len() != self.inputs.len() {
             return Err("binary input length mismatch");
         }
@@ -146,10 +155,12 @@ impl BinaryCircuit {
         let mut derived = Vec::with_capacity(self.derived.len());
         for gate in &self.gates {
             self.evaluate_through(&bits, &mut derived, gate.derived_count);
-            let product = gate
-                .product
-                .as_ref()
-                .is_some_and(|[a, b]| a.evaluate(&bits, &derived) & b.evaluate(&bits, &derived));
+            let product = gate.product.as_ref().is_some_and(|[a, b]| {
+                let a = a.evaluate(&bits, &derived);
+                let b = b.evaluate(&bits, &derived);
+                record([a, b]);
+                a & b
+            });
             bits[gate.output as usize] = gate.linear.evaluate(&bits, &derived) ^ product;
         }
         Ok(bits)
@@ -159,12 +170,6 @@ impl BinaryCircuit {
         for affine in &self.derived[derived.len()..count] {
             derived.push(affine.evaluate(bits, derived));
         }
-    }
-
-    pub(crate) fn derived_values(&self, bits: &[bool]) -> Vec<bool> {
-        let mut derived = Vec::with_capacity(self.derived.len());
-        self.evaluate_through(bits, &mut derived, self.derived.len());
-        derived
     }
 
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
@@ -455,6 +460,7 @@ mod tests {
         let parity = builder.xor(&a, &b).unwrap();
         let parity = builder.assign(parity, None).unwrap();
         let product = builder.and(&a, &b).unwrap();
+        builder.and(&product, &parity).unwrap();
         let indices = [
             builder.wire_index(&parity).unwrap(),
             builder.wire_index(&product).unwrap(),
@@ -465,6 +471,12 @@ mod tests {
                 let bits = circuit.evaluate(&[a, b]).unwrap();
                 assert_eq!(bits[indices[0]], a ^ b);
                 assert_eq!(bits[indices[1]], a & b);
+                let mut products = Vec::new();
+                let recorded = circuit
+                    .evaluate_recording_products(&[a, b], |pair| products.push(pair))
+                    .unwrap();
+                assert_eq!(recorded, bits);
+                assert_eq!(products, [[a, b], [a & b, a ^ b]]);
             }
         }
         assert!(circuit.evaluate(&[true]).is_err());

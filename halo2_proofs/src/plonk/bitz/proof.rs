@@ -305,7 +305,7 @@ impl Key {
         instance: &[&[Fp]],
         inputs: &[bool],
     ) -> Result<Proof, String> {
-        let (mut witness, values) = self
+        let (mut witness, values, binary_operands) = self
             .relation
             .witness_with_binary(advice, instance, inputs)?;
         stage("witness");
@@ -392,7 +392,7 @@ impl Key {
             let (proof, claim) = BinaryProof::prove(
                 &self.relation.binary,
                 self.relation.binary_start,
-                &witness,
+                binary_operands,
                 &self.shape,
                 &mut transcript,
             )?;
