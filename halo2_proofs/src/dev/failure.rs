@@ -109,6 +109,15 @@ impl FailureLocation {
 /// The reasons why a particular circuit is not satisfied.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyFailure {
+    /// An advice or fixed cell was assigned more than once within one region.
+    CellAssignedMultipleTimes {
+        /// The region in which the assignments occurred.
+        region: metadata::Region,
+        /// The column containing the cell.
+        column: Column<Any>,
+        /// The absolute row of the cell.
+        row: usize,
+    },
     /// A cell used in an active gate was not assigned to.
     CellNotAssigned {
         /// The index of the active gate.
@@ -188,6 +197,14 @@ pub enum VerifyFailure {
 impl fmt::Display for VerifyFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CellAssignedMultipleTimes {
+                region,
+                column,
+                row,
+            } => write!(
+                f,
+                "{region} assigned column {column:?} at absolute row {row} more than once."
+            ),
             Self::CellNotAssigned {
                 gate,
                 region,

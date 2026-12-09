@@ -6,6 +6,12 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
+  once per advice or fixed cell written repeatedly within one region, including
+  lookup-table regions and writes of the same value. This is a development
+  check only; proof generation and verification are unchanged.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variant.
 
 ## [0.4.2] - 2026-11-26
 ### Added

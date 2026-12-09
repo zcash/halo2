@@ -54,8 +54,7 @@ struct Region {
     /// The selectors that have been enabled in this region. All other selectors are by
     /// construction not enabled.
     enabled_selectors: HashMap<Selector, Vec<usize>>,
-    /// The cells assigned in this region. We store this as a `Vec` so that if any cells
-    /// are double-assigned, they will be visibly darker.
+    /// One entry per advice or fixed assignment, sorted by (column, absolute row) on exit.
     cells: Vec<(Column<Any>, usize)>,
 }
 
@@ -332,7 +331,9 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
     }
 
     fn exit_region(&mut self) {
-        self.regions.push(self.current_region.take().unwrap());
+        let mut region = self.current_region.take().unwrap();
+        region.cells.sort_unstable();
+        self.regions.push(region);
     }
 
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
@@ -581,6 +582,22 @@ impl<F: VartimeField + Ord> MockProver<F> {
     pub fn verify(&self) -> Result<(), Vec<VerifyFailure>> {
         let n = self.n as i32;
 
+        let duplicate_assignments = self.regions.iter().enumerate().flat_map(|(index, region)| {
+            region
+                .cells
+                .chunk_by(|a, b| a == b)
+                .filter_map(move |writes| {
+                    (writes.len() > 1).then(|| {
+                        let (column, row) = writes[0];
+                        VerifyFailure::CellAssignedMultipleTimes {
+                            region: (index, region.name.clone()).into(),
+                            column,
+                            row,
+                        }
+                    })
+                })
+        });
+
         // Check that within each region, all cells used in instantiated gates have been
         // assigned to.
         let selector_errors = self.regions.iter().enumerate().flat_map(|(r_i, r)| {
@@ -625,7 +642,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                     }
                                     _ => {
                                         // Check that it was assigned!
-                                        if r.cells.contains(&(cell.column, cell_row)) {
+                                        if r.cells.binary_search(&(cell.column, cell_row)).is_ok() {
                                             None
                                         } else {
                                             Some(VerifyFailure::CellNotAssigned {
@@ -886,6 +903,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
         };
 
         let mut errors: Vec<_> = iter::empty()
+            .chain(duplicate_assignments)
             .chain(selector_errors)
             .chain(gate_errors)
             .chain(lookup_errors)
@@ -930,6 +948,8 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
 #[cfg(test)]
 mod tests {
+    mod duplicate_assignments;
+
     use group::ff::Field;
     use pasta_curves::Fp;
 
