@@ -10,10 +10,12 @@ use crate::plonk::bitz::{
     transcript::Blake3Transcript,
 };
 
+mod masking;
+
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
 const JOHNSON_SLACK: f64 = 1.0 / 256.0;
-pub(in crate::plonk::bitz) const FIRST_FOLD_LOG: usize = 4;
+const FIRST_FOLD_LOG: usize = 4;
 const BINDING_SAMPLES: usize = 2;
 const BINDING_BYTES: usize = BINDING_SAMPLES * size_of::<F>();
 pub(in crate::plonk::bitz) type Binding = [u8; BINDING_BYTES];
@@ -29,6 +31,8 @@ pub(in crate::plonk::bitz) struct Policy {
     packed_log: usize,
     levels: [Level; 2],
     query_work: usize,
+    active_words: Option<usize>,
+    first_masked_samples: Option<usize>,
 }
 
 struct Security {
@@ -50,6 +54,47 @@ impl Policy {
         inverse_rate_logs: [usize; 2],
         query_work: usize,
         second_fold_log: usize,
+        active_words: Option<usize>,
+    ) -> Option<Self> {
+        if active_words.is_some() {
+            // Try to fit the low-degree masks in the old padding. With
+            // fewer lanes each one gets a larger share of those coefficients.
+            [
+                (1, FIRST_FOLD_LOG),
+                (1, FIRST_FOLD_LOG - 1),
+                (1, FIRST_FOLD_LOG - 2),
+                (2, FIRST_FOLD_LOG),
+            ]
+            .into_iter()
+            .find_map(|(extra_log, first_fold_log)| {
+                Self::at_geometry(
+                    packed_log + extra_log,
+                    inverse_rate_logs,
+                    query_work,
+                    first_fold_log,
+                    second_fold_log,
+                    active_words,
+                )
+            })
+        } else {
+            Self::at_geometry(
+                packed_log,
+                inverse_rate_logs,
+                query_work,
+                FIRST_FOLD_LOG,
+                second_fold_log,
+                None,
+            )
+        }
+    }
+
+    fn at_geometry(
+        packed_log: usize,
+        inverse_rate_logs: [usize; 2],
+        query_work: usize,
+        first_fold_log: usize,
+        second_fold_log: usize,
+        active_words: Option<usize>,
     ) -> Option<Self> {
         let [first, second] = inverse_rate_logs;
         if !(10..=18).contains(&packed_log)
@@ -60,11 +105,11 @@ impl Policy {
         {
             return None;
         }
-        let policy = Self {
+        let mut policy = Self {
             packed_log,
             levels: [
                 Level {
-                    lanes_log: FIRST_FOLD_LOG,
+                    lanes_log: first_fold_log,
                     inverse_rate_log: first,
                 },
                 Level {
@@ -73,14 +118,32 @@ impl Policy {
                 },
             ],
             query_work,
+            active_words,
+            first_masked_samples: None,
         };
         let initial = policy.security(&policy.initial_params());
-        let next = policy.security(&policy.params(1, packed_log - FIRST_FOLD_LOG));
+        let next = policy.security(&policy.params(1, packed_log - first_fold_log));
         if initial.binding_samples(packed_log) > BINDING_SAMPLES
             || initial.queries > initial.positions
             || next.queries > next.positions
         {
             return None;
+        }
+        // The initial evaluations, the first DEEP round, and the first row
+        // queries each use one point per even lane. Its random low-degree
+        // coefficients must cover all of these points jointly.
+        if let Some(active) = active_words {
+            let padding = (1usize << (packed_log - 1)).checked_sub(active)?;
+            let masks_per_lane = padding >> (first_fold_log - 1);
+            let available = masks_per_lane.checked_sub(initial.queries + BINDING_SAMPLES)?;
+            let half_log = packed_log - 1;
+            if initial.fold_samples(half_log) > available {
+                let minimum = initial.masked_fold_samples(half_log);
+                if minimum > available {
+                    return None;
+                }
+                policy.first_masked_samples = Some(minimum);
+            }
         }
         Some(policy)
     }
@@ -89,9 +152,35 @@ impl Policy {
         self.params(0, self.packed_log)
     }
 
+    pub(in crate::plonk::bitz) fn final_log(&self) -> usize {
+        self.packed_log
+            - self
+                .levels
+                .iter()
+                .map(|level| level.lanes_log)
+                .sum::<usize>()
+    }
+
+    pub(super) fn prepare_message(&self, words: Vec<F>) -> Option<Vec<F>> {
+        if let Some(active) = self.active_words {
+            masking::pad(words, active, 1 << (self.packed_log - 1))
+        } else {
+            Some(words)
+        }
+    }
+
+    pub(super) fn commit(&self, params: Code, message: &[F]) -> Option<Oracle> {
+        if self.active_words.is_some() {
+            let salts = masking::salts(params.positions())?;
+            Some(params.commit_with_salts(message, Some(salts)))
+        } else {
+            Some(params.commit(message))
+        }
+    }
+
     pub(in crate::plonk::bitz) fn frame(&self) -> [u8; 6] {
         [
-            self.packed_log as u8,
+            self.packed_log as u8 | (u8::from(self.active_words.is_some()) << 7),
             self.query_work as u8,
             self.levels[0].lanes_log as u8,
             self.levels[0].inverse_rate_log as u8,
@@ -103,6 +192,9 @@ impl Policy {
     fn bind_policy(&self, challenger: &mut Blake3Transcript, root: Hash) {
         challenger.absorb_slice(&root);
         challenger.absorb_slice(&self.frame());
+        if let Some(active) = self.active_words {
+            challenger.absorb_slice(&(active as u64).to_le_bytes());
+        }
     }
 
     fn binding_rows(&self, root: Hash, basis: &NovelBasis) -> Vec<Vec<F>> {
@@ -111,7 +203,13 @@ impl Policy {
         challenger
             .fields(BINDING_SAMPLES)
             .into_iter()
-            .map(|z| basis.at(self.packed_log, z))
+            .map(|z| {
+                if self.active_words.is_some() {
+                    masking::evaluation(basis, self.packed_log, self.levels[0].lanes_log, z)
+                } else {
+                    basis.at(self.packed_log, z)
+                }
+            })
             .collect()
     }
 
@@ -155,7 +253,20 @@ impl Policy {
     }
 }
 
+pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
+    masking::fields(count)
+}
+
 impl Security {
+    fn masked_fold_samples(&self, half_log: usize) -> usize {
+        // BEEP Theorem 4.6 bounds the DEEP error by
+        // (|F| L)^3 * epsilon / (b+1)^2. Round the numerator's
+        // logarithms up and the denominator's logarithm down.
+        let numerator = TARGET + 3 * (FIELD_BITS + ceil_log2(self.list))
+            - 2 * (self.bad_positions + 1).ilog2() as usize;
+        numerator.div_ceil(FIELD_BITS - half_log)
+    }
+
     fn fold_samples(&self, half_log: usize) -> usize {
         // Theorem 4.6 with M = |F|. A degree < 2^half_log evader
         // contributes at least FIELD_BITS - half_log bits per sample.
@@ -375,6 +486,9 @@ fn prove_or_verify(
         mut weights,
         target,
     } = statement;
+    if let Some(active) = policy.active_words {
+        weights = masking::extend_weights(&weights, active, 1 << (policy.packed_log - 1));
+    }
     if weights.len() != 1 << policy.packed_log {
         return None;
     }
@@ -402,12 +516,26 @@ fn prove_or_verify(
     for (level, geometry) in policy.levels.iter().enumerate() {
         let security = policy.security(&params);
         let mut fold_point = Vec::with_capacity(geometry.lanes_log);
-        for _ in 0..geometry.lanes_log {
+        for fold in 0..geometry.lanes_log {
             log -= 1;
+            let first_masked_fold = policy.active_words.is_some() && level == 0 && fold == 0;
+            let samples = if first_masked_fold {
+                policy
+                    .first_masked_samples
+                    .unwrap_or_else(|| security.fold_samples(log))
+            } else {
+                security.fold_samples(log)
+            };
             let evaders: Vec<_> = transcript
-                .points(security.fold_samples(log))
+                .points(samples)
                 .into_iter()
-                .map(|z| basis.at(log, z))
+                .map(|z| {
+                    if first_masked_fold {
+                        masking::evaluation(&basis, log, geometry.lanes_log - 1, z)
+                    } else {
+                        basis.at(log, z)
+                    }
+                })
                 .collect();
             let answers = transcript.fields(2 * evaders.len(), || {
                 let message = &witness.as_ref().unwrap().message;
@@ -434,6 +562,9 @@ fn prove_or_verify(
             })?;
             transcript.work(security.fold_work, Work::Fold)?;
             let x = transcript.challenger.field();
+            if first_masked_fold && x == F::ZERO {
+                return None;
+            }
             fold_point.push(x);
             // The constant term and quadratic coefficient determine the
             // linear term through h(0) + h(1) = claim.
@@ -462,9 +593,10 @@ fn prove_or_verify(
         } else {
             let new_params = policy.params(level + 1, log);
             let new_security = policy.security(&new_params);
-            let new_oracle = witness
-                .as_ref()
-                .map(|state| new_params.commit(&state.message));
+            let new_oracle = match &witness {
+                Some(state) => Some(policy.commit(new_params, &state.message)?),
+                None => None,
+            };
             let new_root = transcript.hashes(1, || vec![new_oracle.as_ref().unwrap().root()])?[0];
             let pins: Vec<_> = transcript
                 .points(new_security.binding_samples(log))
@@ -510,10 +642,22 @@ fn prove_or_verify(
         let siblings = transcript.hashes(hash_count, || {
             witness.as_ref().unwrap().oracle().open(&indices)
         })?;
-        let leaf_hashes: Vec<_> = opened
-            .chunks_exact(width)
-            .map(commitment::hash_leaf)
-            .collect();
+        let leaf_hashes: Vec<_> = if policy.active_words.is_some() {
+            let salts = transcript.hashes(indices.len(), || {
+                let oracle = witness.as_ref().unwrap().oracle();
+                indices.iter().map(|&index| oracle.salt(index)).collect()
+            })?;
+            opened
+                .chunks_exact(width)
+                .zip(&salts)
+                .map(|(row, salt)| commitment::hash_salted_leaf(row, salt))
+                .collect()
+        } else {
+            opened
+                .chunks_exact(width)
+                .map(commitment::hash_leaf)
+                .collect()
+        };
         if !commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings) {
             return None;
         }
@@ -601,6 +745,14 @@ pub(super) fn verify(policy: &Policy, claim: PackedClaim<'_>, proof: &[u8]) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_geometry_uses_the_proven_deep_budget_when_padding_is_tight() {
+        let policy = Policy::new(15, [6, 7], 16, 4, Some((1 << 15) - 4 * 46)).unwrap();
+        assert_eq!(policy.packed_log, 16);
+        assert_eq!(policy.levels[0].lanes_log, 3);
+        assert_eq!(policy.first_masked_samples, Some(5));
+    }
 
     #[test]
     fn final_rows_reconstruct_the_same_transcript() {

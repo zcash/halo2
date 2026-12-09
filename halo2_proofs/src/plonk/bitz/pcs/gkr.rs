@@ -475,31 +475,154 @@ fn transpose(words: &mut [u64]) {
     swap::<1>(words, 0x5555_5555_5555_5555);
 }
 
+mod auxiliary;
+pub(in crate::plonk::bitz) mod masking;
+pub(super) use auxiliary::Tree as AuxiliaryTree;
+pub(super) use masking::Layout as MaskLayout;
+use masking::{Affine, State as MaskState};
+
 pub(super) fn reduce(
     exchange: &mut Exchange<'_>,
     shape: Shape,
     images: &[Vec<F>; ARITHMETIC_FOLDS],
     witness: Option<&Packed>,
+    point: Vec<F>,
+    claim: F,
+    layout: Option<(MaskLayout, Option<&[F]>)>,
+) -> Option<(Vec<F>, F, Vec<F>)> {
+    let mut masks = MaskState::new(layout);
+    let (point, claim) = reduce_witness(
+        exchange,
+        shape,
+        images,
+        witness,
+        point,
+        Affine::public(claim),
+        &mut masks,
+    )?;
+    let (target, weights) = masks.finish(exchange, claim)?;
+    Some((point, target, weights))
+}
+
+pub(super) fn reduce_witness(
+    exchange: &mut Exchange<'_>,
+    shape: Shape,
+    images: &[Vec<F>; ARITHMETIC_FOLDS],
+    witness: Option<&Packed>,
+    point: Vec<F>,
+    claim: Affine,
+    masks: &mut MaskState<'_>,
+) -> Option<(Vec<F>, Affine)> {
+    let forest = witness.map(|witness| Forest::new(shape, images, witness));
+    reduce_forest(exchange, shape, forest, point, claim, masks, None)
+}
+
+struct ExtraLanes<'a> {
+    coordinate: F,
+    trees: Option<&'a [AuxiliaryTree]>,
+}
+
+/// The first product joins two blocks of lanes. Subsequent layers put that
+/// coordinate below the row coordinates, so the packed witness routines still
+/// process an ordinary witness row table. The auxiliary lanes contribute
+/// corrections to each row sumcheck and are materialized after the row folds.
+pub(super) fn reduce_witness_with_auxiliary(
+    exchange: &mut Exchange<'_>,
+    shape: Shape,
+    images: &[Vec<F>; ARITHMETIC_FOLDS],
+    prover: Option<(&Packed, &[AuxiliaryTree])>,
     mut point: Vec<F>,
-    mut claim: F,
-) -> Option<(Vec<F>, F)> {
-    let mut forest = witness.map(|witness| Forest::new(shape, images, witness));
+    mut claim: Affine,
+    masks: &mut MaskState<'_>,
+) -> Option<(Vec<F>, F, Affine)> {
+    let forest = prover.map(|(witness, _)| Forest::new(shape, images, witness));
+    let trees = prover.map(|(_, trees)| trees);
+    let width = shape.columns() * FOLD_LANES;
+    let mut roots = forest.as_ref().zip(trees).map(|(forest, trees)| {
+        let mut roots = vec![F::ONE; 2 * width];
+        let children = forest.internal.last().unwrap();
+        let (left, right) = children.split_at(children.len() / 2);
+        for (root, (&left, &right)) in roots.iter_mut().zip(left.iter().zip(right)) {
+            *root = left * right;
+        }
+        for tree in trees {
+            tree.root(&mut roots);
+        }
+        roots
+    });
+    let mut layer = FoldedLayer::new(roots.as_deref_mut());
+    let coordinates = 0..point.len();
+    layer.reduce(exchange, masks, &mut claim, &mut point, coordinates, None)?;
+    let (joined, coordinate) = finish_layer(exchange, masks, 0, layer.finish(), &claim)?;
+    let mut extra = ExtraLanes { coordinate, trees };
+    let (point, claim) = reduce_forest(
+        exchange,
+        shape,
+        forest,
+        point,
+        joined,
+        masks,
+        Some(&mut extra),
+    )?;
+    Some((point, extra.coordinate, claim))
+}
+
+fn reduce_forest(
+    exchange: &mut Exchange<'_>,
+    shape: Shape,
+    mut forest: Option<Forest<'_>>,
+    mut point: Vec<F>,
+    mut claim: Affine,
+    masks: &mut MaskState<'_>,
+    mut extra: Option<&mut ExtraLanes<'_>>,
+) -> Option<(Vec<F>, Affine)> {
+    let column_and_fold = shape.columns_log + FOLD_LOG;
+    let first_depth = usize::from(extra.is_some());
     for depth in 0..shape.rows_log {
+        let branch = extra.as_ref().map(|e| e.coordinate);
+        let mut auxiliary = extra.as_ref().and_then(|e| {
+            let trees = e.trees?;
+            let mut lanes = point[..column_and_fold].to_vec();
+            lanes.push(e.coordinate);
+            Some(auxiliary::Layer::new(trees, depth, &lanes))
+        });
+        let mut row_round = |point: &mut [F], i: usize, coefficients: Option<[F; 2]>| {
+            let y = point[i];
+            let coefficients = coefficients.map(|coefficients| {
+                if let Some(branch) = branch {
+                    let correction = auxiliary
+                        .as_ref()
+                        .unwrap()
+                        .correction(&point[column_and_fold..i], y == F::ZERO);
+                    let weight = F::ONE + branch;
+                    [
+                        coefficients[0] * weight + branch + correction[0],
+                        coefficients[1] * weight + correction[1],
+                    ]
+                } else {
+                    coefficients
+                }
+            });
+            let at = reduce_round(exchange, masks, &mut claim, y, coefficients)?;
+            if let Some(auxiliary) = &mut auxiliary {
+                auxiliary.bind(i - column_and_fold, at);
+            }
+            point[i] = at;
+            Some(at)
+        };
         let mut rounds = point.len();
         let mut children = if depth + 1 == shape.rows_log {
             rounds -= 1;
             let coefficients = forest.as_ref().map(|forest| {
                 forest.leaf_round(&point[..rounds], usize::from(point[rounds] == F::ZERO))
             });
-            let challenge = reduce_round(exchange, &mut claim, point[rounds], coefficients)?;
-            point[rounds] = challenge;
+            let challenge = row_round(&mut point, rounds, coefficients)?;
             rounds -= 1;
             let y = point[rounds];
             let coefficients = forest.as_ref().map(|forest| {
                 forest.leaf_second_round(&point[..rounds], usize::from(y == F::ZERO), challenge)
             });
-            let second = reduce_round(exchange, &mut claim, y, coefficients)?;
-            point[rounds] = second;
+            let second = row_round(&mut point, rounds, coefficients)?;
             forest
                 .as_ref()
                 .map(|forest| forest.bind_four_leaf_tables(challenge, second))
@@ -509,8 +632,7 @@ pub(super) fn reduce(
             let coefficients = forest
                 .as_ref()
                 .map(|forest| forest.pair_round(&point[..rounds], usize::from(y == F::ZERO)));
-            let challenge = reduce_round(exchange, &mut claim, y, coefficients)?;
-            point[rounds] = challenge;
+            let challenge = row_round(&mut point, rounds, coefficients)?;
             forest
                 .as_ref()
                 .map(|forest| forest.bind_pair_tables(challenge))
@@ -519,31 +641,100 @@ pub(super) fn reduce(
                 .as_mut()
                 .map(|forest| forest.internal.pop().expect("retained product layer"))
         };
-        let column_and_fold = shape.columns_log + FOLD_LOG;
         let mut layer = FoldedLayer::new(children.as_deref_mut());
-        layer.reduce(
-            exchange,
-            &mut claim,
-            &mut point,
-            column_and_fold..rounds,
-            shape.columns_log,
-        )?;
-        let mut padded = layer.pad(shape.columns());
-        let mut layer = FoldedLayer::new(padded.as_deref_mut());
-        layer.reduce(
-            exchange,
-            &mut claim,
-            &mut point,
-            0..column_and_fold,
-            shape.columns_log,
-        )?;
-        let [left, right] = layer.finish(exchange)?;
-        if claim != left * right {
-            return None;
+        for i in (column_and_fold..rounds).rev() {
+            let coefficients =
+                layer.coefficients(&point[..i], point[i] == F::ZERO, Some(shape.columns_log));
+            layer.pending = Some(row_round(&mut point, i, coefficients)?);
         }
-        let next = exchange.scalar()?;
-        claim = interpolate(left, right, next);
+        let mut padded = layer.pad(shape.columns());
+        if let Some(auxiliary) = auxiliary {
+            let witness_lanes = padded.as_mut().unwrap();
+            let width = shape.columns() * FOLD_LANES;
+            let mut lanes = vec![F::ONE; 4 * width];
+            let (left, right) = lanes.split_at_mut(2 * width);
+            left[..width].copy_from_slice(&witness_lanes[..width]);
+            right[..width].copy_from_slice(&witness_lanes[width..]);
+            auxiliary.add_to_children(left, right);
+            padded = Some(lanes);
+        }
+        let mut layer = FoldedLayer::new(padded.as_deref_mut());
+        if let Some(extra) = extra.as_deref_mut() {
+            let mut lane_point = point[..column_and_fold].to_vec();
+            lane_point.push(extra.coordinate);
+            layer.reduce(
+                exchange,
+                masks,
+                &mut claim,
+                &mut lane_point,
+                0..column_and_fold + 1,
+                None,
+            )?;
+            extra.coordinate = lane_point[column_and_fold];
+            point[..column_and_fold].copy_from_slice(&lane_point[..column_and_fold]);
+        } else {
+            layer.reduce(
+                exchange,
+                masks,
+                &mut claim,
+                &mut point,
+                0..column_and_fold,
+                Some(shape.columns_log),
+            )?;
+        }
+        let (joined, next) =
+            finish_layer(exchange, masks, first_depth + depth, layer.finish(), &claim)?;
+        claim = joined;
         point.push(next);
+    }
+    Some((point, claim))
+}
+
+fn finish_layer(
+    exchange: &mut Exchange<'_>,
+    masks: &mut MaskState<'_>,
+    depth: usize,
+    clear: Option<[F; 2]>,
+    claim: &Affine,
+) -> Option<(Affine, F)> {
+    let [mut left, right] = masks.children(exchange, depth, clear)?;
+    masks.product(exchange, depth, &left, &right, claim)?;
+    let next = exchange.scalar()?;
+    left.scale(F::ONE + next);
+    left.add_scaled(&right, next);
+    Some((left, next))
+}
+
+/// Reduce a small product forest with power-of-two width and all lanes
+/// materialized. The lane coordinates are the least significant ones.
+pub(super) fn reduce_dense(
+    exchange: &mut Exchange<'_>,
+    masks: &mut MaskState<'_>,
+    leaves: Option<Vec<F>>,
+    mut point: Vec<F>,
+    mut claim: Affine,
+    start_depth: usize,
+    tree_log: usize,
+) -> Option<(Vec<F>, Affine)> {
+    let mut forest = leaves.map(|leaves| {
+        debug_assert_eq!(leaves.len(), 1 << (point.len() + tree_log));
+        let mut layers = vec![leaves];
+        for _ in 1..tree_log {
+            let children = layers.last().unwrap();
+            let (lo, hi) = children.split_at(children.len() / 2);
+            layers.push(lo.iter().zip(hi).map(|(&a, &b)| a * b).collect());
+        }
+        layers
+    });
+
+    for depth in start_depth..start_depth + tree_log {
+        let mut children = forest.as_mut().map(|f| f.pop().unwrap());
+        let mut layer = FoldedLayer::new(children.as_deref_mut());
+        let arity = point.len();
+        layer.reduce(exchange, masks, &mut claim, &mut point, 0..arity, None)?;
+        let (joined, at) = finish_layer(exchange, masks, depth, layer.finish(), &claim)?;
+        claim = joined;
+        point.push(at);
     }
     Some((point, claim))
 }
@@ -564,28 +755,37 @@ impl<'a> FoldedLayer<'a> {
     fn reduce(
         &mut self,
         exchange: &mut Exchange<'_>,
-        claim: &mut F,
+        masks: &mut MaskState<'_>,
+        claim: &mut Affine,
         point: &mut [F],
         coordinates: Range<usize>,
-        columns_log: usize,
+        columns_log: Option<usize>,
     ) -> Option<()> {
         for i in coordinates.rev() {
             let y = point[i];
-            let coefficients = self.children.take().map(|(left, right)| {
-                let weights = RoundWeights::new(&point[..i], y == F::ZERO, columns_log);
-                let (round, left, right) = if let Some(at) = self.pending {
-                    weights.fold_round(left, right, at)
-                } else {
-                    (weights.evaluate(left, right), left, right)
-                };
-                self.children = Some((left, right));
-                round
-            });
-            let challenge = reduce_round(exchange, claim, y, coefficients)?;
+            let coefficients = self.coefficients(&point[..i], y == F::ZERO, columns_log);
+            let challenge = reduce_round(exchange, masks, claim, y, coefficients)?;
             self.pending = Some(challenge);
             point[i] = challenge;
         }
         Some(())
+    }
+
+    fn coefficients(
+        &mut self,
+        tail: &[F],
+        send_one: bool,
+        columns_log: Option<usize>,
+    ) -> Option<[F; 2]> {
+        let (left, right) = self.children.take()?;
+        let weights = RoundWeights::new(tail, send_one, columns_log);
+        let (round, left, right) = if let Some(at) = self.pending {
+            weights.fold_round(left, right, at)
+        } else {
+            (weights.evaluate(left, right), left, right)
+        };
+        self.children = Some((left, right));
+        Some(round)
     }
 
     /// The fourth fold lane stays implicit until only one row remains.
@@ -611,14 +811,13 @@ impl<'a> FoldedLayer<'a> {
         Some(padded)
     }
 
-    fn finish(self, exchange: &mut Exchange<'_>) -> Option<[F; 2]> {
+    fn finish(self) -> Option<[F; 2]> {
         let evaluate = |values: &[F]| {
             self.pending
                 .map_or(values[0], |at| interpolate(values[0], values[1], at))
         };
-        let left = exchange.field(|| evaluate(self.children.as_ref().unwrap().0))?;
-        let right = exchange.field(|| evaluate(self.children.as_ref().unwrap().1))?;
-        Some([left, right])
+        let (left, right) = self.children?;
+        Some([evaluate(left), evaluate(right)])
     }
 }
 
@@ -627,19 +826,23 @@ impl<'a> FoldedLayer<'a> {
 /// whose complement has nonzero weight.
 fn reduce_round(
     exchange: &mut Exchange<'_>,
-    claim: &mut F,
+    masks: &mut MaskState<'_>,
+    claim: &mut Affine,
     y: F,
     coefficients: Option<[F; 2]>,
 ) -> Option<F> {
-    let endpoint = exchange.field(|| coefficients.unwrap()[0])?;
-    let high = exchange.field(|| coefficients.unwrap()[1])?;
-    let (at_zero, at_one) = if y == F::ZERO {
-        (*claim, endpoint)
-    } else {
-        (endpoint, (*claim + (F::ONE + y) * endpoint) * y.inverse())
-    };
+    let endpoint = masks.round_field(exchange, || coefficients.unwrap()[0])?;
+    let high = masks.round_field(exchange, || coefficients.unwrap()[1])?;
     let x = exchange.scalar()?;
-    *claim = at_zero + x * (at_zero + at_one + (F::ONE + x) * high);
+    let (prior_weight, endpoint_weight) = if y == F::ZERO {
+        (F::ONE + x, x)
+    } else {
+        let prior_weight = x * y.inverse();
+        (prior_weight, F::ONE + x + (F::ONE + y) * prior_weight)
+    };
+    claim.scale(prior_weight);
+    claim.add_scaled(&endpoint, endpoint_weight);
+    claim.add_scaled(&high, x * (F::ONE + x));
     Some(x)
 }
 
@@ -655,9 +858,10 @@ struct RoundWeights {
 }
 
 impl RoundWeights {
-    fn new(tail: &[F], send_one: bool, columns_log: usize) -> Self {
-        let row_log = columns_log + FOLD_LOG;
-        let row_round = tail.len() >= row_log;
+    fn new(tail: &[F], send_one: bool, columns_log: Option<usize>) -> Self {
+        let row_log = columns_log.unwrap_or(0) + FOLD_LOG;
+        let row_round = columns_log.is_some() && tail.len() >= row_log;
+        let columns_log = columns_log.unwrap_or(0);
         let mut split = tail.len().div_ceil(2);
         if row_round && split > columns_log && split < row_log {
             // Keep both fold coordinates on the same side of the split.
@@ -775,6 +979,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn joined_products_match_the_dense_terminal_evaluation() {
+        let shape = Shape::new(7, 2).unwrap();
+        let width = shape.columns() * FOLD_LANES;
+        let active = shape.columns() * ARITHMETIC_FOLDS;
+        let mut witness = Packed::new(1 << shape.log_bits());
+        for (i, word) in witness.words.iter_mut().enumerate() {
+            *word = (17 + i as u64).wrapping_mul(0xa2b6_0434_7e5a_a946);
+        }
+        let images: [_; ARITHMETIC_FOLDS] = std::array::from_fn(|fold| {
+            (0..shape.rows())
+                .map(|row| F::from_bits((1 + row + fold * 73) as u128 * 0x1_5566_ee88_ac75))
+                .collect::<Vec<_>>()
+        });
+        let mut dense = vec![vec![F::ONE; shape.rows()]; 2 * width];
+        for (lane, column) in dense[..active].iter_mut().enumerate() {
+            let (fold, col) = (lane / shape.columns(), lane % shape.columns());
+            for (row, value) in column.iter_mut().enumerate() {
+                if witness.bit(col * shape.rows() + row) {
+                    *value = images[fold][row];
+                }
+            }
+        }
+        let positions = [(active, 128), (width + 1, 13), (width + active, 37)];
+        for (lane, len) in positions {
+            for (i, v) in dense[lane][..len].iter_mut().enumerate() {
+                *v = F::from_bits((i as u128 + 3) * 0x1253_fe11_6071);
+            }
+        }
+        let trees =
+            positions.map(|(lane, len)| AuxiliaryTree::new(lane, dense[lane][..len].to_vec()));
+        let mut exchange = Exchange {
+            transcript: super::super::Blake3Transcript::with_domain("combined GKR test"),
+            wire: super::super::Wire::new(),
+            compact_work: true,
+        };
+        let lane_log = shape.columns_log + FOLD_LOG;
+        let challenge = exchange.challenge(lane_log).unwrap();
+        let root = equality_table(&challenge)
+            .into_iter()
+            .zip(dense[..width].iter().zip(&dense[width..]))
+            .fold(F::ZERO, |sum, (w, (left, right))| {
+                sum + w * left
+                    .iter()
+                    .chain(right)
+                    .fold(F::ONE, |product, &v| product * v)
+            });
+        let mut masks = MaskState::new(None);
+        let (point, branch, reduced) = reduce_witness_with_auxiliary(
+            &mut exchange,
+            shape,
+            &images,
+            Some((&witness, &trees)),
+            challenge,
+            Affine::public(root),
+            &mut masks,
+        )
+        .unwrap();
+        let mut lane_point = point[..lane_log].to_vec();
+        lane_point.push(branch);
+        let row_weights = equality_table(&point[lane_log..]);
+        let expected = equality_table(&lane_point)
+            .into_iter()
+            .zip(dense)
+            .fold(F::ZERO, |sum, (weight, lane)| {
+                sum + weight * super::super::dot(&lane, &row_weights)
+            });
+        assert_eq!(masks.finish(&mut exchange, reduced).unwrap().0, expected);
+    }
+
+    #[test]
     fn row_weights_match_dense_active_lanes() {
         for columns_log in 0..=8 {
             let width = 1 << columns_log;
@@ -782,7 +1056,7 @@ mod tests {
                 let point: Vec<_> = (0..columns_log + FOLD_LOG + row_log)
                     .map(|i| F::from_bits((i + 1) as u128 * 0x39f2_b4c6_ad72))
                     .collect();
-                let weights = RoundWeights::new(&point, false, columns_log);
+                let weights = RoundWeights::new(&point, false, Some(columns_log));
                 let dense = equality_table(&point);
                 let mut active = dense
                     .chunks_exact(width * FOLD_LANES)

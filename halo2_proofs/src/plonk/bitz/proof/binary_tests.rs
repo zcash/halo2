@@ -54,6 +54,15 @@ impl Circuit<Fp> for Cells {
 
 #[test]
 fn binary_and_is_bound_to_halo2_cells_and_the_instance() {
+    check_binary_binding("beep:6-8");
+}
+
+#[test]
+fn masked_binary_and_is_bound_to_halo2_cells_and_the_instance() {
+    check_binary_binding("beep-mask-gkr:6-8");
+}
+
+fn check_binary_binding(ladder: &str) {
     let mut builder = BinaryCircuitBuilder::new();
     let a = builder.input().unwrap();
     let b = builder.input().unwrap();
@@ -68,7 +77,7 @@ fn binary_and_is_bound_to_halo2_cells_and_the_instance() {
         None,
         builder.build(),
         OpeningProfile {
-            ladder: "beep:6-8",
+            ladder,
             row_log: None,
             recursive_k: 3,
             query_grinding: 0,
