@@ -14,6 +14,9 @@ use halo2_proofs::{
 };
 use pasta_curves::pallas;
 
+#[cfg(feature = "unstable-plonk-bitz")]
+pub mod binary;
+
 type Cell = AssignedCell<pallas::Base, pallas::Base>;
 
 /// A cell constrained to hold one nibble (a value from 0 through 15).
@@ -74,6 +77,27 @@ pub const DIGEST_WORDS: usize = IV.len();
 const PARAMETER_WORD: u64 = 0x0101_0040; // Fanout 1, depth 1, no key, 64-byte digest.
 /// The personalization fills the last two words of the parameter block.
 pub const PERSONALIZATION_BYTES: usize = 2 * WORD_BYTES;
+
+fn initial_state(personalization: &[u8; PERSONALIZATION_BYTES]) -> [u64; DIGEST_WORDS] {
+    let mut initial = IV;
+    initial[0] ^= PARAMETER_WORD;
+    for (word, personal) in initial[6..]
+        .iter_mut()
+        .zip(personalization.as_chunks::<WORD_BYTES>().0)
+    {
+        *word ^= u64::from_le_bytes(*personal);
+    }
+    initial
+}
+
+fn compression_iv(bytes: usize, last: bool) -> [u64; DIGEST_WORDS] {
+    let mut iv = IV;
+    iv[4] ^= bytes as u64;
+    if last {
+        iv[6] = !iv[6];
+    }
+    iv
+}
 
 pub(crate) const NIBBLE_BITS: usize = 4;
 const RADIX: u64 = 1 << NIBBLE_BITS;
@@ -499,13 +523,8 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         bytes: usize,
         last: bool,
     ) -> Result<(), Error> {
-        let mut iv = IV;
-        iv[4] ^= bytes as u64;
-        if last {
-            iv[6] = !iv[6];
-        }
         let mut v = Vec::from(&*h);
-        v.extend(iv.map(|word| self.constant_word(word)));
+        v.extend(compression_iv(bytes, last).map(|word| self.constant_word(word)));
         for round in 0..ROUNDS {
             let order = SIGMA[round % SIGMA.len()];
             for (positions, words) in MIX_COLUMNS.into_iter().zip(order.as_chunks::<2>().0) {
@@ -629,15 +648,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         let mut message: Vec<Cell> = preimage.iter().map(|nibble| nibble.0.clone()).collect();
         message.resize(word_count * NIBBLES, self.constants[0].clone());
         let message = message.as_chunks::<NIBBLES>().0;
-        let mut initial = IV;
-        initial[0] ^= PARAMETER_WORD;
-        for (word, personalization) in initial[6..]
-            .iter_mut()
-            .zip(personalization.as_chunks::<WORD_BYTES>().0)
-        {
-            *word ^= u64::from_le_bytes(*personalization);
-        }
-        let mut h: [Word; DIGEST_WORDS] = initial.map(|word| self.constant_word(word));
+        let mut h = initial_state(personalization).map(|word| self.constant_word(word));
         let blocks = message.as_chunks::<BLOCK_WORDS>().0;
         let last = blocks.len() - 1;
         for (index, block) in blocks.iter().enumerate() {
