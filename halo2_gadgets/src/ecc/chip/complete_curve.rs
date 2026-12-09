@@ -1,21 +1,21 @@
-//! Sinsemilla and scalar multiplication over complete point addition.
-//!
-//! The chip adds with [`CompleteAddChip`] alone, for circuits that may not rely on the
-//! incomplete additions of the Sinsemilla and ECC chips. It witnesses each Sinsemilla
-//! generator and each multiple of a base that a bit of the scalar selects, binds the
-//! witnessed point with a lookup or a gate, and adds it to an accumulator.
+//! Sinsemilla and scalar multiplication without a discrete-log hardness assumption.
 
-use super::{CompleteAddChip, CompleteAddConfig, EccPoint};
+use super::{
+    add_incomplete, mul, witness_point, CircuitVersion, CompleteAddChip, CompleteAddConfig,
+    EccPoint, NonIdentityEccPoint,
+};
 use crate::utilities::{
+    lookup_range_check::{LookupRangeCheck, PallasLookupRangeCheckConfig},
     reduction::CheckedBit,
     rigidity::{self, Witness},
 };
 use ff::{Field, PrimeField};
 use group::{Curve, CurveAffine as _, Group};
 use halo2_proofs::{
-    circuit::{Layouter, Value},
+    circuit::{AssignedCell, Layouter, Value},
     plonk::{
-        Advice, Assigned, Column, ConstraintSystem, Error, Expression, Fixed, Selector, TableColumn,
+        Advice, Assigned, Column, ConstraintSystem, Error, Expression, Fixed, Selector,
+        TableColumn, VirtualCells,
     },
     poly::Rotation,
 };
@@ -28,20 +28,28 @@ const HINTS: usize = 5;
 /// The number of scalar bits selecting each fixed-base multiple.
 const FIXED_WINDOW_BITS: usize = 4;
 const FIXED_WINDOW_VALUES: usize = 1 << FIXED_WINDOW_BITS;
+const FULL_WIDTH_WINDOWS: usize = (pallas::Scalar::NUM_BITS as usize).div_ceil(FIXED_WINDOW_BITS);
 
-/// Configuration of the complete-addition Sinsemilla and scalar-multiplication chip.
+/// Configuration for Sinsemilla, scalar multiplication and complete point addition.
 #[derive(Clone, Debug)]
 pub struct CompleteCurveConfig {
     add: CompleteAddConfig,
+    add_incomplete: add_incomplete::Config,
+    nonidentity_point: witness_point::Config,
+    mul: mul::Config,
     generator_table: [TableColumn; 4],
     pack_columns: [Column<Advice>; K],
     pack: Selector,
     lookup: Selector,
+    sinsemilla_step: Selector,
+    sinsemilla_end: Selector,
+    difference_product: Column<Advice>,
+    difference_product_inverse: Column<Advice>,
     select_variable: Selector,
     bit: Column<Advice>,
     point: [Column<Advice>; 2],
     window_bits: [Column<Advice>; FIXED_WINDOW_BITS],
-    fixed_window: [[Column<Fixed>; 2]; FIXED_WINDOW_VALUES - 1],
+    fixed_window: [[Column<Fixed>; 2]; FIXED_WINDOW_VALUES],
     select_fixed_window: Selector,
 }
 
@@ -53,7 +61,13 @@ impl CompleteCurveConfig {
         advices: [Column<Advice>; K],
     ) -> Self {
         let add = CompleteAddChip::configure(meta, std::array::from_fn(|i| advices[i]));
+        let add_incomplete =
+            add_incomplete::Config::configure(meta, advices[0], advices[1], advices[2], advices[3]);
+        let nonidentity_point = witness_point::Config::configure(meta, advices[0], advices[1]);
         let generator_table = std::array::from_fn(|_| meta.lookup_table_column());
+        let range_check =
+            PallasLookupRangeCheckConfig::configure(meta, advices[6], generator_table[1]);
+        let mul = mul::Config::configure(meta, add.add, range_check, advices);
         let bit = advices[0];
         let point = [advices[1], advices[2]];
         let window_bits = std::array::from_fn(|i| advices[5 + i]);
@@ -74,7 +88,7 @@ impl CompleteCurveConfig {
                 .enumerate()
                 .map(|(coordinate, column)| {
                     let selected = meta.query_advice(column, Rotation::cur());
-                    let difference = fixed_window.iter().zip(&monomials[1..]).fold(
+                    let difference = fixed_window.iter().zip(&monomials).fold(
                         selected,
                         |difference, (columns, monomial)| {
                             difference - meta.query_fixed(columns[coordinate]) * monomial.clone()
@@ -109,6 +123,27 @@ impl CompleteCurveConfig {
                 (y_p, y, false),
             ]
         });
+        let sinsemilla_step = meta.selector();
+        let sinsemilla_end = meta.selector();
+        let difference_product = advices[5];
+        let difference_product_inverse = advices[6];
+        meta.create_gate("Sinsemilla addend differences", |meta| {
+            let q = meta.query_selector(sinsemilla_step);
+            let difference = |meta: &mut VirtualCells<'_, pallas::Base>, rotation| {
+                meta.query_advice(add_incomplete.x_p, rotation)
+                    - meta.query_advice(add_incomplete.x_qr, rotation)
+            };
+            let product = meta.query_advice(difference_product, Rotation::cur());
+            let next_product = meta.query_advice(difference_product, Rotation(2));
+            [q * (next_product
+                - product * difference(meta, Rotation::cur()) * difference(meta, Rotation::next()))]
+        });
+        meta.create_gate("Sinsemilla differences are nonzero", |meta| {
+            let q = meta.query_selector(sinsemilla_end);
+            let product = meta.query_advice(difference_product, Rotation::cur());
+            let inverse = meta.query_advice(difference_product_inverse, Rotation::cur());
+            [q * (product * inverse - Expression::Constant(pallas::Base::ONE))]
+        });
         let select_variable = meta.selector();
         meta.create_gate("select variable point or identity", |meta| {
             let q = meta.query_selector(select_variable);
@@ -125,10 +160,17 @@ impl CompleteCurveConfig {
         });
         Self {
             add,
+            add_incomplete,
+            nonidentity_point,
+            mul,
             generator_table,
             pack_columns: advices,
             pack,
             lookup,
+            sinsemilla_step,
+            sinsemilla_end,
+            difference_product,
+            difference_product_inverse,
             select_variable,
             bit,
             point,
@@ -179,27 +221,37 @@ impl CompleteCurveConfig {
         )
     }
 
-    /// Hash checked message bits from the initial point `q` of a Sinsemilla domain,
-    /// evaluating both additions of each step completely.
+    /// Hash checked message bits from the initial point `q` of a Sinsemilla domain.
     ///
-    /// The specified Sinsemilla hash returns `⊥` if an operand is the identity or
-    /// if two operands have the same x-coordinate at either addition. This gadget
-    /// instead returns the mathematical group sum in those cases, which may be
-    /// the identity. This difference is intentional: an adversary who can solve
-    /// Pallas discrete logarithms could find exceptional inputs, and incomplete
-    /// addition constraints would leave their outputs underconstrained. Honest
-    /// Sinsemilla inputs hit an exceptional case with negligible probability.
+    /// Both additions in each step require distinct x-coordinates. The chip
+    /// proves this by checking that their differences have a nonzero product.
+    /// The domain point and looked-up generators are nonidentity. Adding two
+    /// such points with distinct x-coordinates also produces a nonidentity point.
+    ///
+    /// An exceptional input has no satisfying witness. A caller constructing
+    /// several outputs can precompute each commitment to detect exceptional
+    /// outputs before attempting a proof.
     pub fn sinsemilla_hash(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         q: pallas::Affine,
         message: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
-        let mut acc = self
-            .chip()
-            .witness_point_from_constant(layouter.namespace(|| "Sinsemilla Q"), q)?;
+        if message.is_empty() {
+            return self
+                .chip()
+                .witness_point_from_constant(layouter.namespace(|| "Sinsemilla Q"), q);
+        }
+        let initial = layouter.assign_region(
+            || "Sinsemilla Q",
+            |mut region| {
+                self.nonidentity_point
+                    .constant_point_non_id(q, 0, &mut region)
+            },
+        )?;
+        let mut generators = Vec::with_capacity(message.len().div_ceil(K));
         for bits in message.chunks(K) {
-            let generator = layouter.assign_region(
+            generators.push(layouter.assign_region(
                 || "Sinsemilla symbol",
                 |mut region| {
                     self.pack.enable(&mut region, 0)?;
@@ -249,17 +301,52 @@ impl CompleteCurveConfig {
                         1,
                         || coordinates.as_ref().map(|(_, y)| *y),
                     )?;
-                    Ok(EccPoint::from_coordinates_unchecked(x, y))
+                    Ok(NonIdentityEccPoint::from_coordinates_unchecked(x, y))
                 },
-            )?;
-            let sum = self.add(
-                layouter.namespace(|| "add Sinsemilla generator"),
-                &acc,
-                &generator,
-            )?;
-            acc = self.add(layouter.namespace(|| "add prior accumulator"), &sum, &acc)?;
+            )?);
         }
-        Ok(acc)
+        layouter.assign_region(
+            || "Sinsemilla additions",
+            |mut region| {
+                let mut acc = initial.clone();
+                let mut product = Value::known(Assigned::from(pallas::Base::ONE));
+                region.assign_advice_from_constant(
+                    || "initial product",
+                    self.difference_product,
+                    0,
+                    pallas::Base::ONE,
+                )?;
+                for (index, generator) in generators.iter().enumerate() {
+                    let row = 2 * index;
+                    self.sinsemilla_step.enable(&mut region, row)?;
+                    let sum =
+                        self.add_incomplete
+                            .assign_region(generator, &acc, row, &mut region)?;
+                    let next =
+                        self.add_incomplete
+                            .assign_region(&acc, &sum, row + 1, &mut region)?;
+                    product = product
+                        * (generator.x.value_field() - acc.x.value_field())
+                        * (acc.x.value_field() - sum.x.value_field());
+                    region.assign_advice(
+                        || "product of x-coordinate differences",
+                        self.difference_product,
+                        row + 2,
+                        || product,
+                    )?;
+                    acc = next;
+                }
+                let end = 2 * generators.len();
+                self.sinsemilla_end.enable(&mut region, end)?;
+                region.assign_advice(
+                    || "inverse of the product",
+                    self.difference_product_inverse,
+                    end,
+                    || product.map(|product| product.invert()),
+                )?;
+                Ok(acc.into())
+            },
+        )
     }
 
     /// Blind a Sinsemilla hash with `[randomness] r`, by a complete addition.
@@ -303,6 +390,31 @@ impl CompleteCurveConfig {
         value: Value<pallas::Affine>,
     ) -> Result<EccPoint, Error> {
         self.chip().witness_point(layouter, value)
+    }
+
+    /// Witness a nonidentity Pallas point.
+    pub fn nonidentity_point(
+        &self,
+        mut layouter: impl Layouter<pallas::Base>,
+        value: Value<pallas::Affine>,
+    ) -> Result<NonIdentityEccPoint, Error> {
+        layouter.assign_region(
+            || "witness nonidentity point",
+            |mut region| self.nonidentity_point.point_non_id(value, 0, &mut region),
+        )
+    }
+
+    /// Multiply a nonidentity base by the canonical integer represented by
+    /// a Pallas base-field cell, using the anchored Orchard scalar-mul gadget.
+    pub fn multiply_variable_base_field(
+        &self,
+        layouter: impl Layouter<pallas::Base>,
+        base: &NonIdentityEccPoint,
+        scalar: &AssignedCell<pallas::Base, pallas::Base>,
+    ) -> Result<EccPoint, Error> {
+        self.mul
+            .assign(layouter, scalar.clone(), base, CircuitVersion::AnchoredBase)
+            .map(|(point, _)| point)
     }
 
     /// Add two points with complete addition.
@@ -374,25 +486,42 @@ impl CompleteCurveConfig {
         }
     }
 
-    /// Multiply a fixed generator by checked little-endian scalar bits, selecting
-    /// one precomputed multiple for each four-bit window.
+    /// Multiply a fixed generator by checked little-endian scalar bits.
+    ///
+    /// With at most a full-width scalar's worth of windows, the lower windows
+    /// add nonexceptional offset multiples. Complete addition in the last window
+    /// accounts for the offset and allows an identity result.
     pub fn multiply(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         generator: pallas::Affine,
         bits: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
-        let mut acc = None;
+        if generator == pallas::Affine::identity() {
+            return self.identity(layouter);
+        }
+        let windows = bits.chunks(FIXED_WINDOW_BITS);
+        let num_windows = windows.len();
+        let use_offsets = num_windows <= FULL_WIDTH_WINDOWS;
+        let mut acc: Option<EccPoint> = None;
         let mut power = pallas::Point::from(generator);
-        for window in bits.chunks(FIXED_WINDOW_BITS) {
+        let mut correction = pallas::Point::identity();
+        for (index, window) in windows.enumerate() {
+            let incomplete = use_offsets && index + 1 < num_windows;
             let mut multiples = [pallas::Point::identity(); FIXED_WINDOW_VALUES];
+            if incomplete {
+                multiples[0] = power.double();
+                correction += multiples[0];
+            } else {
+                multiples[0] = -correction;
+            }
             for digit in 1..FIXED_WINDOW_VALUES {
                 multiples[digit] = multiples[digit - 1] + power;
             }
             let mut table = [pallas::Affine::identity(); FIXED_WINDOW_VALUES];
             pallas::Point::batch_normalize(&multiples, &mut table);
-            // The zero digit encodes the identity. Interpolate each coordinate
-            // as a multilinear polynomial in the checked window bits.
+            // Interpolate each coordinate as a multilinear polynomial in the
+            // checked window bits.
             let mut coefficients = table.map(|point| {
                 let xy: Option<pasta_curves::arithmetic::Coordinates<pallas::Affine>> =
                     point.coordinates().into();
@@ -434,7 +563,7 @@ impl CompleteCurveConfig {
                             )?;
                         }
                     }
-                    for (coordinates, columns) in coefficients[1..].iter().zip(self.fixed_window) {
+                    for (coordinates, columns) in coefficients.iter().zip(self.fixed_window) {
                         for (&coordinate, column) in coordinates.iter().zip(columns) {
                             region.assign_fixed(
                                 || "fixed-base window coefficient",
@@ -470,6 +599,24 @@ impl CompleteCurveConfig {
                 },
             )?;
             acc = Some(match acc {
+                Some(acc) if incomplete => {
+                    // At lower window i, the accumulator's integer multiplier
+                    // is at most 17 * (16^i - 1) / 15 < 2 * 16^i. The next
+                    // multiplier is at least 2 * 16^i. Both are positive and
+                    // their sum is less than 2^253 < the Pallas group order,
+                    // since i <= 62. The operands are neither equal nor opposite.
+                    let acc = NonIdentityEccPoint::from_coordinates_unchecked(acc.x, acc.y);
+                    let point = NonIdentityEccPoint::from_coordinates_unchecked(point.x, point.y);
+                    layouter
+                        .assign_region(
+                            || "incomplete fixed-base addition",
+                            |mut region| {
+                                self.add_incomplete
+                                    .assign_region(&point, &acc, 0, &mut region)
+                            },
+                        )?
+                        .into()
+                }
                 Some(acc) => self.add(
                     layouter.namespace(|| "complete scalar addition"),
                     &acc,
@@ -744,6 +891,8 @@ mod tests {
             (generator, vec![true]),
             (generator, vec![false, true]),
             (generator, vec![true, true]),
+            (generator, vec![false; SCALAR_BITS]),
+            (generator, vec![true; SCALAR_WORDS * WORD_BITS]),
             (generator, bits(full, SCALAR_BITS)),
             (pallas::Point::identity(), bits(full, SCALAR_BITS)),
         ] {
@@ -799,18 +948,15 @@ mod tests {
             let words =
                 reduction.witness_words(&mut layouter, "zero symbol", Value::known([0u64]))?;
             let bits = reduction.limb_bits(layouter.namespace(|| "symbol bits"), &words)?;
-            let point = curve.sinsemilla_hash(
-                layouter.namespace(|| "complete Sinsemilla"),
-                self.q,
-                &bits[..K],
-            )?;
+            let point =
+                curve.sinsemilla_hash(layouter.namespace(|| "Sinsemilla"), self.q, &bits[..K])?;
             layouter.constrain_instance(point.x().cell(), result, 0)?;
             layouter.constrain_instance(point.y().cell(), result, 1)
         }
     }
 
     #[test]
-    fn complete_sinsemilla_defines_exceptional_cases() {
+    fn sinsemilla_rejects_exceptional_cases() {
         let (x, y) = SINSEMILLA_S[0];
         let generator = pallas::Affine::from_xy(x, y).unwrap();
         let generator = pallas::Point::from(generator);
@@ -818,11 +964,100 @@ mod tests {
         // Identity Q, opposite first addends, and opposite second addends.
         // In the last case the complete result itself is the identity.
         for q in [pallas::Point::identity(), -generator, -(generator * half)] {
-            let expected = coordinates((q + generator + q).to_affine()).to_vec();
             let circuit = OneSymbolCircuit { q: q.to_affine() };
-            MockProver::run(ROW_LOG, &circuit, vec![expected])
-                .unwrap()
-                .assert_satisfied();
+            assert!(matches!(
+                MockProver::run(ROW_LOG, &circuit, vec![vec![pallas::Base::ZERO; 2]]),
+                Err(Error::Synthesis)
+            ));
+        }
+    }
+
+    /// Exercise the constraints directly, bypassing the native addition
+    /// helper's early error on an exceptional point.
+    #[derive(Clone, Copy)]
+    struct SinsemillaDifferencesCircuit {
+        differences: [pallas::Base; 2],
+        claimed_product: pallas::Base,
+    }
+
+    impl Circuit<pallas::Base> for SinsemillaDifferencesCircuit {
+        type Config = <OneSymbolCircuit as Circuit<pallas::Base>>::Config;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            *self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            OneSymbolCircuit::configure(meta)
+        }
+
+        fn synthesize(
+            &self,
+            (curve, _, _): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            curve.load(&mut layouter)?;
+            layouter.assign_region(
+                || "Sinsemilla difference product",
+                |mut region| {
+                    curve.sinsemilla_step.enable(&mut region, 0)?;
+                    curve.sinsemilla_end.enable(&mut region, 2)?;
+                    for (row, difference) in self.differences.into_iter().enumerate() {
+                        region.assign_advice(
+                            || "x_p",
+                            curve.add_incomplete.x_p,
+                            row,
+                            || Value::known(difference),
+                        )?;
+                        region.assign_advice(
+                            || "x_q",
+                            curve.add_incomplete.x_qr,
+                            row,
+                            || Value::known(pallas::Base::ZERO),
+                        )?;
+                    }
+                    region.assign_advice_from_constant(
+                        || "initial product",
+                        curve.difference_product,
+                        0,
+                        pallas::Base::ONE,
+                    )?;
+                    let product = self.claimed_product;
+                    region.assign_advice(
+                        || "final product",
+                        curve.difference_product,
+                        2,
+                        || Value::known(product),
+                    )?;
+                    region.assign_advice(
+                        || "claimed inverse",
+                        curve.difference_product_inverse,
+                        2,
+                        || Value::known(product.invert().unwrap_or(pallas::Base::ZERO)),
+                    )?;
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn sinsemilla_cannot_prove_a_zero_difference() {
+        use pallas::Base;
+        for (differences, claimed_product, accepted) in [
+            ([Base::from(2), Base::from(3)], Base::from(6), true),
+            ([Base::ZERO, Base::from(3)], Base::ZERO, false),
+            ([Base::from(2), Base::ZERO], Base::ZERO, false),
+            ([Base::ZERO, Base::from(3)], Base::ONE, false),
+            ([Base::from(2), Base::ZERO], Base::ONE, false),
+        ] {
+            let circuit = SinsemillaDifferencesCircuit {
+                differences,
+                claimed_product,
+            };
+            let prover = MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap();
+            assert_eq!(prover.verify().is_ok(), accepted);
         }
     }
 

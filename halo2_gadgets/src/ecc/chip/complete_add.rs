@@ -12,7 +12,7 @@ use super::{add, witness_point, EccPoint};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompleteAddConfig {
     point: witness_point::PointConfig,
-    add: add::Config,
+    pub(super) add: add::Config,
 }
 
 /// A chip for witnessing Pallas points and adding them, including the identity.
