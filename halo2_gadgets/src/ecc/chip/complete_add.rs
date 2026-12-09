@@ -17,7 +17,7 @@ pub struct CompleteAddConfig {
 
 /// A chip for witnessing Pallas points and adding them, including the identity.
 ///
-/// This chip uses nine advice columns. It configures no lookup tables and
+/// This chip uses seven advice columns. It configures no lookup tables and
 /// allocates no fixed columns.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompleteAddChip {
@@ -41,16 +41,13 @@ impl CompleteAddChip {
     /// Configures point witnessing and complete addition.
     ///
     /// The first four advice columns carry point coordinates and become
-    /// equality-enabled. The remaining five carry the addition witnesses.
+    /// equality-enabled. The next three carry the identity indicators.
     pub fn configure(
         meta: &mut ConstraintSystem<pallas::Base>,
         advices: [Column<Advice>; 9],
     ) -> CompleteAddConfig {
-        let [x_p, y_p, x_qr, y_qr, lambda, alpha, beta, gamma, delta] = advices;
-        let point = witness_point::PointConfig::configure(meta, x_p, y_p);
-        let add = add::Config::configure(
-            meta, x_p, y_p, x_qr, y_qr, lambda, alpha, beta, gamma, delta,
-        );
+        let point = witness_point::PointConfig::configure(meta, advices[0], advices[1]);
+        let add = add::Config::configure_compact(meta, advices);
         CompleteAddConfig { point, add }
     }
 

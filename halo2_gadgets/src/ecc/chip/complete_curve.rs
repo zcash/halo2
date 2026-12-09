@@ -55,7 +55,7 @@ pub struct CompleteCurveConfig {
 
 impl CompleteCurveConfig {
     /// Configures the chip over one advice column per bit of a Sinsemilla symbol, which
-    /// the caller equality-enables. Complete addition uses the first nine.
+    /// the caller equality-enables. Complete addition uses the first seven.
     pub fn configure(
         meta: &mut ConstraintSystem<pallas::Base>,
         advices: [Column<Advice>; K],
@@ -180,7 +180,8 @@ impl CompleteCurveConfig {
         }
     }
 
-    /// Coordinate and hint columns of the complete-addition gate.
+    /// Coordinate and auxiliary columns for complete addition.
+    /// The first three auxiliary columns carry identity indicators.
     pub fn addition_columns(&self) -> ([Column<Advice>; COORDINATES], [Column<Advice>; HINTS]) {
         (
             std::array::from_fn(|coordinate| self.pack_columns[coordinate]),
