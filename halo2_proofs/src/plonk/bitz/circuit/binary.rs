@@ -7,37 +7,46 @@ use pasta_curves::Fp;
 
 use super::layout::CellAddress;
 
-/// An affine form over committed bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Wire {
+    Witness(u32),
+    Derived(u32),
+}
+
+/// An affine form over committed bits and earlier derived forms.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Affine {
     pub(crate) constant: bool,
-    pub(crate) slots: Vec<u32>,
+    pub(crate) wires: Vec<Wire>,
 }
 
 impl Affine {
-    fn bit(slot: u32) -> Self {
+    fn bit(wire: Wire) -> Self {
         Self {
             constant: false,
-            slots: vec![slot],
+            wires: vec![wire],
         }
     }
 
     fn xor(mut self, rhs: &Self) -> Self {
         self.constant ^= rhs.constant;
-        for &slot in &rhs.slots {
-            if let Some(index) = self.slots.iter().position(|&other| slot == other) {
-                self.slots.swap_remove(index);
+        for &wire in &rhs.wires {
+            if let Some(index) = self.wires.iter().position(|&other| wire == other) {
+                self.wires.swap_remove(index);
             } else {
-                self.slots.push(slot);
+                self.wires.push(wire);
             }
         }
         self
     }
 
-    pub(crate) fn evaluate(&self, bits: &[bool]) -> bool {
-        self.slots
-            .iter()
-            .fold(self.constant, |sum, &slot| sum ^ bits[slot as usize])
+    pub(crate) fn evaluate(&self, bits: &[bool], derived: &[bool]) -> bool {
+        self.wires.iter().fold(self.constant, |sum, &wire| {
+            sum ^ match wire {
+                Wire::Witness(slot) => bits[slot as usize],
+                Wire::Derived(index) => derived[index as usize],
+            }
+        })
     }
 }
 
@@ -57,7 +66,7 @@ impl BinaryWire {
         Self {
             value: Affine {
                 constant: value,
-                slots: Vec::new(),
+                wires: Vec::new(),
             },
             owner: None,
         }
@@ -83,6 +92,7 @@ pub(crate) struct Gate {
     pub(crate) output: u32,
     pub(crate) linear: Affine,
     pub(crate) product: Option<[Affine; 2]>,
+    derived_count: usize,
 }
 
 /// A contiguous, little-endian group of bits bound to a field cell.
@@ -102,6 +112,7 @@ pub(crate) struct Binding {
 pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
     pub(crate) products: Vec<usize>,
+    pub(crate) derived: Vec<Affine>,
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
@@ -132,25 +143,55 @@ impl BinaryCircuit {
         for (&slot, &value) in self.inputs.iter().zip(values) {
             bits[slot as usize] = value;
         }
+        let mut derived = Vec::with_capacity(self.derived.len());
         for gate in &self.gates {
+            self.evaluate_through(&bits, &mut derived, gate.derived_count);
             let product = gate
                 .product
                 .as_ref()
-                .is_some_and(|[a, b]| a.evaluate(&bits) & b.evaluate(&bits));
-            bits[gate.output as usize] = gate.linear.evaluate(&bits) ^ product;
+                .is_some_and(|[a, b]| a.evaluate(&bits, &derived) & b.evaluate(&bits, &derived));
+            bits[gate.output as usize] = gate.linear.evaluate(&bits, &derived) ^ product;
         }
         Ok(bits)
     }
 
+    fn evaluate_through(&self, bits: &[bool], derived: &mut Vec<bool>, count: usize) {
+        for affine in &self.derived[derived.len()..count] {
+            derived.push(affine.evaluate(bits, derived));
+        }
+    }
+
+    pub(crate) fn derived_values(&self, bits: &[bool]) -> Vec<bool> {
+        let mut derived = Vec::with_capacity(self.derived.len());
+        self.evaluate_through(bits, &mut derived, self.derived.len());
+        derived
+    }
+
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
+        let has_derived = !self.derived.is_empty();
         let affine = |hash: &mut blake3::Hasher, value: &Affine| {
             hash.update(&[u8::from(value.constant)]);
-            hash.update(&(value.slots.len() as u64).to_le_bytes());
-            for slot in &value.slots {
-                hash.update(&slot.to_le_bytes());
+            hash.update(&(value.wires.len() as u64).to_le_bytes());
+            for &wire in &value.wires {
+                let (tag, index) = match wire {
+                    Wire::Witness(slot) => (0, slot),
+                    Wire::Derived(index) => (1, index),
+                };
+                if has_derived {
+                    hash.update(&[tag]);
+                }
+                hash.update(&index.to_le_bytes());
             }
         };
-        hash.update(b"bitz-binary-circuit-v1");
+        if has_derived {
+            hash.update(b"bitz-binary-circuit-v2");
+            hash.update(&(self.derived.len() as u64).to_le_bytes());
+            for value in &self.derived {
+                affine(hash, value);
+            }
+        } else {
+            hash.update(b"bitz-binary-circuit-v1");
+        }
         hash.update(&(self.bits as u64).to_le_bytes());
         hash.update(&(self.inputs.len() as u64).to_le_bytes());
         for slot in &self.inputs {
@@ -159,6 +200,9 @@ impl BinaryCircuit {
         hash.update(&(self.gates.len() as u64).to_le_bytes());
         for gate in &self.gates {
             hash.update(&gate.output.to_le_bytes());
+            if has_derived {
+                hash.update(&(gate.derived_count as u64).to_le_bytes());
+            }
             affine(hash, &gate.linear);
             hash.update(&[u8::from(gate.product.is_some())]);
             if let Some([left, right]) = &gate.product {
@@ -215,12 +259,10 @@ impl BinaryCircuitBuilder {
                 return Err("binary wire belongs to another builder");
             }
         }
-        if wire
-            .value
-            .slots
-            .iter()
-            .any(|&slot| slot as usize >= self.circuit.bits)
-        {
+        if wire.value.wires.iter().any(|&wire| match wire {
+            Wire::Witness(slot) => slot as usize >= self.circuit.bits,
+            Wire::Derived(index) => index as usize >= self.circuit.derived.len(),
+        }) {
             return Err("binary wire index out of range");
         }
         Ok(())
@@ -242,7 +284,7 @@ impl BinaryCircuitBuilder {
 
     fn wire(&self, slot: u32) -> BinaryWire {
         BinaryWire {
-            value: Affine::bit(slot),
+            value: Affine::bit(Wire::Witness(slot)),
             owner: Some(self.owner.clone()),
         }
     }
@@ -259,6 +301,28 @@ impl BinaryCircuitBuilder {
         self.validate(left)?;
         self.validate(right)?;
         left.clone().xor(right)
+    }
+
+    /// Retain an affine expression as a single wire without committing another bit.
+    ///
+    /// A derived wire can be used in later gates and affine expressions. Use
+    /// [`Self::assign`] to give it a committed slot when binding it to a field cell.
+    pub fn derive(&mut self, wire: BinaryWire) -> Result<BinaryWire, &'static str> {
+        self.validate(&wire)?;
+        if wire.value.wires.len() <= 1 {
+            return Ok(wire);
+        }
+        let index = self
+            .circuit
+            .derived
+            .len()
+            .try_into()
+            .map_err(|_| "too many binary derivations")?;
+        self.circuit.derived.push(wire.value);
+        Ok(BinaryWire {
+            value: Affine::bit(Wire::Derived(index)),
+            owner: Some(self.owner.clone()),
+        })
     }
 
     /// Allocate a gate computing the AND of two bits or affine expressions.
@@ -287,12 +351,12 @@ impl BinaryCircuitBuilder {
         let mut linear = linear.value;
         let mut product = product.map(|[left, right]| [left.value, right.value]);
         if let Some([left, right]) = &product {
-            if left.slots.is_empty() {
+            if left.wires.is_empty() {
                 if left.constant {
                     linear = linear.xor(right);
                 }
                 product = None;
-            } else if right.slots.is_empty() {
+            } else if right.wires.is_empty() {
                 if right.constant {
                     linear = linear.xor(left);
                 }
@@ -307,6 +371,7 @@ impl BinaryCircuitBuilder {
             output,
             linear,
             product,
+            derived_count: self.circuit.derived.len(),
         });
         Ok(self.wire(output))
     }
@@ -317,8 +382,8 @@ impl BinaryCircuitBuilder {
     /// before using it in a contiguous group of bound bits.
     pub fn wire_index(&self, wire: &BinaryWire) -> Result<usize, &'static str> {
         self.validate(wire)?;
-        match (wire.value.constant, wire.value.slots.as_slice()) {
-            (false, [slot]) => Ok(*slot as usize),
+        match (wire.value.constant, wire.value.wires.as_slice()) {
+            (false, [Wire::Witness(slot)]) => Ok(*slot as usize),
             _ => Err("binary wire is not an allocated slot"),
         }
     }
@@ -351,6 +416,35 @@ impl BinaryCircuitBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derived_forms_evaluate_across_committed_gates() {
+        let mut builder = BinaryCircuit::builder();
+        let a = builder.input().unwrap();
+        let b = builder.input().unwrap();
+        let parity = builder.derive(a.clone().xor(&b).unwrap()).unwrap();
+        assert!(builder.wire_index(&parity).is_err());
+        let product = builder.and(&parity, &a).unwrap();
+        let shifted = product
+            .clone()
+            .xor(&parity)
+            .unwrap()
+            .xor(&BinaryWire::constant(true))
+            .unwrap();
+        let shifted = builder.derive(shifted).unwrap();
+        let output = builder.assign(shifted, None).unwrap();
+        let index = builder.wire_index(&output).unwrap();
+        let circuit = builder.build();
+        assert_eq!(circuit.bit_count(), 4);
+        assert_eq!(circuit.derived.len(), 2);
+        for a in [false, true] {
+            for b in [false, true] {
+                let bits = circuit.evaluate(&[a, b]).unwrap();
+                let parity = a ^ b;
+                assert_eq!(bits[index], (parity & a) ^ parity ^ true);
+            }
+        }
+    }
 
     #[test]
     fn empty_affine_and_product_circuits_evaluate() {

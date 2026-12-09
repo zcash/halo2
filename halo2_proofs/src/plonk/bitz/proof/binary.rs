@@ -5,7 +5,10 @@ use maybe_rayon::prelude::*;
 use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
     binary_field::{equality_table as eq_table, F128 as Gf},
-    circuit::{binary::Affine, relation::Packed},
+    circuit::{
+        binary::{Affine, Wire},
+        relation::Packed,
+    },
     pcs::{Shape, SumClaimGf},
     transcript::Blake3Transcript,
     BinaryCircuit,
@@ -43,11 +46,13 @@ impl BinaryProof {
             return Err("binary opening shape mismatch");
         }
         let bits: Vec<_> = (start..end).map(|index| packed.bit(index)).collect();
+        let derived = relation.derived_values(&bits);
         let linear = (&relation.gates)
             .into_par_iter()
             .zip(&weights)
             .filter_map(|(gate, &weight)| {
-                (gate.linear.evaluate(&bits) ^ bits[gate.output as usize]).then_some(weight)
+                (gate.linear.evaluate(&bits, &derived) ^ bits[gate.output as usize])
+                    .then_some(weight)
             })
             .the_best_reduce(|| Gf::ZERO, |a, b| a + b)
             .unwrap_or(Gf::ZERO);
@@ -57,8 +62,12 @@ impl BinaryProof {
             .into_par_iter()
             .map(|&i| {
                 let [a, b] = relation.gates[i].product.as_ref().expect("product gate");
-                let a = if a.evaluate(&bits) { Gf::ONE } else { Gf::ZERO };
-                let b = if b.evaluate(&bits) {
+                let a = if a.evaluate(&bits, &derived) {
+                    Gf::ONE
+                } else {
+                    Gf::ZERO
+                };
+                let b = if b.evaluate(&bits, &derived) {
                     weights[i]
                 } else {
                     Gf::ZERO
@@ -156,9 +165,12 @@ fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) ->
     eq_table(&point)
 }
 
-fn accumulate(coefficients: &mut [Gf], affine: &Affine, weight: Gf) -> Gf {
-    for &slot in &affine.slots {
-        coefficients[slot as usize] += weight;
+fn accumulate(coefficients: &mut [Gf], derived: &mut [Gf], affine: &Affine, weight: Gf) -> Gf {
+    for &wire in &affine.wires {
+        match wire {
+            Wire::Witness(slot) => coefficients[slot as usize] += weight,
+            Wire::Derived(index) => derived[index as usize] += weight,
+        }
     }
     if affine.constant {
         weight
@@ -177,16 +189,27 @@ fn project(
     mut target: Gf,
 ) -> Option<SumClaimGf> {
     let mut coefficients = vec![Gf::ZERO; relation.bits];
+    let mut derived = vec![Gf::ZERO; relation.derived.len()];
     for (gate, &weight) in relation.gates.iter().zip(weights) {
         coefficients[gate.output as usize] += weight;
-        target += accumulate(&mut coefficients, &gate.linear, weight);
+        target += accumulate(&mut coefficients, &mut derived, &gate.linear, weight);
     }
     // Bind both terminal product evaluations, including the right gate weight.
     let eta_squared = eta * eta;
     for (&i, weight) in relation.products.iter().zip(eq_table(point)) {
         let [left, right] = relation.gates[i].product.as_ref().expect("product gate");
-        target += accumulate(&mut coefficients, left, eta * weight);
-        target += accumulate(&mut coefficients, right, eta_squared * weight * weights[i]);
+        target += accumulate(&mut coefficients, &mut derived, left, eta * weight);
+        target += accumulate(
+            &mut coefficients,
+            &mut derived,
+            right,
+            eta_squared * weight * weights[i],
+        );
+    }
+    // Substitute each derived definition once in reverse construction order.
+    for (i, affine) in relation.derived.iter().enumerate().rev() {
+        let weight = derived[i];
+        target += accumulate(&mut coefficients, &mut derived, affine, weight);
     }
 
     // Project the contiguous binary slice into one factored term per column.
