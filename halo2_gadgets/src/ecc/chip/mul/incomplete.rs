@@ -4,7 +4,7 @@ use crate::utilities::bool_check;
 
 use group::ff::PrimeField;
 use halo2_proofs::{
-    circuit::{Region, Value},
+    circuit::{Cell, Region, Value},
     plonk::{
         Advice, Column, ConstraintSystem, Constraints, Error, Expression, Selector, VirtualCells,
     },
@@ -220,16 +220,18 @@ impl<const NUM_BITS: usize> Config<NUM_BITS> {
     /// We perform incomplete addition on all but the last three bits of the
     /// decomposed scalar.
     /// We split the bits in the incomplete addition range into "hi" and "lo"
-    /// halves and process them side by side, using the same rows but with
-    /// non-overlapping columns. The base is never the identity point even at
-    /// the boundary between halves.
+    /// halves and process them side by side, sharing the parent's base-coordinate
+    /// cells but using separate columns for each half's working values. The base is
+    /// never the identity point, even at the boundary between halves.
     /// Returns (x, y, z).
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::type_complexity)]
     pub(super) fn double_and_add(
         &self,
         region: &mut Region<'_, pallas::Base>,
         offset: usize,
         base: &NonIdentityEccPoint,
+        first_base_cells: (Cell, Cell),
         bits: &[Value<bool>],
         acc: (X<pallas::Base>, Y<pallas::Base>, Z<pallas::Base>),
         circuit_version: CircuitVersion,
@@ -306,34 +308,13 @@ impl<const NUM_BITS: usize> Config<NUM_BITS> {
             z = region.assign_advice(|| "z", self.z, row + offset, || z_val)?;
             zs.push(Z(z.clone()));
 
-            // Assign `x_p`, `y_p`.
-            //
-            // The `q_mul_2` gate only constrains `(x_p, y_p)` to be *constant* across the
-            // incomplete-addition rows; it does not by itself tie them to the real `base`.
-            // The fixed circuit therefore `copy_advice`s `base` into the first loop row, so
-            // the `q_mul_2` constancy propagates the equality to every loop row, forcing the
-            // per-iteration base to equal `base`. `InsecureUnanchoredBase` reproduces the prior
-            // behaviour (no anchor) and exists only to rebuild the historical verifying key.
-            match circuit_version {
-                CircuitVersion::AnchoredBase if row == 0 => {
-                    base.x.copy_advice(
-                        || "anchor x_p to base",
-                        region,
-                        self.double_and_add.x_p,
-                        row + offset,
-                    )?;
-                    base.y
-                        .copy_advice(|| "anchor y_p to base", region, self.y_p, row + offset)?;
-                }
-                _ => {
-                    region.assign_advice(
-                        || "x_p",
-                        self.double_and_add.x_p,
-                        row + offset,
-                        || x_p,
-                    )?;
-                    region.assign_advice(|| "y_p", self.y_p, row + offset, || y_p)?;
-                }
+            // q_mul_2 enforces constancy, not equality to the supplied base. Anchor the
+            // parent's first loop row at the same point in each half's copy sequence as
+            // before. The historical unanchored circuit must not emit these constraints.
+            if row == 0 && matches!(circuit_version, CircuitVersion::AnchoredBase) {
+                let (x, y) = first_base_cells;
+                region.constrain_equal(x, base.x.cell())?;
+                region.constrain_equal(y, base.y.cell())?;
             }
 
             // If the bit is set, use `y`; if the bit is not set, use `-y`
