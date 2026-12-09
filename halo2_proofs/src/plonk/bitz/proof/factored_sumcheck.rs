@@ -9,6 +9,7 @@ use pasta_curves::pallas::Base as Fp;
 
 use super::{
     codec::take,
+    masked_pallas::{Affine, Exchange},
     sumcheck::{
         absorb, arity, check_work, dot_round, eq_table, fold, grind, sample, SumcheckField,
     },
@@ -56,16 +57,12 @@ impl Layout {
         }
     }
 
-    pub(super) fn prove(
-        &self,
-        terms: &[Product],
-        equations: &[Fp],
-        witness: &[Fp],
-        mut claim: Fp,
-        transcript: &mut Blake3Transcript,
-    ) -> Result<(Proof, Vec<Fp>), &'static str> {
-        let mut groups: Vec<Vec<Vec<Fp>>> = self
-            .groups
+    pub(super) fn terminal_products(&self) -> usize {
+        self.terminals - self.groups.len()
+    }
+
+    fn tables(&self, terms: &[Product], equations: &[Fp], witness: &[Fp]) -> Vec<Vec<Vec<Fp>>> {
+        self.groups
             .iter()
             .map(|group| {
                 let mut factors: Vec<_> = (0..group.degree)
@@ -84,7 +81,18 @@ impl Layout {
                 }
                 factors
             })
-            .collect();
+            .collect()
+    }
+
+    pub(super) fn prove(
+        &self,
+        terms: &[Product],
+        equations: &[Fp],
+        witness: &[Fp],
+        mut claim: Fp,
+        transcript: &mut Blake3Transcript,
+    ) -> Result<(Proof, Vec<Fp>), &'static str> {
+        let mut groups = self.tables(terms, equations, witness);
 
         let mut rounds = Vec::with_capacity(self.rounds);
         let mut point = Vec::with_capacity(self.rounds);
@@ -110,6 +118,58 @@ impl Layout {
             return Err("batched Pallas gate constraints fail");
         }
         Ok((proof, point))
+    }
+
+    pub(super) fn reduce_masked(
+        &self,
+        terms: &[Product],
+        equations: &[Fp],
+        witness: Option<&[Fp]>,
+        mut claim: Affine,
+        exchange: &mut Exchange<'_>,
+    ) -> Option<(Vec<Fp>, Vec<Affine>)> {
+        let mut tables = witness.map(|witness| self.tables(terms, equations, witness));
+        let mut point = Vec::with_capacity(self.rounds);
+        for _ in 0..self.rounds {
+            let coefficients = tables.as_ref().map(|groups| {
+                let mut coefficients = vec![Fp::ZERO; self.degree];
+                for group in groups {
+                    add_coefficients(group, &mut coefficients);
+                }
+                coefficients
+            });
+            let masked = (0..self.degree)
+                .map(|i| exchange.private(coefficients.as_ref().map(|c| c[i])))
+                .collect::<Option<Vec<_>>>()?;
+            let at = exchange.grind()?;
+            claim = claim.scale(at);
+            claim.add_scaled(&masked[0], Fp::ONE - at.double());
+            let mut power = at.square();
+            for coefficient in &masked[1..] {
+                claim.add_scaled(coefficient, power - at);
+                power *= at;
+            }
+            point.push(at);
+            for table in tables.iter_mut().flatten().flatten() {
+                *table = fold(std::mem::take(table), at);
+            }
+        }
+
+        let mut factors = Vec::with_capacity(self.terminals);
+        let mut terminal = Affine::public(Fp::ZERO);
+        for (i, group) in self.groups.iter().enumerate() {
+            let mut product = exchange.private(tables.as_ref().map(|g| g[i][0][0]))?;
+            factors.push(product.clone());
+            for j in 1..group.degree {
+                let factor = exchange.private(tables.as_ref().map(|g| g[i][j][0]))?;
+                product = exchange.mul(&product, &factor)?;
+                factors.push(factor);
+            }
+            terminal.add_scaled(&product, Fp::ONE);
+        }
+        terminal.add_scaled(&claim, -Fp::ONE);
+        exchange.constrain(terminal);
+        Some((point, factors))
     }
 
     pub(super) fn verify(
@@ -161,17 +221,31 @@ impl Layout {
         eta: Fp,
         batch: &mut Batch,
     ) -> Fp {
-        let eq = eq_table(point);
-        let mut available = proof.values.as_slice();
-        let mut power = Fp::ONE;
         let mut claim = Fp::ZERO;
+        self.project_factors(terms, point, eta, batch, |i, weight| {
+            claim += proof.values[i] * weight
+        });
+        claim
+    }
+
+    pub(super) fn project_factors(
+        &self,
+        terms: &[Product],
+        point: &[Fp],
+        eta: Fp,
+        batch: &mut Batch,
+        mut project: impl FnMut(usize, Fp),
+    ) {
+        let eq = eq_table(point);
+        let mut next = 0;
+        let mut power = Fp::ONE;
         for group in &self.groups {
-            let (values, rest) = available.split_at(group.degree);
             let mut weights = Vec::with_capacity(group.degree);
-            for &value in values {
+            for _ in 0..group.degree {
                 power *= eta;
                 weights.push(power);
-                claim += value * power;
+                project(next, power);
+                next += 1;
             }
             for (term, &w) in terms[group.terms.clone()].iter().zip(&eq) {
                 let last = w * batch.equations[term.equation] * term.factors.coefficient;
@@ -182,9 +256,7 @@ impl Layout {
                     }
                 }
             }
-            available = rest;
         }
-        claim
     }
 
     pub(super) fn read(&self, bytes: &mut &[u8]) -> Option<Proof> {
