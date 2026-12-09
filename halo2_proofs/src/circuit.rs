@@ -15,6 +15,9 @@ pub use floor_planner::single_pass::SimpleFloorPlanner;
 
 pub mod layouter;
 
+#[cfg(test)]
+mod tests;
+
 mod table_layouter;
 pub use table_layouter::TableLayouter;
 
@@ -185,8 +188,13 @@ where
         A: Fn() -> AR,
         AR: Into<String>,
     {
-        let assigned_cell =
-            region.assign_advice(annotation, column, offset, || self.value.clone())?;
+        let assigned_cell = region.assign_advice_with_metadata(
+            annotation,
+            column,
+            offset,
+            || self.value.clone(),
+            Some(self.cell()),
+        )?;
         region.constrain_equal(assigned_cell.cell(), self.cell())?;
 
         Ok(assigned_cell)
@@ -239,7 +247,24 @@ impl<'r, F: Field> Region<'r, F> {
         annotation: A,
         column: Column<Advice>,
         offset: usize,
+        to: V,
+    ) -> Result<AssignedCell<VR, F>, Error>
+    where
+        V: FnMut() -> Value<VR> + 'v,
+        for<'vr> Assigned<F>: From<&'vr VR>,
+        A: Fn() -> AR,
+        AR: Into<String>,
+    {
+        self.assign_advice_with_metadata(annotation, column, offset, to, None)
+    }
+
+    pub(crate) fn assign_advice_with_metadata<'v, V, VR, A, AR>(
+        &'v mut self,
+        annotation: A,
+        column: Column<Advice>,
+        offset: usize,
         mut to: V,
+        copied_from: Option<Cell>,
     ) -> Result<AssignedCell<VR, F>, Error>
     where
         V: FnMut() -> Value<VR> + 'v,
@@ -248,14 +273,18 @@ impl<'r, F: Field> Region<'r, F> {
         AR: Into<String>,
     {
         let mut value = Value::unknown();
-        let cell =
-            self.region
-                .assign_advice(&|| annotation().into(), column, offset, &mut || {
-                    let v = to();
-                    let value_f = v.to_field();
-                    value = v;
-                    value_f
-                })?;
+        let cell = self.region.assign_advice(
+            &|| annotation().into(),
+            column,
+            offset,
+            &mut || {
+                let v = to();
+                let value_f = v.to_field();
+                value = v;
+                value_f
+            },
+            copied_from,
+        )?;
 
         Ok(AssignedCell {
             value,

@@ -194,9 +194,25 @@ fn equal_writes_in_different_regions_are_an_error() {
     // Replay the backend events of a planner that misplaced a second region. Even
     // identical region names, identical values, and an existing equality constraint
     // do not permit two regions to write the same physical cell.
+    let cell = crate::circuit::layouter::RegionLayouter::<Fp>::assign_advice(
+        &mut crate::circuit::layouter::RegionShape::new(1.into()),
+        &|| "second writer".to_owned(),
+        column,
+        0,
+        &mut Value::unknown,
+        None,
+    )
+    .unwrap();
     prover.enter_region(|| "valid cell use");
     prover
-        .assign_advice(|| "second writer", column, 0, || Value::known(Fp::from(5)))
+        .assign_advice(
+            || "second writer",
+            column,
+            0,
+            || Value::known(Fp::from(5)),
+            cell,
+            None,
+        )
         .unwrap();
     prover.exit_region();
     assert_eq!(

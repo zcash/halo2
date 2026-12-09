@@ -7,6 +7,13 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 ### Changed
+- **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
+  destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
+  column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes
+  `copied_from: Option<Cell>`. Implementations and forwarding wrappers must pass
+  this metadata unchanged; ordinary, constant, and instance assignments use
+  `None`. The gadget-facing `Region` and `AssignedCell` APIs are unchanged, and
+  copy constraints must still be applied separately.
 - `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
   once per advice or fixed cell written repeatedly within one region, including
   lookup-table regions and writes of the same value. This is a development
