@@ -5,7 +5,7 @@ use maybe_rayon::prelude::*;
 use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
     binary_field::{equality_table as eq_table, F128 as Gf},
-    circuit::{binary::Affine, relation::Packed},
+    circuit::binary::Affine,
     pcs::{Shape, SumClaimGf},
     transcript::Blake3Transcript,
     BinaryCircuit,
@@ -30,7 +30,7 @@ impl BinaryProof {
     pub(super) fn prove(
         relation: &BinaryCircuit,
         start: usize,
-        packed: &Packed,
+        operands: Vec<[bool; 2]>,
         shape: &Shape,
         transcript: &mut Blake3Transcript,
     ) -> Result<(Self, SumClaimGf), &'static str> {
@@ -42,30 +42,32 @@ impl BinaryProof {
         if end > (1usize << shape.log_bits()) {
             return Err("binary opening shape mismatch");
         }
-        let bits: Vec<_> = (start..end).map(|index| packed.bit(index)).collect();
-        let linear = (&relation.gates)
+        if operands.len() != relation.products.len() {
+            return Err("binary product operand count mismatch");
+        }
+        let (mut left, mut right): (Vec<_>, Vec<_>) = operands
             .into_par_iter()
-            .zip(&weights)
-            .filter_map(|(gate, &weight)| {
-                (gate.linear.evaluate(&bits) ^ bits[gate.output as usize]).then_some(weight)
+            .zip(&relation.products)
+            .map(|([a, b], &i)| {
+                (
+                    if a { Gf::ONE } else { Gf::ZERO },
+                    if b { weights[i] } else { Gf::ZERO },
+                )
             })
+            .unzip();
+
+        // Witness generation sets each output to its linear form plus the
+        // product of the recorded operands. The weighted linear residual
+        // therefore equals the weighted product sum, with affine gates
+        // contributing zero. Verification still binds both to the witness.
+        let linear = (&left)
+            .into_par_iter()
+            .zip(&right)
+            .filter_map(|(&a, &b)| (a == Gf::ONE).then_some(b))
             .the_best_reduce(|| Gf::ZERO, |a, b| a + b)
             .unwrap_or(Gf::ZERO);
         absorb(transcript, linear);
 
-        let (mut left, mut right): (Vec<_>, Vec<_>) = (&relation.products)
-            .into_par_iter()
-            .map(|&i| {
-                let [a, b] = relation.gates[i].product.as_ref().expect("product gate");
-                let a = if a.evaluate(&bits) { Gf::ONE } else { Gf::ZERO };
-                let b = if b.evaluate(&bits) {
-                    weights[i]
-                } else {
-                    Gf::ZERO
-                };
-                (a, b)
-            })
-            .unzip();
         if left.is_empty() {
             left.push(Gf::ZERO);
             right.push(Gf::ZERO);
@@ -225,15 +227,9 @@ mod tests {
             let circuit = builder.build();
             let start = 3;
             let shape = Shape::new(7, 0).unwrap();
-            let mut witness = Packed::new(128);
-            for (index, value) in circuit.evaluate(&[true]).unwrap().into_iter().enumerate() {
-                if value {
-                    witness.words[0] |= 1 << (start + index);
-                }
-            }
             let mut prover = Blake3Transcript::new();
             let (mut proof, _) =
-                BinaryProof::prove(&circuit, start, &witness, &shape, &mut prover).unwrap();
+                BinaryProof::prove(&circuit, start, Vec::new(), &shape, &mut prover).unwrap();
             assert!(proof.products.is_empty());
             assert_eq!(proof.product_values, [Gf::ZERO; 2]);
             assert!(proof
@@ -246,7 +242,7 @@ mod tests {
             assert!(BinaryProof::prove(
                 &circuit,
                 128,
-                &witness,
+                Vec::new(),
                 &shape,
                 &mut Blake3Transcript::new(),
             )

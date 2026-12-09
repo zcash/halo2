@@ -474,7 +474,7 @@ impl Relation {
         advice: &[Vec<Fp>],
         instance: &[&[Fp]],
         inputs: &[bool],
-    ) -> Result<(Packed, Vec<Fp>), &'static str> {
+    ) -> Result<(Packed, Vec<Fp>, Vec<[bool; 2]>), &'static str> {
         if !self.accepts_instance(instance) {
             return Err("wrong instance columns");
         }
@@ -484,7 +484,11 @@ impl Relation {
             return Err("wrong advice columns");
         }
         let mut packed = Packed::new(self.bits);
-        for (index, bit) in self.binary.evaluate(inputs)?.into_iter().enumerate() {
+        let mut binary_operands = Vec::with_capacity(self.binary.products.len());
+        let binary_bits = self
+            .binary
+            .evaluate_recording_products(inputs, |pair| binary_operands.push(pair))?;
+        for (index, bit) in binary_bits.into_iter().enumerate() {
             packed.write(
                 WordShape {
                     bit: self.binary_start + index,
@@ -549,7 +553,7 @@ impl Relation {
             values[var as usize] = value;
             self.slots[var as usize].write(&mut packed, value)?;
         }
-        Ok((packed, values))
+        Ok((packed, values, binary_operands))
     }
 }
 
@@ -971,7 +975,7 @@ mod tests {
         let public = [Fp::from(13)];
         let instance = [&public[..]];
         let inputs = [true, false, true, true];
-        let (packed, values) = relation
+        let (packed, values, _) = relation
             .witness_with_binary(&advice, &instance, &inputs)
             .unwrap();
         assert_eq!(relation.public.len(), 1);
@@ -985,7 +989,7 @@ mod tests {
         assert!(relation
             .witness_with_binary(&advice, &instance, &[false; 5])
             .is_err());
-        let (_, values) = relation
+        let (_, values, _) = relation
             .witness_with_binary(&advice, &instance, &[false; 4])
             .unwrap();
         assert!(!satisfied(&relation, &values, &instance));
@@ -1033,7 +1037,7 @@ mod tests {
         advice[0][0] = Fp::from(15);
         advice[1][0] = Fp::from(15);
         advice[2][0] = Fp::from(255);
-        let (_, values) = relation
+        let (_, values, _) = relation
             .witness_with_binary(&advice, &[], &[true; 8])
             .unwrap();
         assert!(satisfied(&relation, &values, &[]));
@@ -1064,7 +1068,7 @@ mod tests {
         assert!(Relation::compile_with_binary(&data, None, bound_binary(4, (0, 0))).is_err());
         let relation = Relation::compile_with_binary(&data, None, bound_binary(5, (0, 0))).unwrap();
         let advice = vec![vec![Fp::ZERO; data.rows]];
-        let (_, values) = relation
+        let (_, values, _) = relation
             .witness_with_binary(&advice, &[], &[false, false, false, false, true])
             .unwrap();
         assert!(satisfied(&relation, &values, &[]));
@@ -1078,14 +1082,14 @@ mod tests {
                 .unwrap();
         let advice = vec![vec![Fp::ZERO; data.rows]];
         let zero = vec![false; Fp::NUM_BITS as usize];
-        let (_, values) = relation.witness_with_binary(&advice, &[], &zero).unwrap();
+        let (_, values, _) = relation.witness_with_binary(&advice, &[], &zero).unwrap();
         assert!(satisfied(&relation, &values, &[]));
         let mut modulus = (-Fp::ONE).to_repr();
         modulus[0] += 1;
         let inputs = (0..Fp::NUM_BITS as usize)
             .map(|i| modulus[i / 8] >> (i % 8) & 1 != 0)
             .collect::<Vec<_>>();
-        let (_, values) = relation.witness_with_binary(&advice, &[], &inputs).unwrap();
+        let (_, values, _) = relation.witness_with_binary(&advice, &[], &inputs).unwrap();
         assert!(!satisfied(&relation, &values, &[]));
     }
 
