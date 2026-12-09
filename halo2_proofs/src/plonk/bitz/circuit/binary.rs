@@ -1,26 +1,28 @@
 //! Binary circuits built from affine forms and quadratic gates over bits.
 
-use std::sync::Arc;
+use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 
 use ff::PrimeField;
 use pasta_curves::Fp;
 
 use super::layout::CellAddress;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+mod span;
+use span::Span;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Wire {
     Witness(u32),
     Derived(u32),
 }
 
-/// An affine form over committed bits and earlier derived forms.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Affine {
-    pub(crate) constant: bool,
-    pub(crate) wires: Vec<Wire>,
+struct AffineBuilder {
+    constant: bool,
+    wires: Vec<Wire>,
 }
 
-impl Affine {
+impl AffineBuilder {
     fn bit(wire: Wire) -> Self {
         Self {
             constant: false,
@@ -39,14 +41,18 @@ impl Affine {
         }
         self
     }
+}
 
-    pub(crate) fn evaluate(&self, bits: &[bool], derived: &[bool]) -> bool {
-        self.wires.iter().fold(self.constant, |sum, &wire| {
-            sum ^ match wire {
-                Wire::Witness(slot) => bits[slot as usize],
-                Wire::Derived(index) => derived[index as usize],
-            }
-        })
+/// An affine form over committed bits and earlier derived forms.
+#[derive(Clone, Debug)]
+pub(crate) struct Affine {
+    span: Span,
+    bases: [u32; 2],
+}
+
+impl Affine {
+    pub(crate) fn constant(&self) -> bool {
+        self.span.constant()
     }
 }
 
@@ -56,7 +62,7 @@ impl Affine {
 /// any builder; all other wires can only be used with their original builder.
 #[derive(Clone, Debug, Default)]
 pub struct BinaryWire {
-    value: Affine,
+    value: AffineBuilder,
     owner: Option<Arc<()>>,
 }
 
@@ -64,7 +70,7 @@ impl BinaryWire {
     /// A constant bit that does not allocate a committed slot.
     pub fn constant(value: bool) -> Self {
         Self {
-            value: Affine {
+            value: AffineBuilder {
                 constant: value,
                 wires: Vec::new(),
             },
@@ -113,12 +119,71 @@ pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
     pub(crate) products: Vec<usize>,
     pub(crate) derived: Vec<Affine>,
+    wire_indices: Vec<u32>,
+    wire_derived: Vec<u64>,
+    wide_spans: Vec<Range<usize>>,
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
 }
 
 impl BinaryCircuit {
+    fn store_wires(&mut self, wires: Vec<Wire>) -> Range<usize> {
+        let start = self.wire_indices.len();
+        for wire in wires {
+            let offset = self.wire_indices.len();
+            if offset.is_multiple_of(u64::BITS as usize) {
+                self.wire_derived.push(0);
+            }
+            let index = match wire {
+                Wire::Witness(index) => index,
+                Wire::Derived(index) => {
+                    self.wire_derived[offset / u64::BITS as usize] |=
+                        1 << (offset % u64::BITS as usize);
+                    index
+                }
+            };
+            self.wire_indices.push(index);
+        }
+        start..self.wire_indices.len()
+    }
+
+    fn offsets(&self, range: Range<usize>) -> impl ExactSizeIterator<Item = Wire> + '_ {
+        let start = range.start;
+        self.wire_indices[range]
+            .iter()
+            .enumerate()
+            .map(move |(i, &index)| {
+                let offset = start + i;
+                if self.wire_derived[offset / u64::BITS as usize] >> (offset % u64::BITS as usize)
+                    & 1
+                    != 0
+                {
+                    Wire::Derived(index)
+                } else {
+                    Wire::Witness(index)
+                }
+            })
+    }
+
+    pub(crate) fn wires(&self, affine: &Affine) -> impl ExactSizeIterator<Item = Wire> + '_ {
+        let [witness, derived] = affine.bases;
+        self.offsets(affine.span.range(&self.wide_spans))
+            .map(move |wire| match wire {
+                Wire::Witness(index) => Wire::Witness(witness + index),
+                Wire::Derived(index) => Wire::Derived(derived + index),
+            })
+    }
+
+    fn evaluate_affine(&self, affine: &Affine, bits: &[bool], derived: &[bool]) -> bool {
+        self.wires(affine).fold(affine.constant(), |sum, wire| {
+            sum ^ match wire {
+                Wire::Witness(slot) => bits[slot as usize],
+                Wire::Derived(index) => derived[index as usize],
+            }
+        })
+    }
+
     /// Start building a binary circuit.
     pub fn builder() -> BinaryCircuitBuilder {
         BinaryCircuitBuilder::default()
@@ -156,28 +221,30 @@ impl BinaryCircuit {
         for gate in &self.gates {
             self.evaluate_through(&bits, &mut derived, gate.derived_count);
             let product = gate.product.as_ref().is_some_and(|[a, b]| {
-                let a = a.evaluate(&bits, &derived);
-                let b = b.evaluate(&bits, &derived);
+                let a = self.evaluate_affine(a, &bits, &derived);
+                let b = self.evaluate_affine(b, &bits, &derived);
                 record([a, b]);
                 a & b
             });
-            bits[gate.output as usize] = gate.linear.evaluate(&bits, &derived) ^ product;
+            bits[gate.output as usize] =
+                self.evaluate_affine(&gate.linear, &bits, &derived) ^ product;
         }
         Ok(bits)
     }
 
     fn evaluate_through(&self, bits: &[bool], derived: &mut Vec<bool>, count: usize) {
         for affine in &self.derived[derived.len()..count] {
-            derived.push(affine.evaluate(bits, derived));
+            derived.push(self.evaluate_affine(affine, bits, derived));
         }
     }
 
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
         let has_derived = !self.derived.is_empty();
         let affine = |hash: &mut blake3::Hasher, value: &Affine| {
-            hash.update(&[u8::from(value.constant)]);
-            hash.update(&(value.wires.len() as u64).to_le_bytes());
-            for &wire in &value.wires {
+            hash.update(&[u8::from(value.constant())]);
+            let wires = self.wires(value);
+            hash.update(&(wires.len() as u64).to_le_bytes());
+            for wire in wires {
                 let (tag, index) = match wire {
                     Wire::Witness(slot) => (0, slot),
                     Wire::Derived(index) => (1, index),
@@ -245,12 +312,60 @@ impl BinaryCircuit {
 pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
     owner: Arc<()>,
+    shared_forms: HashMap<u64, Range<usize>>,
 }
 
 impl BinaryCircuitBuilder {
     /// Construct an empty builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn store_affine(&mut self, mut expression: AffineBuilder) -> Affine {
+        if expression.wires.is_empty() {
+            return Affine {
+                span: Span::new(0..0, expression.constant, &mut self.circuit.wide_spans),
+                bases: [0; 2],
+            };
+        }
+
+        // Reuse an ordered list of offsets across expressions at different indices.
+        let mut bases = [u32::MAX; 2];
+        for &wire in &expression.wires {
+            match wire {
+                Wire::Witness(index) => bases[0] = bases[0].min(index),
+                Wire::Derived(index) => bases[1] = bases[1].min(index),
+            }
+        }
+        for wire in &mut expression.wires {
+            match wire {
+                Wire::Witness(index) => *index -= bases[0],
+                Wire::Derived(index) => *index -= bases[1],
+            }
+        }
+        // A fingerprint finds a candidate. Compare the ordered wire kinds
+        // and offsets before reusing its range.
+        let fingerprint = self.shared_forms.hasher().hash_one(&expression.wires);
+        let existing = self
+            .shared_forms
+            .get(&fingerprint)
+            .filter(|range| {
+                self.circuit
+                    .offsets((*range).clone())
+                    .eq(expression.wires.iter().copied())
+            })
+            .cloned();
+        let range = existing.unwrap_or_else(|| {
+            let range = self.circuit.store_wires(expression.wires);
+            self.shared_forms
+                .entry(fingerprint)
+                .or_insert(range.clone());
+            range
+        });
+        Affine {
+            span: Span::new(range, expression.constant, &mut self.circuit.wide_spans),
+            bases,
+        }
     }
 
     /// Number of slots allocated so far.
@@ -289,7 +404,7 @@ impl BinaryCircuitBuilder {
 
     fn wire(&self, slot: u32) -> BinaryWire {
         BinaryWire {
-            value: Affine::bit(Wire::Witness(slot)),
+            value: AffineBuilder::bit(Wire::Witness(slot)),
             owner: Some(self.owner.clone()),
         }
     }
@@ -323,9 +438,10 @@ impl BinaryCircuitBuilder {
             .len()
             .try_into()
             .map_err(|_| "too many binary derivations")?;
-        self.circuit.derived.push(wire.value);
+        let affine = self.store_affine(wire.value);
+        self.circuit.derived.push(affine);
         Ok(BinaryWire {
-            value: Affine::bit(Wire::Derived(index)),
+            value: AffineBuilder::bit(Wire::Derived(index)),
             owner: Some(self.owner.clone()),
         })
     }
@@ -372,6 +488,8 @@ impl BinaryCircuitBuilder {
         if product.is_some() {
             self.circuit.products.push(self.circuit.gates.len());
         }
+        let linear = self.store_affine(linear);
+        let product = product.map(|operands| operands.map(|form| self.store_affine(form)));
         self.circuit.gates.push(Gate {
             output,
             linear,
@@ -414,13 +532,53 @@ impl BinaryCircuitBuilder {
 
     /// Finish construction. All stored indices have already been checked.
     pub fn build(self) -> BinaryCircuit {
-        self.circuit
+        let mut circuit = self.circuit;
+        drop(self.shared_forms);
+        circuit.gates.shrink_to_fit();
+        circuit.derived.shrink_to_fit();
+        circuit.products.shrink_to_fit();
+        circuit.wire_indices.shrink_to_fit();
+        circuit.wire_derived.shrink_to_fit();
+        circuit.wide_spans.shrink_to_fit();
+        circuit
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares_translated_lists_with_committed_and_derived_wires() {
+        let mut builder = BinaryCircuit::builder();
+        let inputs: [_; 6] = core::array::from_fn(|_| builder.input().unwrap());
+        for (a, b, reversed) in [(0, 1, false), (2, 3, false), (4, 5, true)] {
+            let parity = inputs[a].clone().xor(&inputs[b]).unwrap();
+            let derived = builder.derive(parity).unwrap();
+            let form = if reversed {
+                derived.xor(&inputs[a]).unwrap()
+            } else {
+                inputs[a].clone().xor(&derived).unwrap()
+            };
+            builder.assign(form, None).unwrap();
+        }
+        let circuit = builder.build();
+        assert_eq!(circuit.gates[0].linear.span, circuit.gates[1].linear.span);
+        assert_ne!(circuit.gates[1].linear.span, circuit.gates[2].linear.span);
+        let expected = [
+            [Wire::Witness(0), Wire::Derived(0)],
+            [Wire::Witness(2), Wire::Derived(1)],
+            [Wire::Derived(2), Wire::Witness(4)],
+        ];
+        for (gate, expected) in circuit.gates.iter().zip(expected) {
+            assert!(circuit.wires(&gate.linear).eq(expected));
+        }
+        let inputs = [true, true, false, true, false, false];
+        assert_eq!(
+            &circuit.evaluate(&inputs).unwrap()[inputs.len()..],
+            &[true, true, false]
+        );
+    }
 
     #[test]
     fn derived_forms_evaluate_across_committed_gates() {

@@ -158,14 +158,20 @@ fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) ->
     eq_table(&point)
 }
 
-fn accumulate(coefficients: &mut [Gf], derived: &mut [Gf], affine: &Affine, weight: Gf) -> Gf {
-    for &wire in &affine.wires {
+fn accumulate(
+    relation: &BinaryCircuit,
+    coefficients: &mut [Gf],
+    derived: &mut [Gf],
+    affine: &Affine,
+    weight: Gf,
+) -> Gf {
+    for wire in relation.wires(affine) {
         match wire {
             Wire::Witness(slot) => coefficients[slot as usize] += weight,
             Wire::Derived(index) => derived[index as usize] += weight,
         }
     }
-    if affine.constant {
+    if affine.constant() {
         weight
     } else {
         Gf::ZERO
@@ -185,14 +191,27 @@ fn project(
     let mut derived = vec![Gf::ZERO; relation.derived.len()];
     for (gate, &weight) in relation.gates.iter().zip(weights) {
         coefficients[gate.output as usize] += weight;
-        target += accumulate(&mut coefficients, &mut derived, &gate.linear, weight);
+        target += accumulate(
+            relation,
+            &mut coefficients,
+            &mut derived,
+            &gate.linear,
+            weight,
+        );
     }
     // Bind both terminal product evaluations, including the right gate weight.
     let eta_squared = eta * eta;
     for (&i, weight) in relation.products.iter().zip(eq_table(point)) {
         let [left, right] = relation.gates[i].product.as_ref().expect("product gate");
-        target += accumulate(&mut coefficients, &mut derived, left, eta * weight);
         target += accumulate(
+            relation,
+            &mut coefficients,
+            &mut derived,
+            left,
+            eta * weight,
+        );
+        target += accumulate(
+            relation,
             &mut coefficients,
             &mut derived,
             right,
@@ -202,7 +221,7 @@ fn project(
     // Substitute each derived definition once in reverse construction order.
     for (i, affine) in relation.derived.iter().enumerate().rev() {
         let weight = derived[i];
-        target += accumulate(&mut coefficients, &mut derived, affine, weight);
+        target += accumulate(relation, &mut coefficients, &mut derived, affine, weight);
     }
 
     // Project the contiguous binary slice into one factored term per column.
