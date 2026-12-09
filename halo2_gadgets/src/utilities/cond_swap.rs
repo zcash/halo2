@@ -519,6 +519,11 @@ mod tests {
                 config: Self::Config,
                 mut layouter: impl Layouter<pallas::Base>,
             ) -> Result<(), Error> {
+                config
+                    .ecc_config
+                    .lookup_config
+                    .load_range_check_table(&mut layouter)?;
+
                 // Construct a CondSwap chip
                 let cond_swap_chip = CondSwapChip::construct(config.cond_swap_config);
 
@@ -632,8 +637,9 @@ mod tests {
                 }
 
                 for (circuit, instance) in circuits.iter().zip(instances.iter()) {
+                    // Allow room for the ECC chip's 10-bit range-check table.
                     let prover = MockProver::<pallas::Base>::run(
-                        5,
+                        11,
                         circuit,
                         instance.iter().map(|p| p.to_vec()).collect(),
                     )
