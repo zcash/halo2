@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::iter;
 use std::ops::{Add, Mul, Neg, Range};
 
 use ff::Field;
@@ -54,8 +53,8 @@ struct Region {
     /// The selectors that have been enabled in this region. All other selectors are by
     /// construction not enabled.
     enabled_selectors: HashMap<Selector, Vec<usize>>,
-    /// The cells assigned in this region. We store this as a `Vec` so that if any cells
-    /// are double-assigned, they will be visibly darker.
+    /// One entry per advice or fixed assignment, except redundant unchanged explicit
+    /// self-copies, sorted by (column, absolute row) on exit.
     cells: Vec<(Column<Any>, usize)>,
 }
 
@@ -332,7 +331,9 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
     }
 
     fn exit_region(&mut self) {
-        self.regions.push(self.current_region.take().unwrap());
+        let mut region = self.current_region.take().unwrap();
+        region.cells.sort_unstable();
+        self.regions.push(region);
     }
 
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
@@ -381,6 +382,8 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         column: Column<Advice>,
         row: usize,
         to: V,
+        cell: circuit::Cell,
+        copied_from: Option<circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> circuit::Value<VR>,
@@ -392,17 +395,25 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        if let Some(region) = self.current_region.as_mut() {
-            region.update_extent(column.into(), row);
-            region.cells.push((column.into(), row));
-        }
-
-        *self
+        let assigned = self
             .advice
             .get_mut(column.index())
             .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? =
-            CellValue::Assigned(to().into_field().evaluate_vartime().assign()?);
+            .ok_or(Error::BoundsFailure)?;
+        let value = CellValue::Assigned(to().into_field().evaluate_vartime().assign()?);
+        let unchanged_self_copy =
+            copied_from.is_some_and(|source| source.is_same(&cell)) && *assigned == value;
+
+        if let Some(region) = self.current_region.as_mut() {
+            // Keep the original write for ownership and failure locations. Only omit a
+            // redundant, unchanged explicit self-copy already written in this region.
+            if !unchanged_self_copy || !region.cells.contains(&(column.into(), row)) {
+                region.update_extent(column.into(), row);
+                region.cells.push((column.into(), row));
+            }
+        }
+
+        *assigned = value;
 
         Ok(())
     }
@@ -581,6 +592,32 @@ impl<F: VartimeField + Ord> MockProver<F> {
     pub fn verify(&self) -> Result<(), Vec<VerifyFailure>> {
         let n = self.n as i32;
 
+        let mut errors = Vec::new();
+        {
+            let mut owners = HashMap::new();
+            for (index, region) in self.regions.iter().enumerate() {
+                for writes in region.cells.chunk_by(|a, b| a == b) {
+                    let (column, row) = writes[0];
+                    let owner = *owners.entry((column, row)).or_insert(index);
+                    if owner != index {
+                        errors.push(VerifyFailure::CellAssignedInMultipleRegions {
+                            first_region: (owner, self.regions[owner].name.clone()).into(),
+                            other_region: (index, region.name.clone()).into(),
+                            column,
+                            row,
+                        });
+                    }
+                    if writes.len() > 1 {
+                        errors.push(VerifyFailure::CellAssignedMultipleTimes {
+                            region: (index, region.name.clone()).into(),
+                            column,
+                            row,
+                        });
+                    }
+                }
+            }
+        }
+
         // Check that within each region, all cells used in instantiated gates have been
         // assigned to.
         let selector_errors = self.regions.iter().enumerate().flat_map(|(r_i, r)| {
@@ -625,7 +662,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                     }
                                     _ => {
                                         // Check that it was assigned!
-                                        if r.cells.contains(&(cell.column, cell_row)) {
+                                        if r.cells.binary_search(&(cell.column, cell_row)).is_ok() {
                                             None
                                         } else {
                                             Some(VerifyFailure::CellNotAssigned {
@@ -885,12 +922,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 })
         };
 
-        let mut errors: Vec<_> = iter::empty()
-            .chain(selector_errors)
-            .chain(gate_errors)
-            .chain(lookup_errors)
-            .chain(perm_errors)
-            .collect();
+        errors.extend(
+            selector_errors
+                .chain(gate_errors)
+                .chain(lookup_errors)
+                .chain(perm_errors),
+        );
         if errors.is_empty() {
             Ok(())
         } else {
@@ -930,6 +967,8 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
 #[cfg(test)]
 mod tests {
+    mod duplicate_assignments;
+
     use group::ff::Field;
     use pasta_curves::Fp;
 

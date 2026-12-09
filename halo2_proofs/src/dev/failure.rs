@@ -109,6 +109,30 @@ impl FailureLocation {
 /// The reasons why a particular circuit is not satisfied.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyFailure {
+    /// Two different regions wrote to the same physical advice or fixed cell.
+    CellAssignedInMultipleRegions {
+        /// The first region to assign this cell.
+        first_region: metadata::Region,
+        /// A subsequent region to assign this cell.
+        other_region: metadata::Region,
+        /// The column containing the cell.
+        column: Column<Any>,
+        /// The absolute row of the cell.
+        row: usize,
+    },
+    /// An advice or fixed cell was assigned more than once within one region.
+    ///
+    /// An explicit [`AssignedCell::copy_advice`](crate::circuit::AssignedCell::copy_advice)
+    /// onto its own cell is exempt only if the value is unchanged and the original
+    /// assignment belongs to this region.
+    CellAssignedMultipleTimes {
+        /// The region in which the assignments occurred.
+        region: metadata::Region,
+        /// The column containing the cell.
+        column: Column<Any>,
+        /// The absolute row of the cell.
+        row: usize,
+    },
     /// A cell used in an active gate was not assigned to.
     CellNotAssigned {
         /// The index of the active gate.
@@ -188,6 +212,18 @@ pub enum VerifyFailure {
 impl fmt::Display for VerifyFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => write!(
+                f,
+                "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
+            ),
+            Self::CellAssignedMultipleTimes {
+                region,
+                column,
+                row,
+            } => write!(
+                f,
+                "{region} assigned column {column:?} at absolute row {row} more than once."
+            ),
             Self::CellNotAssigned {
                 gate,
                 region,

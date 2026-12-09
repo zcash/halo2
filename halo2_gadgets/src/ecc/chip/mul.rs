@@ -10,7 +10,7 @@ use std::{
 
 use ff::{Field, PrimeField};
 use halo2_proofs::{
-    circuit::{AssignedCell, Layouter, Region, Value},
+    circuit::{AssignedCell, Cell, Layouter, Region, Value},
     plonk::{Advice, Assigned, Column, ConstraintSystem, Constraints, Error, Selector},
     poly::Rotation,
 };
@@ -161,6 +161,36 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
         });
     }
 
+    /// Assigns the shared base columns for both incomplete-addition halves. The low
+    /// half uses every row; the high half uses the same cells except for the last row.
+    fn assign_incomplete_base(
+        &self,
+        region: &mut Region<'_, pallas::Base>,
+        first_row: usize,
+        base: &NonIdentityEccPoint,
+    ) -> Result<(Cell, Cell), Error> {
+        let mut assign_row = |row| {
+            let x = region.assign_advice(
+                || "x_p",
+                self.lo_config.double_and_add.x_p,
+                row,
+                || base.x.value().cloned(),
+            )?;
+            let y = region.assign_advice(
+                || "y_p",
+                self.lo_config.y_p,
+                row,
+                || base.y.value().cloned(),
+            )?;
+            Ok::<_, Error>((x.cell(), y.cell()))
+        };
+        let first = assign_row(first_row)?;
+        for row in 1..INCOMPLETE_LO_LEN {
+            assign_row(first_row + row)?;
+        }
+        Ok(first)
+    }
+
     pub(super) fn assign(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
@@ -205,11 +235,15 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
                     pallas::Base::zero(),
                 )?);
 
+                let first_base_cells =
+                    self.assign_incomplete_base(&mut region, offset + 1, base)?;
+
                 // Double-and-add (incomplete addition) for the `hi` half of the scalar decomposition
                 let (x_a, y_a, zs_incomplete_hi) = self.hi_config.double_and_add(
                     &mut region,
                     offset,
                     base,
+                    first_base_cells,
                     bits_incomplete_hi,
                     (X(acc.x), Y(acc.y), z_init.clone()),
                     circuit_version,
@@ -221,6 +255,7 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
                     &mut region,
                     offset,
                     base,
+                    first_base_cells,
                     bits_incomplete_lo,
                     (x_a, y_a, z.clone()),
                     circuit_version,
@@ -614,11 +649,11 @@ pub mod tests {
         use pasta_curves::{arithmetic::CurveExt, pallas};
         use std::collections::BTreeSet;
 
-        /// An `Assignment` that records the copy constraints and selector enables, so a test
-        /// can inspect both which equality constraints and at which rows they were emitted.
+        /// An `Assignment` that records copy constraints, advice writes, and selector enables.
         #[derive(Default)]
         struct CopyRecorder {
             copies: Vec<(Column<Any>, usize, Column<Any>, usize)>,
+            advice_writes: Vec<(Column<Advice>, usize)>,
             selectors: Vec<(Selector, usize)>,
         }
 
@@ -653,9 +688,11 @@ pub mod tests {
             fn assign_advice<V, VR, A, AR>(
                 &mut self,
                 _: A,
-                _: Column<Advice>,
-                _: usize,
+                column: Column<Advice>,
+                row: usize,
                 _: V,
+                _: halo2_proofs::circuit::Cell,
+                _: Option<halo2_proofs::circuit::Cell>,
             ) -> Result<(), Error>
             where
                 V: FnOnce() -> Value<VR>,
@@ -663,6 +700,7 @@ pub mod tests {
                 A: FnOnce() -> AR,
                 AR: Into<String>,
             {
+                self.advice_writes.push((column, row));
                 Ok(())
             }
             fn assign_fixed<V, VR, A, AR>(
@@ -810,10 +848,8 @@ pub mod tests {
 
         #[test]
         fn fixed_circuit_anchors_incomplete_base() {
-            let insecure: BTreeSet<Copy> = record(CircuitVersion::InsecureUnanchoredBase)
-                .copies
-                .into_iter()
-                .collect();
+            let insecure_recorder = record(CircuitVersion::InsecureUnanchoredBase);
+            let insecure: BTreeSet<Copy> = insecure_recorder.copies.iter().cloned().collect();
             let fixed_recorder = record(CircuitVersion::AnchoredBase);
             let fixed: BTreeSet<Copy> = fixed_recorder.copies.iter().cloned().collect();
 
@@ -827,8 +863,40 @@ pub mod tests {
             // `configure` is deterministic, so this config's columns/selectors match the run.
             let config = MulCircuit::configure(&mut ConstraintSystem::default());
             let mul = &config.ecc.mul;
-            let x_p = Column::<Any>::from(mul.hi_config.double_and_add.x_p);
-            let y_p = Column::<Any>::from(mul.hi_config.y_p);
+            let x_p_advice = mul.hi_config.double_and_add.x_p;
+            let y_p_advice = mul.hi_config.y_p;
+            let x_p = Column::<Any>::from(x_p_advice);
+            let y_p = Column::<Any>::from(y_p_advice);
+
+            for (version, recorder) in [
+                (CircuitVersion::InsecureUnanchoredBase, &insecure_recorder),
+                (CircuitVersion::AnchoredBase, &fixed_recorder),
+            ] {
+                let first_incomplete_row = recorder
+                    .selectors
+                    .iter()
+                    .filter(|(selector, _)| *selector == mul.hi_config.q_mul_2)
+                    .map(|&(_, row)| row)
+                    .min()
+                    .expect("q_mul_2 must be enabled");
+                for row in
+                    first_incomplete_row..first_incomplete_row + super::super::INCOMPLETE_LO_LEN
+                {
+                    for column in [x_p_advice, y_p_advice] {
+                        assert_eq!(
+                            recorder
+                                .advice_writes
+                                .iter()
+                                .filter(|&&(written_column, written_row)| {
+                                    written_column == column && written_row == row
+                                })
+                                .count(),
+                            1,
+                            "expected exactly one advice write to {column:?} at incomplete row {row} in {version:?}",
+                        );
+                    }
+                }
+            }
 
             // The anchor must sit on the first incomplete-addition row — the row where the
             // `(x_p, y_p)`-constancy gate `q_mul_2` first fires — so that constancy propagates
@@ -842,12 +910,11 @@ pub mod tests {
                 .min()
                 .expect("q_mul_2 must be enabled");
 
-            // The `hi` and `lo` halves share the `x_p`/`y_p` columns (see `Config::configure`) and
-            // anchor at the same offset, so the four `copy_advice` calls collapse to exactly two
-            // new equality constraints. Each is recorded as `(dst_col, dst_row, src_col, src_row)`:
-            // the `copy_advice` writes the anchored cell at `(x_p|y_p, first_incomplete_row)` and
-            // equates it to the source base coordinate, which this circuit witnesses in the same
-            // column at row 0.
+            // The `hi` and `lo` halves share the `x_p`/`y_p` columns (see `Config::configure`),
+            // and their first incomplete rows use the same base cells. The added equalities anchor
+            // those cells to the source base coordinates in row 0. Each copy is recorded as
+            // `(dst_col, dst_row, src_col, src_row)`, with the destination at
+            // `(x_p|y_p, first_incomplete_row)`.
             let extra: BTreeSet<Copy> = fixed.difference(&insecure).cloned().collect();
             assert_eq!(
                 extra,

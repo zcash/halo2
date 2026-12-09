@@ -6,6 +6,24 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
+  destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
+  column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes
+  `copied_from: Option<Cell>`. Implementations and forwarding wrappers must pass
+  this metadata unchanged; ordinary, constant, and instance assignments use
+  `None`. The gadget-facing `Region` and `AssignedCell` APIs are unchanged, and
+  copy constraints must still be applied separately.
+- `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
+  once per advice or fixed cell written repeatedly within one region, including
+  lookup-table regions and writes of the same value. An explicit
+  `AssignedCell::copy_advice` onto its own cell within the owning region is
+  exempt only when the value is unchanged; the original write is retained.
+  This is a development check only; proof generation and verification are
+  unchanged.
+  It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
+  regions write the same physical cell, even if their values agree.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
 
 ## [0.4.2] - 2026-11-26
 ### Added
