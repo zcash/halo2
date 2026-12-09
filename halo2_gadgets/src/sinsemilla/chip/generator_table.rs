@@ -43,7 +43,7 @@ impl GeneratorTableConfig {
         );
 
         // https://p.z.cash/halo2-0.1:sinsemilla-constraints?partial
-        meta.lookup(|meta| {
+        meta.lookup_with_key(|meta| {
             let q_s1 = meta.query_selector(config.q_sinsemilla1);
             let q_s2 = meta.query_fixed(config.q_sinsemilla2);
             let q_s3 = config.q_s3(meta);
@@ -78,7 +78,11 @@ impl GeneratorTableConfig {
             let x_p = q_s1.clone() * x_p + not_q_s1.clone() * init_x;
             let y_p = q_s1 * y_p + not_q_s1 * init_y;
 
-            vec![(m, table_idx), (x_p, table_x), (y_p, table_y)]
+            vec![
+                (m, table_idx, true),
+                (x_p, table_x, false),
+                (y_p, table_y, false),
+            ]
         });
     }
 

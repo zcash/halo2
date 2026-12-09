@@ -97,6 +97,15 @@ impl Assembly {
         Ok(())
     }
 
+    pub(crate) fn into_mapping(self) -> Mapping {
+        Mapping(self.mapping)
+    }
+}
+
+/// Copy cycles after synthesis, without the scratch space used to merge them.
+pub(crate) struct Mapping(pub(crate) Vec<Vec<(usize, usize)>>);
+
+impl Mapping {
     pub(crate) fn build_vk<C: CurveAffine>(
         self,
         params: &Params<C>,
@@ -136,7 +145,7 @@ impl Assembly {
             // description in the assembly.
             let mut permutation_poly = domain.empty_lagrange();
             for (j, p) in permutation_poly.iter_mut().enumerate() {
-                let (permuted_i, permuted_j) = self.mapping[i][j];
+                let (permuted_i, permuted_j) = self.0[i][j];
                 *p = deltaomega[permuted_i][permuted_j];
             }
 
@@ -191,7 +200,7 @@ impl Assembly {
             // description in the assembly.
             let mut permutation_poly = domain.empty_lagrange();
             for (j, p) in permutation_poly.iter_mut().enumerate() {
-                let (permuted_i, permuted_j) = self.mapping[i][j];
+                let (permuted_i, permuted_j) = self.0[i][j];
                 *p = deltaomega[permuted_i][permuted_j];
             }
 
