@@ -12,7 +12,10 @@ and this project adheres to Rust's notion of
   reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
   the region count, assignments, selector enables, or gate reads differ.
   Reads are derived before selector compression, using signed offsets and
-  conservatively treating an ungated constraint as active on each region row.
+  treating an ungated constraint as active on each region row. A product with
+  a known zero fixed coefficient does not require the other factor's cells.
+  The checker uses final fixed values (including zero-filled entries), not
+  advice values, and retains reads when their coefficient is unknown.
   Names, witness values, and assignment order within a region are not compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
