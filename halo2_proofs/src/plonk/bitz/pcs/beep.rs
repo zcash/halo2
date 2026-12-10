@@ -366,7 +366,7 @@ impl Policy {
     }
 }
 
-pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
+pub(in crate::plonk::bitz) fn random_fields(count: usize) -> Option<Vec<F>> {
     masking::fields(count)
 }
 

@@ -360,6 +360,15 @@ impl BinaryCircuitBuilder {
         Ok(self.wire(slot))
     }
 
+    /// Read the two source slots of a deferred XOR.
+    pub(crate) fn xor_sources(&self, wire: &BinaryWire) -> Result<[usize; 2], &'static str> {
+        self.validate(wire)?;
+        match wire.value.slots.as_slice() {
+            [a, b] if !wire.value.constant => Ok([*a as usize, *b as usize]),
+            _ => Err("expected a deferred XOR of two witness bits"),
+        }
+    }
+
     /// Form an affine XOR without allocating a gate.
     pub fn xor(&self, left: &BinaryWire, right: &BinaryWire) -> Result<BinaryWire, &'static str> {
         self.validate(left)?;

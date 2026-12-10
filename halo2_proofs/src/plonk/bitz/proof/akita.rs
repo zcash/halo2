@@ -81,7 +81,8 @@ impl AkitaKey {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
-        let relation = Relation::compile_binary(&data, instance_shape, binary, true, Some(rows))?;
+        let relation =
+            Relation::compile_binary(&data, instance_shape, binary, true, Some(rows), None)?;
         Self::from_hinoki(Key::from_relation(relation, domain, profile)?).map_err(String::from)
     }
 
@@ -310,8 +311,10 @@ fn open_claim<'a>(
         round_weights: &terminal.round_weights,
         bridge_weights: &terminal.bridge_weights,
         announced_columns: &bits.columns,
-        pallas_target: pallas.announced,
-        pallas_weights: &pallas.weights,
+        bridge: akita::Bridge::Pallas {
+            target: pallas.announced,
+            weights: &pallas.weights,
+        },
     }
 }
 

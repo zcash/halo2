@@ -10,6 +10,7 @@ mod circuit;
 mod instance;
 mod pcs;
 mod proof;
+mod tanuki;
 mod transcript;
 
 pub use circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
@@ -17,4 +18,6 @@ pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
 pub use proof::akita::{AkitaKey, AkitaProof};
+pub use proof::tanuki::{TanukiKey, TanukiProof};
 pub use proof::{Key, OpeningProfile, Proof};
+pub use tanuki::{TanukiWordBuilder, TanukiWordCircuit};

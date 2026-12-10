@@ -1,6 +1,8 @@
 //! Specialize Halo2 gates and lookups at each active row. Resolve a copy
 //! cycle to a single wire, including its fixed and instance endpoints.
 
+mod compact;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::plonk::{keygen::assembly::Assembled, Any, Expression};
@@ -19,7 +21,7 @@ pub enum Atom {
     Cell(Cell),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Expr {
     Atom(Atom),
     Neg(Box<Self>),

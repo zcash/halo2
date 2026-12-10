@@ -913,6 +913,7 @@ dependencies = [
  "halo2_legacy_pdqsort",
  "indexmap",
  "maybe-rayon",
+ "num-bigint",
  "pasta_curves",
  "plotters",
  "proptest",

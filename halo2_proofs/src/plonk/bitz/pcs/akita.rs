@@ -37,8 +37,10 @@ const QUOTIENT_BYTES: usize = QUOTIENT_BITS.div_ceil(8);
 pub(in crate::plonk::bitz) struct Layout {
     pub(in crate::plonk::bitz) shape: Shape,
     first_bit: usize,
-    pallas: masked_pallas::Layout,
+    pallas: Option<masked_pallas::Layout>,
     active_columns: usize,
+    column_masks: usize,
+    congruences: usize,
     pub(in crate::plonk::bitz) column_bits: usize,
 }
 
@@ -53,8 +55,10 @@ impl Layout {
         let layout = Self {
             shape,
             first_bit: witness_bits.next_multiple_of(WORD_BITS),
-            pallas,
+            pallas: Some(pallas),
             active_columns,
+            column_masks: COLUMNS,
+            congruences: CONGRUENCES,
             column_bits,
         };
         let pallas_terms = COLUMNS * column_bits + pallas.words() * 256 + QUOTIENT_BITS;
@@ -69,6 +73,29 @@ impl Layout {
             && shape.columns() >= CONGRUENCES
             && max_leaves <= 2 * shape.rows()
             && max_leaves < QUOTIENT_LIMIT as usize
+            && layout.end_word() <= 1 << shape.log_packed_len())
+        .then_some(layout)
+    }
+
+    pub(in crate::plonk::bitz) fn tanuki(
+        shape: Shape,
+        data_bits: usize,
+        column_bits: usize,
+        column_masks: usize,
+        projections: usize,
+    ) -> Option<Self> {
+        let layout = Self {
+            shape,
+            first_bit: data_bits.next_multiple_of(WORD_BITS),
+            pallas: None,
+            active_columns: shape.columns(),
+            column_masks,
+            congruences: projections + COORDINATES,
+            column_bits,
+        };
+        (column_bits > 0
+            && column_bits <= 63
+            && layout.congruences <= shape.columns()
             && layout.end_word() <= 1 << shape.log_packed_len())
         .then_some(layout)
     }
@@ -103,7 +130,7 @@ impl Layout {
     }
 
     fn round_start(self) -> usize {
-        (self.column_start() + COLUMNS * 64).next_multiple_of(WORD_BITS)
+        (self.column_start() + self.column_masks * 64).next_multiple_of(WORD_BITS)
     }
 
     fn pallas_start(self) -> usize {
@@ -111,11 +138,12 @@ impl Layout {
     }
 
     fn quotient_start(self) -> usize {
-        self.pallas_start() + self.pallas.words() * 256
+        self.pallas_start() + self.pallas.map_or(0, masked_pallas::Layout::words) * 256
     }
 
     pub(super) fn end_word(self) -> usize {
-        (self.quotient_start() + (CONGRUENCES + 1) * 64).div_ceil(WORD_BITS)
+        (self.quotient_start() + (self.congruences + usize::from(self.pallas.is_some())) * 64)
+            .div_ceil(WORD_BITS)
     }
 
     pub(super) fn gkr_layout(self) -> gkr::MaskLayout {
@@ -155,24 +183,29 @@ impl Layout {
                 }
             }
         }
-        let random = beep::random_fields(self.pallas.words() * 4)?;
-        let mut arithmetic: Vec<_> = random
-            .chunks_exact(4)
-            .map(|chunk| {
-                let mut entropy = [0; 64];
-                for (block, field) in entropy.chunks_exact_mut(16).zip(chunk) {
-                    block.copy_from_slice(&field.to_bytes());
+        let arithmetic = if let Some(pallas) = self.pallas {
+            let random = beep::random_fields(pallas.words() * 4)?;
+            let mut arithmetic: Vec<_> = random
+                .chunks_exact(4)
+                .map(|chunk| {
+                    let mut entropy = [0; 64];
+                    for (block, field) in entropy.chunks_exact_mut(16).zip(chunk) {
+                        block.copy_from_slice(&field.to_bytes());
+                    }
+                    Fp::from_uniform_bytes(&entropy)
+                })
+                .collect();
+            pallas.prepare(&mut arithmetic);
+            let start = self.pallas_start() / 64;
+            for (slot, pad) in witness.words[start..].chunks_exact_mut(4).zip(&arithmetic) {
+                for (word, bytes) in slot.iter_mut().zip(pad.to_repr().as_chunks::<8>().0) {
+                    *word = u64::from_le_bytes(*bytes);
                 }
-                Fp::from_uniform_bytes(&entropy)
-            })
-            .collect();
-        self.pallas.prepare(&mut arithmetic);
-        let start = self.pallas_start() / 64;
-        for (slot, pad) in witness.words[start..].chunks_exact_mut(4).zip(&arithmetic) {
-            for (word, bytes) in slot.iter_mut().zip(pad.to_repr().as_chunks::<8>().0) {
-                *word = u64::from_le_bytes(*bytes);
             }
-        }
+            arithmetic
+        } else {
+            Vec::new()
+        };
         Some(Padding {
             witness,
             rounds,
@@ -192,10 +225,20 @@ pub(in crate::plonk::bitz) struct Claim<'a> {
     pub(in crate::plonk::bitz) columns: &'a [Fq2],
     pub(in crate::plonk::bitz) terminal: Fq2,
     pub(in crate::plonk::bitz) round_weights: &'a [Fq2],
-    pub(in crate::plonk::bitz) bridge_weights: &'a [Fq2; COLUMNS],
-    pub(in crate::plonk::bitz) announced_columns: &'a [u64; COLUMNS],
-    pub(in crate::plonk::bitz) pallas_target: Fp,
-    pub(in crate::plonk::bitz) pallas_weights: &'a [Fp],
+    pub(in crate::plonk::bitz) bridge_weights: &'a [Fq2],
+    pub(in crate::plonk::bitz) announced_columns: &'a [u64],
+    pub(in crate::plonk::bitz) bridge: Bridge<'a>,
+}
+
+pub(in crate::plonk::bitz) enum Bridge<'a> {
+    Pallas { target: Fp, weights: &'a [Fp] },
+    Projected(&'a [Projection]),
+}
+
+pub(in crate::plonk::bitz) struct Projection {
+    pub(in crate::plonk::bitz) modulus: u64,
+    pub(in crate::plonk::bitz) target: u64,
+    pub(in crate::plonk::bitz) columns: usize,
 }
 
 pub(super) struct Prover<'a> {
@@ -288,8 +331,15 @@ fn congruence(
 }
 
 fn pallas_bridge(layout: Layout, claim: &Claim<'_>) -> (Vec<(usize, Canonical)>, Canonical) {
-    let mut terms = Vec::with_capacity(COLUMNS * layout.column_bits + 256 * layout.pallas.words());
-    let mut target = claim.pallas_target;
+    let pallas = layout.pallas.expect("Pallas bridge layout");
+    let mut terms = Vec::with_capacity(COLUMNS * layout.column_bits + 256 * pallas.words());
+    let Bridge::Pallas {
+        mut target,
+        weights,
+    } = claim.bridge
+    else {
+        unreachable!()
+    };
     let mut weight = Fp::ONE;
     let radix = Fp::from(1u64 << LIMB_BITS);
     for (i, &masked) in claim.announced_columns.iter().enumerate() {
@@ -308,7 +358,7 @@ fn pallas_bridge(layout: Layout, claim: &Claim<'_>) -> (Vec<(usize, Canonical)>,
         weight *= radix;
     }
     let modulus = Canonical::modulus();
-    for (i, &pad_weight) in claim.pallas_weights.iter().enumerate() {
+    for (i, &pad_weight) in weights.iter().enumerate() {
         if pad_weight == Fp::ZERO {
             continue;
         }
@@ -441,6 +491,51 @@ fn akita_equation(layout: Layout, claim: &Claim<'_>, announced: &[u128]) -> Akit
     equation
 }
 
+fn projected_bridge(
+    exchange: &mut Exchange<'_>,
+    layout: Layout,
+    powers: &Powers,
+    announced: &[u64],
+    projections: &[Projection],
+    witness: Option<&Packed>,
+) -> Option<Vec<Vec<Factor>>> {
+    let mut offset = 0;
+    let mut checks = Vec::with_capacity(projections.len());
+    for (i, projection) in projections.iter().enumerate() {
+        let q = u128::from(projection.modulus);
+        let mut target = u128::from(projection.target);
+        let mut radix = 1;
+        let mut terms = Vec::new();
+        let end = offset + projection.columns;
+        for (column, &masked) in announced.get(offset..end)?.iter().enumerate() {
+            let position = layout.column_start() + 64 * (offset + column);
+            target = (target + q - radix * u128::from(masked) % q) % q;
+            let mut coefficient = radix;
+            for bit in 0..layout.column_bits {
+                let signed = if masked >> bit & 1 == 0 {
+                    coefficient
+                } else {
+                    (q - coefficient) % q
+                };
+                terms.push((position + bit, signed as u64));
+                coefficient = 2 * coefficient % q;
+            }
+            radix = (radix << LIMB_BITS) % q;
+        }
+        checks.push(congruence(
+            exchange,
+            powers,
+            &terms,
+            target as u64,
+            projection.modulus,
+            layout.quotient_start() + 64 * i,
+            witness,
+        )?);
+        offset = end;
+    }
+    (offset == announced.len()).then_some(checks)
+}
+
 pub(super) fn reduce(
     exchange: &mut Exchange<'_>,
     layout: Layout,
@@ -453,13 +548,18 @@ pub(super) fn reduce(
     let shape = layout.shape;
     let columns = shape.columns();
     let active_columns = layout.active_columns;
+    if claim.announced_columns.len() != layout.column_masks
+        || claim.bridge_weights.len() != layout.column_masks
+    {
+        return None;
+    }
     let width = columns * FOLD_LANES;
     let folds = prover
         .as_ref()
         .map(|p| integer_folds_prefix(p.data, shape, claim.rows, active_columns));
     let padded = prover.as_ref().map(|p| p.padded);
     let mut announced = Vec::with_capacity(layout.folds());
-    let mut trees = Vec::with_capacity(layout.folds() + 2 * CONGRUENCES);
+    let mut trees = Vec::with_capacity(layout.folds() + 2 * layout.congruences);
     for i in 0..layout.folds() {
         let start = layout.first_bit + WORD_BITS * i;
         let bits = layout.fold_bits();
@@ -488,7 +588,17 @@ pub(super) fn reduce(
         });
     }
     let folded = Instant::now();
-    let mut checks = fingerprint_bridge(exchange, layout, &powers, claim, padded)?;
+    let mut checks = match &claim.bridge {
+        Bridge::Pallas { .. } => fingerprint_bridge(exchange, layout, &powers, claim, padded)?,
+        Bridge::Projected(projections) => projected_bridge(
+            exchange,
+            layout,
+            &powers,
+            claim.announced_columns,
+            projections,
+            padded,
+        )?,
+    };
     let equation = akita_equation(layout, claim, &announced);
     for (i, (terms, target)) in equation
         .terms
@@ -496,7 +606,8 @@ pub(super) fn reduce(
         .zip(equation.target.coordinates())
         .enumerate()
     {
-        let start = layout.quotient_start() + 64 * (1 + fingerprint::COUNT + i);
+        let start = layout.quotient_start()
+            + 64 * (layout.congruences - COORDINATES + usize::from(layout.pallas.is_some()) + i);
         checks.push(congruence(
             exchange,
             &powers,
@@ -507,8 +618,7 @@ pub(super) fn reduce(
             padded,
         )?);
     }
-    // The third data lane has unit images. Use five of its columns for
-    // the congruences, with both branches available for long checks.
+    // The third lane carries the congruence trees, with both branches available.
     for (i, mut factors) in checks.into_iter().enumerate() {
         if factors.len() > 2 * shape.rows() {
             return None;

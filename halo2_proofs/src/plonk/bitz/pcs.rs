@@ -15,6 +15,7 @@ use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
+pub(super) use self::beep::random_fields as random_mask_fields;
 pub(super) use self::beep::{Binding, Policy};
 pub(super) use self::gkr::masking::{Layout as CircuitMasks, State as MaskState};
 use self::{

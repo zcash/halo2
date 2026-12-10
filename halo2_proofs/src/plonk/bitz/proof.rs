@@ -10,6 +10,7 @@ mod factored_sumcheck;
 mod lookup;
 pub(super) mod masked_pallas;
 mod sumcheck;
+pub(super) mod tanuki;
 
 use std::fmt;
 
@@ -159,7 +160,15 @@ impl Key {
         binary: BinaryCircuit,
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
-        Self::compile_binary_circuit(k, circuit, domain, instance_shape, binary, false, profile)
+        Self::compile_binary_circuit(
+            k,
+            circuit,
+            domain,
+            instance_shape,
+            binary,
+            (false, None),
+            profile,
+        )
     }
 
     /// Compile a shared witness, eliminating eligible linear advice definitions.
@@ -176,7 +185,39 @@ impl Key {
         binary: BinaryCircuit,
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
-        Self::compile_binary_circuit(k, circuit, domain, instance_shape, binary, true, profile)
+        Self::compile_binary_circuit(
+            k,
+            circuit,
+            domain,
+            instance_shape,
+            binary,
+            (true, None),
+            profile,
+        )
+    }
+
+    /// Substitute eligible private full-width advice through bounded polynomial definitions.
+    ///
+    /// The degree bound limits substitution into consuming gates. Public and
+    /// lookup cells and inputs bound to the binary relation remain explicit.
+    pub fn from_circuit_with_compact_advice<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        max_degree: usize,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        Self::compile_binary_circuit(
+            k,
+            circuit,
+            domain,
+            instance_shape,
+            binary,
+            (true, Some(max_degree)),
+            profile,
+        )
     }
 
     fn compile_binary_circuit<C: Circuit<Fp>>(
@@ -185,14 +226,20 @@ impl Key {
         domain: &'static [u8],
         instance_shape: Option<InstanceShape>,
         binary: BinaryCircuit,
-        eliminate_linear_advice: bool,
+        (eliminate_linear_advice, polynomial_degree): (bool, Option<usize>),
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
-        let relation =
-            Relation::compile_with_binary(&data, instance_shape, binary, eliminate_linear_advice)?;
+        let relation = Relation::compile_binary(
+            &data,
+            instance_shape,
+            binary,
+            eliminate_linear_advice,
+            None,
+            polynomial_degree,
+        )?;
         Self::from_relation(relation, domain, profile)
     }
 

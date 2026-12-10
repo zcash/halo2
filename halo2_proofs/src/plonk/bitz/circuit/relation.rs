@@ -56,7 +56,11 @@ impl Packed {
         ((self.words[index] >> shift) | hi) & at.max() as u64
     }
 
-    fn write(&mut self, at: WordShape, value: u64) -> Result<(), &'static str> {
+    pub(in crate::plonk::bitz) fn write(
+        &mut self,
+        at: WordShape,
+        value: u64,
+    ) -> Result<(), &'static str> {
         if u128::from(value) > at.max() {
             return Err("integer witness exceeds its width");
         }
@@ -380,7 +384,14 @@ impl Relation {
         binary: BinaryCircuit,
         eliminate_linear_advice: bool,
     ) -> Result<Self, &'static str> {
-        Self::compile_binary(data, instance_shape, binary, eliminate_linear_advice, None)
+        Self::compile_binary(
+            data,
+            instance_shape,
+            binary,
+            eliminate_linear_advice,
+            None,
+            None,
+        )
     }
 
     pub(in crate::plonk::bitz) fn compile_binary(
@@ -389,6 +400,7 @@ impl Relation {
         binary: BinaryCircuit,
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
+        max_degree: Option<usize>,
     ) -> Result<Self, &'static str> {
         let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref())?;
         let bindings = binary
@@ -402,13 +414,17 @@ impl Relation {
             .collect::<Result<Vec<_>, &'static str>>()?;
         drop(aliases);
         layout.propagate_widths();
+        let protected = || {
+            bindings.iter().filter_map(|&(_, _, atom)| match atom {
+                Atom::Cell(cell) => Some(cell),
+                Atom::Const(_) => None,
+            })
+        };
         if eliminate_linear_advice {
-            layout.eliminate_linear_advice(bindings.iter().filter_map(
-                |&(_, _, atom)| match atom {
-                    Atom::Cell(cell) => Some(cell),
-                    Atom::Const(_) => None,
-                },
-            ));
+            layout.eliminate_linear_advice(protected());
+        }
+        if let Some(max_degree) = max_degree {
+            layout.eliminate_polynomial_advice(protected(), max_degree);
         }
         let tables: Vec<_> = layout.lookups.iter().map(indexed_table).collect();
         let mut c = Compiler {
@@ -1142,6 +1158,7 @@ mod tests {
                 binary.clone(),
                 false,
                 separate_at,
+                None,
             )
             .unwrap();
             let (mut packed, values, _) = relation

@@ -28,6 +28,19 @@ impl Fq {
         )
     }
 
+    pub(in crate::plonk::bitz) fn from_signed(value: i128) -> Self {
+        let magnitude = Self::from_integer(value.unsigned_abs());
+        if value.is_negative() {
+            Self::ZERO - magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    pub(in crate::plonk::bitz) fn to_bytes(self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+
     fn from_canonical(value: u64) -> Option<Self> {
         (value < MODULUS).then_some(Self(value))
     }
@@ -88,6 +101,25 @@ impl Fq2 {
 
     pub(in crate::plonk::bitz) fn coordinates(self) -> [u128; 2] {
         self.0.map(|value| u128::from(value.0))
+    }
+
+    pub(in crate::plonk::bitz) fn invert(self) -> Option<Self> {
+        let [a, b] = self.0;
+        let norm = a * a - (b * b).times_two();
+        if norm == Fq::ZERO {
+            return None;
+        }
+        let mut x = norm;
+        let mut result = Fq::ONE;
+        let mut exponent = MODULUS - 2;
+        while exponent != 0 {
+            if exponent & 1 == 1 {
+                result = result * x;
+            }
+            x = x * x;
+            exponent >>= 1;
+        }
+        Some(Self([a * result, Fq::ZERO - b * result]))
     }
 
     pub(in crate::plonk::bitz) fn scale(self, by: u128) -> Self {
