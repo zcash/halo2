@@ -7,6 +7,12 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 ### Added
+- `MockProver::run` also synthesizes the circuit directly with and without its
+  witnesses to collect requested region shapes before placement. `verify`
+  reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
+  the region count, assignments, selector enables, or local references differ.
+  Names, witness values, and assignment order within a region are not compared.
+  Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
   each lookup table column used by a lookup but never assigned. An explicitly
   loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must

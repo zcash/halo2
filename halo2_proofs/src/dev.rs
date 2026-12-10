@@ -20,6 +20,7 @@ pub mod metadata;
 mod util;
 
 mod failure;
+use crate::circuit::footprint::{self, RegionFootprint};
 pub use failure::{FailureLocation, VerifyFailure};
 
 pub mod cost;
@@ -278,6 +279,8 @@ pub struct MockProver<F: Field> {
     n: u32,
     cs: ConstraintSystem<F>,
 
+    /// Region requests before placement, without and with witnesses respectively.
+    requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
     /// The regions in the circuit.
     regions: Vec<Region>,
     /// The current region being assigned to. Will be `None` after the circuit has been
@@ -497,7 +500,10 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
 
 impl<F: VartimeField + Ord> MockProver<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit, collecting data
-    /// about the constraints and their assignments.
+    /// about the constraints and their assignments. Two additional syntheses record
+    /// the region-relative assignments and selector enables requested directly by
+    /// the circuit and by `without_witnesses()`, independently of floor planning.
+    /// Differences are reported by [`Self::verify`], not as synthesis errors.
     pub fn run<ConcreteCircuit: Circuit<F>>(
         k: u32,
         circuit: &ConcreteCircuit,
@@ -553,7 +559,20 @@ impl<F: VartimeField + Ord> MockProver<F> {
         let permutation = permutation::keygen::Assembly::new(n, &cs.permutation);
         let constants = cs.constants.clone();
 
+        let instance_value = |col: Column<Instance>, row: usize| {
+            instance
+                .get(col.index())
+                .and_then(|values| values.get(row))
+                .map(|v| circuit::Value::known(v.value()))
+                .ok_or(Error::BoundsFailure)
+        };
+        let requested_regions = (
+            footprint::collect(&circuit.without_witnesses(), config.clone(), instance_value)?,
+            footprint::collect(circuit, config.clone(), instance_value)?,
+        );
+
         let mut prover = MockProver {
+            requested_regions,
             k,
             n: n as u32,
             cs,
@@ -593,6 +612,45 @@ impl<F: VartimeField + Ord> MockProver<F> {
         let n = self.n as i32;
 
         let mut errors = Vec::new();
+        let (without, with) = &self.requested_regions;
+        let empty_cells = Default::default();
+        let empty_selectors = Default::default();
+        let empty_reads = Default::default();
+        for region_index in 0..without.len().max(with.len()) {
+            let a = without.get(region_index);
+            let b = with.get(region_index);
+            let a_cells = a.map_or(&empty_cells, |r| &r.cells);
+            let b_cells = b.map_or(&empty_cells, |r| &r.cells);
+            let a_selectors = a.map_or(&empty_selectors, |r| &r.selectors);
+            let b_selectors = b.map_or(&empty_selectors, |r| &r.selectors);
+            let a_reads = a.map_or(&empty_reads, |r| &r.required);
+            let b_reads = b.map_or(&empty_reads, |r| &r.required);
+            if a.is_none()
+                || b.is_none()
+                || a_cells != b_cells
+                || a_selectors != b_selectors
+                || a_reads != b_reads
+            {
+                let cell = |&(col, offset): &(Column<Any>, usize)| (col.into(), offset);
+                errors.push(VerifyFailure::RegionShapeMismatch {
+                    region_index,
+                    without_witnesses: a.map(|r| r.name.clone()),
+                    with_witnesses: b.map(|r| r.name.clone()),
+                    only_without_cells: a_cells.difference(b_cells).map(cell).collect(),
+                    only_with_cells: b_cells.difference(a_cells).map(cell).collect(),
+                    only_without_reads: a_reads
+                        .difference(b_reads)
+                        .map(|&(c, r)| (c.into(), r))
+                        .collect(),
+                    only_with_reads: b_reads
+                        .difference(a_reads)
+                        .map(|&(c, r)| (c.into(), r))
+                        .collect(),
+                    only_without_selectors: a_selectors.difference(b_selectors).copied().collect(),
+                    only_with_selectors: b_selectors.difference(a_selectors).copied().collect(),
+                });
+            }
+        }
         {
             let mut owners = HashMap::new();
             for (index, region) in self.regions.iter().enumerate() {
@@ -993,6 +1051,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 #[cfg(test)]
 mod tests {
     mod duplicate_assignments;
+    mod region_shape;
 
     use group::ff::Field;
     use pasta_curves::Fp;
