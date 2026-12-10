@@ -15,6 +15,8 @@ pub use floor_planner::single_pass::SimpleFloorPlanner;
 
 pub mod layouter;
 
+pub(crate) mod footprint;
+
 #[cfg(test)]
 mod tests;
 

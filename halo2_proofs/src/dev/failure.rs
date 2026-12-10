@@ -109,6 +109,37 @@ impl FailureLocation {
 /// The reasons why a particular circuit is not satisfied.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyFailure {
+    /// A gate requires a local cell before the start of its region.
+    CellBeforeRegion {
+        /// The region whose gate requires the cell.
+        region: metadata::Region,
+        /// The column containing the cell.
+        column: metadata::Column,
+        /// The negative offset relative to the region origin, before floor planning.
+        offset: i64,
+    },
+    /// `Circuit::without_witnesses()` changed which region-relative cells were
+    /// assigned, which selectors were enabled, or whether a region was requested.
+    RegionShapeMismatch {
+        /// Position among `assign_region` calls (tables are not counted).
+        region_index: usize,
+        /// Name in witness-free synthesis, or `None` if absent.
+        without_witnesses: Option<String>,
+        /// Name in witnessed synthesis, or `None` if absent.
+        with_witnesses: Option<String>,
+        /// (Column, offset) assignments made only without witnesses.
+        only_without_cells: Vec<(metadata::Column, usize)>,
+        /// (Column, offset) assignments made only with witnesses.
+        only_with_cells: Vec<(metadata::Column, usize)>,
+        /// Required cells (column, signed region-relative offset) referenced only without witnesses.
+        only_without_reads: Vec<(metadata::Column, i64)>,
+        /// Required cells (column, signed region-relative offset) referenced only with witnesses.
+        only_with_reads: Vec<(metadata::Column, i64)>,
+        /// (Selector index, offset) enables made only without witnesses.
+        only_without_selectors: Vec<(usize, usize)>,
+        /// (Selector index, offset) enables made only with witnesses.
+        only_with_selectors: Vec<(usize, usize)>,
+    },
     /// Two different regions wrote to the same physical advice or fixed cell.
     CellAssignedInMultipleRegions {
         /// The first region to assign this cell.
@@ -217,6 +248,16 @@ pub enum VerifyFailure {
 impl fmt::Display for VerifyFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CellBeforeRegion { region, column, offset } => write!(f, "{region} requires {column} at offset {offset}, before the start of the region."),
+            Self::RegionShapeMismatch { region_index, without_witnesses, with_witnesses, only_without_cells, only_with_cells, only_without_selectors, only_with_selectors, only_with_reads, only_without_reads } => {
+                write!(f, "Region {region_index} differs between without_witnesses() ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
+                for (label, cells, selectors, reads) in [("without witnesses only", only_without_cells, only_without_selectors, only_without_reads), ("with witnesses only", only_with_cells, only_with_selectors, only_with_reads)] {
+                    for (column, offset) in reads { write!(f, "\n  {label}: requires {column} at offset {offset}")?; }
+                    for (column, offset) in cells { write!(f, "\n  {label}: {column} at offset {offset}")?; }
+                    for (selector, offset) in selectors { write!(f, "\n  {label}: selector {selector} at offset {offset}")?; }
+                }
+                Ok(())
+            }
             Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => write!(
                 f,
                 "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
