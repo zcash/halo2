@@ -1,6 +1,7 @@
 //! The BitZ reduction authenticates the integer folds with GKR. The
 //! resulting bit claim and the optional BLAKE3 claim share one BEEP opening.
 
+pub(super) mod akita;
 mod beep;
 mod commitment;
 mod gkr;
@@ -163,6 +164,12 @@ impl BinaryMasks {
         self.rounds = layout.opening_shape().log_bits();
         self.gkr = Some(layout.gkr_layout(shape));
         self.private_folds = Some(layout);
+        self
+    }
+
+    pub(super) fn with_akita(mut self, layout: akita::Layout) -> Self {
+        self.witness_words = layout.end_word();
+        self.gkr = Some(layout.gkr_layout());
         self
     }
 
@@ -368,7 +375,54 @@ impl Opening<'_> {
                 )?
                 .0
             };
-        let reduction = reduction.into_bytes();
+        self.prove_opening(
+            arithmetic,
+            binary,
+            witness,
+            padded,
+            committed,
+            reduction.into_bytes(),
+        )
+    }
+
+    pub(super) fn prove_akita(
+        &self,
+        layout: akita::Layout,
+        claim: &akita::Claim<'_>,
+        witness: &Packed,
+        padded: &Packed,
+        committed: &CommittedWitness,
+    ) -> Option<PairedProof> {
+        let mut reduction = self.exchange("Halo2 BitZ Akita reduction v1", Wire::new());
+        let arithmetic = akita::reduce(
+            &mut reduction,
+            layout,
+            claim,
+            Some(akita::Prover {
+                data: witness,
+                padded,
+                masks: committed.binary_masks.as_deref()?,
+            }),
+        )?;
+        self.prove_opening(
+            arithmetic,
+            None,
+            witness,
+            Some(padded),
+            committed,
+            reduction.into_bytes(),
+        )
+    }
+
+    fn prove_opening(
+        &self,
+        arithmetic: SumClaimGf,
+        binary: Option<SumClaimGf>,
+        witness: &Packed,
+        padded: Option<&Packed>,
+        committed: &CommittedWitness,
+        reduction: Vec<u8>,
+    ) -> Option<PairedProof> {
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::new());
         opening.transcript.absorb_slice(&reduction);
         let binary = self
@@ -429,6 +483,32 @@ impl Opening<'_> {
         if !reduction.remaining().is_empty() {
             return None;
         }
+        self.verify_opening(arithmetic, binary, proof)
+    }
+
+    pub(super) fn verify_akita(
+        &self,
+        layout: akita::Layout,
+        claim: &akita::Claim<'_>,
+        proof: &PairedProof,
+    ) -> Option<()> {
+        let mut reduction = self.exchange(
+            "Halo2 BitZ Akita reduction v1",
+            Wire::Verify(&proof.reduction),
+        );
+        let arithmetic = akita::reduce(&mut reduction, layout, claim, None)?;
+        if !reduction.remaining().is_empty() {
+            return None;
+        }
+        self.verify_opening(arithmetic, None, proof)
+    }
+
+    fn verify_opening(
+        &self,
+        arithmetic: SumClaimGf,
+        binary: Option<SumClaimGf>,
+        proof: &PairedProof,
+    ) -> Option<()> {
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
         opening.transcript.absorb_slice(&proof.reduction);
         let binary = self.masked_binary_claim(&mut opening, None)?.or(binary);
@@ -528,20 +608,21 @@ fn integer_reduction(
     Some((claim, folds))
 }
 
-fn row_images(powers: &Powers, weights: &RowExponents) -> [Vec<F>; ARITHMETIC_FOLDS] {
+fn row_images<const N: usize>(powers: &Powers, weights: &[Vec<u128>; N]) -> [Vec<F>; N] {
     weights.each_ref().map(|rows| {
         rows.into_par_iter()
-            .map(|&value| powers.row_image(value))
+            .map(|&value| {
+                if N == 2 {
+                    powers.word_image(u64::try_from(value).expect("two-coordinate row exponent"))
+                } else {
+                    powers.row_image(value)
+                }
+            })
             .collect()
     })
 }
 
-fn row_claim(
-    shape: Shape,
-    images: &[Vec<F>; ARITHMETIC_FOLDS],
-    point: &[F],
-    target: F,
-) -> Option<SumClaimGf> {
+fn row_claim(shape: Shape, images: &[Vec<F>], point: &[F], target: F) -> Option<SumClaimGf> {
     // The terminal leaf is 1 + (g^u - 1) b. The same bit appears in all
     // three folds, so the fold coordinates join the public row weights.
     let (column_point, rest) = point.split_at(shape.columns_log);
@@ -566,18 +647,18 @@ fn row_claim(
 
 /// Sum the row exponents for each column, visiting the witness bits once for
 /// all of the integer lifts.
-fn integer_folds(
+fn integer_folds<const N: usize>(
     witness: &Packed,
     shape: Shape,
-    weights: &RowExponents,
-) -> Vec<[u128; ARITHMETIC_FOLDS]> {
+    weights: &[Vec<u128>; N],
+) -> Vec<[u128; N]> {
     let words = shape.rows() / 64;
     if crate::multicore::current_num_threads() == 1 && shape.columns() >= 16 {
         const NIBBLE_BITS: usize = 4;
         const NIBBLES: usize = u64::BITS as usize / NIBBLE_BITS;
         const ENTRIES: usize = 1 << NIBBLE_BITS;
-        let mut sums = vec![[0; ARITHMETIC_FOLDS]; shape.columns()];
-        let mut tables = [[[0; ARITHMETIC_FOLDS]; ENTRIES]; NIBBLES];
+        let mut sums = vec![[0; N]; shape.columns()];
+        let mut tables = [[[0; N]; ENTRIES]; NIBBLES];
         for word in 0..words {
             for (nibble, table) in tables.iter_mut().enumerate() {
                 let first_row = word * u64::BITS as usize + nibble * NIBBLE_BITS;
@@ -605,7 +686,7 @@ fn integer_folds(
     (0..shape.columns())
         .into_par_iter()
         .map(|column| {
-            let mut sums = [0; ARITHMETIC_FOLDS];
+            let mut sums = [0; N];
             for (word, &bits) in witness.words[column * words..][..words].iter().enumerate() {
                 let offset = word * 64;
                 let mut bits = bits;
@@ -690,6 +771,15 @@ impl Powers {
             tables[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
         });
         ((a * b) * (c * d)) * ((e * f) * (g * h))
+    }
+
+    fn word_image(&self, exponent: u64) -> F {
+        let tables = &*ROW_POWERS;
+        let mask = (1 << ROW_POWER_WINDOW) - 1;
+        let [a, b, c, d, e, f] = std::array::from_fn(|i| {
+            tables[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
+        });
+        ((a * b) * (c * d)) * (e * f)
     }
 
     fn at(&self, exponent: u128) -> F {
