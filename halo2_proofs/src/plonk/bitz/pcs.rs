@@ -273,6 +273,7 @@ pub(super) struct Opening<'a> {
 pub(super) struct MaskedCircuit<'a> {
     pub(super) relation: &'a super::BinaryCircuit,
     pub(super) start: usize,
+    pub(super) separated: Option<&'a super::circuit::relation::SeparatedBinary>,
     pub(super) operands: Option<&'a [[bool; 2]]>,
 }
 
@@ -297,8 +298,7 @@ impl Opening<'_> {
             .zip(masks.map(|masks| &masks[layout.gkr_words()..layout.affine_words()]));
         let mut claim = super::proof::binary::masked_circuit(
             exchange,
-            circuit.relation,
-            circuit.start,
+            circuit,
             &self.opening_shape(),
             layout.circuit?,
             prover,
@@ -652,12 +652,21 @@ fn integer_folds<const N: usize>(
     shape: Shape,
     weights: &[Vec<u128>; N],
 ) -> Vec<[u128; N]> {
+    integer_folds_prefix(witness, shape, weights, shape.columns())
+}
+
+fn integer_folds_prefix<const N: usize>(
+    witness: &Packed,
+    shape: Shape,
+    weights: &[Vec<u128>; N],
+    columns: usize,
+) -> Vec<[u128; N]> {
     let words = shape.rows() / 64;
-    if crate::multicore::current_num_threads() == 1 && shape.columns() >= 16 {
+    if crate::multicore::current_num_threads() == 1 && columns >= 16 {
         const NIBBLE_BITS: usize = 4;
         const NIBBLES: usize = u64::BITS as usize / NIBBLE_BITS;
         const ENTRIES: usize = 1 << NIBBLE_BITS;
-        let mut sums = vec![[0; N]; shape.columns()];
+        let mut sums = vec![[0; N]; columns];
         let mut tables = [[[0; N]; ENTRIES]; NIBBLES];
         for word in 0..words {
             for (nibble, table) in tables.iter_mut().enumerate() {
@@ -683,7 +692,7 @@ fn integer_folds<const N: usize>(
         }
         return sums;
     }
-    (0..shape.columns())
+    (0..columns)
         .into_par_iter()
         .map(|column| {
             let mut sums = [0; N];

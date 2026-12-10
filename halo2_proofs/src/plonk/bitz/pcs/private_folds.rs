@@ -435,6 +435,7 @@ fn reduce_joined(
     let (data_point, branch, claim) = gkr::reduce_witness_with_auxiliary(
         exchange,
         shape,
+        shape.columns(),
         images,
         prover.zip(trees).map(|(p, trees)| (p.data, trees)),
         point,
