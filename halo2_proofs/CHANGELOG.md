@@ -10,7 +10,9 @@ and this project adheres to Rust's notion of
 - `MockProver::run` also synthesizes the circuit directly with and without its
   witnesses to collect requested region shapes before placement. `verify`
   reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
-  the region count, assignments, selector enables, or local references differ.
+  the region count, assignments, selector enables, or gate reads differ.
+  Reads are derived before selector compression, using signed offsets and
+  conservatively treating an ungated constraint as active on each region row.
   Names, witness values, and assignment order within a region are not compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
