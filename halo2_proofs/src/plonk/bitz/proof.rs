@@ -511,11 +511,14 @@ impl Key {
             let (proof, claim) = self.prove_clear_pallas(&values, &mut batch, &mut transcript)?;
             (PallasProof::Clear(proof), claim, claim, Vec::new())
         };
-        let weights = self.chunks.word_weights(&batch.words);
+        drop(values);
+        let bit_weights = self.chunks.word_weights(&batch.words);
+        drop(batch);
         let bit_masks = padded.as_ref().map_or(&[][..], |p| p.bit_masks());
         let (bits, point, [weight, evaluation]) =
             self.chunks
-                .prove(&weights, &witness, claim, &mut transcript, bit_masks)?;
+                .prove(&bit_weights, &witness, claim, &mut transcript, bit_masks)?;
+        drop(bit_weights);
         stage("bit sumcheck");
         let (value, scale, pallas_masks, evaluation) = if self.masks_pallas_bits() {
             let (value, mut masks) = bit_sumcheck::masked_claim(&bits, &point, initial);

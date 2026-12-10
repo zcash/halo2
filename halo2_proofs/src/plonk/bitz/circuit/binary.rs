@@ -115,7 +115,7 @@ pub(crate) struct Binding {
 #[derive(Clone, Debug, Default)]
 pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
-    pub(crate) products: Vec<usize>,
+    pub(crate) products: Vec<u32>,
     offsets: Vec<u32>,
     wide_spans: Vec<Range<usize>>,
     pub(crate) bits: usize,
@@ -395,7 +395,8 @@ impl BinaryCircuitBuilder {
             .transpose()?;
         let output = self.slot()?;
         if product.is_some() {
-            self.circuit.products.push(self.circuit.gates.len());
+            // Each gate allocates a slot, so its index also fits u32.
+            self.circuit.products.push(self.circuit.gates.len() as u32);
         }
         self.circuit.gates.push(Gate {
             output,

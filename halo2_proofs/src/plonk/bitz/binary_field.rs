@@ -33,10 +33,20 @@ impl F128 {
             if exponent & 1 != 0 {
                 product *= base;
             }
-            base *= base;
+            base = base.square();
             exponent >>= 1;
         }
         product
+    }
+
+    #[inline(always)]
+    pub(super) fn square(self) -> Self {
+        // Squaring a binary polynomial has no cross term.
+        let low = self.0 as u64;
+        let high = (self.0 >> 64) as u64;
+        let low = carryless(low, low);
+        let high = carryless(high, high);
+        Self(reduce_product([low, low ^ high, high]))
     }
 
     pub(super) fn inverse(self) -> Self {
@@ -88,6 +98,12 @@ impl MulAssign for F128 {
     }
 }
 
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_feature = "sha3",
+    target_endian = "little"
+)))]
 #[inline(always)]
 fn product_parts(left: F128, right: F128) -> [u128; 3] {
     let a = left.0 as u64;
@@ -97,10 +113,75 @@ fn product_parts(left: F128, right: F128) -> [u128; 3] {
     [carryless(a, c), carryless(a ^ b, c ^ d), carryless(b, d)]
 }
 
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_feature = "sha3",
+    target_endian = "little"
+)))]
 #[inline(always)]
 fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
     let cross = middle ^ low ^ high;
     reduce(low ^ (cross << 64), high ^ (cross >> 64))
+}
+
+// Use both NEON limbs directly for carryless multiplication. In particular,
+// PMULL2 reads the upper limbs without moving them through scalar registers.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_feature = "sha3",
+    target_endian = "little"
+))]
+#[inline(always)]
+#[allow(unsafe_code)]
+fn product_parts(left: F128, right: F128) -> [u128; 3] {
+    use core::arch::aarch64::*;
+    use std::mem::transmute;
+
+    // SAFETY: The configured target has NEON and AES/PMULL. These vector
+    // types and u128 have the same size and permit every bit pattern.
+    unsafe {
+        let a: uint64x2_t = transmute(left.0);
+        let b: uint64x2_t = transmute(right.0);
+        let ax = veorq_u64(a, vextq_u64::<1>(a, a));
+        let bx = veorq_u64(b, vextq_u64::<1>(b, b));
+        [
+            vmull_p64(vgetq_lane_u64::<0>(a), vgetq_lane_u64::<0>(b)),
+            vmull_p64(vgetq_lane_u64::<0>(ax), vgetq_lane_u64::<0>(bx)),
+            vmull_high_p64(transmute(a), transmute(b)),
+        ]
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_feature = "sha3",
+    target_endian = "little"
+))]
+#[inline(always)]
+#[allow(unsafe_code)]
+fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
+    use core::arch::aarch64::*;
+    use std::mem::transmute;
+
+    // SAFETY: The configured target has NEON, PMULL, and EOR3, and is
+    // little-endian. All transmuted bits are valid.
+    unsafe {
+        let low: uint64x2_t = transmute(low);
+        let middle: uint64x2_t = transmute(middle);
+        let high: uint64x2_t = transmute(high);
+        let zero = vdupq_n_u64(0);
+        let cross = veor3q_u64(low, middle, high);
+        let low = veorq_u64(low, vextq_u64::<1>(zero, cross));
+        let high = veorq_u64(high, vextq_u64::<1>(cross, zero));
+        let polynomial = vdupq_n_u64(0x87);
+        let upper: uint64x2_t = transmute(vmull_high_p64(transmute(high), transmute(polynomial)));
+        let low_limb = veorq_u64(high, vextq_u64::<1>(upper, zero));
+        let lower: uint64x2_t = transmute(vmull_p64(vgetq_lane_u64::<0>(low_limb), 0x87));
+        transmute(veor3q_u64(low, lower, vextq_u64::<1>(zero, upper)))
+    }
 }
 
 /// Accumulate the three Karatsuba products before combining and reducing them.
@@ -123,7 +204,11 @@ impl ProductSum {
 
 /// Multiply the upper half by X^7 + X^2 + X + 1. Fold the spill
 /// into the lower limb before its carryless multiply.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    any(test, not(all(target_feature = "sha3", target_endian = "little")))
+))]
 #[inline(always)]
 fn reduce(low: u128, high: u128) -> u128 {
     let upper = carryless((high >> 64) as u64, 0x87);
