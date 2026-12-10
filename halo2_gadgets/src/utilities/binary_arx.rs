@@ -83,6 +83,9 @@ fn add<const N: usize>(
             return Ok(a.clone());
         }
     }
+    if circuit.use_word_addition(2) {
+        return circuit.add_words(&[a, b]);
+    }
     let mut carry_in = BinaryWire::default();
     try_word(|i| {
         let sum = a[i].clone().xor(&b[i])?.xor(&carry_in)?;
@@ -109,6 +112,9 @@ fn add_three<const N: usize>(
         if is_zero(c) {
             return add(circuit, a, b);
         }
+    }
+    if circuit.use_word_addition(3) {
+        return circuit.add_words(&[a, b, c]);
     }
     // Carry-save addition writes a+b+c as parity + 2*majority.
     let parity = try_word::<N>(|i| a[i].clone().xor(&b[i])?.xor(&c[i]))?;

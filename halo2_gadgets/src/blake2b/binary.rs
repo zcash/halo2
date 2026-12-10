@@ -117,6 +117,8 @@ mod tests {
                     for mut builder in [
                         BinaryCircuitBuilder::new(),
                         BinaryCircuitBuilder::new().with_constant_folding(),
+                        BinaryCircuitBuilder::new().with_constant_folding()
+                            .with_word_additions(usize::MAX, usize::MAX),
                     ] {
                         let message: Vec<_> = inputs.iter().map(|_| builder.input().unwrap()).collect();
                         let digest = hash(&mut builder, &personalization, &message).unwrap();

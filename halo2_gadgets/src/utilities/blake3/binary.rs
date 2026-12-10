@@ -72,3 +72,41 @@ pub fn derive_key_block(
     }
     Ok(digest)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_additions_match_native_blake3() {
+        const CONTEXT: &str = "halo2 word-addition BLAKE3 test";
+        let material: [u8; ::blake3::BLOCK_LEN] = array::from_fn(|i| (i as u8).wrapping_mul(7));
+        let input = material
+            .iter()
+            .flat_map(|&byte| (0..u8::BITS).map(move |i| (byte >> i) & 1 != 0));
+        let mut builder = BinaryCircuitBuilder::new()
+            .with_constant_folding()
+            .with_word_additions(usize::MAX, usize::MAX);
+        let block = array::from_fn(|_| array::from_fn(|_| builder.input().unwrap()));
+        let digest = derive_key_block(&mut builder, CONTEXT, &block).unwrap();
+        let output: Vec<_> = digest
+            .iter()
+            .flatten()
+            .map(|bit| builder.wire_index(bit).unwrap())
+            .collect();
+        let bits = builder
+            .build()
+            .evaluate(&input.collect::<Vec<_>>())
+            .unwrap();
+        let actual: Vec<_> = output
+            .chunks_exact(u8::BITS as usize)
+            .map(|slots| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |value, (i, &slot)| value | (u8::from(bits[slot]) << i))
+            })
+            .collect();
+        assert_eq!(actual, ::blake3::derive_key(CONTEXT, &material));
+    }
+}
