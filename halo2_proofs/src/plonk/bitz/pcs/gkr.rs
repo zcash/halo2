@@ -23,11 +23,20 @@ struct Forest<'a> {
 #[derive(Clone, Copy)]
 enum PackedLayer {
     QuarterProducts,
+    EighthProducts,
     BoundPairs(F),
     BoundLeaves([F; 4]),
 }
 
 impl PackedLayer {
+    fn rows(self, shape: Shape) -> usize {
+        if matches!(self, Self::EighthProducts) {
+            shape.rows() / 8
+        } else {
+            shape.rows() / 4
+        }
+    }
+
     fn bound_leaves(first: F, second: F) -> Self {
         Self::BoundLeaves([
             (F::ONE + first) * (F::ONE + second),
@@ -69,18 +78,18 @@ impl<'a> Forest<'a> {
             images,
             witness,
             columns,
-            internal: Vec::with_capacity(shape.rows_log - 3),
+            internal: Vec::with_capacity(shape.rows_log - 4),
         };
-        // Build products of eight leaves without retaining the layer of
-        // quarter products. Its sumcheck reads that layer from packed bits.
-        let eighth = shape.rows() / 8;
+        // Store products of sixteen leaves and stream the smaller products
+        // from the packed witness during their sumcheck rounds.
+        let rows = shape.rows() / 16;
         forest.internal.push(forest.fold_packed_rows(
-            PackedLayer::QuarterProducts,
-            eighth,
-            |row| [row, row + eighth],
+            PackedLayer::EighthProducts,
+            rows,
+            |row| [row, row + rows],
             |a, b| a * b,
         ));
-        for _ in 3..shape.rows_log - 1 {
+        for _ in 4..shape.rows_log - 1 {
             let children = forest.internal.last().unwrap();
             let (left, right) = children.split_at(children.len() / 2);
             forest.internal.push(
@@ -139,24 +148,34 @@ impl<'a> Forest<'a> {
         }
     }
 
-    fn packed_row(&self, layer: PackedLayer, row: usize, output: &mut [F]) {
+    fn quarter_products(&self, row: usize, output: &mut [F]) {
+        let eighth = self.shape.rows() / 8;
+        self.fill_leaf_row(
+            output,
+            [row, row + 2 * eighth, row + 4 * eighth, row + 6 * eighth],
+            |[a, b, c, d]| {
+                let lo = [F::ONE, a, b, a * b];
+                let hi = [F::ONE, c, d, c * d];
+                std::array::from_fn::<_, 16, _>(|i| match i {
+                    0..=3 => lo[i],
+                    4 | 8 | 12 => hi[i / 4],
+                    _ => lo[i % 4] * hi[i / 4],
+                })
+            },
+        );
+    }
+
+    fn packed_row(&self, layer: PackedLayer, row: usize, output: &mut [F], scratch: &mut [F]) {
         let eighth = self.shape.rows() / 8;
         match layer {
-            PackedLayer::QuarterProducts => {
-                self.fill_leaf_row(
-                    output,
-                    [row, row + 2 * eighth, row + 4 * eighth, row + 6 * eighth],
-                    |[a, b, c, d]| {
-                        let lo = [F::ONE, a, b, a * b];
-                        let hi = [F::ONE, c, d, c * d];
-                        std::array::from_fn::<_, 16, _>(|i| match i {
-                            0..=3 => lo[i],
-                            4 | 8 | 12 => hi[i / 4],
-                            _ => lo[i % 4] * hi[i / 4],
-                        })
-                    },
-                );
+            PackedLayer::EighthProducts => {
+                self.quarter_products(row, output);
+                self.quarter_products(row + eighth, scratch);
+                for (out, &value) in output.iter_mut().zip(scratch.iter()) {
+                    *out *= value;
+                }
             }
+            PackedLayer::QuarterProducts => self.quarter_products(row, output),
             PackedLayer::BoundPairs(at) => {
                 let r = row + (row & eighth);
                 self.fill_leaf_row(
@@ -203,11 +222,12 @@ impl<'a> Forest<'a> {
     ) -> Vec<F> {
         let width = self.shape.columns() * ARITHMETIC_FOLDS;
         let mut output = vec![F::ZERO; rows * width];
-        let scratch = || vec![F::ZERO; width];
-        let fill = |other: &mut Vec<F>, (row, values): (usize, &mut [F])| {
+        let scratch = || vec![F::ZERO; 2 * width];
+        let fill = |scratch: &mut Vec<F>, (row, values): (usize, &mut [F])| {
+            let (other, tmp) = scratch.split_at_mut(width);
             let [lo, hi] = indices(row);
-            self.packed_row(layer, lo, values);
-            self.packed_row(layer, hi, other);
+            self.packed_row(layer, lo, values, tmp);
+            self.packed_row(layer, hi, other, tmp);
             for (a, &b) in values.iter_mut().zip(other.iter()) {
                 *a = combine(*a, b);
             }
@@ -241,10 +261,11 @@ impl<'a> Forest<'a> {
         };
 
         let stride = weights.high.len();
-        let scratch = || vec![F::ZERO; 4 * width];
-        let round = |values: &mut Vec<F>, (row, &weight): (usize, &F)| {
+        let scratch = || vec![F::ZERO; 5 * width];
+        let round = |scratch: &mut Vec<F>, (row, &weight): (usize, &F)| {
+            let (values, tmp) = scratch.split_at_mut(4 * width);
             for (quadrant, out) in values.chunks_exact_mut(width).enumerate() {
-                self.packed_row(layer, row + quadrant * stride, out);
+                self.packed_row(layer, row + quadrant * stride, out, tmp);
             }
             weights.block(weight, |i| std::array::from_fn(|q| values[q * width + i]))
         };
@@ -282,9 +303,10 @@ impl<'a> Forest<'a> {
     #[cfg(test)]
     fn packed_table(&self, layer: PackedLayer) -> Vec<F> {
         let width = self.shape.columns() * ARITHMETIC_FOLDS;
-        let mut values = vec![F::ZERO; self.shape.rows() / 4 * width];
+        let mut values = vec![F::ZERO; layer.rows(self.shape) * width];
+        let mut scratch = vec![F::ZERO; width];
         for (row, output) in values.chunks_exact_mut(width).enumerate() {
-            self.packed_row(layer, row, output);
+            self.packed_row(layer, row, output, &mut scratch);
         }
         values
     }
@@ -740,6 +762,8 @@ fn reduce_forest(
             Some(PackedLayer::BoundPairs(challenge))
         } else if depth + 3 == shape.rows_log {
             Some(PackedLayer::QuarterProducts)
+        } else if depth + 4 == shape.rows_log {
+            Some(PackedLayer::EighthProducts)
         } else {
             None
         };
@@ -752,7 +776,7 @@ fn reduce_forest(
             });
             let at = row_round(&mut point, rounds, coefficients)?;
             forest.as_ref().map(|forest| {
-                let stride = shape.rows() / 16;
+                let stride = packed.rows(shape) / 4;
                 forest.fold_packed_rows(
                     packed,
                     2 * stride,

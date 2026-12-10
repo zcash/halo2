@@ -66,6 +66,7 @@ impl BinaryProof {
         let combine_nonce = grind(transcript);
         let eta = Gf::challenge(transcript);
         let target = combine(linear, product_values, eta);
+        let weights = GateWeights::Dense(weights);
         let claim = project(relation, start, shape, &weights, &point, eta, target)
             .ok_or("binary opening shape mismatch")?;
 
@@ -109,6 +110,7 @@ impl BinaryProof {
         check_work(transcript, self.combine_nonce)?;
         let eta = Gf::challenge(transcript);
         let target = combine(self.linear, self.product_values, eta);
+        let weights = GateWeights::Dense(weights);
         project(relation, start, shape, &weights, &point, eta, target)
     }
 
@@ -180,7 +182,7 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     } else {
         exchange.challenge(dimension)?
     };
-    let weights = eq_table(&point);
+    let weights = GateWeights::factored(&point);
     let mut masks = MaskState::new(Some((layout, prover.map(|(_, masks)| masks))));
     if prover.is_some_and(|(operands, _)| operands.len() != relation.products.len()) {
         return None;
@@ -235,12 +237,42 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     Some(claim)
 }
 
+/// Split an equality table into its low and high address coordinates.
+enum GateWeights {
+    Dense(Vec<Gf>),
+    Factored {
+        lo: Vec<Gf>,
+        hi: Vec<Gf>,
+        split: usize,
+    },
+}
+
+impl GateWeights {
+    fn factored(point: &[Gf]) -> Self {
+        let split = point.len().div_ceil(2);
+        let (lo, hi) = point.split_at(split);
+        Self::Factored {
+            lo: eq_table(lo),
+            hi: eq_table(hi),
+            split,
+        }
+    }
+
+    #[inline]
+    fn at(&self, i: usize) -> Gf {
+        match self {
+            Self::Dense(table) => table[i],
+            Self::Factored { lo, hi, split } => lo[i & (lo.len() - 1)] * hi[i >> split],
+        }
+    }
+}
+
 /// The first sumcheck round can read Boolean operands directly. Allocate the
 /// field tables only once those Boolean pairs have been bound.
 struct ProductSource<'a> {
     operands: &'a [[bool; 2]],
     gates: &'a [usize],
-    weights: &'a [Gf],
+    weights: &'a GateWeights,
 }
 
 impl ProductSource<'_> {
@@ -250,7 +282,7 @@ impl ProductSource<'_> {
         for (lane, operand) in self.operands[2 * pair..].iter().take(2).enumerate() {
             left[lane] = operand[0];
             if operand[1] {
-                right[lane] = self.weights[self.gates[2 * pair + lane]];
+                right[lane] = self.weights.at(self.gates[2 * pair + lane]);
             }
         }
         (left, right)
@@ -328,7 +360,7 @@ fn project(
     relation: &BinaryCircuit,
     start: usize,
     shape: &Shape,
-    weights: &[Gf],
+    weights: &GateWeights,
     point: &[Gf],
     eta: Gf,
     mut target: Gf,
@@ -344,20 +376,26 @@ fn project(
         row_log: shape.log_rows(),
         offset: start % rows,
     };
-    for (gate, &weight) in relation.gates.iter().zip(weights) {
+    for (i, gate) in relation.gates.iter().enumerate() {
+        let weight = weights.at(i);
         coefficients.add(gate.output, weight);
         target += accumulate(relation, &mut coefficients, &gate.linear, weight);
     }
     // Bind both terminal product evaluations, including the right gate weight.
     let eta_squared = eta * eta;
-    for (&i, weight) in relation.products.iter().zip(eq_table(point)) {
+    let product_weights = match weights {
+        GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
+        GateWeights::Factored { .. } => GateWeights::factored(point),
+    };
+    for (product, &i) in relation.products.iter().enumerate() {
+        let weight = product_weights.at(product);
         let [left, right] = relation.gates[i].product.as_ref().expect("product gate");
         target += accumulate(relation, &mut coefficients, left, eta * weight);
         target += accumulate(
             relation,
             &mut coefficients,
             right,
-            eta_squared * weight * weights[i],
+            eta_squared * weight * weights.at(i),
         );
     }
 
@@ -386,7 +424,14 @@ mod tests {
             [true, true],
         ];
         let gates = [1, 3, 5, 6, 7];
-        let weights: Vec<_> = (1..=8).map(Gf::from_bits).collect();
+        let weights = GateWeights::Dense((1..=8).map(Gf::from_bits).collect());
+        let coordinates = [Gf::from_bits(3), Gf::from_bits(4), Gf::from_bits(7)];
+        let dense = eq_table(&coordinates);
+        let factored = GateWeights::factored(&coordinates);
+        assert!(dense
+            .into_iter()
+            .enumerate()
+            .all(|(i, value)| factored.at(i) == value));
         for len in 0..=operands.len() {
             let source = ProductSource {
                 operands: &operands[..len],
@@ -402,7 +447,7 @@ mod tests {
                 .operands
                 .iter()
                 .zip(source.gates)
-                .map(|(value, &gate)| if value[1] { weights[gate] } else { Gf::ZERO })
+                .map(|(value, &gate)| if value[1] { weights.at(gate) } else { Gf::ZERO })
                 .collect();
             let [c0, c2] = dot_round(&left, &right);
             assert_eq!(source.first_round(), [product_sum(&left, &right), c0, c2]);
