@@ -9,9 +9,20 @@ use crate::plonk::{Any, Column, ConstraintSystem, Expression, Fixed};
 /// A surviving read and whether its term requires an active selector/fixed guard.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Read {
+    gate_index: usize,
     column: Column<Any>,
     rotation: i64,
     guarded: bool,
+    owned: bool,
+}
+
+/// A surviving advice read in a polynomial attributed to this region at this row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct GateRead {
+    pub(crate) gate_index: usize,
+    pub(crate) gate_offset: usize,
+    pub(crate) column: Column<Any>,
+    pub(crate) cell_offset: i64,
 }
 
 /// Returns the region-local cells read by gates over the region's forward extent.
@@ -51,15 +62,40 @@ pub(super) fn required_cells<F: Field>(
 /// selectors. Only reads belonging to guarded terms on `0..height` extend the
 /// evaluation extent; independent terms and reads on the extension cannot do so.
 /// Coefficients are evaluated separately at each row, not cached by selector pattern.
+#[cfg(test)]
 pub(super) fn required_cells_with_fixed<F: Field>(
     cs: &ConstraintSystem<F>,
     selectors: &BTreeSet<(usize, usize)>,
     height: usize,
-    mut fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
+    fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
 ) -> BTreeSet<(Column<Any>, i64)> {
+    required_cells_with_provenance(cs, selectors, height, fixed, &BTreeSet::new()).0
+}
+
+/// Retain gate-local provenance only for advice reads anchored by this region's
+/// selectors or known fixed assignments. Foreign fixed values can suppress reads,
+/// but cannot make a domain-wide gate belong to this region.
+pub(super) fn required_cells_with_provenance<F: Field>(
+    cs: &ConstraintSystem<F>,
+    selectors: &BTreeSet<(usize, usize)>,
+    height: usize,
+    mut fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
+    local_cells: &BTreeSet<(Column<Any>, usize)>,
+) -> (BTreeSet<(Column<Any>, i64)>, BTreeSet<GateRead>) {
     if height == 0 || cs.gates.is_empty() {
-        return BTreeSet::new();
+        return (BTreeSet::new(), BTreeSet::new());
     }
+    // A coefficient-only region may supply another region's gates. It does not
+    // become an advice consumer merely by assigning the guard.
+    let empty_cells = BTreeSet::new();
+    let local_cells = if local_cells
+        .iter()
+        .any(|(column, _)| column.column_type() == &Any::Advice)
+    {
+        local_cells
+    } else {
+        &empty_cells
+    };
 
     // The input is ordered by selector index, so each row's selector list is sorted.
     let mut selectors_by_row = BTreeMap::<usize, Vec<usize>>::new();
@@ -75,10 +111,11 @@ pub(super) fn required_cells_with_fixed<F: Field>(
     let mut reads_by_pattern = BTreeMap::<Vec<usize>, Vec<Read>>::new();
     let mut last_row = i64::try_from(height - 1).expect("region row does not fit in i64");
     let mut required = BTreeSet::new();
+    let mut owned = BTreeSet::new();
     for (&row, enabled) in &selectors_by_row {
         let template = reads_by_pattern
             .entry(enabled.clone())
-            .or_insert_with(|| row_reads(cs, enabled, 0, &mut |_, _| None));
+            .or_insert_with(|| row_reads(cs, enabled, 0, &mut |_, _| None, local_cells));
         let row = i64::try_from(row).expect("region row does not fit in i64");
         append_span(
             cs,
@@ -86,6 +123,8 @@ pub(super) fn required_cells_with_fixed<F: Field>(
             template,
             &mut fixed,
             &mut required,
+            &mut owned,
+            local_cells,
             &mut last_row,
             row,
             row,
@@ -93,7 +132,7 @@ pub(super) fn required_cells_with_fixed<F: Field>(
         );
     }
 
-    let empty_reads = row_reads(cs, &[], 0, &mut |_, _| None);
+    let empty_reads = row_reads(cs, &[], 0, &mut |_, _| None, local_cells);
     let initial_last_row = i64::try_from(height - 1).expect("region row does not fit in i64");
     let mut next_row = Some(0);
     for &row in selectors_by_row.keys() {
@@ -105,6 +144,8 @@ pub(super) fn required_cells_with_fixed<F: Field>(
                 &empty_reads,
                 &mut fixed,
                 &mut required,
+                &mut owned,
+                local_cells,
                 &mut last_row,
                 start,
                 row - 1,
@@ -120,6 +161,8 @@ pub(super) fn required_cells_with_fixed<F: Field>(
             &empty_reads,
             &mut fixed,
             &mut required,
+            &mut owned,
+            local_cells,
             &mut last_row,
             start,
             initial_last_row,
@@ -138,13 +181,15 @@ pub(super) fn required_cells_with_fixed<F: Field>(
             &empty_reads,
             &mut fixed,
             &mut required,
+            &mut owned,
+            local_cells,
             &mut last_row,
             start,
             end,
             false,
         );
     }
-    required
+    (required, owned)
 }
 
 fn row_reads<F: Field>(
@@ -152,11 +197,22 @@ fn row_reads<F: Field>(
     enabled: &[usize],
     row: i64,
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
+    local_cells: &BTreeSet<(Column<Any>, usize)>,
 ) -> Vec<Read> {
     let mut reads = Vec::new();
-    for gate in &cs.gates {
+    for (gate_index, gate) in cs.gates.iter().enumerate() {
         for polynomial in gate.polynomials() {
-            let _ = evaluate(polynomial, cs, enabled, row, fixed, &mut reads);
+            let start = reads.len();
+            let _ = evaluate(polynomial, cs, enabled, row, fixed, local_cells, &mut reads);
+            // In q * A[cur] + B[next], q anchors the polynomial, not just A.
+            // Pruning has already removed reads in disabled terms. Do not carry
+            // this attribution into a different polynomial in the same gate.
+            let surviving = &mut reads[start..];
+            let owned = surviving.iter().any(|read| read.owned);
+            for read in surviving {
+                read.gate_index = gate_index;
+                read.owned = owned;
+            }
         }
     }
     reads.sort_unstable();
@@ -173,6 +229,8 @@ fn append_span<F: Field>(
     template: &[Read],
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
     required: &mut BTreeSet<(Column<Any>, i64)>,
+    owned: &mut BTreeSet<GateRead>,
+    local_cells: &BTreeSet<(Column<Any>, usize)>,
     last_row: &mut i64,
     start: i64,
     end: i64,
@@ -188,17 +246,17 @@ fn append_span<F: Field>(
         .any(|read| read.column.column_type() == &Any::Fixed)
     {
         for row in start..=end {
-            let reads = row_reads(cs, enabled, row, fixed);
+            let reads = row_reads(cs, enabled, row, fixed, local_cells);
             if extend {
                 extend_through(last_row, &reads, row);
             }
-            append_rows(required, &reads, row, row);
+            append_rows(required, owned, &reads, row, row);
         }
     } else {
         if extend {
             extend_through(last_row, template, end);
         }
-        append_rows(required, template, start, end);
+        append_rows(required, owned, template, start, end);
     }
 }
 
@@ -207,7 +265,13 @@ fn rotated_row(row: i64, rotation: i64) -> i64 {
         .expect("rotated region row does not fit in i64")
 }
 
-fn append_rows(required: &mut BTreeSet<(Column<Any>, i64)>, reads: &[Read], start: i64, end: i64) {
+fn append_rows(
+    required: &mut BTreeSet<(Column<Any>, i64)>,
+    owned: &mut BTreeSet<GateRead>,
+    reads: &[Read],
+    start: i64,
+    end: i64,
+) {
     // A sparse selector-only gate with a huge rotation must not scan billions of
     // empty rows. If there are reads, work and storage scale with the output cells.
     if reads.is_empty() {
@@ -215,7 +279,16 @@ fn append_rows(required: &mut BTreeSet<(Column<Any>, i64)>, reads: &[Read], star
     }
     for row in start..=end {
         for read in reads {
-            required.insert((read.column, rotated_row(row, read.rotation)));
+            let cell_offset = rotated_row(row, read.rotation);
+            required.insert((read.column, cell_offset));
+            if read.owned && read.column.column_type() == &Any::Advice {
+                owned.insert(GateRead {
+                    gate_index: read.gate_index,
+                    gate_offset: usize::try_from(row).expect("gate row does not fit in usize"),
+                    column: read.column,
+                    cell_offset,
+                });
+            }
         }
     }
 }
@@ -227,6 +300,8 @@ fn append_rows(required: &mut BTreeSet<(Column<Any>, i64)>, reads: &[Read], star
 struct Scalars<F> {
     enabled: Option<F>,
     disabled: Option<F>,
+    /// Disable only local controls. Known foreign fixed values are not local anchors.
+    local_disabled: Option<F>,
 }
 
 impl<F: Field> Scalars<F> {
@@ -234,6 +309,7 @@ impl<F: Field> Scalars<F> {
         Self {
             enabled: Some(value),
             disabled: Some(value),
+            local_disabled: Some(value),
         }
     }
 
@@ -241,6 +317,7 @@ impl<F: Field> Scalars<F> {
         Self {
             enabled: None,
             disabled: None,
+            local_disabled: None,
         }
     }
 }
@@ -255,6 +332,7 @@ fn evaluate<F: Field>(
     enabled: &[usize],
     row: i64,
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
+    local_cells: &BTreeSet<(Column<Any>, usize)>,
     reads: &mut Vec<Read>,
 ) -> Scalars<F> {
     match expression {
@@ -266,40 +344,51 @@ fn evaluate<F: Field>(
                 F::ZERO
             }),
             disabled: Some(F::ZERO),
+            local_disabled: Some(F::ZERO),
         },
         Expression::Fixed(query) => {
             let column = cs.fixed_queries[query.index].0;
             let rotation = i64::from(query.rotation.0);
             reads.push(Read {
+                gate_index: 0,
                 column: column.into(),
                 rotation,
                 guarded: false,
+                owned: false,
             });
-            let value = fixed(column, rotated_row(row, rotation));
+            let cell_row = rotated_row(row, rotation);
+            let value = fixed(column, cell_row);
+            let local = usize::try_from(cell_row)
+                .ok()
+                .is_some_and(|offset| local_cells.contains(&(column.into(), offset)));
             Scalars {
                 enabled: value,
                 disabled: value.map(|_| F::ZERO),
+                local_disabled: if local { value.map(|_| F::ZERO) } else { value },
             }
         }
         Expression::Advice(query) => {
             reads.push(Read {
+                gate_index: 0,
                 column: cs.advice_queries[query.index].0.into(),
                 rotation: i64::from(query.rotation.0),
                 guarded: false,
+                owned: false,
             });
             Scalars::unknown()
         }
         Expression::Instance(_) => Scalars::unknown(),
         Expression::Negated(inner) => {
-            let inner = evaluate(inner, cs, enabled, row, fixed, reads);
+            let inner = evaluate(inner, cs, enabled, row, fixed, local_cells, reads);
             Scalars {
                 enabled: inner.enabled.map(|value| -value),
                 disabled: inner.disabled.map(|value| -value),
+                local_disabled: inner.local_disabled.map(|value| -value),
             }
         }
         Expression::Sum(left, right) => {
-            let left = evaluate(left, cs, enabled, row, fixed, reads);
-            let right = evaluate(right, cs, enabled, row, fixed, reads);
+            let left = evaluate(left, cs, enabled, row, fixed, local_cells, reads);
+            let right = evaluate(right, cs, enabled, row, fixed, local_cells, reads);
             Scalars {
                 enabled: left
                     .enabled
@@ -309,13 +398,17 @@ fn evaluate<F: Field>(
                     .disabled
                     .zip(right.disabled)
                     .map(|(left, right)| left + right),
+                local_disabled: left
+                    .local_disabled
+                    .zip(right.local_disabled)
+                    .map(|(left, right)| left + right),
             }
         }
         Expression::Product(left, right) => {
             let start = reads.len();
-            let left = evaluate(left, cs, enabled, row, fixed, reads);
+            let left = evaluate(left, cs, enabled, row, fixed, local_cells, reads);
             let middle = reads.len();
-            let right = evaluate(right, cs, enabled, row, fixed, reads);
+            let right = evaluate(right, cs, enabled, row, fixed, local_cells, reads);
             if left.enabled == Some(F::ZERO) || right.enabled == Some(F::ZERO) {
                 // Keep only a zero factor's proof of zero, never the other factor.
                 // If both vanish, retain both controls unless one needs no reads
@@ -332,8 +425,19 @@ fn evaluate<F: Field>(
                 // A vanishing product supplies no active guard for forward extent.
                 for read in &mut reads[start..] {
                     read.guarded = false;
+                    read.owned = false;
                 }
             } else {
+                if right.local_disabled == Some(F::ZERO) {
+                    for read in &mut reads[start..middle] {
+                        read.owned = true;
+                    }
+                }
+                if left.local_disabled == Some(F::ZERO) {
+                    for read in &mut reads[middle..] {
+                        read.owned = true;
+                    }
+                }
                 if right.disabled == Some(F::ZERO) {
                     for read in &mut reads[start..middle] {
                         read.guarded = true;
@@ -355,16 +459,18 @@ fn evaluate<F: Field>(
             Scalars {
                 enabled: product(left.enabled, right.enabled),
                 disabled: product(left.disabled, right.disabled),
+                local_disabled: product(left.local_disabled, right.local_disabled),
             }
         }
         Expression::Scaled(inner, scalar) => {
             if *scalar == F::ZERO {
                 Scalars::constant(F::ZERO)
             } else {
-                let inner = evaluate(inner, cs, enabled, row, fixed, reads);
+                let inner = evaluate(inner, cs, enabled, row, fixed, local_cells, reads);
                 Scalars {
                     enabled: inner.enabled.map(|value| value * scalar),
                     disabled: inner.disabled.map(|value| value * scalar),
+                    local_disabled: inner.local_disabled.map(|value| value * scalar),
                 }
             }
         }

@@ -23,8 +23,8 @@
 //! planners whose physical events do not match are deliberately left unmapped. Such
 //! regions can only use fixed columns uniform across the entire domain. These limits
 //! can conservatively retain reads; missing per-region assignments never imply zero.
-//! This local-footprint analysis does not replace the verifier's separate legacy
-//! selector-enabled assignment check.
+//! The verifier uses reads attributable to this region to check advice assignments.
+//! Instance and fixed-column assignments are checked separately.
 
 use std::{collections::BTreeSet, fmt};
 
@@ -39,6 +39,14 @@ use crate::plonk::{
 };
 
 mod gates;
+
+pub(crate) use gates::GateRead;
+
+/// Logical footprint and attributable advice reads, kept separate from shape equality.
+#[derive(Debug)]
+pub(crate) struct RegionAdviceReads {
+    pub(crate) reads: BTreeSet<GateRead>,
+}
 
 /// A region's assignments, selectors, and required reads, at relative offsets.
 #[derive(Debug, PartialEq, Eq)]
@@ -81,18 +89,22 @@ impl RegionRequests {
         cs: &ConstraintSystem<F>,
         placements: &[RegionPlacement],
         mut fixed_value: impl FnMut(Option<usize>, Column<Fixed>, i64) -> Option<F>,
-    ) -> Result<Vec<RegionFootprint>, Error> {
+    ) -> Result<(Vec<RegionFootprint>, Vec<RegionAdviceReads>), Error> {
         let origins = self.origins(placements);
+        let mut advice_reads = Vec::with_capacity(self.regions.len());
         for (region, origin) in self.regions.iter_mut().zip(origins) {
             let height = region_height(region)?;
-            region.required.extend(gates::required_cells_with_fixed(
+            let (required, reads) = gates::required_cells_with_provenance(
                 cs,
                 &region.selectors,
                 height,
                 |column, row| fixed_value(origin, column, row),
-            ));
+                &region.cells,
+            );
+            region.required.extend(required);
+            advice_reads.push(RegionAdviceReads { reads });
         }
-        Ok(self.regions)
+        Ok((self.regions, advice_reads))
     }
 
     fn origins(&self, placements: &[RegionPlacement]) -> Vec<Option<usize>> {
