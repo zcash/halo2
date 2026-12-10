@@ -8,6 +8,7 @@ use pasta_curves::Fp;
 use super::layout::CellAddress;
 
 mod span;
+pub(super) mod word;
 use span::Span;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -16,7 +17,7 @@ pub(crate) enum Wire {
     Derived(u32),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 struct AffineBuilder {
     constant: bool,
     wires: Vec<Wire>,
@@ -132,6 +133,7 @@ pub struct BinaryCircuit {
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
+    pub(crate) additions: Vec<word::Addition>,
 }
 
 impl BinaryCircuit {
@@ -225,7 +227,11 @@ impl BinaryCircuit {
             bits[slot as usize] = value;
         }
         let mut derived = Vec::with_capacity(self.derived.len());
-        for (gate, through) in self.scheduled_gates() {
+        let mut additions = self.additions.iter().peekable();
+        for (index, (gate, through)) in self.scheduled_gates().enumerate() {
+            while let Some(addition) = additions.next_if(|add| add.before_gate == index) {
+                addition.evaluate(&mut bits);
+            }
             self.evaluate_through(&bits, &mut derived, through);
             let product = gate.product.as_ref().is_some_and(|[a, b]| {
                 let a = self.evaluate_affine(a, &bits, &derived);
@@ -235,6 +241,9 @@ impl BinaryCircuit {
             });
             bits[gate.output as usize] =
                 self.evaluate_affine(&gate.linear, &bits, &derived) ^ product;
+        }
+        for addition in additions {
+            addition.evaluate(&mut bits);
         }
         Ok(bits)
     }
@@ -300,6 +309,13 @@ impl BinaryCircuit {
                 affine(hash, right);
             }
         }
+        if !self.additions.is_empty() {
+            hash.update(b"bitz-word-additions-v1");
+            hash.update(&(self.additions.len() as u64).to_le_bytes());
+            for addition in &self.additions {
+                addition.absorb(hash);
+            }
+        }
         hash.update(&(self.bindings.len() as u64).to_le_bytes());
         for binding in &self.bindings {
             for value in [binding.start, binding.bits, binding.cell.0, binding.cell.1] {
@@ -332,6 +348,8 @@ pub struct BinaryCircuitBuilder {
     owner: Arc<()>,
     shared_forms: HashMap<u64, Range<usize>>,
     fold_constants: bool,
+    word_addition_budgets: [usize; 2],
+    word_operands: HashMap<AffineBuilder, u32>,
 }
 
 impl BinaryCircuitBuilder {
