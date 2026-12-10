@@ -19,6 +19,8 @@ use std::convert::TryInto;
 
 pub(super) mod add;
 pub(super) mod add_incomplete;
+mod complete_add;
+mod complete_curve;
 pub mod constants;
 #[cfg(test)]
 pub(crate) mod layout_dump;
@@ -26,6 +28,8 @@ pub(super) mod mul;
 pub(super) mod mul_fixed;
 pub(super) mod witness_point;
 
+pub use complete_add::{CompleteAddChip, CompleteAddConfig};
+pub use complete_curve::CompleteCurveConfig;
 pub use constants::*;
 
 // Exposed for Sinsemilla.
@@ -505,7 +509,7 @@ where
         layouter: &mut impl Layouter<pallas::Base>,
         value: Value<pallas::Affine>,
     ) -> Result<Self::Point, Error> {
-        let config = self.config().witness_point;
+        let config = self.config().witness_point.point;
         layouter.assign_region(
             || "witness point",
             |mut region| config.point(value, 0, &mut region),
@@ -520,7 +524,7 @@ where
         layouter: &mut impl Layouter<pallas::Base>,
         value: pallas::Affine,
     ) -> Result<Self::Point, Error> {
-        let config = self.config().witness_point;
+        let config = self.config().witness_point.point;
         layouter.assign_region(
             || "witness point (constant)",
             |mut region| config.constant_point(value, 0, &mut region),

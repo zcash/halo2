@@ -6,7 +6,7 @@ use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
     binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
     circuit::{
-        binary::Affine,
+        binary::{Affine, Wire},
         relation::{BoundBits, SeparatedBinary},
     },
     pcs::{CircuitMasks, Exchange, MaskState, MaskedCircuit, Shape, SumClaimGf},
@@ -460,11 +460,15 @@ impl Projection<'_> {
 fn accumulate(
     relation: &BinaryCircuit,
     coefficients: &mut Projection<'_>,
+    derived: &mut [Gf],
     affine: &Affine,
     weight: Gf,
 ) -> Gf {
-    for slot in relation.slots(affine) {
-        coefficients.add(slot, weight);
+    for wire in relation.wires(affine) {
+        match wire {
+            Wire::Witness(slot) => coefficients.add(slot, weight),
+            Wire::Derived(index) => derived[index as usize] += weight,
+        }
     }
     if affine.constant() {
         weight
@@ -499,6 +503,7 @@ fn project(
         binary_start: start,
         placement,
     };
+    let mut derived = vec![Gf::ZERO; relation.derived.len()];
     let eta_squared = eta * eta;
     let product_weights = match weights {
         GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
@@ -508,19 +513,37 @@ fn project(
     for (i, gate) in relation.gates.iter().enumerate() {
         let weight = weights.at(i);
         coefficients.add(gate.output, weight);
-        target += accumulate(relation, &mut coefficients, &gate.linear, weight);
+        target += accumulate(
+            relation,
+            &mut coefficients,
+            &mut derived,
+            &gate.linear,
+            weight,
+        );
         if let Some([left, right]) = &gate.product {
             debug_assert_eq!(relation.products[product] as usize, i);
             let product_weight = product_weights.at(product);
-            target += accumulate(relation, &mut coefficients, left, eta * product_weight);
             target += accumulate(
                 relation,
                 &mut coefficients,
+                &mut derived,
+                left,
+                eta * product_weight,
+            );
+            target += accumulate(
+                relation,
+                &mut coefficients,
+                &mut derived,
                 right,
                 eta_squared * product_weight * weight,
             );
             product += 1;
         }
+    }
+    // Substitute each derived definition once in reverse construction order.
+    for (i, affine) in relation.derived.iter().enumerate().rev() {
+        let weight = derived[i];
+        target += accumulate(relation, &mut coefficients, &mut derived, affine, weight);
     }
     if let Some((placement, transcript)) = separated {
         // Draw independent coefficients after the witness commitment. The
