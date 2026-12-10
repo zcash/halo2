@@ -162,6 +162,90 @@ impl<F: Field> Mul<F> for Value<F> {
     }
 }
 
+/// A value used only for full-domain gate evaluation.
+///
+/// Alongside the numeric value, track whether it is independent of advice and instance
+/// cells. Only a zero with this property may mask poison; a witness-dependent zero might
+/// have a different value in the unusable rows of a real proof.
+#[derive(Clone, Copy, Debug)]
+struct GateValue<F: Field> {
+    value: Value<F>,
+    witness_independent: bool,
+}
+
+impl<F: Field> GateValue<F> {
+    fn fixed(value: Value<F>) -> Self {
+        Self {
+            value,
+            witness_independent: true,
+        }
+    }
+
+    fn witness(value: Value<F>) -> Self {
+        Self {
+            value,
+            witness_independent: false,
+        }
+    }
+
+    fn is_fixed_zero(&self) -> bool {
+        self.witness_independent
+            && matches!(self.value, Value::Real(value) if value.is_zero_vartime())
+    }
+}
+
+impl<F: Field> Neg for GateValue<F> {
+    type Output = Self;
+
+    fn neg(self) -> Self::Output {
+        Self {
+            value: -self.value,
+            witness_independent: self.witness_independent,
+        }
+    }
+}
+
+impl<F: Field> Add for GateValue<F> {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            value: self.value + rhs.value,
+            witness_independent: self.witness_independent && rhs.witness_independent,
+        }
+    }
+}
+
+impl<F: Field> Mul for GateValue<F> {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self::Output {
+        if self.is_fixed_zero() || rhs.is_fixed_zero() {
+            // Even a witness-dependent expression becomes independent when multiplied by
+            // a fixed zero. Preserve this fact for enclosing expressions as well.
+            Self::fixed(Value::Real(F::ZERO))
+        } else {
+            Self {
+                // Do not use Value's multiplication, which also masks poison with
+                // witness-dependent zeros.
+                value: match (self.value, rhs.value) {
+                    (Value::Real(a), Value::Real(b)) => Value::Real(a * b),
+                    _ => Value::Poison,
+                },
+                witness_independent: self.witness_independent && rhs.witness_independent,
+            }
+        }
+    }
+}
+
+impl<F: Field> Mul<F> for GateValue<F> {
+    type Output = Self;
+
+    fn mul(self, rhs: F) -> Self::Output {
+        self * Self::fixed(Value::Real(rhs))
+    }
+}
+
 /// A test prover for debugging circuits.
 ///
 /// The normal proving process, when applied to a buggy circuit implementation, might
@@ -862,23 +946,27 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .flat_map(|(gate_index, gate)| {
                     // We iterate from n..2n so we can just reduce to handle wrapping.
                     (n..(2 * n)).flat_map(move |row| {
+                        let load_fixed = util::load(n, row, &self.cs.fixed_queries, &self.fixed);
+                        let load_advice = util::load(n, row, &self.cs.advice_queries, &self.advice);
+                        let load_instance =
+                            util::load_instance(n, row, &self.cs.instance_queries, &self.instance);
                         gate.polynomials().iter().enumerate().filter_map(
-                            move |(poly_index, poly)| match poly.evaluate(
-                                &|scalar| Value::Real(scalar),
-                                &|_| panic!("virtual selectors are removed during optimization"),
-                                &util::load(n, row, &self.cs.fixed_queries, &self.fixed),
-                                &util::load(n, row, &self.cs.advice_queries, &self.advice),
-                                &util::load_instance(
-                                    n,
-                                    row,
-                                    &self.cs.instance_queries,
-                                    &self.instance,
-                                ),
-                                &|a| -a,
-                                &|a, b| a + b,
-                                &|a, b| a * b,
-                                &|a, scalar| a * scalar,
-                            ) {
+                            move |(poly_index, poly)| match poly
+                                .evaluate(
+                                    &|scalar| GateValue::fixed(Value::Real(scalar)),
+                                    &|_| {
+                                        panic!("virtual selectors are removed during optimization")
+                                    },
+                                    &|query| GateValue::fixed(load_fixed(query)),
+                                    &|query| GateValue::witness(load_advice(query)),
+                                    &|query| GateValue::witness(load_instance(query)),
+                                    &|a| -a,
+                                    &|a, b| a + b,
+                                    &|a, b| a * b,
+                                    &|a, scalar| a * scalar,
+                                )
+                                .value
+                            {
                                 Value::Real(x) if x.is_zero_vartime() => None,
                                 Value::Real(_) => Some(VerifyFailure::ConstraintNotSatisfied {
                                     constraint: (
@@ -1165,6 +1253,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 mod tests {
     mod advice_ownership;
     mod duplicate_assignments;
+    mod poison;
     mod region_shape;
 
     use group::ff::Field;
