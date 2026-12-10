@@ -108,6 +108,38 @@ impl Expr {
         Some(())
     }
 
+    fn visit_cells(&self, visit: &mut impl FnMut(Cell)) {
+        match self {
+            Self::Atom(Atom::Cell(cell)) => visit(*cell),
+            Self::Atom(Atom::Const(_)) => {}
+            Self::Neg(value) | Self::Scale(_, value) => value.visit_cells(visit),
+            Self::Add(left, right) | Self::Mul(left, right) => {
+                left.visit_cells(visit);
+                right.visit_cells(visit);
+            }
+        }
+    }
+
+    fn substitute_linear(&mut self, definitions: &BTreeMap<Cell, Vec<(Cell, Fp)>>) {
+        match self {
+            Self::Atom(Atom::Cell(cell)) => {
+                if let Some(terms) = definitions.get(cell) {
+                    *self = terms
+                        .iter()
+                        .fold(Self::constant(Fp::ZERO), |sum, &(term, weight)| {
+                            Self::add(sum, Self::scale(Self::Atom(Atom::Cell(term)), weight))
+                        });
+                }
+            }
+            Self::Atom(Atom::Const(_)) => {}
+            Self::Neg(value) | Self::Scale(_, value) => value.substitute_linear(definitions),
+            Self::Add(left, right) | Self::Mul(left, right) => {
+                left.substitute_linear(definitions);
+                right.substitute_linear(definitions);
+            }
+        }
+    }
+
     fn range_factors(&self, limits: &mut Option<(Cell, u16)>) -> Option<()> {
         match self {
             Self::Mul(a, b) => {
@@ -198,6 +230,68 @@ pub struct Layout {
     pub rows: usize,
     pub active: usize,
     pub advice_len: usize,
+}
+
+impl Layout {
+    /// Substitute homogeneous linear definitions of unrestricted private advice.
+    /// A removed cell can be reconstructed from retained cells in its defining
+    /// equation. Keep lookup and binary bindings in the original form.
+    pub(super) fn eliminate_linear_advice(&mut self, protected: impl Iterator<Item = Cell>) {
+        let mut protected: BTreeSet<_> = protected.collect();
+        for lookup in &self.lookups {
+            for expr in lookup.inputs.iter().flatten() {
+                expr.visit_cells(&mut |cell| {
+                    protected.insert(cell);
+                });
+            }
+        }
+
+        let mut uses = BTreeMap::<Cell, usize>::new();
+        for (_, gate) in &self.gates {
+            gate.visit_cells(&mut |cell| *uses.entry(cell).or_default() += 1);
+        }
+
+        let mut definitions = BTreeMap::new();
+        self.gates.retain(|(_, gate)| {
+            let mut constant = Fp::ZERO;
+            let mut terms = BTreeMap::new();
+            if gate.affine(Fp::ONE, &mut constant, &mut terms).is_none() || constant != Fp::ZERO {
+                return true;
+            }
+            terms.retain(|_, weight| *weight != Fp::ZERO);
+            // Limit expansion of the other gates and keep every definition
+            // directly in terms of retained cells.
+            if terms.len() > 5 || terms.keys().any(|cell| definitions.contains_key(cell)) {
+                return true;
+            }
+            let Some(cell) = terms
+                .keys()
+                .copied()
+                .filter(|&cell| {
+                    (cell as usize) < self.advice_len
+                        && self.widths[cell as usize] == Fp::NUM_BITS as u8
+                        && !protected.contains(&cell)
+                })
+                .min_by_key(|cell| (uses[cell], *cell))
+            else {
+                return true;
+            };
+            let coefficient = -terms.remove(&cell).unwrap();
+            let inverse = coefficient.invert().unwrap();
+            protected.extend(terms.keys().copied());
+            let definition = terms
+                .into_iter()
+                .map(|(cell, weight)| (cell, weight * inverse))
+                .collect();
+            definitions.insert(cell, definition);
+            false
+        });
+        if !definitions.is_empty() {
+            for (_, gate) in &mut self.gates {
+                gate.substitute_linear(&definitions);
+            }
+        }
+    }
 }
 
 /// A copy cycle can resolve an advice cell to another cell or to a fixed value.
@@ -601,4 +695,77 @@ fn small_signed(value: Fp) -> Option<i64> {
                 .filter(|c| *c <= bound)
                 .map(|c| -(c as i64))
         })
+}
+
+#[cfg(test)]
+mod elimination_tests {
+    use super::*;
+
+    fn evaluate(expr: &Expr, values: &[Fp]) -> Fp {
+        match expr {
+            Expr::Atom(Atom::Const(value)) => *value,
+            Expr::Atom(Atom::Cell(index)) => values[*index as usize],
+            Expr::Neg(value) => -evaluate(value, values),
+            Expr::Add(left, right) => evaluate(left, values) + evaluate(right, values),
+            Expr::Mul(left, right) => evaluate(left, values) * evaluate(right, values),
+            Expr::Scale(weight, value) => *weight * evaluate(value, values),
+        }
+    }
+
+    #[test]
+    fn reconstructs_private_advice_across_product_and_public_checks() {
+        let cell = |index| Expr::Atom(Atom::Cell(index));
+        let definition = Expr::add(cell(1), Expr::scale(cell(2), Fp::from(2)));
+        let full_width = Fp::NUM_BITS as u8;
+        let mut layout = Layout {
+            // Cell 0 = cell 1 + 2 * cell 2. The public cell 4 is the
+            // product of cells 0 and 3. The final equation ties the
+            // bounded cell 3 to public cell 5.
+            gates: vec![
+                (0, Expr::add(cell(0), Expr::neg(definition))),
+                (
+                    1,
+                    Expr::add(Expr::mul(cell(0), cell(3)), Expr::neg(cell(4))),
+                ),
+                (2, Expr::add(cell(3), Expr::neg(cell(5)))),
+            ],
+            lookups: Vec::new(),
+            widths: vec![
+                full_width, full_width, full_width, 8, full_width, full_width,
+            ],
+            rows: 1,
+            active: 1,
+            advice_len: 4,
+        };
+        layout.eliminate_linear_advice([1, 2].into_iter());
+        assert_eq!(layout.gates.len(), 2);
+        for (_, gate) in &layout.gates {
+            gate.visit_cells(&mut |i| assert_ne!(i, 0));
+        }
+        for left in 0..4 {
+            for right in 0..4 {
+                let left = Fp::from(left);
+                let right = Fp::from(right);
+                let factor = Fp::from(7);
+                let reconstructed = left + Fp::from(2) * right;
+                let mut values = [
+                    Fp::ZERO,
+                    left,
+                    right,
+                    factor,
+                    reconstructed * factor,
+                    factor,
+                ];
+                assert!(layout
+                    .gates
+                    .iter()
+                    .all(|(_, g)| evaluate(g, &values) == Fp::ZERO));
+                values[4] += Fp::ONE;
+                assert!(layout
+                    .gates
+                    .iter()
+                    .any(|(_, g)| evaluate(g, &values) != Fp::ZERO));
+            }
+        }
+    }
 }

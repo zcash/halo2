@@ -158,10 +158,40 @@ impl Key {
         binary: BinaryCircuit,
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
+        Self::compile_binary_circuit(k, circuit, domain, instance_shape, binary, false, profile)
+    }
+
+    /// Compile a shared witness, eliminating eligible linear advice definitions.
+    ///
+    /// Private full-width cells that can be reconstructed by a linear equation
+    /// can be substituted into other gates. Lookups, public cells, and binary
+    /// bindings retain their original cells. Both parties must use the same
+    /// compilation mode because this changes the relation and its digest.
+    pub fn from_circuit_with_linear_advice_elimination<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        Self::compile_binary_circuit(k, circuit, domain, instance_shape, binary, true, profile)
+    }
+
+    fn compile_binary_circuit<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
-        let relation = Relation::compile_with_binary(&data, instance_shape, binary)?;
+        let relation =
+            Relation::compile_with_binary(&data, instance_shape, binary, eliminate_linear_advice)?;
         Self::from_relation(relation, domain, profile)
     }
 
