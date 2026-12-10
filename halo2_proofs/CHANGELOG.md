@@ -6,6 +6,12 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
+  each lookup table column used by a lookup but never assigned. An explicitly
+  loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
+  handle the new variant.
+
 ### Changed
 - **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
   destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
