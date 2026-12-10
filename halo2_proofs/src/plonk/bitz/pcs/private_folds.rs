@@ -5,6 +5,8 @@
 //! m_i XOR b = m_i + (1 - 2 m_i) b over the integers. Product trees check
 //! the masked sums and their recomposition in Pallas.
 
+use std::num::NonZeroU32;
+
 use ff::{Field, FromUniformBytes, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
@@ -206,9 +208,10 @@ impl Padding {
 
 #[derive(Clone, Copy)]
 struct Factor {
-    bit: usize,
-    base: F,
-    delta: F,
+    // Constants have no address. A bit factor is one plus its coefficient
+    // times the bit at this nonzero, one-based address.
+    address: Option<NonZeroU32>,
+    coefficient: [u8; 16],
 }
 
 impl Factor {
@@ -216,25 +219,25 @@ impl Factor {
 
     const fn constant(value: F) -> Self {
         Self {
-            bit: 0,
-            base: value,
-            delta: F::ZERO,
+            address: None,
+            coefficient: value.bits().to_le_bytes(),
         }
     }
 
     fn power(bit: usize, selected: F) -> Self {
+        let address = u32::try_from(bit + 1).expect("BitZ witness addresses fit u32");
         Self {
-            bit,
-            base: F::ONE,
-            delta: selected + F::ONE,
+            address: NonZeroU32::new(address),
+            coefficient: (selected + F::ONE).to_bytes(),
         }
     }
 
     fn value(self, witness: &Packed) -> F {
-        if witness.bit(self.bit) {
-            self.base + self.delta
-        } else {
-            self.base
+        let coefficient = F::from_bytes(self.coefficient);
+        match self.address {
+            Some(bit) if witness.bit((bit.get() - 1) as usize) => F::ONE + coefficient,
+            Some(_) => F::ONE,
+            None => coefficient,
         }
     }
 }
@@ -294,10 +297,17 @@ pub(super) fn reduce(
         }
         announced.push(encoded);
     }
-    let (terms, target) = coefficients(layout, arithmetic, &announced)?;
+    let coefficients = recomposition_coefficients(
+        layout,
+        arithmetic,
+        &announced,
+        &powers,
+        join,
+        prover.as_ref().map(|p| p.padded),
+    )?;
     let aux_mask = low_bits(layout.aux_bits());
     let carries = if let Some(p) = &prover {
-        let aux = honest_carries(layout, &terms, target, p.padded)?;
+        let aux = honest_carries(layout, coefficients.sums, coefficients.target)?;
         Some(aux ^ (layout.pad_word(p.padded, layout.folds) & aux_mask))
     } else {
         None
@@ -312,7 +322,7 @@ pub(super) fn reduce(
         prover.as_ref().map(|p| p.masks),
     )));
     let images = super::row_images(&powers, arithmetic.rows);
-    let carry_factors = recomposition(layout, &terms, target, carries, &powers, join)?;
+    let carry_factors = recomposition(layout, coefficients, carries, &powers)?;
     let selector_factors = selectors(layout, shape, &announced, &powers, join);
     let products = ProductTrees {
         layout,
@@ -426,9 +436,7 @@ fn reduce_joined(
         exchange,
         shape,
         images,
-        prover
-            .zip(trees.as_deref())
-            .map(|(p, trees)| (p.data, trees)),
+        prover.zip(trees).map(|(p, trees)| (p.data, trees)),
         point,
         gkr::masking::Affine::public(root),
         &mut masks,
@@ -578,13 +586,16 @@ fn project(factors: &[Factor], point: &[F], batch: F, start: usize, weights: &mu
 }
 
 fn project_factor(factor: Factor, weight: F, start: usize, weights: &mut [F]) -> F {
-    if factor.delta != F::ZERO {
-        weights[factor.bit - start] += weight * factor.delta;
-    }
-    if factor.base == F::ONE {
-        F::ZERO
-    } else {
-        weight * (factor.base + F::ONE)
+    let coefficient = F::from_bytes(factor.coefficient);
+    match factor.address {
+        Some(bit) => {
+            if coefficient != F::ZERO {
+                weights[(bit.get() - 1) as usize - start] += weight * coefficient;
+            }
+            F::ZERO
+        }
+        None if coefficient == F::ONE => F::ZERO,
+        None => weight * (coefficient + F::ONE),
     }
 }
 
@@ -639,54 +650,167 @@ fn selectors(
     factors
 }
 
-struct Term {
-    bit: usize,
-    digits: [u128; ARITHMETIC_FOLDS],
+type LimbDigits = [u128; ARITHMETIC_FOLDS];
+
+// Doubling and subtracting the Pallas modulus each propagate one bit.
+// The combined incoming and outgoing corrections are -1, 0, or 1.
+const CARRY_STATES: usize = 3;
+const CARRY_PAIRS: usize = CARRY_STATES * CARRY_STATES;
+
+struct DoublingPowers {
+    modulus: LimbDigits,
+    adjustments: [[F; 2 * CARRY_PAIRS]; ARITHMETIC_FOLDS],
 }
 
-fn coefficients(
+impl DoublingPowers {
+    fn new(powers: &Powers) -> Self {
+        let modulus = modulus();
+        let adjustments = std::array::from_fn(|limb| {
+            std::array::from_fn(|index| {
+                let reduced = index / CARRY_PAIRS;
+                let incoming = (index / CARRY_STATES % CARRY_STATES) as i128 - 1;
+                let outgoing = (index % CARRY_STATES) as i128 - 1;
+                exponent(
+                    powers,
+                    incoming
+                        - OPENING_RADIX as i128 * outgoing
+                        - reduced as i128 * modulus[limb] as i128,
+                )
+            })
+        });
+        Self {
+            modulus,
+            adjustments,
+        }
+    }
+}
+
+/// Maintain a canonical Pallas coefficient and the three binary-field images
+/// of its digits as the coefficient is doubled. If a digit changes from d to
+/// 2d + k, its image changes by squaring and multiplying by the fixed image of k.
+struct CoefficientPowers {
+    digits: LimbDigits,
+    images: [F; ARITHMETIC_FOLDS],
+}
+
+impl CoefficientPowers {
+    fn new(weight: Fp, powers: &Powers) -> Self {
+        let digits = digits(weight);
+        Self {
+            digits,
+            images: digits.map(|digit| powers.row_image(digit)),
+        }
+    }
+
+    fn double(&mut self, powers: &DoublingPowers) {
+        let mut carry = [0; ARITHMETIC_FOLDS + 1];
+        let mut borrow = [0; ARITHMETIC_FOLDS + 1];
+        for i in 0..ARITHMETIC_FOLDS {
+            let doubled = 2 * self.digits[i] + carry[i];
+            carry[i + 1] = doubled >> LIMB_BITS;
+            self.digits[i] = doubled & (OPENING_RADIX - 1);
+        }
+        debug_assert_eq!(carry[ARITHMETIC_FOLDS], 0);
+        let reduce = self
+            .digits
+            .iter()
+            .rev()
+            .cmp(powers.modulus.iter().rev())
+            .is_ge();
+        if reduce {
+            for i in 0..ARITHMETIC_FOLDS {
+                let difference = OPENING_RADIX + self.digits[i] - powers.modulus[i] - borrow[i];
+                borrow[i + 1] = 1 - (difference >> LIMB_BITS);
+                self.digits[i] = difference & (OPENING_RADIX - 1);
+            }
+            debug_assert_eq!(borrow[ARITHMETIC_FOLDS], 0);
+        }
+        for (i, image) in self.images.iter_mut().enumerate() {
+            let incoming = (1 + carry[i] - borrow[i]) as usize;
+            let outgoing = (1 + carry[i + 1] - borrow[i + 1]) as usize;
+            let index = usize::from(reduce) * CARRY_PAIRS + incoming * CARRY_STATES + outgoing;
+            *image = image.square() * powers.adjustments[i][index];
+        }
+    }
+}
+
+struct RecompositionCoefficients {
+    factors: Vec<Factor>,
+    target: LimbDigits,
+    bounds: LimbDigits,
+    sums: LimbDigits,
+}
+
+fn recomposition_coefficients(
     layout: Layout,
     arithmetic: &ArithmeticClaim<'_>,
     announced: &[u128],
-) -> Option<(Vec<Term>, [u128; ARITHMETIC_FOLDS])> {
+    powers: &Powers,
+    join: bool,
+    witness: Option<&Packed>,
+) -> Option<RecompositionCoefficients> {
     if arithmetic.pallas_masks.len() != layout.pallas_words() {
         return None;
     }
-    let mut terms = Vec::with_capacity(layout.term_count());
+    let rows = if join {
+        layout.term_count() + layout.aux_bits() + 1
+    } else {
+        1 << layout.aux_tree_log()
+    };
+    let mut factors = vec![Factor::ONE; FOLD_LANES * rows];
+    let mut bounds = [0; ARITHMETIC_FOLDS];
+    let mut sums = [0; ARITHMETIC_FOLDS];
+    let mut factor_rows = factors.chunks_exact_mut(FOLD_LANES);
+    let mut append = |bit, powers: &CoefficientPowers| {
+        let row = factor_rows.next().expect("one factor row per coefficient");
+        for i in 0..ARITHMETIC_FOLDS {
+            row[i] = Factor::power(bit, powers.images[i]);
+            bounds[i] += powers.digits[i];
+        }
+        if witness.is_some_and(|w| w.bit(bit)) {
+            for (sum, digit) in sums.iter_mut().zip(powers.digits) {
+                *sum += digit;
+            }
+        }
+    };
+
+    let doubling = DoublingPowers::new(powers);
     let mut target = arithmetic.value;
     let radix = Fp::from_u128(OPENING_RADIX);
     let mut power = Fp::ONE;
     for (digit, fold) in announced.chunks_exact(arithmetic.columns.len()).enumerate() {
         for (column, (&masked, &column_weight)) in fold.iter().zip(arithmetic.columns).enumerate() {
             let start = layout.start() + (digit * arithmetic.columns.len() + column) * WORD_BITS;
-            let mut weight = power * column_weight;
+            let weight = power * column_weight;
             target -= weight * Fp::from_u128(masked);
+            let mut positive = CoefficientPowers::new(weight, powers);
+            let mut negative = CoefficientPowers::new(-weight, powers);
             for bit in 0..layout.fold_bits {
-                let signed = if masked >> bit & 1 == 0 {
-                    weight
+                let selected = if masked >> bit & 1 == 0 {
+                    &positive
                 } else {
-                    -weight
+                    &negative
                 };
-                terms.push(Term {
-                    bit: start + bit,
-                    digits: digits(signed),
-                });
-                weight = weight.double();
+                append(start + bit, selected);
+                positive.double(&doubling);
+                negative.double(&doubling);
             }
         }
         power *= radix;
     }
     for (i, &weight) in arithmetic.pallas_masks.iter().enumerate() {
-        let mut weight = weight;
+        let mut coefficient = CoefficientPowers::new(weight, powers);
         for j in 0..256 {
-            terms.push(Term {
-                bit: layout.pallas_start() + 256 * i + j,
-                digits: digits(weight),
-            });
-            weight = weight.double();
+            append(layout.pallas_start() + 256 * i + j, &coefficient);
+            coefficient.double(&doubling);
         }
     }
-    Some((terms, digits(target)))
+    Some(RecompositionCoefficients {
+        factors,
+        target: digits(target),
+        bounds,
+        sums,
+    })
 }
 
 fn modulus() -> [u128; ARITHMETIC_FOLDS] {
@@ -704,21 +828,7 @@ fn normalize(mut limbs: [u128; ARITHMETIC_FOLDS]) -> [u128; ARITHMETIC_FOLDS] {
     limbs
 }
 
-fn honest_carries(
-    layout: Layout,
-    terms: &[Term],
-    target: [u128; ARITHMETIC_FOLDS],
-    witness: &Packed,
-) -> Option<u128> {
-    let mut sums = [0; ARITHMETIC_FOLDS];
-    for Term { bit, digits } in terms {
-        if witness.bit(*bit) {
-            for (sum, digit) in sums.iter_mut().zip(digits) {
-                *sum += digit;
-            }
-        }
-    }
-
+fn honest_carries(layout: Layout, sums: LimbDigits, target: LimbDigits) -> Option<u128> {
     // Compare radix-B integers by their most significant limbs first.
     let normalized = normalize(sums);
     let prime = modulus();
@@ -762,26 +872,18 @@ fn honest_carries(
 
 fn recomposition(
     layout: Layout,
-    terms: &[Term],
-    target: [u128; ARITHMETIC_FOLDS],
+    coefficients: RecompositionCoefficients,
     carries: u128,
     powers: &Powers,
-    join: bool,
 ) -> Option<Vec<Factor>> {
+    let RecompositionCoefficients {
+        mut factors,
+        target,
+        mut bounds,
+        ..
+    } = coefficients;
     let prime = modulus();
-    let rows = if join {
-        terms.len() + layout.aux_bits() + 1
-    } else {
-        1 << layout.aux_tree_log()
-    };
-    let mut factors = vec![Factor::ONE; FOLD_LANES * rows];
-    let mut bounds = [0u128; ARITHMETIC_FOLDS];
-    for (row, Term { bit, digits }) in terms.iter().enumerate() {
-        for (limb, &digit) in digits.iter().enumerate() {
-            bounds[limb] += digit;
-            factors[FOLD_LANES * row + limb] = Factor::power(*bit, powers.row_image(digit));
-        }
-    }
+    let terms = layout.term_count();
     // sum_i digit_i * b_i - p_l * q - target_l + carry_in
     //     - B * carry_out = 0. Signed carries are encoded with a bias.
     for limb in 0..ARITHMETIC_FOLDS {
@@ -815,13 +917,12 @@ fn recomposition(
             };
             bounds[limb] = bounds[limb].checked_add(coefficient.unsigned_abs())?;
             let bit = layout.aux_start() + i;
-            factors[FOLD_LANES * (terms.len() + i) + limb] =
-                Factor::power(bit, exponent(powers, signed));
+            factors[FOLD_LANES * (terms + i) + limb] = Factor::power(bit, exponent(powers, signed));
         }
         if bounds[limb].checked_add(constant.unsigned_abs())? == u128::MAX {
             return None;
         }
-        factors[FOLD_LANES * (terms.len() + layout.aux_bits()) + limb] =
+        factors[FOLD_LANES * (terms + layout.aux_bits()) + limb] =
             Factor::constant(exponent(powers, constant));
     }
     Some(factors)
@@ -837,4 +938,35 @@ fn exponent(powers: &Powers, signed: i128) -> F {
 
 fn low_bits(bits: usize) -> u128 {
     u128::MAX >> (u128::BITS as usize - bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doubled_images_match_canonical_pallas_digits() {
+        let powers = Powers::new();
+        let doubling = DoublingPowers::new(&powers);
+        for mut weight in [
+            Fp::ZERO,
+            Fp::ONE,
+            -Fp::ONE,
+            Fp::from_u128((1 << 86) - 1),
+            Fp::from_u128(u128::MAX),
+            -Fp::from_u128(0xaf7a_fab7_13a5_41be),
+        ] {
+            let mut coefficient = CoefficientPowers::new(weight, &powers);
+            for _ in 0..256 {
+                let expected = digits(weight);
+                assert_eq!(coefficient.digits, expected);
+                assert_eq!(
+                    coefficient.images,
+                    expected.map(|digit| powers.row_image(digit))
+                );
+                weight = weight.double();
+                coefficient.double(&doubling);
+            }
+        }
+    }
 }
