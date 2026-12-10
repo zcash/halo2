@@ -1,0 +1,45 @@
+inverse_rates,design,seed,weights,edge,words,masks,mask_rank,uncovered_rank,first_gap
+6-7,SparseMixer,1,dense,none,65536,2048,1373,0,none
+6-7,SparseMixer,2,single,none,65536,2048,1373,0,none
+6-7,SparseMixer,3,adjacent,none,65536,2048,1373,0,none
+6-7,SparseMixer,4,equality,none,65536,2048,1373,0,none
+6-7,SparseMixer,1,dense,none,65536,1536,1371,0,none
+6-7,SparseMixer,2,single,none,65536,1536,1371,0,none
+6-7,SparseMixer,3,adjacent,none,65536,1536,1371,0,none
+6-7,SparseMixer,4,equality,none,65536,1536,1371,0,none
+6-7,LaneAwareMixer,1,dense,none,65536,2048,1373,0,none
+6-7,LaneAwareMixer,2,single,none,65536,2048,1373,0,none
+6-7,LaneAwareMixer,3,adjacent,none,65536,2048,1373,0,none
+6-7,LaneAwareMixer,4,equality,none,65536,2048,1373,0,none
+6-7,LaneAwareMixer,1,dense,none,65536,1536,1371,0,none
+6-7,LaneAwareMixer,2,single,none,65536,1536,1371,0,none
+6-7,LaneAwareMixer,3,adjacent,none,65536,1536,1371,0,none
+6-7,LaneAwareMixer,4,equality,none,65536,1536,1371,0,none
+6-7,SparseMixer,4,equality,first-zero,65536,2048,1373,0,none
+6-7,SparseMixer,4,equality,all-one,65536,2048,1368,5,terminal message
+6-7,SparseMixer,4,equality,first-one-rest-zero,65536,2048,1367,5,terminal message
+6-7,LaneAwareMixer,4,equality,first-zero,65536,2048,1373,0,none
+6-7,LaneAwareMixer,4,equality,all-one,65536,2048,1373,0,none
+6-7,LaneAwareMixer,4,equality,first-one-rest-zero,65536,2048,1372,0,none
+6-8,SparseMixer,1,dense,none,65536,2048,1313,0,none
+6-8,SparseMixer,2,single,none,65536,2048,1313,0,none
+6-8,SparseMixer,3,adjacent,none,65536,2048,1313,0,none
+6-8,SparseMixer,4,equality,none,65536,2048,1313,0,none
+6-8,SparseMixer,1,dense,none,65536,1536,1311,0,none
+6-8,SparseMixer,2,single,none,65536,1536,1311,0,none
+6-8,SparseMixer,3,adjacent,none,65536,1536,1311,0,none
+6-8,SparseMixer,4,equality,none,65536,1536,1311,0,none
+6-8,LaneAwareMixer,1,dense,none,65536,2048,1313,0,none
+6-8,LaneAwareMixer,2,single,none,65536,2048,1313,0,none
+6-8,LaneAwareMixer,3,adjacent,none,65536,2048,1313,0,none
+6-8,LaneAwareMixer,4,equality,none,65536,2048,1313,0,none
+6-8,LaneAwareMixer,1,dense,none,65536,1536,1311,0,none
+6-8,LaneAwareMixer,2,single,none,65536,1536,1311,0,none
+6-8,LaneAwareMixer,3,adjacent,none,65536,1536,1311,0,none
+6-8,LaneAwareMixer,4,equality,none,65536,1536,1311,0,none
+6-8,SparseMixer,4,equality,first-zero,65536,2048,1313,0,none
+6-8,SparseMixer,4,equality,all-one,65536,2048,1308,5,terminal message
+6-8,SparseMixer,4,equality,first-one-rest-zero,65536,2048,1307,5,terminal message
+6-8,LaneAwareMixer,4,equality,first-zero,65536,2048,1313,0,none
+6-8,LaneAwareMixer,4,equality,all-one,65536,2048,1313,0,none
+6-8,LaneAwareMixer,4,equality,first-one-rest-zero,65536,2048,1312,0,none

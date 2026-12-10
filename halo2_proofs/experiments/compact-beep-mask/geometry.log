@@ -1,0 +1,4 @@
+compact-mask geometry ladder=beep:6-7 witness_bits=4063804 base_packed_log=15 active_words=None policy_frame=[15, 18, 4, 6, 4, 7]
+compact-mask geometry ladder=beep-mask:6-7 witness_bits=4063804 base_packed_log=15 active_words=Some(31749) policy_frame=[144, 18, 4, 6, 4, 7]
+compact-mask geometry ladder=beep-mask-gkr:6-7 witness_bits=4063804 base_packed_log=15 active_words=Some(32584) policy_frame=[144, 18, 3, 6, 4, 7]
+compact-mask geometry ladder=beep-mask-pallas:6-7 witness_bits=4063804 base_packed_log=15 active_words=Some(33427) policy_frame=[145, 18, 4, 6, 4, 7]
