@@ -7,6 +7,14 @@
 //! instance constraints, constant placement, and table assignments do not add
 //! local cells. Assignment and table closures still run, preserving their values
 //! and errors.
+//!
+//! After synthesis, the extent for evaluating gates starts at every row from zero
+//! through the region's largest assignment or selector offset. Surviving local gate
+//! reads in terms that require an enabled selector extend this extent forward. All
+//! gates are then evaluated over that fixed extent, including unconditional terms
+//! and terms active with selectors disabled. These subsequent reads and local
+//! references do not extend it recursively. Unconditional reads cannot extend the
+//! extent merely because a selector happens to be enabled on their row.
 
 use std::{collections::BTreeSet, fmt};
 
@@ -16,17 +24,20 @@ use super::{
     layouter::RegionLayouter, Cell, Layouter, Region, RegionIndex, Table, TableLayouter, Value,
 };
 use crate::plonk::{
-    Advice, Any, Assigned, Circuit, Column, Error, Fixed, Instance, Selector, TableColumn,
+    Advice, Any, Assigned, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, Selector,
+    TableColumn,
 };
 
-/// A region's assignments, selectors, and local references, at relative offsets.
+mod gates;
+
+/// A region's assignments, selectors, and required reads, at relative offsets.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RegionFootprint {
     pub(crate) name: String,
     /// Cells assigned in this region, excluding references to existing cells.
     pub(crate) cells: BTreeSet<(Column<Any>, usize)>,
     pub(crate) selectors: BTreeSet<(usize, usize)>,
-    /// Local reference endpoints, distinct from cells assigned in this region.
+    /// Gate reads and local reference endpoints; negative rotations are retained.
     pub(crate) required: BTreeSet<(Column<Any>, i64)>,
 }
 
@@ -34,10 +45,12 @@ pub(crate) struct RegionFootprint {
 ///
 /// `instance_value` supplies instance witnesses and validates their bounds. This
 /// pass records logical requests, not physical placement or constraint validity,
-/// and never invokes the circuit's floor planner.
+/// and never invokes the circuit's floor planner. `cs` is the constraint system
+/// for `config`, before selector compression.
 pub(crate) fn collect<F: Field, C: Circuit<F>>(
     circuit: &C,
     config: C::Config,
+    cs: &ConstraintSystem<F>,
     mut instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<Vec<RegionFootprint>, Error> {
     let mut regions = vec![];
@@ -46,6 +59,22 @@ pub(crate) fn collect<F: Field, C: Circuit<F>>(
         instance_value: &mut instance_value,
     };
     circuit.synthesize(config, layouter)?;
+    for region in &mut regions {
+        // Include leading and interior gaps in the initial extent. Gate analysis
+        // extends it once from selector-dependent reads, never from local references.
+        let height = region
+            .cells
+            .iter()
+            .map(|&(_, offset)| offset)
+            .chain(region.selectors.iter().map(|&(_, offset)| offset))
+            .max()
+            .map(|offset| offset.checked_add(1).ok_or(Error::BoundsFailure))
+            .transpose()?
+            .unwrap_or(0);
+        region
+            .required
+            .extend(gates::required_cells(cs, &region.selectors, height));
+    }
     Ok(regions)
 }
 
@@ -252,7 +281,8 @@ mod tests {
 
     use crate::{
         circuit::SimpleFloorPlanner,
-        plonk::{Assignment, ConstraintSystem, FloorPlanner},
+        plonk::{Assignment, FloorPlanner},
+        poly::Rotation,
     };
 
     use super::*;
@@ -430,7 +460,7 @@ mod tests {
             let config = TestCircuit::configure(&mut meta);
             let circuit = TestCircuit::new(value);
             let instance = [vec![Fp::from(11), Fp::ZERO]];
-            let footprints = collect(&circuit, config.clone(), |column, row| {
+            let footprints = collect(&circuit, config.clone(), &meta, |column, row| {
                 instance
                     .get(column.index())
                     .and_then(|column| column.get(row))
@@ -636,6 +666,156 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_gate_reads_and_local_references_do_not_extend_extent() {
+        struct HeightCircuit;
+
+        impl Circuit<Fp> for HeightCircuit {
+            type Config = (Column<Advice>, Column<Advice>, Selector);
+            type FloorPlanner = UnusedFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let written = meta.advice_column();
+                let queried = meta.advice_column();
+                let selector = meta.selector();
+                meta.create_gate("unconditional rotated read", |meta| {
+                    vec![meta.query_advice(queried, Rotation(2))]
+                });
+                (written, queried, selector)
+            }
+
+            fn synthesize(
+                &self,
+                (written, _, selector): Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_region(|| "empty", |_| Ok(()))?;
+                layouter.assign_region(
+                    || "write with leading and interior gaps",
+                    |mut region| {
+                        let cell = region.assign_advice(
+                            || "last write",
+                            written,
+                            3,
+                            || Value::known(Fp::ZERO),
+                        )?;
+                        let mut reference = cell.cell();
+                        reference.row_offset = 20;
+                        region.constrain_constant(reference, Fp::ZERO)
+                    },
+                )?;
+                layouter.assign_region(
+                    || "selector only",
+                    |mut region| selector.enable(&mut region, 5),
+                )
+            }
+        }
+
+        let mut meta = ConstraintSystem::default();
+        let config = HeightCircuit::configure(&mut meta);
+        let footprints = collect(&HeightCircuit, config, &meta, |_, _| {
+            Err(Error::BoundsFailure)
+        })
+        .unwrap();
+        let (written, queried, selector) = config;
+        assert!(footprints[0].required.is_empty());
+        assert_eq!(
+            footprints[1].cells,
+            [(written.into(), 3)].into_iter().collect()
+        );
+        assert_eq!(
+            footprints[1].required,
+            (2..6)
+                .map(|offset| (queried.into(), offset))
+                .chain([(written.into(), 20)])
+                .collect()
+        );
+        assert!(footprints[2].cells.is_empty());
+        assert_eq!(
+            footprints[2].selectors,
+            [(selector.0, 5)].into_iter().collect()
+        );
+        assert_eq!(
+            footprints[2].required,
+            (2..8).map(|offset| (queried.into(), offset)).collect()
+        );
+    }
+
+    #[test]
+    fn selector_reads_extend_gate_evaluation_beyond_the_last_event() {
+        struct ForwardCircuit;
+
+        impl Circuit<Fp> for ForwardCircuit {
+            type Config = (Column<Advice>, Column<Advice>, Column<Advice>, Selector);
+            type FloorPlanner = UnusedFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let anchored = meta.advice_column();
+                let off_pattern = meta.advice_column();
+                let ungated = meta.advice_column();
+                let selector = meta.complex_selector();
+                meta.create_gate("selector-anchored forward read", |meta| {
+                    vec![meta.query_selector(selector) * meta.query_advice(anchored, Rotation(3))]
+                });
+                meta.create_gate("reads throughout the forward extent", |meta| {
+                    vec![
+                        (crate::plonk::Expression::Constant(Fp::ONE)
+                            - meta.query_selector(selector))
+                            * meta.query_advice(off_pattern, Rotation::cur()),
+                        meta.query_advice(ungated, Rotation(2)),
+                    ]
+                });
+                (anchored, off_pattern, ungated, selector)
+            }
+
+            fn synthesize(
+                &self,
+                (anchored, _, _, selector): Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_region(
+                    || "forward read after final event",
+                    |mut region| {
+                        region.assign_advice(
+                            || "anchor",
+                            anchored,
+                            2,
+                            || Value::known(Fp::ZERO),
+                        )?;
+                        selector.enable(&mut region, 2)
+                    },
+                )
+            }
+        }
+
+        let mut meta = ConstraintSystem::default();
+        let config = ForwardCircuit::configure(&mut meta);
+        let (anchored, off_pattern, ungated, selector) = config;
+        let footprints = collect(&ForwardCircuit, config, &meta, |_, _| {
+            Err(Error::BoundsFailure)
+        })
+        .unwrap();
+        let footprint = &footprints[0];
+        assert_eq!(footprint.cells, BTreeSet::from([(anchored.into(), 2)]));
+        assert_eq!(footprint.selectors, BTreeSet::from([(selector.0, 2)]));
+        assert_eq!(
+            footprint.required,
+            [(anchored.into(), 5)]
+                .into_iter()
+                .chain([0, 1, 3, 4, 5].map(|row| (off_pattern.into(), row)))
+                .chain((2..=7).map(|row| (ungated.into(), row)))
+                .collect()
+        );
+    }
+
+    #[test]
     fn propagates_synthesis_and_table_errors() {
         struct FailingCircuit(bool);
 
@@ -664,7 +844,12 @@ mod tests {
 
         for table in [false, true] {
             assert!(matches!(
-                collect(&FailingCircuit(table), (), |_, _| Err(Error::BoundsFailure)),
+                collect(
+                    &FailingCircuit(table),
+                    (),
+                    &ConstraintSystem::default(),
+                    |_, _| Err(Error::BoundsFailure)
+                ),
                 Err(Error::Synthesis)
             ));
         }

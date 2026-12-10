@@ -567,8 +567,13 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .ok_or(Error::BoundsFailure)
         };
         let requested_regions = (
-            footprint::collect(&circuit.without_witnesses(), config.clone(), instance_value)?,
-            footprint::collect(circuit, config.clone(), instance_value)?,
+            footprint::collect(
+                &circuit.without_witnesses(),
+                config.clone(),
+                &cs,
+                instance_value,
+            )?,
+            footprint::collect(circuit, config.clone(), &cs, instance_value)?,
         );
 
         let mut prover = MockProver {
