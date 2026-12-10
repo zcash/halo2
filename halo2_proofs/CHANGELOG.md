@@ -6,6 +6,10 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- The verifier caches compiled gate-expression schedules in verifying keys,
+  evaluates shared fixed subexpressions once per batch, and constructs
+  multi-opening query sets in one pass without changing their order.
 
 ## [0.4.2] - 2026-11-26
 ### Added
