@@ -4,7 +4,7 @@ use maybe_rayon::prelude::*;
 
 use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
-    binary_field::{equality_table as eq_table, interpolate, F128 as Gf},
+    binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
     circuit::binary::{Affine, Wire},
     pcs::{CircuitMasks, Exchange, MaskState, Shape, SumClaimGf},
     transcript::Blake3Transcript,
@@ -151,7 +151,7 @@ fn product_tables(
         .map(|(&[a, b], &i)| {
             (
                 if a { Gf::ONE } else { Gf::ZERO },
-                if b { weights[i] } else { Gf::ZERO },
+                if b { weights[i as usize] } else { Gf::ZERO },
             )
         })
         .unzip()
@@ -208,12 +208,10 @@ pub(in crate::plonk::bitz) fn masked_circuit(
         claim.add_scaled(&quadratic, x * (Gf::ONE + x));
         point.push(x);
         coefficients = if round == 0 {
-            tables = source.as_ref().map(|source| source.fold(x));
-            tables.as_ref().map(|(left, right)| dot_round(left, right))
+            tables = source.as_ref().map(|source| ProductTables::new(source, x));
+            tables.as_ref().map(|tables| tables.packed_round(&point))
         } else {
-            tables
-                .as_mut()
-                .map(|(left, right)| fold_dot_round(left, right, x))
+            tables.as_mut().map(|tables| tables.fold(&point))
         };
     }
     let clear = source.as_ref().map(|source| {
@@ -222,7 +220,7 @@ pub(in crate::plonk::bitz) fn masked_circuit(
                 let ([left, _], [right, _]) = source.pair(0);
                 [if left { Gf::ONE } else { Gf::ZERO }, right]
             },
-            |(left, right)| [left[0], right[0]],
+            |tables| tables.terminal(&point),
         )
     });
     drop(tables);
@@ -271,7 +269,7 @@ impl GateWeights {
 /// field tables only once those Boolean pairs have been bound.
 struct ProductSource<'a> {
     operands: &'a [[bool; 2]],
-    gates: &'a [usize],
+    gates: &'a [u32],
     weights: &'a GateWeights,
 }
 
@@ -282,7 +280,7 @@ impl ProductSource<'_> {
         for (lane, operand) in self.operands[2 * pair..].iter().take(2).enumerate() {
             left[lane] = operand[0];
             if operand[1] {
-                right[lane] = self.weights.at(self.gates[2 * pair + lane]);
+                right[lane] = self.weights.at(self.gates[2 * pair + lane] as usize);
             }
         }
         (left, right)
@@ -304,17 +302,110 @@ impl ProductSource<'_> {
             )
             .unwrap_or([Gf::ZERO; 3])
     }
+}
 
-    fn fold(&self, at: Gf) -> (Vec<Gf>, Vec<Gf>) {
-        let left = [Gf::ZERO, Gf::ONE + at, at, Gf::ONE];
-        (0..self.operands.len().div_ceil(2))
+/// Keep the original left bits packed through three challenges. The folded
+/// values then depend on at most eight bits and share one lookup table.
+struct ProductTables {
+    left_bits: Vec<u8>,
+    left: Vec<Gf>,
+    right: Vec<Gf>,
+}
+
+impl ProductTables {
+    const PACKED_ROUNDS: usize = 3;
+
+    fn new(source: &ProductSource<'_>, at: Gf) -> Self {
+        let left_bits = source
+            .operands
+            .chunks(8)
+            .map(|operands| {
+                operands
+                    .iter()
+                    .enumerate()
+                    .fold(0, |byte, (i, operand)| byte | (u8::from(operand[0]) << i))
+            })
+            .collect();
+        let right = (0..source.operands.len().div_ceil(2))
             .into_par_iter()
             .map(|pair| {
-                let ([a0, a1], [b0, b1]) = self.pair(pair);
-                let pattern = usize::from(a0) | (usize::from(a1) << 1);
-                (left[pattern], interpolate(b0, b1, at))
+                let (_, [lo, hi]) = source.pair(pair);
+                interpolate(lo, hi, at)
             })
-            .unzip()
+            .collect();
+        Self {
+            left_bits,
+            left: Vec::new(),
+            right,
+        }
+    }
+
+    fn lookup(point: &[Gf]) -> [Gf; 256] {
+        let mut table = [Gf::ZERO; 256];
+        for (i, weight) in eq_table(point).into_iter().enumerate() {
+            let width = 1 << i;
+            for mask in 0..width {
+                table[width + mask] = table[mask] + weight;
+            }
+        }
+        table
+    }
+
+    fn packed_left(&self, index: usize, rounds: usize, lookup: &[Gf; 256]) -> Gf {
+        let offset = index << rounds;
+        let mask = (1 << (1 << rounds)) - 1;
+        let byte = usize::from(self.left_bits[offset / 8]);
+        lookup[(byte >> (offset % 8)) & mask]
+    }
+
+    fn packed_round(&self, point: &[Gf]) -> [Gf; 2] {
+        let lookup = Self::lookup(point);
+        let mut constant = ProductSum::default();
+        let mut quadratic = ProductSum::default();
+        for (pair, right) in self.right.chunks(2).enumerate() {
+            let a0 = self.packed_left(2 * pair, point.len(), &lookup);
+            let (a1, b1) = if let Some(&b1) = right.get(1) {
+                (self.packed_left(2 * pair + 1, point.len(), &lookup), b1)
+            } else {
+                (Gf::ZERO, Gf::ZERO)
+            };
+            constant.add(a0, right[0]);
+            quadratic.add(a0 + a1, right[0] + b1);
+        }
+        [constant.sum(), quadratic.sum()]
+    }
+
+    fn fold(&mut self, point: &[Gf]) -> [Gf; 2] {
+        let at = *point.last().expect("a folding challenge");
+        if point.len() > Self::PACKED_ROUNDS {
+            return fold_dot_round(&mut self.left, &mut self.right, at);
+        }
+        let len = self.right.len();
+        for i in 0..len.div_ceil(2) {
+            let lo = self.right[2 * i];
+            let hi = self.right.get(2 * i + 1).copied().unwrap_or(Gf::ZERO);
+            self.right[i] = interpolate(lo, hi, at);
+        }
+        self.right.truncate(len.div_ceil(2));
+        if point.len() == Self::PACKED_ROUNDS {
+            let lookup = Self::lookup(point);
+            self.left = (0..self.right.len())
+                .map(|i| self.packed_left(i, point.len(), &lookup))
+                .collect();
+            self.left_bits = Vec::new();
+            dot_round(&self.left, &self.right)
+        } else {
+            self.packed_round(point)
+        }
+    }
+
+    fn terminal(&self, point: &[Gf]) -> [Gf; 2] {
+        let left = if point.len() < Self::PACKED_ROUNDS {
+            self.packed_left(0, point.len(), &Self::lookup(point))
+        } else {
+            self.left[0]
+        };
+        [left, self.right[0]]
     }
 }
 
@@ -381,6 +472,12 @@ fn project(
         offset: start % rows,
     };
     let mut derived = vec![Gf::ZERO; relation.derived.len()];
+    let eta_squared = eta * eta;
+    let product_weights = match weights {
+        GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
+        GateWeights::Factored { .. } => GateWeights::factored(point),
+    };
+    let mut product = 0;
     for (i, gate) in relation.gates.iter().enumerate() {
         let weight = weights.at(i);
         coefficients.add(gate.output, weight);
@@ -391,30 +488,25 @@ fn project(
             &gate.linear,
             weight,
         );
-    }
-    // Bind both terminal product evaluations, including the right gate weight.
-    let eta_squared = eta * eta;
-    let product_weights = match weights {
-        GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
-        GateWeights::Factored { .. } => GateWeights::factored(point),
-    };
-    for (product, &i) in relation.products.iter().enumerate() {
-        let weight = product_weights.at(product);
-        let [left, right] = relation.gates[i].product.as_ref().expect("product gate");
-        target += accumulate(
-            relation,
-            &mut coefficients,
-            &mut derived,
-            left,
-            eta * weight,
-        );
-        target += accumulate(
-            relation,
-            &mut coefficients,
-            &mut derived,
-            right,
-            eta_squared * weight * weights.at(i),
-        );
+        if let Some([left, right]) = &gate.product {
+            debug_assert_eq!(relation.products[product] as usize, i);
+            let product_weight = product_weights.at(product);
+            target += accumulate(
+                relation,
+                &mut coefficients,
+                &mut derived,
+                left,
+                eta * product_weight,
+            );
+            target += accumulate(
+                relation,
+                &mut coefficients,
+                &mut derived,
+                right,
+                eta_squared * product_weight * weight,
+            );
+            product += 1;
+        }
     }
     // Substitute each derived definition once in reverse construction order.
     for (i, affine) in relation.derived.iter().enumerate().rev() {
@@ -439,15 +531,10 @@ mod tests {
 
     #[test]
     fn streamed_binary_products_match_dense_rounds() {
-        let operands = [
-            [true, false],
-            [false, true],
-            [true, true],
-            [false, false],
-            [true, true],
-        ];
-        let gates = [1, 3, 5, 6, 7];
-        let weights = GateWeights::Dense((1..=8).map(Gf::from_bits).collect());
+        let operands: [[bool; 2]; 33] =
+            std::array::from_fn(|i| [i.wrapping_mul(17) % 7 < 3, i.wrapping_mul(31) % 11 < 5]);
+        let gates: [u32; 33] = std::array::from_fn(|i| (2 * i + (i % 2)) as u32);
+        let weights = GateWeights::Dense((1..=128).map(Gf::from_bits).collect());
         let coordinates = [Gf::from_bits(3), Gf::from_bits(4), Gf::from_bits(7)];
         let dense = eq_table(&coordinates);
         let factored = GateWeights::factored(&coordinates);
@@ -470,20 +557,32 @@ mod tests {
                 .operands
                 .iter()
                 .zip(source.gates)
-                .map(|(value, &gate)| if value[1] { weights.at(gate) } else { Gf::ZERO })
+                .map(|(value, &gate)| {
+                    if value[1] {
+                        weights.at(gate as usize)
+                    } else {
+                        Gf::ZERO
+                    }
+                })
                 .collect();
             let [c0, c2] = dot_round(&left, &right);
             assert_eq!(source.first_round(), [product_sum(&left, &right), c0, c2]);
-            for at in [Gf::ZERO, Gf::ONE, Gf::from_bits(0x9c3)] {
-                let fold = |values: &[Gf]| {
-                    values
-                        .chunks(2)
-                        .map(|pair| {
-                            interpolate(pair[0], pair.get(1).copied().unwrap_or(Gf::ZERO), at)
-                        })
-                        .collect()
-                };
-                assert_eq!(source.fold(at), (fold(&left), fold(&right)));
+            if len >= 2 {
+                let mut left = left;
+                let mut right = right;
+                let mut point = vec![Gf::from_bits(0x9c3)];
+                let mut tables = ProductTables::new(&source, point[0]);
+                fold_dot_round(&mut left, &mut right, point[0]);
+                assert_eq!(tables.packed_round(&point), dot_round(&left, &right));
+                while left.len() > 1 {
+                    let at = [Gf::ZERO, Gf::ONE, Gf::from_bits(0x913a)][point.len() % 3];
+                    point.push(at);
+                    assert_eq!(
+                        tables.fold(&point),
+                        fold_dot_round(&mut left, &mut right, at)
+                    );
+                }
+                assert_eq!(tables.terminal(&point), [left[0], right[0]]);
             }
         }
     }

@@ -103,7 +103,6 @@ pub(crate) struct Gate {
     pub(crate) output: u32,
     pub(crate) linear: Affine,
     pub(crate) product: Option<[Affine; 2]>,
-    derived_count: usize,
 }
 
 /// A contiguous, little-endian group of bits bound to a field cell.
@@ -122,8 +121,11 @@ pub(crate) struct Binding {
 #[derive(Clone, Debug, Default)]
 pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
-    pub(crate) products: Vec<usize>,
+    pub(crate) products: Vec<u32>,
     pub(crate) derived: Vec<Affine>,
+    // Record consecutive groups of derivations once, at the gate where
+    // the evaluated prefix advances.
+    derivation_steps: Vec<(usize, usize)>,
     wire_indices: Vec<u32>,
     wire_derived: Vec<u64>,
     wide_spans: Vec<Range<usize>>,
@@ -223,8 +225,8 @@ impl BinaryCircuit {
             bits[slot as usize] = value;
         }
         let mut derived = Vec::with_capacity(self.derived.len());
-        for gate in &self.gates {
-            self.evaluate_through(&bits, &mut derived, gate.derived_count);
+        for (gate, through) in self.scheduled_gates() {
+            self.evaluate_through(&bits, &mut derived, through);
             let product = gate.product.as_ref().is_some_and(|[a, b]| {
                 let a = self.evaluate_affine(a, &bits, &derived);
                 let b = self.evaluate_affine(b, &bits, &derived);
@@ -235,6 +237,17 @@ impl BinaryCircuit {
                 self.evaluate_affine(&gate.linear, &bits, &derived) ^ product;
         }
         Ok(bits)
+    }
+
+    fn scheduled_gates(&self) -> impl Iterator<Item = (&Gate, usize)> {
+        let mut schedule = self.derivation_steps.iter().copied().peekable();
+        let mut through = 0;
+        self.gates.iter().enumerate().map(move |(i, gate)| {
+            if let Some((_, count)) = schedule.next_if(|(gate, _)| *gate == i) {
+                through = count;
+            }
+            (gate, through)
+        })
     }
 
     fn evaluate_through(&self, bits: &[bool], derived: &mut Vec<bool>, count: usize) {
@@ -275,10 +288,10 @@ impl BinaryCircuit {
             hash.update(&slot.to_le_bytes());
         }
         hash.update(&(self.gates.len() as u64).to_le_bytes());
-        for gate in &self.gates {
+        for (gate, through) in self.scheduled_gates() {
             hash.update(&gate.output.to_le_bytes());
             if has_derived {
-                hash.update(&(gate.derived_count as u64).to_le_bytes());
+                hash.update(&(through as u64).to_le_bytes());
             }
             affine(hash, &gate.linear);
             hash.update(&[u8::from(gate.product.is_some())]);
@@ -511,14 +524,20 @@ impl BinaryCircuitBuilder {
             })
             .transpose()?;
         let output = self.slot()?;
+        // Each gate allocates a slot, so the gate index also fits u32.
+        let gate_index = self.circuit.gates.len();
         if product.is_some() {
-            self.circuit.products.push(self.circuit.gates.len());
+            self.circuit.products.push(gate_index as u32);
+        }
+        let through = self.circuit.derived.len();
+        let schedule = &mut self.circuit.derivation_steps;
+        if through != schedule.last().map_or(0, |&(_, count)| count) {
+            schedule.push((gate_index, through));
         }
         self.circuit.gates.push(Gate {
             output,
             linear,
             product,
-            derived_count: self.circuit.derived.len(),
         });
         Ok(self.wire(output))
     }
@@ -561,6 +580,7 @@ impl BinaryCircuitBuilder {
         circuit.gates.shrink_to_fit();
         circuit.derived.shrink_to_fit();
         circuit.products.shrink_to_fit();
+        circuit.derivation_steps.shrink_to_fit();
         circuit.wire_indices.shrink_to_fit();
         circuit.wire_derived.shrink_to_fit();
         circuit.wide_spans.shrink_to_fit();

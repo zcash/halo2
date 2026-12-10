@@ -572,6 +572,36 @@ fn integer_folds(
     weights: &RowExponents,
 ) -> Vec<[u128; ARITHMETIC_FOLDS]> {
     let words = shape.rows() / 64;
+    if crate::multicore::current_num_threads() == 1 && shape.columns() >= 16 {
+        const NIBBLE_BITS: usize = 4;
+        const NIBBLES: usize = u64::BITS as usize / NIBBLE_BITS;
+        const ENTRIES: usize = 1 << NIBBLE_BITS;
+        let mut sums = vec![[0; ARITHMETIC_FOLDS]; shape.columns()];
+        let mut tables = [[[0; ARITHMETIC_FOLDS]; ENTRIES]; NIBBLES];
+        for word in 0..words {
+            for (nibble, table) in tables.iter_mut().enumerate() {
+                let first_row = word * u64::BITS as usize + nibble * NIBBLE_BITS;
+                for i in 0..NIBBLE_BITS {
+                    let addend = weights.each_ref().map(|v| v[first_row + i]);
+                    for mask in 0..1 << i {
+                        table[mask | (1 << i)] =
+                            std::array::from_fn(|fold| table[mask][fold] + addend[fold]);
+                    }
+                }
+            }
+            for (column, sum) in sums.iter_mut().enumerate() {
+                let mut selected = witness.words[column * words + word];
+                for table in &tables {
+                    let mask = selected as usize & (ENTRIES - 1);
+                    for (sum, &addend) in sum.iter_mut().zip(&table[mask]) {
+                        *sum += addend;
+                    }
+                    selected >>= NIBBLE_BITS;
+                }
+            }
+        }
+        return sums;
+    }
     (0..shape.columns())
         .into_par_iter()
         .map(|column| {
