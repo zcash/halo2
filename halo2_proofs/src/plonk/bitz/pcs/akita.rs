@@ -12,8 +12,8 @@ use pasta_curves::pallas::Base as Fp;
 
 use super::private_folds::{padding_terms, project_factor, Factor};
 use super::{
-    beep, equality_table, gkr, integer_folds, row_claim, row_images, Exchange, Packed, Powers,
-    Shape, SumClaimGf, F, FOLD_LANES, FOLD_LOG,
+    beep, equality_table, gkr, integer_folds_prefix, row_claim, row_images, Exchange, Packed,
+    Powers, Shape, SumClaimGf, F, FOLD_LANES, FOLD_LOG,
 };
 use crate::plonk::bitz::{
     akita::{
@@ -38,6 +38,7 @@ pub(in crate::plonk::bitz) struct Layout {
     pub(in crate::plonk::bitz) shape: Shape,
     first_bit: usize,
     pallas: masked_pallas::Layout,
+    active_columns: usize,
     pub(in crate::plonk::bitz) column_bits: usize,
 }
 
@@ -47,11 +48,13 @@ impl Layout {
         witness_bits: usize,
         pallas: masked_pallas::Layout,
         column_bits: usize,
+        active_columns: usize,
     ) -> Option<Self> {
         let layout = Self {
             shape,
             first_bit: witness_bits.next_multiple_of(WORD_BITS),
             pallas,
+            active_columns,
             column_bits,
         };
         let pallas_terms = COLUMNS * column_bits + pallas.words() * 256 + QUOTIENT_BITS;
@@ -59,7 +62,9 @@ impl Layout {
             + layout.shape.log_bits() * 2 * WORD_BITS
             + COLUMNS * column_bits;
         let max_leaves = pallas_terms.max(akita_terms) + QUOTIENT_BITS + 1;
-        (column_bits > 0
+        (active_columns > 0
+            && active_columns <= shape.columns()
+            && column_bits > 0
             && column_bits <= 63
             && shape.columns() >= CONGRUENCES
             && max_leaves <= 2 * shape.rows()
@@ -69,7 +74,24 @@ impl Layout {
     }
 
     fn folds(self) -> usize {
-        self.shape.columns() * COORDINATES
+        self.active_columns * COORDINATES
+    }
+
+    fn lane(self, index: usize) -> usize {
+        let fold = index / self.active_columns;
+        let column = index % self.active_columns;
+        fold * self.shape.columns() + column
+    }
+
+    fn announcement_index(self, lane: usize) -> Option<usize> {
+        let fold = lane / self.shape.columns();
+        let column = lane % self.shape.columns();
+        (fold < COORDINATES && column < self.active_columns)
+            .then_some(fold * self.active_columns + column)
+    }
+
+    pub(in crate::plonk::bitz) fn active_columns(self) -> usize {
+        self.active_columns
     }
 
     fn fold_bits(self) -> usize {
@@ -381,7 +403,7 @@ impl AkitaEquation {
 
 fn akita_equation(layout: Layout, claim: &Claim<'_>, announced: &[u128]) -> AkitaEquation {
     let u = Fq2::from_coordinates([0, 1]);
-    let columns = layout.shape.columns();
+    let columns = layout.active_columns;
     let mut equation = AkitaEquation {
         target: claim.terminal,
         terms: Default::default(),
@@ -429,10 +451,11 @@ pub(super) fn reduce(
     let powers = Powers::new();
     let shape = layout.shape;
     let columns = shape.columns();
+    let active_columns = layout.active_columns;
     let width = columns * FOLD_LANES;
     let folds = prover
         .as_ref()
-        .map(|p| integer_folds(p.data, shape, claim.rows));
+        .map(|p| integer_folds_prefix(p.data, shape, claim.rows, active_columns));
     let padded = prover.as_ref().map(|p| p.padded);
     let mut announced = Vec::with_capacity(layout.folds());
     let mut trees = Vec::with_capacity(layout.folds() + 2 * CONGRUENCES);
@@ -440,7 +463,8 @@ pub(super) fn reduce(
         let start = layout.first_bit + WORD_BITS * i;
         let bits = layout.fold_bits();
         let masked = exchange.integer(bits.div_ceil(8), || {
-            folds.as_ref().unwrap()[i % columns][i / columns] ^ word(padded.unwrap(), start, bits)
+            folds.as_ref().unwrap()[i % active_columns][i / active_columns]
+                ^ word(padded.unwrap(), start, bits)
         })?;
         if masked > low_bits(bits) {
             return None;
@@ -458,7 +482,7 @@ pub(super) fn reduce(
             })
             .collect();
         trees.push(Tree {
-            lane: width + i,
+            lane: width + layout.lane(i),
             factors,
         });
     }
@@ -505,7 +529,10 @@ pub(super) fn reduce(
         .into_iter()
         .enumerate()
         .fold(F::ZERO, |sum, (i, weight)| {
-            sum + weight * announced.get(i).map_or(F::ONE, |&m| powers.at(m))
+            let value = layout
+                .announcement_index(i)
+                .map_or(F::ONE, |index| powers.at(announced[index]));
+            sum + weight * value
         });
     let aux = prover.as_ref().map(|p| {
         let trees = trees
@@ -528,6 +555,7 @@ pub(super) fn reduce(
     let (data_point, branch, terminal) = gkr::reduce_witness_with_auxiliary(
         exchange,
         shape,
+        active_columns,
         &images,
         aux,
         point,
@@ -550,6 +578,7 @@ pub(super) fn reduce(
     let [(rows, columns)] = result.terms.as_mut_slice() else {
         unreachable!()
     };
+    columns[active_columns..].fill(F::ZERO);
     rows.iter_mut().for_each(|row| *row *= branches[0]);
     // The data forest sees zeroes at pad addresses. Remove its weights
     // there before opening the actual padded witness.

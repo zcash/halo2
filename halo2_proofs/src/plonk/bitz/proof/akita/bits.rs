@@ -89,8 +89,12 @@ impl Layout {
         if column_bits > 63 {
             return None;
         }
+        let arithmetic_bits = relation
+            .separated_binary
+            .as_ref()
+            .map_or(relation.bits, |placement| placement.arithmetic_bits);
         let chunks =
-            BitChunks::from_intervals(limbs.iter().map(|limb| limb.word), relation.bits, log);
+            BitChunks::from_intervals(limbs.iter().map(|limb| limb.word), arithmetic_bits, log);
         Some(Self {
             limbs,
             chunks,

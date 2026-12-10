@@ -12,14 +12,17 @@ use pasta_curves::pallas::Base as Fp;
 use crate::plonk::{
     bitz::{
         akita::COLUMNS,
+        circuit::relation::{Packed, Relation},
         pcs::{akita, BinaryMasks, Binding, CommittedWitness, Opening, PairedProof, Root},
+        BinaryCircuit, InstanceShape, OpeningProfile,
     },
-    Circuit,
+    Circuit, ConstraintSystem,
 };
 
 use super::{
+    assemble,
     codec::{read_stream, take, write_stream},
-    masked_pallas, stage,
+    debug_error, masked_pallas, stage,
     sumcheck::{arity, check_work, grind},
     Key,
 };
@@ -60,6 +63,28 @@ impl fmt::Debug for AkitaProof {
 }
 
 impl AkitaKey {
+    /// Compile a compact masked proof with hash-only columns outside the
+    /// arithmetic opening. Keep the word additions in the arithmetic prefix
+    /// and check hash bindings as bit equalities in the binary opening.
+    pub fn from_circuit_with_separated_binary<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        let rows = profile
+            .row_log
+            .and_then(|log| 1usize.checked_shl(log.try_into().ok()?))
+            .ok_or("separated binary layout requires an explicit opening row log")?;
+        let mut cs = ConstraintSystem::default();
+        let config = C::configure(&mut cs);
+        let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
+        let relation = Relation::compile_binary(&data, instance_shape, binary, true, Some(rows))?;
+        Self::from_hinoki(Key::from_relation(relation, domain, profile)?).map_err(String::from)
+    }
+
     /// Reuse a compiled circuit and the compact masked BEEP rate and fold
     /// schedule. Reserve fresh committed pads for the small-field bridge.
     pub fn from_hinoki(mut native: Key) -> Result<Self, &'static str> {
@@ -68,9 +93,25 @@ impl AkitaKey {
             .ok_or("Akita requires masked Pallas gates")?;
         let bits = bits::Layout::new(&native.relation, native.shape.log_bits())
             .ok_or("Akita bridge column bound exceeds the small field")?;
-        let opening =
-            akita::Layout::new(native.shape, native.relation.bits, pallas, bits.column_bits)
-                .ok_or("Akita bridge pads or product trees do not fit the witness geometry")?;
+        let active_columns =
+            native
+                .relation
+                .separated_binary
+                .as_ref()
+                .map_or(native.shape.columns(), |placement| {
+                    placement
+                        .arithmetic_bits
+                        .div_ceil(native.shape.rows())
+                        .max(1)
+                });
+        let opening = akita::Layout::new(
+            native.shape,
+            native.relation.bits,
+            pallas,
+            bits.column_bits,
+            active_columns,
+        )
+        .ok_or("Akita bridge pads or product trees do not fit the witness geometry")?;
         let binary_arity = (native.relation.binary.bits != 0)
             .then(|| arity(native.relation.binary.products.len()));
         let masks = BinaryMasks::new(native.relation.bits, native.shape, true, binary_arity)
@@ -91,6 +132,11 @@ impl AkitaKey {
     /// Number of packed words in the masked BEEP commitment domain.
     pub fn packed_words(&self) -> usize {
         self.native.beep.packed_words()
+    }
+
+    /// Arithmetic opening columns and the total columns in the commitment grid.
+    pub fn opening_columns(&self) -> (usize, usize) {
+        (self.opening.active_columns(), self.native.shape.columns())
     }
 
     /// Synthesize and prove using the masked Akita path.
@@ -137,17 +183,23 @@ impl AkitaKey {
         drop(values);
         stage("Akita Pallas reductions");
         let column_start = self.opening.column_start() / 64;
+        let arithmetic_witness = (self.opening.active_columns() < key.shape.columns()).then(|| {
+            let mut words = witness.words.clone();
+            words[self.opening.active_columns() * key.shape.rows() / 64..].fill(0);
+            Packed { words }
+        });
         let (bits, terminal) = self
             .bits
             .prove(
                 &batch.words,
-                &witness,
+                arithmetic_witness.as_ref().unwrap_or(&witness),
                 &padding.witness.words[column_start..column_start + COLUMNS],
                 &padding.rounds,
                 &mut transcript,
             )
             .ok_or("masked Akita bit sumcheck failed")?;
         drop(batch);
+        drop(arithmetic_witness);
         stage("Akita bit sumcheck");
         let mut context = [0; 32];
         transcript.fill_sampling_bytes(&mut context);

@@ -1,4 +1,7 @@
-use super::{Key, OpeningProfile, Proof};
+use super::{
+    akita::{AkitaKey, AkitaProof},
+    Key, OpeningProfile, Proof,
+};
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{
@@ -60,6 +63,47 @@ fn binary_and_is_bound_to_halo2_cells_and_the_instance() {
 #[test]
 fn masked_binary_and_is_bound_to_halo2_cells_and_the_instance() {
     check_binary_binding("beep-mask-gkr:6-8");
+}
+
+#[test]
+fn separated_binary_claim_binds_halo2_cells() {
+    let mut builder = BinaryCircuitBuilder::new();
+    let left = builder.input().unwrap();
+    let right = builder.input().unwrap();
+    let output = builder.and(&left, &right).unwrap();
+    for (row, bit) in [left, right, output].into_iter().enumerate() {
+        builder.bind((0, row), &[bit]).unwrap();
+    }
+    let key = AkitaKey::from_circuit_with_separated_binary(
+        4,
+        &Cells::default(),
+        b"test separated binary bindings",
+        None,
+        builder.build(),
+        OpeningProfile {
+            ladder: "beep-mask-pallas-compact:6-8",
+            row_log: Some(16),
+            recursive_k: 3,
+            query_grinding: 0,
+            final_log: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(key.opening_columns(), (1, 16));
+    let inputs = [true, true];
+    let public = [Fp::from(1)];
+    let proof = key
+        .prove_circuit_with_binary(&Cells([true, true, true]), &[&public], &inputs)
+        .unwrap();
+    let proof = AkitaProof::from_bytes(&key, &proof.to_bytes()).unwrap();
+    assert!(key.verify(&[&public], &proof));
+
+    let zero = [Fp::from(0)];
+    // Both witnesses satisfy their own relations, but their bound bits differ.
+    if let Ok(proof) = key.prove_circuit_with_binary(&Cells([true, true, false]), &[&zero], &inputs)
+    {
+        assert!(!key.verify(&[&zero], &proof));
+    }
 }
 
 fn check_binary_binding(ladder: &str) {
