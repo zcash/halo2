@@ -723,6 +723,7 @@ fn transpose(words: &mut [u64]) {
 }
 
 mod auxiliary;
+mod leaf_cross;
 pub(in crate::plonk::bitz) mod masking;
 pub(super) use auxiliary::Tree as AuxiliaryTree;
 pub(super) use masking::Layout as MaskLayout;
@@ -764,9 +765,16 @@ pub(super) fn reduce_witness(
     reduce_forest(exchange, shape, forest, point, claim, masks, None)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum WitnessProducts {
+    Stream,
+    Reuse,
+}
+
 struct ExtraLanes {
     coordinate: F,
     trees: Option<Vec<AuxiliaryTree>>,
+    witness_products: WitnessProducts,
 }
 
 /// The first product joins two blocks of lanes. Subsequent layers put that
@@ -782,6 +790,7 @@ pub(super) fn reduce_witness_with_auxiliary(
     mut point: Vec<F>,
     mut claim: Affine,
     masks: &mut MaskState<'_>,
+    witness_products: WitnessProducts,
 ) -> Option<(Vec<F>, F, Affine)> {
     let (forest, trees) = prover.map_or((None, None), |(witness, trees)| {
         (
@@ -809,7 +818,11 @@ pub(super) fn reduce_witness_with_auxiliary(
     let coordinates = 0..point.len();
     layer.reduce(exchange, masks, &mut claim, &mut point, coordinates, None)?;
     let (joined, coordinate) = finish_layer(exchange, masks, 0, layer.finish(), &claim)?;
-    let mut extra = ExtraLanes { coordinate, trees };
+    let mut extra = ExtraLanes {
+        coordinate,
+        trees,
+        witness_products,
+    };
     let (point, claim) = reduce_forest(
         exchange,
         shape,
@@ -840,6 +853,9 @@ fn reduce_forest(
     );
     let packed_lanes = Some(lanes);
     let first_depth = usize::from(extra.is_some());
+    let reuse_products = extra
+        .as_ref()
+        .is_some_and(|lanes| matches!(lanes.witness_products, WitnessProducts::Reuse));
     for depth in 0..shape.rows_log {
         let branch = extra.as_ref().map(|e| e.coordinate);
         let mut auxiliary = extra.as_mut().and_then(|e| {
@@ -879,15 +895,30 @@ fn reduce_forest(
         };
         let mut rounds = point.len();
         let packed = if depth + 1 == shape.rows_log {
+            // Fix the tail and tabulate the four positions on each side of
+            // the product. Both rounds can interpolate from the same sums.
+            let cross = forest
+                .as_ref()
+                .filter(|_| reuse_products)
+                .map(|forest| leaf_cross::CrossSums::new(forest, &point[..rounds - 2]));
             rounds -= 1;
             let coefficients = forest.as_ref().map(|forest| {
-                forest.leaf_round(&point[..rounds], usize::from(point[rounds] == F::ZERO))
+                let end = usize::from(point[rounds] == F::ZERO);
+                if let Some(cross) = &cross {
+                    cross.first(point[rounds - 1], end)
+                } else {
+                    forest.leaf_round(&point[..rounds], end)
+                }
             });
             let challenge = row_round(&mut point, rounds, coefficients)?;
             rounds -= 1;
-            let y = point[rounds];
             let coefficients = forest.as_ref().map(|forest| {
-                forest.leaf_second_round(&point[..rounds], usize::from(y == F::ZERO), challenge)
+                let end = usize::from(point[rounds] == F::ZERO);
+                if let Some(cross) = &cross {
+                    cross.second(challenge, end)
+                } else {
+                    forest.leaf_second_round(&point[..rounds], end, challenge)
+                }
             });
             let second = row_round(&mut point, rounds, coefficients)?;
             Some(PackedLayer::bound_leaves(challenge, second))
@@ -906,7 +937,19 @@ fn reduce_forest(
         } else {
             None
         };
-        let mut children = if let Some(packed) = packed {
+        let cached_products = packed.filter(|layer| {
+            reuse_products
+                && matches!(
+                    layer,
+                    PackedLayer::QuarterProducts | PackedLayer::EighthProducts
+                )
+        });
+        let mut children = if let Some(layer) = cached_products {
+            // Build this product table once and fold it in place.
+            forest
+                .as_ref()
+                .map(|forest| forest.materialize_packed_rows(layer))
+        } else if let Some(packed) = packed {
             // Stream the first round over the source rows. Only materialize
             // the half-sized layer once the challenge is known.
             rounds -= 1;
@@ -1288,11 +1331,13 @@ mod tests {
 
     #[test]
     fn joined_products_match_the_dense_terminal_evaluation() {
-        joined_products_with_column_prefix(4);
-        joined_products_with_column_prefix(3);
+        for mode in [WitnessProducts::Stream, WitnessProducts::Reuse] {
+            joined_products_with_column_prefix(4, mode);
+            joined_products_with_column_prefix(3, mode);
+        }
     }
 
-    fn joined_products_with_column_prefix(active_columns: usize) {
+    fn joined_products_with_column_prefix(active_columns: usize, mode: WitnessProducts) {
         let shape = Shape::new(7, 2).unwrap();
         let width = shape.columns() * FOLD_LANES;
         let active = shape.columns() * ARITHMETIC_FOLDS;
@@ -1348,6 +1393,7 @@ mod tests {
             challenge,
             Affine::public(root),
             &mut masks,
+            mode,
         )
         .unwrap();
         let mut lane_point = point[..lane_log].to_vec();
