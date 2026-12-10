@@ -606,6 +606,13 @@ impl Compiler {
         self.relation.bits = offset
             .checked_add(self.relation.binary.bits)
             .ok_or("binary witness too large")?;
+        // Word outputs and their inputs share the preceding binary allocation.
+        let additions = std::mem::take(&mut self.relation.binary.additions);
+        let mut words = BTreeMap::new();
+        for add in &additions {
+            self.emit_word_addition(offset, add, &mut words)?;
+        }
+        self.relation.binary.additions = additions;
         for (start, width, atom) in bindings {
             if start
                 .checked_add(width)
@@ -622,6 +629,76 @@ impl Compiler {
             self.emit(Poly::value(Value::Var(view)).add(Poly::value(value).scale(-Fp::ONE)))?;
         }
         Ok(())
+    }
+
+    /// The packed slots bound the residual below the Pallas modulus in
+    /// absolute value, so the field equality also holds over the integers.
+    fn emit_word_addition(
+        &mut self,
+        offset: usize,
+        add: &super::binary::word::Addition,
+        words: &mut BTreeMap<(usize, usize), Var>,
+    ) -> Result<(), &'static str> {
+        use super::binary::word::Bit;
+
+        let mut equation = Poly::default();
+        for input in add.inputs() {
+            let mut i = 0;
+            while i < input.len() {
+                let coefficient = Fp::from(1u64 << i);
+                match input[i] {
+                    Bit::Constant(value) => {
+                        if value {
+                            equation.constant += coefficient;
+                        }
+                        i += 1;
+                    }
+                    Bit::Witness {
+                        slot,
+                        inverted: true,
+                    } => {
+                        equation.constant += coefficient;
+                        let var = self.word_view(words, offset + slot as usize, 1);
+                        equation.linear.push((var, -coefficient));
+                        i += 1;
+                    }
+                    Bit::Witness {
+                        slot,
+                        inverted: false,
+                    } => {
+                        let first = i;
+                        i += 1;
+                        while input.get(i).is_some_and(|bit| {
+                            matches!(bit, Bit::Witness { slot: next, inverted: false } if *next as usize == slot as usize + i - first)
+                        }) {
+                            i += 1;
+                        }
+                        let var = self.word_view(words, offset + slot as usize, i - first);
+                        equation.linear.push((var, coefficient));
+                    }
+                }
+            }
+        }
+        let result = self.word_view(words, offset + add.output as usize, add.width);
+        let carry_out = self.word_view(words, offset + add.carry(), add.carry_width);
+        equation.linear.push((result, -Fp::ONE));
+        equation
+            .linear
+            .push((carry_out, -Fp::from_u128(1u128 << add.width)));
+        self.emit(equation)
+    }
+
+    fn word_view(
+        &mut self,
+        words: &mut BTreeMap<(usize, usize), Var>,
+        bit: usize,
+        width: usize,
+    ) -> Var {
+        *words.entry((bit, width)).or_insert_with(|| {
+            let var = self.view(bit, width);
+            self.relation.steps.push(Step::Packed(var));
+            var
+        })
     }
 
     /// Require a full-width binary integer to be the canonical field representative.
@@ -1007,6 +1084,50 @@ mod tests {
                 });
         }
         equations.iter().all(|&value| value == Fp::ZERO)
+    }
+
+    #[test]
+    fn whole_word_overflow_is_checked() {
+        const WORD_BITS: usize = u64::BITS as usize;
+        let mut builder = BinaryCircuit::builder();
+        let inputs = [u64::MAX, u64::MAX, 2];
+        let words: [[crate::plonk::bitz::BinaryWire; WORD_BITS]; 3] =
+            std::array::from_fn(|_| std::array::from_fn(|_| builder.input().unwrap()));
+        builder
+            .add_words(&[&words[0], &words[1], &words[2]])
+            .unwrap();
+        let binary = builder.build();
+        let overflow = binary.additions[0].carry();
+        let relation =
+            Relation::compile_with_binary(&binary_data(false), None, binary, false).unwrap();
+        let bits: Vec<_> = inputs
+            .into_iter()
+            .flat_map(|word| (0..WORD_BITS).map(move |i| (word >> i) & 1 != 0))
+            .collect();
+        let (mut packed, values, _) = relation
+            .witness_from_advice(&[], &bits, |_| Fp::ZERO)
+            .unwrap();
+
+        assert_eq!(relation.equations.len(), 1);
+        let carry = relation.binary_start + overflow;
+        assert!(!packed.bit(carry));
+        assert!(packed.bit(carry + 1));
+        assert!(satisfied(&relation, &values, &[]));
+        packed
+            .write(
+                WordShape {
+                    bit: carry,
+                    width: 1,
+                },
+                1,
+            )
+            .unwrap();
+        let values: Vec<_> = relation
+            .slots
+            .iter()
+            .map(|slot| slot.read(&packed))
+            .collect();
+        assert!(!satisfied(&relation, &values, &[]));
     }
 
     #[test]
