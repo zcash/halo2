@@ -41,45 +41,178 @@ pub(crate) struct RegionFootprint {
     pub(crate) required: BTreeSet<(Column<Any>, i64)>,
 }
 
-/// Synthesizes directly, preserving region order and known or unknown witnesses.
-///
-/// `instance_value` supplies instance witnesses and validates their bounds. This
-/// pass records logical requests, not physical placement or constraint validity,
-/// and never invokes the circuit's floor planner. `cs` is the constraint system
-/// for `config`, before selector compression.
-pub(crate) fn collect<F: Field, C: Circuit<F>>(
+/// Logical requests, before gate reads have been evaluated.
+pub(crate) struct RegionRequests {
+    regions: Vec<RegionFootprint>,
+    /// Region and table calls in synthesis order. Tables do not receive a region index.
+    assignments: Vec<(String, Option<usize>)>,
+}
+
+/// Physical events before selector compression, including regions used for tables.
+pub(crate) struct RegionPlacement {
+    pub(crate) name: String,
+    pub(crate) cells: BTreeSet<(Column<Any>, usize)>,
+    pub(crate) selectors: BTreeSet<(usize, usize)>,
+    /// Logical region indices and origins supplied with advice assignments. An invalid
+    /// translation is retained as `None`, rather than silently dropping its evidence.
+    pub(crate) advice_origins: BTreeSet<(usize, Option<usize>)>,
+}
+
+/// Read opaque cell metadata here, without adding public accessors to `Cell`.
+pub(crate) fn advice_origin(cell: Cell, row: usize) -> (usize, Option<usize>) {
+    (*cell.region_index, row.checked_sub(cell.row_offset))
+}
+
+impl RegionRequests {
+    /// Finish after placement, retaining conservative gate reads until fixed values
+    /// can be evaluated using the verified logical-to-physical translations.
+    pub(crate) fn finish<F: Field>(
+        mut self,
+        cs: &ConstraintSystem<F>,
+        placements: &[RegionPlacement],
+    ) -> Result<Vec<RegionFootprint>, Error> {
+        let origins = self.origins(placements);
+        for (region, _origin) in self.regions.iter_mut().zip(origins) {
+            let height = region_height(region)?;
+            region
+                .required
+                .extend(gates::required_cells(cs, &region.selectors, height));
+        }
+        Ok(self.regions)
+    }
+
+    fn origins(&self, placements: &[RegionPlacement]) -> Vec<Option<usize>> {
+        // Order is supporting evidence, not a way to disambiguate identical signatures.
+        // In particular, tables must not shift the indices of later logical regions.
+        let same_order = self.assignments.len() == placements.len()
+            && self
+                .assignments
+                .iter()
+                .zip(placements)
+                .all(|((name, _), placed)| name == &placed.name);
+        self.regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| {
+                let mut candidates = placements.iter().enumerate().filter_map(|(i, placed)| {
+                    let origin = translated_origin(region, placed)?;
+                    let anchored = !placed.advice_origins.is_empty();
+                    if anchored
+                        && (placed.advice_origins.len() != 1
+                            || !placed.advice_origins.contains(&(index, Some(origin))))
+                    {
+                        return None;
+                    }
+                    Some((i, origin, anchored))
+                });
+                let (physical, origin, anchored) = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                if anchored || (same_order && self.assignments[physical].1 == Some(index)) {
+                    Some(origin)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// Require one translation of the complete assignment and raw-selector signatures.
+/// The earliest assigned row is not the origin when a region has leading holes.
+fn translated_origin(region: &RegionFootprint, placed: &RegionPlacement) -> Option<usize> {
+    if region.name != placed.name
+        || region.cells.len() != placed.cells.len()
+        || region.selectors.len() != placed.selectors.len()
+    {
+        return None;
+    }
+    let origin = if let Some(&(column, offset)) = region.cells.iter().next() {
+        let &(physical_column, row) = placed.cells.iter().next()?;
+        if column != physical_column {
+            return None;
+        }
+        row.checked_sub(offset)?
+    } else {
+        let &(selector, offset) = region.selectors.iter().next()?;
+        let &(physical_selector, row) = placed.selectors.iter().next()?;
+        if selector != physical_selector {
+            return None;
+        }
+        row.checked_sub(offset)?
+    };
+    let cells_match = region.cells.iter().all(|&(column, offset)| {
+        origin
+            .checked_add(offset)
+            .is_some_and(|row| placed.cells.contains(&(column, row)))
+    });
+    let selectors_match = region.selectors.iter().all(|&(selector, offset)| {
+        origin
+            .checked_add(offset)
+            .is_some_and(|row| placed.selectors.contains(&(selector, row)))
+    });
+    (cells_match && selectors_match).then_some(origin)
+}
+
+fn region_height(region: &RegionFootprint) -> Result<usize, Error> {
+    // Include leading and interior gaps. Gate reads extend this once; local references
+    // do not extend it, and fixed-value availability does not change the initial extent.
+    region
+        .cells
+        .iter()
+        .map(|&(_, offset)| offset)
+        .chain(region.selectors.iter().map(|&(_, offset)| offset))
+        .max()
+        .map(|offset| offset.checked_add(1).ok_or(Error::BoundsFailure))
+        .transpose()
+        .map(|height| height.unwrap_or(0))
+}
+
+/// Synthesizes directly, preserving region/table order and known or unknown witnesses.
+/// `instance_value` supplies instance witnesses and validates their bounds. This pass
+/// does not evaluate gates, place regions, or invoke the circuit's floor planner.
+pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
     circuit: &C,
     config: C::Config,
-    cs: &ConstraintSystem<F>,
     mut instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
-) -> Result<Vec<RegionFootprint>, Error> {
-    let mut regions = vec![];
+) -> Result<RegionRequests, Error> {
+    let mut requests = RegionRequests {
+        regions: vec![],
+        assignments: vec![],
+    };
     let layouter = FootprintLayouter {
-        regions: &mut regions,
+        regions: &mut requests.regions,
+        assignments: &mut requests.assignments,
         instance_value: &mut instance_value,
     };
     circuit.synthesize(config, layouter)?;
-    for region in &mut regions {
-        // Include leading and interior gaps in the initial extent. Gate analysis
-        // extends it once from selector-dependent reads, never from local references.
-        let height = region
-            .cells
-            .iter()
-            .map(|&(_, offset)| offset)
-            .chain(region.selectors.iter().map(|&(_, offset)| offset))
-            .max()
-            .map(|offset| offset.checked_add(1).ok_or(Error::BoundsFailure))
-            .transpose()?
-            .unwrap_or(0);
-        region
-            .required
-            .extend(gates::required_cells(cs, &region.selectors, height));
+    Ok(requests)
+}
+
+/// Conservative, placement-independent collection retained for tests. All fixed cell
+/// values are unknown; production code finishes captured requests after placement.
+#[cfg(test)]
+fn collect<F: Field, C: Circuit<F>>(
+    circuit: &C,
+    config: C::Config,
+    cs: &ConstraintSystem<F>,
+    instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
+) -> Result<Vec<RegionFootprint>, Error> {
+    let mut requests = collect_requests(circuit, config, instance_value)?;
+    for region in &mut requests.regions {
+        region.required.extend(gates::required_cells(
+            cs,
+            &region.selectors,
+            region_height(region)?,
+        ));
     }
-    Ok(regions)
+    Ok(requests.regions)
 }
 
 struct FootprintLayouter<'a, F: Field> {
     regions: &'a mut Vec<RegionFootprint>,
+    assignments: &'a mut Vec<(String, Option<usize>)>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 }
 
@@ -98,6 +231,8 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
             selectors: BTreeSet::new(),
             required: BTreeSet::new(),
         };
+        self.assignments
+            .push((footprint.name.clone(), Some(self.regions.len())));
         let mut region = FootprintRegion {
             index: self.regions.len().into(),
             footprint: &mut footprint,
@@ -108,12 +243,14 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         Ok(result)
     }
 
-    fn assign_table<A, N, NR>(&mut self, _name: N, mut assignment: A) -> Result<(), Error>
+    fn assign_table<A, N, NR>(&mut self, name: N, mut assignment: A) -> Result<(), Error>
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
         NR: Into<String>,
     {
+        // Keep tables in placement order without allocating a logical region index.
+        self.assignments.push((name().into(), None));
         // Tables are external to region footprints, but their closures still run
         // once so that synthesis observes their effects and errors.
         let mut table = FootprintTable;
@@ -293,6 +430,98 @@ mod tests {
             (Err(Error::Synthesis), Err(Error::Synthesis)) => (),
             (actual, expected) => panic!("different witness values: {actual:?} != {expected:?}"),
         }
+    }
+
+    #[test]
+    fn placement_matching_preserves_holes_tables_and_raw_selectors() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let fixed = cs.fixed_column();
+        let selector = cs.selector();
+        let requests = RegionRequests {
+            regions: vec![
+                RegionFootprint {
+                    name: "fixed only".into(),
+                    cells: BTreeSet::from([(fixed.into(), 3)]),
+                    selectors: BTreeSet::new(),
+                    required: BTreeSet::new(),
+                },
+                RegionFootprint {
+                    name: "selector only".into(),
+                    cells: BTreeSet::new(),
+                    selectors: BTreeSet::from([(selector.0, 4)]),
+                    required: BTreeSet::new(),
+                },
+            ],
+            assignments: vec![
+                ("table".into(), None),
+                ("fixed only".into(), Some(0)),
+                ("selector only".into(), Some(1)),
+            ],
+        };
+        let mut placements = vec![
+            RegionPlacement {
+                name: "table".into(),
+                cells: BTreeSet::new(),
+                selectors: BTreeSet::new(),
+                advice_origins: BTreeSet::new(),
+            },
+            RegionPlacement {
+                name: "fixed only".into(),
+                cells: BTreeSet::from([(fixed.into(), 13)]),
+                selectors: BTreeSet::new(),
+                advice_origins: BTreeSet::new(),
+            },
+            RegionPlacement {
+                name: "selector only".into(),
+                cells: BTreeSet::new(),
+                selectors: BTreeSet::from([(selector.0, 24)]),
+                advice_origins: BTreeSet::new(),
+            },
+        ];
+        assert_eq!(requests.origins(&placements), vec![Some(10), Some(20)]);
+        // No guessed pairing after an unrecorded physical region is inserted.
+        placements.insert(
+            0,
+            RegionPlacement {
+                name: "planner region".into(),
+                cells: BTreeSet::new(),
+                selectors: BTreeSet::new(),
+                advice_origins: BTreeSet::new(),
+            },
+        );
+        assert_eq!(requests.origins(&placements), vec![None, None]);
+    }
+
+    #[test]
+    fn ambiguous_placement_is_unknown_until_advice_metadata_disambiguates_it() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let advice = cs.advice_column();
+        let selector = cs.selector();
+        let requests = RegionRequests {
+            regions: (0..2)
+                .map(|_| RegionFootprint {
+                    name: "repeated".into(),
+                    cells: BTreeSet::from([(advice.into(), 2)]),
+                    selectors: BTreeSet::from([(selector.0, 3)]),
+                    required: BTreeSet::new(),
+                })
+                .collect(),
+            assignments: vec![("repeated".into(), Some(0)), ("repeated".into(), Some(1))],
+        };
+        let mut placements = [7, 12].map(|origin| RegionPlacement {
+            name: "repeated".into(),
+            cells: BTreeSet::from([(advice.into(), origin + 2)]),
+            selectors: BTreeSet::from([(selector.0, origin + 3)]),
+            advice_origins: BTreeSet::new(),
+        });
+        assert_eq!(requests.origins(&placements), vec![None, None]);
+        for (index, placed) in placements.iter_mut().enumerate() {
+            placed.advice_origins.insert((index, Some([7, 12][index])));
+        }
+        assert_eq!(requests.origins(&placements), vec![Some(7), Some(12)]);
+        // Even matching advice metadata cannot excuse a mismatched raw selector.
+        placements[0].selectors = BTreeSet::from([(selector.0, 11)]);
+        assert_eq!(requests.origins(&placements), vec![None, Some(12)]);
     }
 
     /// Any use of the circuit's physical floor planner would fail these tests.

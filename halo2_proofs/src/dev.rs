@@ -20,7 +20,7 @@ pub mod metadata;
 mod util;
 
 mod failure;
-use crate::circuit::footprint::{self, RegionFootprint};
+use crate::circuit::footprint::{self, RegionFootprint, RegionPlacement};
 pub use failure::{FailureLocation, VerifyFailure};
 
 pub mod cost;
@@ -57,6 +57,8 @@ struct Region {
     /// One entry per advice or fixed assignment, except redundant unchanged explicit
     /// self-copies, sorted by (column, absolute row) on exit.
     cells: Vec<(Column<Any>, usize)>,
+    /// Placement evidence from the opaque logical metadata of advice assignments.
+    advice_origins: std::collections::BTreeSet<(usize, Option<usize>)>,
 }
 
 impl Region {
@@ -330,6 +332,7 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             rows: None,
             enabled_selectors: HashMap::default(),
             cells: vec![],
+            advice_origins: Default::default(),
         });
     }
 
@@ -408,6 +411,9 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             copied_from.is_some_and(|source| source.is_same(&cell)) && *assigned == value;
 
         if let Some(region) = self.current_region.as_mut() {
+            region
+                .advice_origins
+                .insert(footprint::advice_origin(cell, row));
             // Keep the original write for ownership and failure locations. Only omit a
             // redundant, unchanged explicit self-copy already written in this region.
             if !unchanged_self_copy || !region.cells.contains(&(column.into(), row)) {
@@ -567,17 +573,16 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .ok_or(Error::BoundsFailure)
         };
         let requested_regions = (
-            footprint::collect(
+            footprint::collect_requests(
                 &circuit.without_witnesses(),
                 config.clone(),
-                &cs,
                 instance_value,
             )?,
-            footprint::collect(circuit, config.clone(), &cs, instance_value)?,
+            footprint::collect_requests(circuit, config.clone(), instance_value)?,
         );
 
         let mut prover = MockProver {
-            requested_regions,
+            requested_regions: (vec![], vec![]),
             k,
             n: n as u32,
             cs,
@@ -592,6 +597,27 @@ impl<F: VartimeField + Ord> MockProver<F> {
         };
 
         ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
+
+        // Preserve physical events and raw selectors so logical requests can be
+        // matched to a complete translated signature before selector compression.
+        let placements = prover
+            .regions
+            .iter()
+            .map(|region| RegionPlacement {
+                name: region.name.clone(),
+                cells: region.cells.iter().copied().collect(),
+                selectors: region
+                    .enabled_selectors
+                    .iter()
+                    .flat_map(|(selector, rows)| rows.iter().map(|&row| (selector.0, row)))
+                    .collect(),
+                advice_origins: region.advice_origins.clone(),
+            })
+            .collect::<Vec<_>>();
+        prover.requested_regions = (
+            requested_regions.0.finish(&prover.cs, &placements)?,
+            requested_regions.1.finish(&prover.cs, &placements)?,
+        );
 
         let (cs, selector_polys) = prover.cs.compress_selectors(prover.selectors.clone());
         prover.cs = cs;
