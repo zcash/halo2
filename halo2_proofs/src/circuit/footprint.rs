@@ -15,6 +15,16 @@
 //! and terms active with selectors disabled. These subsequent reads and local
 //! references do not extend it recursively. Unconditional reads cannot extend the
 //! extent merely because a selector happens to be enabled on their row.
+//!
+//! Production evaluation runs after placement, using finalized fixed values rather
+//! than advice or instance witnesses. Placement requires one complete translated
+//! assignment/selector signature, supported by advice cell metadata or the recorded
+//! region/table order. Identical unanchored signatures, empty regions, and custom
+//! planners whose physical events do not match are deliberately left unmapped. Such
+//! regions can only use fixed columns uniform across the entire domain. These limits
+//! can conservatively retain reads; missing per-region assignments never imply zero.
+//! This local-footprint analysis does not replace the verifier's separate legacy
+//! selector-enabled assignment check.
 
 use std::{collections::BTreeSet, fmt};
 
@@ -64,19 +74,23 @@ pub(crate) fn advice_origin(cell: Cell, row: usize) -> (usize, Option<usize>) {
 }
 
 impl RegionRequests {
-    /// Finish after placement, retaining conservative gate reads until fixed values
-    /// can be evaluated using the verified logical-to-physical translations.
+    /// Finish only after physical synthesis has finalized the fixed columns, and before
+    /// selector compression. Unknown placement must remain unknown to `fixed_value`.
     pub(crate) fn finish<F: Field>(
         mut self,
         cs: &ConstraintSystem<F>,
         placements: &[RegionPlacement],
+        mut fixed_value: impl FnMut(Option<usize>, Column<Fixed>, i64) -> Option<F>,
     ) -> Result<Vec<RegionFootprint>, Error> {
         let origins = self.origins(placements);
-        for (region, _origin) in self.regions.iter_mut().zip(origins) {
+        for (region, origin) in self.regions.iter_mut().zip(origins) {
             let height = region_height(region)?;
-            region
-                .required
-                .extend(gates::required_cells(cs, &region.selectors, height));
+            region.required.extend(gates::required_cells_with_fixed(
+                cs,
+                &region.selectors,
+                height,
+                |column, row| fixed_value(origin, column, row),
+            ));
         }
         Ok(self.regions)
     }

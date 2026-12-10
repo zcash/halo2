@@ -598,8 +598,9 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
         ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
 
-        // Preserve physical events and raw selectors so logical requests can be
-        // matched to a complete translated signature before selector compression.
+        // Fixed values are only final after placement, including table padding and
+        // constants assigned outside regions. Preserve the raw selectors until both
+        // request passes have evaluated their local gate reads.
         let placements = prover
             .regions
             .iter()
@@ -614,9 +615,44 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 advice_origins: region.advice_origins.clone(),
             })
             .collect::<Vec<_>>();
+        let fixed_value = |cell: &CellValue<F>| match cell {
+            CellValue::Unassigned => Some(F::ZERO),
+            CellValue::Assigned(value) => Some(*value),
+            CellValue::Poison(_) => None,
+        };
+        let uniform_fixed = prover
+            .fixed
+            .iter()
+            .map(|column| {
+                let value = column.first().and_then(fixed_value)?;
+                column
+                    .iter()
+                    .all(|cell| fixed_value(cell) == Some(value))
+                    .then_some(value)
+            })
+            .collect::<Vec<_>>();
+        let fixed_at = |origin: Option<usize>, column: Column<Fixed>, relative: i64| {
+            // An absent mapping is not evidence of a zero cell. Only a globally
+            // uniform finalized column can be evaluated without an absolute origin.
+            let Some(origin) = origin else {
+                return uniform_fixed.get(column.index()).copied().flatten();
+            };
+            // The verifier evaluates rotations cyclically over the full domain.
+            // Use i128 so adding any i64 rotation to the origin cannot overflow.
+            let row = (origin as i128 + i128::from(relative)).rem_euclid(n as i128) as usize;
+            prover
+                .fixed
+                .get(column.index())
+                .and_then(|values| values.get(row))
+                .and_then(fixed_value)
+        };
         prover.requested_regions = (
-            requested_regions.0.finish(&prover.cs, &placements)?,
-            requested_regions.1.finish(&prover.cs, &placements)?,
+            requested_regions
+                .0
+                .finish(&prover.cs, &placements, fixed_at)?,
+            requested_regions
+                .1
+                .finish(&prover.cs, &placements, fixed_at)?,
         );
 
         let (cs, selector_polys) = prover.cs.compress_selectors(prover.selectors.clone());
@@ -1096,6 +1132,199 @@ mod tests {
         },
         poly::Rotation,
     };
+
+    #[test]
+    fn footprint_uses_finalized_fixed_values_after_placement() {
+        #[derive(Clone)]
+        struct FixedConfig {
+            advice: Column<Advice>,
+            fixed: Column<crate::plonk::Fixed>,
+            table: TableColumn,
+        }
+
+        #[derive(Clone)]
+        struct FixedCircuit;
+
+        impl Circuit<Fp> for FixedCircuit {
+            type Config = FixedConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                self.clone()
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let advice = meta.advice_column();
+                let fixed = meta.fixed_column();
+                let table = meta.lookup_table_column();
+                meta.create_gate("fixed mask", |meta| {
+                    let mask = meta.query_fixed(fixed);
+                    let current = meta.query_advice(advice, Rotation::cur());
+                    let previous = meta.query_advice(advice, Rotation::prev());
+                    vec![mask * (current + previous)]
+                });
+                FixedConfig {
+                    advice,
+                    fixed,
+                    table,
+                }
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_region(
+                    || "prefix",
+                    |mut region| {
+                        region.assign_advice(
+                            || "reserve rows",
+                            config.advice,
+                            2,
+                            || Value::known(Fp::ZERO),
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                layouter.assign_table(
+                    || "intervening table",
+                    |mut table| {
+                        table.assign_cell(|| "zero", config.table, 0, || Value::known(Fp::ZERO))
+                    },
+                )?;
+                layouter.assign_region(
+                    || "target with leading holes",
+                    |mut region| {
+                        region.assign_advice(
+                            || "only assignment",
+                            config.advice,
+                            2,
+                            || Value::known(Fp::ZERO),
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                // This column is assigned only after the target region, and in a
+                // different region. Its row zero and the target's leading holes are
+                // unassigned and therefore zero in the finalized fixed matrix.
+                layouter.assign_region(
+                    || "later fixed mask",
+                    |mut region| {
+                        region.assign_fixed(
+                            || "active at target's assigned row",
+                            config.fixed,
+                            5,
+                            || Value::known(Fp::ONE),
+                        )?;
+                        Ok(())
+                    },
+                )
+            }
+        }
+
+        let prover = MockProver::run(4, &FixedCircuit, vec![]).unwrap();
+        let advice: Column<Any> = {
+            let mut cs = ConstraintSystem::<Fp>::default();
+            FixedCircuit::configure(&mut cs).advice.into()
+        };
+        // Physical target origin is 3, not the first assigned row 5. Local rows
+        // zero and one see unassigned fixed zero; local row two sees the later one.
+        for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
+            let target = &requests[1];
+            assert_eq!(target.name, "target with leading holes");
+            assert!(!target.required.contains(&(advice, -1)));
+            assert!(!target.required.contains(&(advice, 0)));
+            assert!(target.required.contains(&(advice, 1)));
+            assert!(target.required.contains(&(advice, 2)));
+        }
+        assert_eq!(prover.verify(), Ok(()));
+    }
+
+    #[test]
+    fn ambiguous_footprints_use_only_uniform_finalized_fixed_columns() {
+        #[derive(Clone)]
+        struct FixedConfig {
+            marker: Column<crate::plonk::Fixed>,
+            mask: Column<crate::plonk::Fixed>,
+        }
+
+        struct FixedCircuit {
+            nonuniform: bool,
+        }
+
+        impl Circuit<Fp> for FixedCircuit {
+            type Config = FixedConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    nonuniform: self.nonuniform,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let advice = meta.advice_column();
+                let marker = meta.fixed_column();
+                let mask = meta.fixed_column();
+                meta.create_gate("mask without local assignment", |meta| {
+                    vec![meta.query_fixed(mask) * meta.query_advice(advice, Rotation::prev())]
+                });
+                FixedConfig { marker, mask }
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                // The two fixed-only signatures are indistinguishable under a
+                // translation, despite having an otherwise matching call order.
+                for _ in 0..2 {
+                    layouter.assign_region(
+                        || "ambiguous",
+                        |mut region| {
+                            region.assign_fixed(
+                                || "marker",
+                                config.marker,
+                                0,
+                                || Value::known(Fp::ZERO),
+                            )?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                if self.nonuniform {
+                    layouter.assign_region(
+                        || "nonuniform elsewhere",
+                        |mut region| {
+                            region.assign_fixed(
+                                || "one",
+                                config.mask,
+                                7,
+                                || Value::known(Fp::ONE),
+                            )?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+        }
+
+        for nonuniform in [false, true] {
+            let prover = MockProver::run(4, &FixedCircuit { nonuniform }, vec![]).unwrap();
+            for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
+                for region in &requests[..2] {
+                    assert_eq!(
+                        region.required.iter().any(|(_, row)| *row == -1),
+                        nonuniform,
+                    );
+                }
+            }
+            assert_eq!(prover.verify(), Ok(()));
+        }
+    }
 
     #[test]
     fn unassigned_cell() {

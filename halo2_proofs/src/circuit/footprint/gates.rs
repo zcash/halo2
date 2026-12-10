@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ff::Field;
 
-use crate::plonk::{Any, Column, ConstraintSystem, Expression};
+use crate::plonk::{Any, Column, ConstraintSystem, Expression, Fixed};
 
-/// A surviving read and whether its term is suppressed with all selectors disabled.
+/// A surviving read and whether its term requires an active selector/fixed guard.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Read {
     column: Column<Any>,
     rotation: i64,
-    selector_dependent: bool,
+    guarded: bool,
 }
 
 /// Returns the region-local cells read by gates over the region's forward extent.
@@ -30,10 +30,32 @@ struct Read {
 ///
 /// Rotations are applied without wrapping or clipping to the region, so the result
 /// can contain negative rows and rows beyond the extent used to evaluate gates.
+#[cfg(test)]
 pub(super) fn required_cells<F: Field>(
     cs: &ConstraintSystem<F>,
     selectors: &BTreeSet<(usize, usize)>,
     height: usize,
+) -> BTreeSet<(Column<Any>, i64)> {
+    required_cells_with_fixed(cs, selectors, height, |_, _| None)
+}
+
+/// Like [`required_cells`], but evaluates fixed queries using their final values.
+///
+/// `fixed` receives the column and signed region-local row *after* rotation, even
+/// for queries before row zero or beyond the region. `None` keeps a query unknown;
+/// advice and instance queries are always unknown. Values must be stable during
+/// this call. Fixed reads that establish a zero coefficient remain required, but
+/// reads of the factor they suppress do not.
+///
+/// Known nonzero fixed coefficients can guard forward reads, just like enabled
+/// selectors. Only reads belonging to guarded terms on `0..height` extend the
+/// evaluation extent; independent terms and reads on the extension cannot do so.
+/// Coefficients are evaluated separately at each row, not cached by selector pattern.
+pub(super) fn required_cells_with_fixed<F: Field>(
+    cs: &ConstraintSystem<F>,
+    selectors: &BTreeSet<(usize, usize)>,
+    height: usize,
+    mut fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
 ) -> BTreeSet<(Column<Any>, i64)> {
     if height == 0 || cs.gates.is_empty() {
         return BTreeSet::new();
@@ -47,47 +69,137 @@ pub(super) fn required_cells<F: Field>(
         }
     }
 
-    // Walk each selector pattern only once, without expanding products into
-    // monomials. Only enabled rows can anchor an extension of the initial extent.
+    // Cache only conservative templates, with fixed values unknown. A template
+    // without fixed reads is valid at every row of its selector pattern, and an
+    // empty template lets us skip arbitrarily large spans without querying fixed.
     let mut reads_by_pattern = BTreeMap::<Vec<usize>, Vec<Read>>::new();
     let mut last_row = i64::try_from(height - 1).expect("region row does not fit in i64");
+    let mut required = BTreeSet::new();
     for (&row, enabled) in &selectors_by_row {
-        let reads = reads_by_pattern
+        let template = reads_by_pattern
             .entry(enabled.clone())
-            .or_insert_with(|| pattern_reads(cs, enabled));
+            .or_insert_with(|| row_reads(cs, enabled, 0, &mut |_, _| None));
         let row = i64::try_from(row).expect("region row does not fit in i64");
-        for read in reads.iter().filter(|read| read.selector_dependent) {
-            last_row = last_row.max(rotated_row(row, read.rotation));
-        }
+        append_span(
+            cs,
+            enabled,
+            template,
+            &mut fixed,
+            &mut required,
+            &mut last_row,
+            row,
+            row,
+            true,
+        );
     }
 
-    let empty_reads = pattern_reads(cs, &[]);
-    let mut required = BTreeSet::new();
+    let empty_reads = row_reads(cs, &[], 0, &mut |_, _| None);
+    let initial_last_row = i64::try_from(height - 1).expect("region row does not fit in i64");
     let mut next_row = Some(0);
-    for (&row, enabled) in &selectors_by_row {
+    for &row in selectors_by_row.keys() {
         let row = i64::try_from(row).expect("region row does not fit in i64");
         if let Some(start) = next_row.filter(|&start| start < row) {
-            append_rows(&mut required, &empty_reads, start, row - 1);
+            append_span(
+                cs,
+                &[],
+                &empty_reads,
+                &mut fixed,
+                &mut required,
+                &mut last_row,
+                start,
+                row - 1,
+                true,
+            );
         }
-        append_rows(&mut required, &reads_by_pattern[enabled], row, row);
         next_row = row.checked_add(1);
     }
-    if let Some(start) = next_row.filter(|&start| start <= last_row) {
-        append_rows(&mut required, &empty_reads, start, last_row);
+    if let Some(start) = next_row.filter(|&start| start <= initial_last_row) {
+        append_span(
+            cs,
+            &[],
+            &empty_reads,
+            &mut fixed,
+            &mut required,
+            &mut last_row,
+            start,
+            initial_last_row,
+            true,
+        );
+    }
+    // Freeze the extent before evaluating the extension: no recursive growth.
+    if let Some(start) = initial_last_row
+        .checked_add(1)
+        .filter(|&start| start <= last_row)
+    {
+        let end = last_row;
+        append_span(
+            cs,
+            &[],
+            &empty_reads,
+            &mut fixed,
+            &mut required,
+            &mut last_row,
+            start,
+            end,
+            false,
+        );
     }
     required
 }
 
-fn pattern_reads<F: Field>(cs: &ConstraintSystem<F>, enabled: &[usize]) -> Vec<Read> {
+fn row_reads<F: Field>(
+    cs: &ConstraintSystem<F>,
+    enabled: &[usize],
+    row: i64,
+    fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
+) -> Vec<Read> {
     let mut reads = Vec::new();
     for gate in &cs.gates {
         for polynomial in gate.polynomials() {
-            let _ = evaluate(polynomial, cs, enabled, &mut reads);
+            let _ = evaluate(polynomial, cs, enabled, row, fixed, &mut reads);
         }
     }
     reads.sort_unstable();
     reads.dedup();
     reads
+}
+
+/// Append a span whose selector pattern is constant. Only fixed-dependent
+/// templates need per-row evaluation; otherwise work scales with output cells.
+#[allow(clippy::too_many_arguments)]
+fn append_span<F: Field>(
+    cs: &ConstraintSystem<F>,
+    enabled: &[usize],
+    template: &[Read],
+    fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
+    required: &mut BTreeSet<(Column<Any>, i64)>,
+    last_row: &mut i64,
+    start: i64,
+    end: i64,
+    extend: bool,
+) {
+    let extend_through = |last_row: &mut i64, reads: &[Read], row| {
+        for read in reads.iter().filter(|read| read.guarded) {
+            *last_row = (*last_row).max(rotated_row(row, read.rotation));
+        }
+    };
+    if template
+        .iter()
+        .any(|read| read.column.column_type() == &Any::Fixed)
+    {
+        for row in start..=end {
+            let reads = row_reads(cs, enabled, row, fixed);
+            if extend {
+                extend_through(last_row, &reads, row);
+            }
+            append_rows(required, &reads, row, row);
+        }
+    } else {
+        if extend {
+            extend_through(last_row, template, end);
+        }
+        append_rows(required, template, start, end);
+    }
 }
 
 fn rotated_row(row: i64, rotation: i64) -> i64 {
@@ -108,8 +220,10 @@ fn append_rows(required: &mut BTreeSet<(Column<Any>, i64)>, reads: &[Read], star
     }
 }
 
-/// Scalars determined by constants/selectors under the actual pattern and with
-/// all selectors disabled. Cell queries remain unknown in both evaluations.
+/// Scalars under the actual coefficients and with all guards disabled. In the
+/// latter, selectors and known fixed queries are zero; unknown fixed, advice and
+/// instance queries stay unknown. A nonzero baseline prevents an unconditional
+/// term such as `(1 + fixed) * advice` from borrowing the fixed query's guard.
 struct Scalars<F> {
     enabled: Option<F>,
     disabled: Option<F>,
@@ -131,14 +245,16 @@ impl<F: Field> Scalars<F> {
     }
 }
 
-/// Appends surviving reads, tracking selector dependence separately for each term.
-/// In a product, a factor known to vanish with all selectors disabled makes the
-/// other factor's reads selector-dependent. A sum does not transfer that property
-/// between terms. This also handles `(q * a + r * b) * c` without distributing it.
+/// Appends surviving reads, tracking guard dependence separately for each term.
+/// In a product, a factor known to vanish with all guards disabled makes the
+/// other factor's reads guarded. A sum does not transfer that property between
+/// terms. This handles `(q * a + fixed * b) * c` without distributing products.
 fn evaluate<F: Field>(
     expression: &Expression<F>,
     cs: &ConstraintSystem<F>,
     enabled: &[usize],
+    row: i64,
+    fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
     reads: &mut Vec<Read>,
 ) -> Scalars<F> {
     match expression {
@@ -152,32 +268,38 @@ fn evaluate<F: Field>(
             disabled: Some(F::ZERO),
         },
         Expression::Fixed(query) => {
+            let column = cs.fixed_queries[query.index].0;
+            let rotation = i64::from(query.rotation.0);
             reads.push(Read {
-                column: cs.fixed_queries[query.index].0.into(),
-                rotation: i64::from(query.rotation.0),
-                selector_dependent: false,
+                column: column.into(),
+                rotation,
+                guarded: false,
             });
-            Scalars::unknown()
+            let value = fixed(column, rotated_row(row, rotation));
+            Scalars {
+                enabled: value,
+                disabled: value.map(|_| F::ZERO),
+            }
         }
         Expression::Advice(query) => {
             reads.push(Read {
                 column: cs.advice_queries[query.index].0.into(),
                 rotation: i64::from(query.rotation.0),
-                selector_dependent: false,
+                guarded: false,
             });
             Scalars::unknown()
         }
         Expression::Instance(_) => Scalars::unknown(),
         Expression::Negated(inner) => {
-            let inner = evaluate(inner, cs, enabled, reads);
+            let inner = evaluate(inner, cs, enabled, row, fixed, reads);
             Scalars {
                 enabled: inner.enabled.map(|value| -value),
                 disabled: inner.disabled.map(|value| -value),
             }
         }
         Expression::Sum(left, right) => {
-            let left = evaluate(left, cs, enabled, reads);
-            let right = evaluate(right, cs, enabled, reads);
+            let left = evaluate(left, cs, enabled, row, fixed, reads);
+            let right = evaluate(right, cs, enabled, row, fixed, reads);
             Scalars {
                 enabled: left
                     .enabled
@@ -191,21 +313,35 @@ fn evaluate<F: Field>(
         }
         Expression::Product(left, right) => {
             let start = reads.len();
-            let left = evaluate(left, cs, enabled, reads);
+            let left = evaluate(left, cs, enabled, row, fixed, reads);
             let middle = reads.len();
-            let right = evaluate(right, cs, enabled, reads);
+            let right = evaluate(right, cs, enabled, row, fixed, reads);
             if left.enabled == Some(F::ZERO) || right.enabled == Some(F::ZERO) {
-                // Preserve reads already collected from other terms or polynomials.
-                reads.truncate(start);
+                // Keep only a zero factor's proof of zero, never the other factor.
+                // If both vanish, retain both controls unless one needs no reads
+                // at all (e.g. a disabled selector or a literal zero).
+                let left_zero = left.enabled == Some(F::ZERO);
+                let right_zero = right.enabled == Some(F::ZERO);
+                if (left_zero && start == middle) || (right_zero && middle == reads.len()) {
+                    reads.truncate(start);
+                } else if left_zero && !right_zero {
+                    reads.truncate(middle);
+                } else if right_zero && !left_zero {
+                    reads.drain(start..middle);
+                }
+                // A vanishing product supplies no active guard for forward extent.
+                for read in &mut reads[start..] {
+                    read.guarded = false;
+                }
             } else {
                 if right.disabled == Some(F::ZERO) {
                     for read in &mut reads[start..middle] {
-                        read.selector_dependent = true;
+                        read.guarded = true;
                     }
                 }
                 if left.disabled == Some(F::ZERO) {
                     for read in &mut reads[middle..] {
-                        read.selector_dependent = true;
+                        read.guarded = true;
                     }
                 }
             }
@@ -225,7 +361,7 @@ fn evaluate<F: Field>(
             if *scalar == F::ZERO {
                 Scalars::constant(F::ZERO)
             } else {
-                let inner = evaluate(inner, cs, enabled, reads);
+                let inner = evaluate(inner, cs, enabled, row, fixed, reads);
                 Scalars {
                     enabled: inner.enabled.map(|value| value * scalar),
                     disabled: inner.disabled.map(|value| value * scalar),
@@ -237,7 +373,7 @@ fn evaluate<F: Field>(
 
 #[cfg(test)]
 mod tests {
-    use super::required_cells;
+    use super::{required_cells, required_cells_with_fixed};
     use crate::{
         pasta::Fp,
         plonk::{ConstraintSystem, Expression},
@@ -677,6 +813,303 @@ mod tests {
             required_cells(&cs, &BTreeSet::new(), 1),
             BTreeSet::from([(a.into(), 0)])
         );
+    }
+
+    #[test]
+    fn fixed_coefficients_are_evaluated_per_row_not_selector_pattern() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let q = cs.complex_selector();
+        let f = cs.fixed_column();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        cs.create_gate("row-varying fixed coefficient", |meta| {
+            let q = meta.query_selector(q);
+            let f = meta.query_fixed(f);
+            let one = Expression::Constant(Fp::ONE);
+            vec![
+                q.clone() * f.clone() * meta.query_advice(a, Rotation::cur()),
+                q * (one - f) * meta.query_advice(b, Rotation::cur()),
+            ]
+        });
+        let selectors = (0..3).map(|row| (q.0, row)).collect();
+        assert_eq!(
+            required_cells_with_fixed(&cs, &selectors, 3, |column, row| {
+                assert_eq!(column, f);
+                match row {
+                    0 => Some(Fp::ZERO),
+                    1 => Some(Fp::ONE),
+                    _ => None,
+                }
+            }),
+            BTreeSet::from([
+                (f.into(), 0),
+                (f.into(), 1),
+                (f.into(), 2),
+                (a.into(), 1),
+                (a.into(), 2),
+                (b.into(), 0),
+                (b.into(), 2),
+            ])
+        );
+    }
+
+    #[test]
+    fn fixed_zeros_preserve_controls_but_prune_other_factors() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let f = cs.fixed_column();
+        let g = cs.fixed_column();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        cs.create_gate("fixed zero controls", |meta| {
+            let f = meta.query_fixed(f);
+            let g = meta.query_fixed(g);
+            let a = meta.query_advice(a, Rotation(i32::MAX));
+            let b = meta.query_advice(b, Rotation::cur());
+            let zero = Expression::Constant(Fp::ZERO);
+            vec![
+                f.clone() * a.clone(),
+                a.clone() * f.clone(),
+                (f.clone() - f.clone()) * a.clone(),
+                (f.clone() * b.clone()) * a.clone(),
+                a.clone() * (b * f.clone()),
+                (f.clone() + g.clone()) * a,
+                f.clone() * g.clone(),
+                g.clone() * f.clone(),
+                zero.clone() * (g.clone() + f.clone()),
+                (g + f) * zero,
+            ]
+        });
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::new(), 1, |column, _| {
+                (column == f).then_some(Fp::ZERO)
+            }),
+            // g is needed by the sum, but advice is needed only there: g is
+            // unknown so f + g cannot be folded to zero.
+            BTreeSet::from([
+                (f.into(), 0),
+                (g.into(), 0),
+                (a.into(), i64::from(i32::MAX))
+            ])
+        );
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::new(), 1, |_, _| Some(Fp::ZERO)),
+            BTreeSet::from([(f.into(), 0), (g.into(), 0)])
+        );
+    }
+
+    #[test]
+    fn cancelled_fixed_guard_does_not_extend_independent_reads() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let q = cs.complex_selector();
+        let f = cs.fixed_column();
+        let a = cs.advice_column();
+        let observed = cs.advice_column();
+        cs.create_gate("cancelled fixed guard", |meta| {
+            let q = meta.query_selector(q);
+            let f = meta.query_fixed(f);
+            vec![
+                q * (f - Expression::Constant(Fp::ONE)) * meta.query_advice(a, Rotation(i32::MAX)),
+                meta.query_advice(observed, Rotation::cur()),
+            ]
+        });
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::from([(q.0, 0)]), 1, |_, _| Some(Fp::ONE)),
+            BTreeSet::from([(f.into(), 0), (observed.into(), 0)])
+        );
+    }
+
+    #[test]
+    fn disabled_selectors_and_literal_zeros_do_not_require_fixed_controls() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let q = cs.complex_selector();
+        let f = cs.fixed_column();
+        let a = cs.advice_column();
+        cs.create_gate("inactive fixed controls", |meta| {
+            let q = meta.query_selector(q);
+            let f = meta.query_fixed(f);
+            let a = meta.query_advice(a, Rotation::cur());
+            let zero = Expression::Constant(Fp::ZERO);
+            vec![
+                q.clone() * (f.clone() * a.clone()),
+                (f.clone() * a) * q,
+                zero.clone() * f.clone(),
+                f.clone() * zero,
+                f * Fp::ZERO,
+            ]
+        });
+        assert!(
+            required_cells_with_fixed(&cs, &BTreeSet::new(), 100, |_, _| panic!(
+                "inactive fixed query"
+            ))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn nonzero_fixed_guards_extend_only_their_own_terms_without_recursive_growth() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let f = cs.fixed_column();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        let c = cs.advice_column();
+        let observed = cs.advice_column();
+        cs.create_gate("fixed guarded extent", |meta| {
+            let f = meta.query_fixed(f);
+            vec![
+                f.clone() * meta.query_advice(a, Rotation(2)),
+                (Expression::Constant(Fp::ONE) + f) * meta.query_advice(b, Rotation(20)),
+                meta.query_advice(c, Rotation(30)),
+                meta.query_advice(observed, Rotation::cur()),
+            ]
+        });
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::new(), 1, |_, _| Some(Fp::ONE)),
+            (0..=2)
+                .map(|row| (f.into(), row))
+                .chain((2..=4).map(|row| (a.into(), row)))
+                .chain((20..=22).map(|row| (b.into(), row)))
+                .chain((30..=32).map(|row| (c.into(), row)))
+                .chain((0..=2).map(|row| (observed.into(), row)))
+                .collect()
+        );
+        // Unknown fixed values still require their operands, but cannot anchor
+        // a forward extension by themselves.
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::new(), 1, |_, _| None),
+            BTreeSet::from([
+                (f.into(), 0),
+                (a.into(), 2),
+                (b.into(), 20),
+                (c.into(), 30),
+                (observed.into(), 0),
+            ])
+        );
+    }
+
+    #[test]
+    fn fixed_guarded_sums_extend_reads_on_either_side() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let f = cs.fixed_column();
+        let g = cs.fixed_column();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        let c = cs.advice_column();
+        let observed = cs.advice_column();
+        cs.create_gate("fixed guarded sums", |meta| {
+            let sum = meta.query_fixed(f) * meta.query_advice(a, Rotation::cur())
+                + meta.query_fixed(g) * meta.query_advice(b, Rotation(100));
+            let c = meta.query_advice(c, Rotation(3));
+            vec![
+                sum.clone() * c.clone(),
+                c * sum,
+                meta.query_advice(observed, Rotation::cur()),
+            ]
+        });
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::new(), 1, |column, row| {
+                Some(if column == f && row == 0 {
+                    Fp::ONE
+                } else {
+                    Fp::ZERO
+                })
+            }),
+            [(a.into(), 0), (c.into(), 3)]
+                .into_iter()
+                .chain((0..=3).flat_map(|row| [
+                    (f.into(), row),
+                    (g.into(), row),
+                    (observed.into(), row)
+                ]))
+                .collect()
+        );
+    }
+
+    #[test]
+    fn known_fixed_values_never_fold_advice_or_instance_queries() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let f = cs.fixed_column();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        let i = cs.instance_column();
+        cs.create_gate("unknown witness and instance", |meta| {
+            let f = meta.query_fixed(f);
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            let i = meta.query_instance(i, Rotation::cur());
+            vec![
+                (f.clone() + a.clone() - a) * b.clone(),
+                (f + i.clone() - i) * b,
+            ]
+        });
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::new(), 1, |_, _| Some(Fp::ZERO)),
+            BTreeSet::from([(f.into(), 0), (a.into(), 0), (b.into(), 0)])
+        );
+    }
+
+    #[test]
+    fn fixed_callback_receives_signed_rotated_local_rows() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let q = cs.complex_selector();
+        let f = cs.fixed_column();
+        let a = cs.advice_column();
+        cs.create_gate("rotated fixed query", |meta| {
+            let mut fixed = meta.query_fixed(f);
+            // The public query API currently only permits unrotated fixed
+            // queries; construct the expression's rotation to test the callback.
+            if let Expression::Fixed(query) = &mut fixed {
+                query.rotation = Rotation(-3);
+            }
+            vec![meta.query_selector(q) * fixed * meta.query_advice(a, Rotation::cur())]
+        });
+        let mut queried = BTreeSet::new();
+        assert_eq!(
+            required_cells_with_fixed(
+                &cs,
+                &BTreeSet::from([(q.0, 0), (q.0, 4)]),
+                5,
+                |column, row| {
+                    assert_eq!(column, f);
+                    queried.insert(row);
+                    Some(if row < 0 { Fp::ZERO } else { Fp::ONE })
+                }
+            ),
+            BTreeSet::from([(f.into(), -3), (f.into(), 1), (a.into(), 4)])
+        );
+        assert_eq!(queried, BTreeSet::from([-3, 1]));
+    }
+
+    #[test]
+    fn unknown_fixed_provider_keeps_huge_selector_rotations_sparse() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let q = cs.complex_selector();
+        let f = cs.fixed_column();
+        let a = cs.advice_column();
+        cs.create_gate("large fixed guarded read", |meta| {
+            vec![
+                meta.query_selector(q)
+                    * meta.query_fixed(f)
+                    * meta.query_advice(a, Rotation(i32::MAX)),
+            ]
+        });
+        let mut calls = 0;
+        assert_eq!(
+            required_cells_with_fixed(&cs, &BTreeSet::from([(q.0, 0)]), 1, |_, row| {
+                calls += 1;
+                assert_eq!(row, 0);
+                None
+            }),
+            BTreeSet::from([(f.into(), 0), (a.into(), i64::from(i32::MAX))])
+        );
+        assert_eq!(calls, 1);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let row = (i64::MAX - i64::from(i32::MAX)) as usize;
+            assert_eq!(
+                required_cells_with_fixed(&cs, &BTreeSet::from([(q.0, row)]), row + 1, |_, _| None),
+                BTreeSet::from([(f.into(), row as i64), (a.into(), i64::MAX)])
+            );
+        }
     }
 
     #[test]
