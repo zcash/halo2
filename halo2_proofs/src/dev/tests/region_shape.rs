@@ -255,6 +255,123 @@ impl<P: FloorPlanner> Circuit<Fp> for ShapeCircuit<P> {
     }
 }
 
+#[test]
+fn previous_row_read_before_region_is_a_verification_failure() {
+    struct PreviousRow(bool);
+    impl Circuit<Fp> for PreviousRow {
+        type Config = Selector;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self(self.0)
+        }
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Selector {
+            let selector = meta.selector();
+            let advice = meta.advice_column();
+            meta.create_gate("previous row", |meta| {
+                vec![meta.query_selector(selector) * meta.query_advice(advice, Rotation::prev())]
+            });
+            selector
+        }
+        fn synthesize(
+            &self,
+            selector: Selector,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            layouter.assign_region(
+                || "boundary",
+                |mut region| {
+                    if self.0 {
+                        selector.enable(&mut region, 0)?;
+                    }
+                    Ok(())
+                },
+            )
+        }
+    }
+    let failures = MockProver::run(4, &PreviousRow(true), vec![])
+        .unwrap()
+        .verify()
+        .unwrap_err();
+    assert!(failures.contains(&VerifyFailure::CellBeforeRegion {
+        region: (0, "boundary".to_owned()).into(),
+        column: (Any::Advice, 0).into(),
+        offset: -1,
+    }));
+    MockProver::run(4, &PreviousRow(false), vec![])
+        .unwrap()
+        .assert_satisfied();
+}
+
+#[test]
+fn before_region_uses_the_final_fixed_coefficient() {
+    struct Guard(Option<Fp>);
+
+    impl Circuit<Fp> for Guard {
+        type Config = (Column<Fixed>, Column<Advice>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let guard = meta.fixed_column();
+            let data = meta.advice_column();
+            meta.create_gate("guarded previous row", |meta| {
+                vec![meta.query_fixed(guard) * meta.query_advice(data, Rotation::prev())]
+            });
+            (guard, data)
+        }
+
+        fn without_witnesses(&self) -> Self {
+            Self(self.0)
+        }
+
+        fn synthesize(
+            &self,
+            (guard, data): Self::Config,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            // Place the consumer at absolute row one, not row zero. The writer
+            // uses a disjoint column and assigns the coefficient after the consumer.
+            for name in ["preceding row", "consumer"] {
+                layouter.assign_region(
+                    || name,
+                    |mut region| {
+                        region.assign_advice(|| "value", data, 0, || Value::known(Fp::from(0)))?;
+                        Ok(())
+                    },
+                )?;
+            }
+            if let Some(value) = self.0 {
+                layouter.assign_region(
+                    || "fixed coefficients",
+                    |mut region| {
+                        region.assign_fixed(|| "guard", guard, 1, || Value::known(value))?;
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    for guard in [None, Some(Fp::from(0))] {
+        MockProver::run(4, &Guard(guard), vec![])
+            .unwrap()
+            .assert_satisfied();
+    }
+    let failures = MockProver::run(4, &Guard(Some(Fp::from(3))), vec![])
+        .unwrap()
+        .verify()
+        .unwrap_err();
+    assert_eq!(
+        failures,
+        vec![VerifyFailure::CellBeforeRegion {
+            region: (1, "consumer".to_owned()).into(),
+            column: (Any::Advice, 0).into(),
+            offset: -1,
+        }]
+    );
+}
+
 fn changed_cells(row: usize) -> Vec<(metadata::Column, usize)> {
     vec![
         ((Any::Advice, 0).into(), row),

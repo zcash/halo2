@@ -7,6 +7,9 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 ### Added
+- `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
+  requires a local cell at a negative offset. This is a region error even if
+  both synthesis passes agree. Exhaustive matches must handle the new variant.
 - `MockProver::run` also synthesizes the circuit directly with and without its
   witnesses to collect requested region shapes before placement. `verify`
   reports `VerifyFailure::RegionShapeMismatch` alongside other failures when

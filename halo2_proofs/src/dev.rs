@@ -692,6 +692,25 @@ impl<F: VartimeField + Ord> MockProver<F> {
             let b_selectors = b.map_or(&empty_selectors, |r| &r.selectors);
             let a_reads = a.map_or(&empty_reads, |r| &r.required);
             let b_reads = b.map_or(&empty_reads, |r| &r.required);
+            // A region's origin is always offset zero. A read before it is an
+            // error even if the two synthesis passes agree, or placement happens
+            // to put an assigned cell at the corresponding physical address.
+            for &(column, offset) in a_reads.union(b_reads).filter(|(_, offset)| *offset < 0) {
+                let region = if b_reads.contains(&(column, offset)) {
+                    b
+                } else {
+                    a
+                };
+                errors.push(VerifyFailure::CellBeforeRegion {
+                    region: (
+                        region_index,
+                        region.expect("read belongs to a region").name.clone(),
+                    )
+                        .into(),
+                    column: column.into(),
+                    offset,
+                });
+            }
             if a.is_none()
                 || b.is_none()
                 || a_cells != b_cells
@@ -796,7 +815,9 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                                 gate_offset: *selector_row,
                                                 column: cell.column,
                                                 offset: cell_row as isize
-                                                    - r.rows.unwrap().0 as isize,
+                                                    - r.rows
+                                                        .map_or(*selector_row, |(start, _)| start)
+                                                        as isize,
                                             })
                                         }
                                     }
@@ -1322,7 +1343,15 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(prover.verify(), Ok(()));
+            if nonuniform {
+                assert!(prover
+                    .verify()
+                    .unwrap_err()
+                    .iter()
+                    .any(|failure| { matches!(failure, VerifyFailure::CellBeforeRegion { .. }) }));
+            } else {
+                assert_eq!(prover.verify(), Ok(()));
+            }
         }
     }
 

@@ -109,6 +109,15 @@ impl FailureLocation {
 /// The reasons why a particular circuit is not satisfied.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyFailure {
+    /// A gate requires a local cell before the start of its region.
+    CellBeforeRegion {
+        /// The region whose gate requires the cell.
+        region: metadata::Region,
+        /// The column containing the cell.
+        column: metadata::Column,
+        /// The negative offset relative to the region origin, before floor planning.
+        offset: i64,
+    },
     /// `Circuit::without_witnesses()` changed which region-relative cells were
     /// assigned, which selectors were enabled, or whether a region was requested.
     RegionShapeMismatch {
@@ -239,6 +248,7 @@ pub enum VerifyFailure {
 impl fmt::Display for VerifyFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CellBeforeRegion { region, column, offset } => write!(f, "{region} requires {column} at offset {offset}, before the start of the region."),
             Self::RegionShapeMismatch { region_index, without_witnesses, with_witnesses, only_without_cells, only_with_cells, only_without_selectors, only_with_selectors, only_with_reads, only_without_reads } => {
                 write!(f, "Region {region_index} differs between without_witnesses() ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
                 for (label, cells, selectors, reads) in [("without witnesses only", only_without_cells, only_without_selectors, only_without_reads), ("with witnesses only", only_with_cells, only_with_selectors, only_with_reads)] {
