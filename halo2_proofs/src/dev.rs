@@ -20,7 +20,7 @@ pub mod metadata;
 mod util;
 
 mod failure;
-use crate::circuit::footprint::{self, RegionFootprint, RegionPlacement};
+use crate::circuit::footprint::{self, RegionAdviceReads, RegionFootprint, RegionPlacement};
 pub use failure::{FailureLocation, VerifyFailure};
 
 pub mod cost;
@@ -283,6 +283,8 @@ pub struct MockProver<F: Field> {
 
     /// Region requests before placement, without and with witnesses respectively.
     requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
+    /// Attributable advice reads from the witnessed logical regions.
+    advice_reads: Vec<RegionAdviceReads>,
     /// The regions in the circuit.
     regions: Vec<Region>,
     /// The current region being assigned to. Will be `None` after the circuit has been
@@ -583,6 +585,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
         let mut prover = MockProver {
             requested_regions: (vec![], vec![]),
+            advice_reads: vec![],
             k,
             n: n as u32,
             cs,
@@ -646,14 +649,14 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .and_then(|values| values.get(row))
                 .and_then(fixed_value)
         };
-        prover.requested_regions = (
-            requested_regions
-                .0
-                .finish(&prover.cs, &placements, fixed_at)?,
-            requested_regions
-                .1
-                .finish(&prover.cs, &placements, fixed_at)?,
-        );
+        let (without, _) = requested_regions
+            .0
+            .finish(&prover.cs, &placements, fixed_at)?;
+        let (with, advice_reads) = requested_regions
+            .1
+            .finish(&prover.cs, &placements, fixed_at)?;
+        prover.requested_regions = (without, with);
+        prover.advice_reads = advice_reads;
 
         let (cs, selector_polys) = prover.cs.compress_selectors(prover.selectors.clone());
         prover.cs = cs;
@@ -762,8 +765,29 @@ impl<F: VartimeField + Ord> MockProver<F> {
             }
         }
 
-        // Check that within each region, all cells used in instantiated gates have been
-        // assigned to.
+        // Advice ownership follows surviving terms, not every query in a gate that
+        // happens to mention an enabled selector. Check the witnessed logical region's
+        // assignments, never a value supplied by another physical region.
+        for (region_index, (region, advice)) in with.iter().zip(&self.advice_reads).enumerate() {
+            for read in &advice.reads {
+                // Negative reads already have one CellBeforeRegion diagnostic above.
+                let Ok(offset) = usize::try_from(read.cell_offset) else {
+                    continue;
+                };
+                if !region.cells.contains(&(read.column, offset)) {
+                    let gate = &self.cs.gates[read.gate_index];
+                    errors.push(VerifyFailure::CellNotAssigned {
+                        gate: (read.gate_index, gate.name()).into(),
+                        region: (region_index, region.name.clone()).into(),
+                        gate_offset: read.gate_offset,
+                        column: read.column,
+                        offset: isize::try_from(offset).expect("cell offset does not fit in isize"),
+                    });
+                }
+            }
+        }
+
+        // Preserve the existing fixed and instance assignment checks.
         let selector_errors = self.regions.iter().enumerate().flat_map(|(r_i, r)| {
             r.enabled_selectors.iter().flat_map(move |(selector, at)| {
                 // Find the gates enabled by this selector
@@ -789,6 +813,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                 let cell_row = ((gate_row + n + cell.rotation.0) % n) as usize;
 
                                 match cell.column.column_type() {
+                                    Any::Advice => None,
                                     Any::Instance => {
                                         // Handle instance cells, which are not in the region.
                                         let instance_value =
@@ -1138,6 +1163,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
 #[cfg(test)]
 mod tests {
+    mod advice_ownership;
     mod duplicate_assignments;
     mod region_shape;
 
