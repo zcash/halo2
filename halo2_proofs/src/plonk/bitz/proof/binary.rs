@@ -499,11 +499,17 @@ fn project(
         binary_start: start,
         placement,
     };
-    let eta_squared = eta * eta;
-    let product_weights = match weights {
+    let mut product_weights = match weights {
         GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
         GateWeights::Factored { .. } => GateWeights::factored(point),
     };
+    // Apply eta once to the product weights. For factored weights the
+    // scalar only needs to be applied to one of the two short tables.
+    let scaled = match &mut product_weights {
+        GateWeights::Dense(table) => table,
+        GateWeights::Factored { hi, .. } => hi,
+    };
+    scaled.iter_mut().for_each(|value| *value *= eta);
     let mut product = 0;
     for (i, gate) in relation.gates.iter().enumerate() {
         let weight = weights.at(i);
@@ -512,12 +518,12 @@ fn project(
         if let Some([left, right]) = &gate.product {
             debug_assert_eq!(relation.products[product] as usize, i);
             let product_weight = product_weights.at(product);
-            target += accumulate(relation, &mut coefficients, left, eta * product_weight);
+            target += accumulate(relation, &mut coefficients, left, product_weight);
             target += accumulate(
                 relation,
                 &mut coefficients,
                 right,
-                eta_squared * product_weight * weight,
+                product_weight * (eta * weight),
             );
             product += 1;
         }

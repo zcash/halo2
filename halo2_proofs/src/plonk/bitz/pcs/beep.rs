@@ -16,6 +16,8 @@ mod masking;
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
 const JOHNSON_SLACK: f64 = 1.0 / 256.0;
+const MIN_SLACK_LOG: u8 = 8;
+const MAX_SLACK_LOG: u8 = 14;
 const FIRST_FOLD_LOG: usize = 4;
 const BINDING_SAMPLES: usize = 2;
 const BINDING_BYTES: usize = BINDING_SAMPLES * size_of::<F>();
@@ -44,6 +46,7 @@ pub(in crate::plonk::bitz) struct Policy {
     packed_log: usize,
     levels: [Level; 2],
     query_work: usize,
+    slack_logs: Option<[u8; 2]>,
     active_words: Option<usize>,
     compact_mask: bool,
     first_masked_samples: Option<usize>,
@@ -56,6 +59,7 @@ struct Security {
     fold_work: usize,
     batch_work: usize,
     queries: usize,
+    fold_sample_bits: usize,
 }
 
 fn ceil_log2(x: usize) -> usize {
@@ -89,6 +93,7 @@ impl Policy {
                     second_fold_log,
                     active_words,
                     false,
+                    None,
                 )
             })
         } else {
@@ -100,6 +105,7 @@ impl Policy {
                 second_fold_log,
                 None,
                 false,
+                None,
             )
         }
     }
@@ -112,6 +118,7 @@ impl Policy {
         query_work: usize,
         second_fold_log: usize,
         active_words: usize,
+        slack_logs: Option<[u8; 2]>,
     ) -> Option<Self> {
         let log = packed_log.max(ceil_log2(active_words.checked_add(compact::PAD_WORDS)?));
         let policy = Self::at_geometry(
@@ -122,6 +129,7 @@ impl Policy {
             second_fold_log,
             Some(active_words),
             true,
+            slack_logs,
         )?;
         let layout = policy.compact_layout()?;
         let hidden_pads_per_lane =
@@ -150,6 +158,7 @@ impl Policy {
             self.query_work,
             self.levels[1].lanes_log,
             active_words,
+            self.slack_logs,
         )
     }
 
@@ -158,7 +167,7 @@ impl Policy {
         let mut views = BINDING_SAMPLES;
         for (level, geometry) in self.levels.iter().enumerate() {
             let params = self.params(level, log);
-            let security = self.security(&params);
+            let security = self.security(&params, level);
             for _ in 0..geometry.lanes_log {
                 log -= 1;
                 views += 2 * security.fold_samples(log) + 2;
@@ -168,7 +177,7 @@ impl Policy {
             views += if final_level {
                 1 << log
             } else {
-                self.security(&self.params(level + 1, log))
+                self.security(&self.params(level + 1, log), level + 1)
                     .binding_samples(log)
             };
         }
@@ -197,6 +206,7 @@ impl Policy {
         second_fold_log: usize,
         active_words: Option<usize>,
         compact_mask: bool,
+        slack_logs: Option<[u8; 2]>,
     ) -> Option<Self> {
         let [first, second] = inverse_rate_logs;
         if !(10..=18).contains(&packed_log)
@@ -204,6 +214,10 @@ impl Policy {
             || !(5..=8).contains(&second)
             || !(3..=4).contains(&second_fold_log)
             || query_work > 24
+            || slack_logs.is_some_and(|logs| {
+                logs.iter()
+                    .any(|log| !(MIN_SLACK_LOG..=MAX_SLACK_LOG).contains(log))
+            })
         {
             return None;
         }
@@ -220,12 +234,13 @@ impl Policy {
                 },
             ],
             query_work,
+            slack_logs,
             active_words,
             compact_mask,
             first_masked_samples: None,
         };
-        let initial = policy.security(&policy.initial_params());
-        let next = policy.security(&policy.params(1, packed_log - first_fold_log));
+        let initial = policy.security(&policy.initial_params(), 0);
+        let next = policy.security(&policy.params(1, packed_log - first_fold_log), 1);
         if initial.binding_samples(packed_log) > BINDING_SAMPLES
             || initial.queries > initial.positions
             || next.queries > next.positions
@@ -287,15 +302,23 @@ impl Policy {
     }
 
     pub(in crate::plonk::bitz) fn frame(&self) -> [u8; 6] {
+        let mut rates = self.levels.map(|level| level.inverse_rate_log as u8);
+        if let Some(logs) = self.slack_logs {
+            for (rate, log) in rates.iter_mut().zip(logs) {
+                // Rate logs fit in the low nibble. The high nibble binds
+                // the explicit Johnson slack and selects the finite bound.
+                *rate |= (1 + log - MIN_SLACK_LOG) << 4;
+            }
+        }
         [
             self.packed_log as u8
                 | (u8::from(self.active_words.is_some()) << 7)
                 | (u8::from(self.compact_mask) << 6),
             self.query_work as u8,
             self.levels[0].lanes_log as u8,
-            self.levels[0].inverse_rate_log as u8,
+            rates[0],
             self.levels[1].lanes_log as u8,
-            self.levels[1].inverse_rate_log as u8,
+            rates[1],
         ]
     }
 
@@ -345,16 +368,36 @@ impl Policy {
         }
     }
 
-    fn security(&self, params: &Code) -> Security {
+    fn security(&self, params: &Code, level: usize) -> Security {
+        let positions = params.positions();
         let rate = 2.0f64.powi(-(params.log_inv_rate as i32));
         let agreement = rate.sqrt() + JOHNSON_SLACK;
-        let positions = params.positions();
-        let bad_positions = ((1.0 - agreement) * positions as f64).floor() as usize;
-        // Johnson bound applied to extension-field symbols also bounds
-        // interleaved lists. Each interleaving uses the same evaluation points.
-        let list = (1.0 / (agreement * agreement - rate)).ceil() as usize;
-        let miss = 1.0 - bad_positions as f64 / positions as f64;
-        let queries = (((TARGET - self.query_work) as f64) / -miss.log2()).ceil() as usize + 1;
+        let legacy_bad_positions = ((1.0 - agreement) * positions as f64).floor() as usize;
+        let legacy_list = (1.0 / (agreement * agreement - rate)).ceil() as usize;
+        let (bad_positions, list) = self
+            .slack_logs
+            .map_or((legacy_bad_positions, legacy_list), |logs| {
+                johnson(params, logs[level])
+            });
+        // Retain the conservative DEEP schedule when it covers the new
+        // list. Each sample contributes at least FIELD_BITS - half_log bits.
+        let legacy_sample_bits = TARGET
+            + 3 * (FIELD_BITS + ceil_log2(legacy_list))
+            + 2 * ceil_log2(legacy_bad_positions + 1);
+        let fold_sample_bits = if self.slack_logs.is_some() {
+            legacy_sample_bits.max(Security::minimum_fold_sample_bits(bad_positions, list))
+        } else {
+            legacy_sample_bits
+        };
+        let work = self.query_work;
+        let queries = if self.slack_logs.is_some() {
+            // Give each of the two query stages half of the target error
+            // budget, using the bound for sampling without replacement.
+            distinct_queries(positions, positions - bad_positions, TARGET + 1 - work)
+        } else {
+            let miss = 1.0 - bad_positions as f64 / positions as f64;
+            (((TARGET - work) as f64) / -miss.log2()).ceil() as usize + 1
+        };
         Security {
             positions,
             bad_positions,
@@ -362,8 +405,48 @@ impl Policy {
             queries,
             fold_work: ceil_log2(bad_positions + 1 + 2 * list),
             batch_work: ceil_log2(list),
+            fold_sample_bits,
         }
     }
+}
+
+/// Bound the interleaved RS list at an integer agreement threshold. Two
+/// distinct interleaved codewords agree at at most `dimension - 1` rows,
+/// since they differ in at least one degree-bounded lane.
+fn johnson(params: &Code, slack_log: u8) -> (usize, usize) {
+    let positions = params.positions() as u128;
+    let dimension = positions >> params.log_inv_rate;
+    let square = positions * dimension;
+    let root = square.isqrt();
+    let agreement = root + u128::from(root * root != square) + positions.div_ceil(1 << slack_log);
+    let overlap = dimension - 1;
+    // Take an agreement set of size `agreement` per candidate. For L
+    // candidates the incidence counts sum to L * agreement, and their
+    // squares sum to at most L * agreement + L * (L - 1) * overlap.
+    // Cauchy-Schwarz gives this upper bound on L.
+    let list = positions * (agreement - overlap) / (agreement * agreement - positions * overlap);
+    ((positions - agreement) as usize, list as usize)
+}
+
+/// Bound the chance that every distinct query lands in an agreement set.
+/// The running upper bound is `mantissa / 2^(PRECISION + exponent)`.
+fn distinct_queries(positions: usize, agreement: usize, required_bits: usize) -> usize {
+    const PRECISION: u32 = u64::BITS;
+    let unit = 1u128 << PRECISION;
+    let mut mantissa = unit;
+    let mut exponent = 0;
+    for i in 0..agreement {
+        // The next conditional probability is (agreement - i)/(positions - i).
+        // Round upward before normalizing so the bound stays conservative.
+        mantissa = (mantissa * (agreement - i) as u128).div_ceil((positions - i) as u128);
+        let shift = PRECISION - mantissa.ilog2();
+        mantissa <<= shift;
+        exponent += shift as usize;
+        if exponent > required_bits || (exponent == required_bits && mantissa == unit) {
+            return i + 1;
+        }
+    }
+    agreement + 1
 }
 
 pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
@@ -371,22 +454,20 @@ pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
 }
 
 impl Security {
-    fn masked_fold_samples(&self, half_log: usize) -> usize {
+    fn minimum_fold_sample_bits(bad_positions: usize, list: usize) -> usize {
         // BEEP Theorem 4.6 bounds the DEEP error by
         // (|F| L)^3 * epsilon / (b+1)^2. Round the numerator's
         // logarithms up and the denominator's logarithm down.
-        let numerator = TARGET + 3 * (FIELD_BITS + ceil_log2(self.list))
-            - 2 * (self.bad_positions + 1).ilog2() as usize;
-        numerator.div_ceil(FIELD_BITS - half_log)
+        TARGET + 3 * (FIELD_BITS + ceil_log2(list)) - 2 * (bad_positions + 1).ilog2() as usize
+    }
+
+    fn masked_fold_samples(&self, half_log: usize) -> usize {
+        Self::minimum_fold_sample_bits(self.bad_positions, self.list)
+            .div_ceil(FIELD_BITS - half_log)
     }
 
     fn fold_samples(&self, half_log: usize) -> usize {
-        // Theorem 4.6 with M = |F|. A degree < 2^half_log evader
-        // contributes at least FIELD_BITS - half_log bits per sample.
-        let numerator = TARGET
-            + 3 * (FIELD_BITS + ceil_log2(self.list))
-            + 2 * ceil_log2(self.bad_positions + 1);
-        numerator.div_ceil(FIELD_BITS - half_log)
+        self.fold_sample_bits.div_ceil(FIELD_BITS - half_log)
     }
 
     fn binding_samples(&self, log: usize) -> usize {
@@ -613,7 +694,7 @@ fn prove_or_verify(
     let basis = NovelBasis::new(policy.packed_log);
     let mut log = policy.packed_log;
     let mut params = policy.params(0, log);
-    let initial = policy.security(&params);
+    let initial = policy.security(&params, 0);
     policy.bind_policy(
         &mut transcript.challenger,
         root,
@@ -637,7 +718,7 @@ fn prove_or_verify(
     batch_weights(&mut weights, &gamma, &pins);
 
     for (level, geometry) in policy.levels.iter().enumerate() {
-        let security = policy.security(&params);
+        let security = policy.security(&params, level);
         let mut fold_point = Vec::with_capacity(geometry.lanes_log);
         for fold in 0..geometry.lanes_log {
             log -= 1;
@@ -715,7 +796,7 @@ fn prove_or_verify(
             (None, Some(message))
         } else {
             let new_params = policy.params(level + 1, log);
-            let new_security = policy.security(&new_params);
+            let new_security = policy.security(&new_params, level + 1);
             let new_oracle = match &witness {
                 Some(state) => Some(policy.commit(new_params, &state.message)?),
                 None => None,
@@ -864,14 +945,49 @@ mod tests {
 
     #[test]
     fn compact_recovery_geometry_matches_the_size_model() {
-        let policy = Policy::new_compact(16, [6, 7], 18, 4, 33_427).unwrap();
+        let policy = Policy::new_compact(16, [6, 7], 18, 4, 33_427, None).unwrap();
         let first = policy.initial_params();
         let second = policy.params(1, 12);
         assert_eq!(first.message_log, 16);
         assert_eq!(policy.final_log(), 8);
-        assert_eq!(policy.security(&first).queries, 39);
-        assert_eq!(policy.security(&second).queries, 34);
+        assert_eq!(policy.security(&first, 0).queries, 39);
+        assert_eq!(policy.security(&second, 1).queries, 34);
         assert_eq!(policy.view_count(), 1496);
+    }
+
+    #[test]
+    fn smaller_compact_profile_counts_distinct_queries_and_mask_views() {
+        let legacy = Policy::new_compact(15, [6, 8], 18, 3, 30_000, None).unwrap();
+        let smaller = Policy::new_compact(15, [6, 8], 18, 3, 30_000, Some([14, 10]))
+            .unwrap()
+            .with_compact_active_words(15, 30_100)
+            .unwrap();
+        assert_eq!(legacy.frame(), [0xcf, 18, 4, 6, 3, 8]);
+        assert_eq!(smaller.frame(), [0xcf, 18, 4, 0x76, 3, 0x38]);
+        assert_eq!(smaller.packed_words(), legacy.packed_words());
+        assert_eq!(smaller.final_log(), legacy.final_log());
+        assert_eq!(legacy.view_count(), 1182);
+        assert_eq!(smaller.view_count(), 1136);
+
+        let first = smaller.security(&smaller.initial_params(), 0);
+        let second = smaller.security(&smaller.params(1, 11), 1);
+        assert_eq!((first.queries, second.queries), (37, 28));
+        assert_eq!((first.list, second.list), (4780, 430));
+        assert_eq!((first.fold_work, second.fold_work), (17, 16));
+        assert_eq!((first.batch_work, second.batch_work), (13, 9));
+        assert_eq!(
+            [14, 13, 12, 11].map(|log| first.fold_samples(log)),
+            [6, 6, 5, 5]
+        );
+        assert_eq!([10, 9, 8].map(|log| second.fold_samples(log)), [5, 5, 5]);
+        assert!(Policy::new_compact(15, [6, 8], 18, 3, 30_000, Some([15, 10])).is_none());
+    }
+
+    #[test]
+    fn distinct_query_bound_handles_exact_thresholds_and_exhaustion() {
+        assert_eq!(distinct_queries(16, 8, 1), 1);
+        assert_eq!(distinct_queries(16, 8, 2), 2);
+        assert_eq!(distinct_queries(16, 1, 10), 2);
     }
 
     #[test]

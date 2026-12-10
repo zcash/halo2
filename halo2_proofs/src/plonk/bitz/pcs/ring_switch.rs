@@ -130,43 +130,42 @@ fn bit_sumcheck(
         terms, mut target, ..
     } = claim;
     let (mut rows, columns): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
-    let initial = witness.map(|witness| {
+    let mut combined = witness.map(|witness| {
         columns
             .iter()
             .map(|weights| RowWitness::new(shape, weights, witness))
             .collect::<Vec<_>>()
     });
-    let coefficients = initial.as_ref().map(|tables| {
-        tables
-            .iter()
-            .zip(&rows)
-            .map(|(table, weights)| table.round(weights))
-            .fold([F::ZERO; 2], sum_pair)
-    });
     let mut point = Vec::with_capacity(shape.log_bits());
-    let challenge = message_round(exchange, coefficients, masks, 0, &mut target)?;
-    point.push(challenge);
-    for weights in &mut rows {
-        bind(weights, challenge);
-    }
-    let mut combined = initial.map(|tables| {
-        tables
-            .into_iter()
-            .map(|table| table.fold(challenge))
-            .collect::<Vec<_>>()
-    });
+    let mut packed = None;
     while rows[0].len() > 1 {
         let coefficients = combined.as_ref().map(|tables| {
             tables
                 .iter()
                 .zip(&rows)
-                .map(|(table, weights)| round(table, weights))
+                .map(|(table, weights)| match &packed {
+                    Some(lookup) => table.packed_round(weights, point.len(), lookup),
+                    None => table.round(weights),
+                })
                 .fold([F::ZERO; 2], sum_pair)
         });
         let challenge = message_round(exchange, coefficients, masks, point.len(), &mut target)?;
         point.push(challenge);
-        for table in rows.iter_mut().chain(combined.iter_mut().flatten()) {
-            bind(table, challenge);
+        for weights in &mut rows {
+            bind(weights, challenge);
+        }
+        if let Some(tables) = &mut combined {
+            packed = (point.len() <= PACKED_ROW_ROUNDS)
+                .then(|| BitLinearMap::new(&equality_table(&point)).0.remove(0));
+            for table in tables {
+                table.advance(
+                    challenge,
+                    packed.as_ref().filter(|_| point.len() == PACKED_ROW_ROUNDS),
+                );
+            }
+            if point.len() == PACKED_ROW_ROUNDS {
+                packed = None;
+            }
         }
     }
 
@@ -240,8 +239,10 @@ fn bind(values: &mut Vec<F>, x: F) {
     values.truncate(values.len() / 2);
 }
 
-/// A term with a single nonzero column weight can evaluate the first row
-/// round on witness bits and allocate only the folded column.
+const PACKED_ROW_ROUNDS: usize = 3;
+
+/// A term with a single nonzero column weight uses one lookup per group
+/// of up to eight witness bits before materializing its folded values.
 enum RowWitness<'a> {
     Packed { words: &'a [u64], coefficient: F },
     Dense(Vec<F>),
@@ -284,25 +285,52 @@ impl<'a> RowWitness<'a> {
         }
     }
 
-    fn fold(self, at: F) -> Vec<F> {
-        match self {
-            Self::Dense(mut values) => {
-                bind(&mut values, at);
-                values
+    fn packed_round(&self, weights: &[F], rounds: usize, lookup: &[F; 256]) -> [F; 2] {
+        let Self::Packed { words, coefficient } = self else {
+            return self.round(weights);
+        };
+        let width = 1 << rounds;
+        let mut endpoint = ProductSum::default();
+        let mut quadratic = ProductSum::default();
+        for (&word, weights) in words
+            .iter()
+            .zip(weights.chunks_exact(u64::BITS as usize / width))
+        {
+            let mut bits = word;
+            for pair in weights.chunks_exact(2) {
+                let a0 = lookup[usize::from(bits as u8)];
+                let a1 = lookup[usize::from((bits >> width) as u8)];
+                endpoint.add(a0, pair[0]);
+                quadratic.add(a0 + a1, pair[0] + pair[1]);
+                bits >>= 2 * width;
             }
+        }
+        [
+            endpoint.sum() * *coefficient,
+            quadratic.sum() * *coefficient,
+        ]
+    }
+
+    fn advance(&mut self, at: F, unpack: Option<&[F; 256]>) {
+        match self {
+            Self::Dense(values) => bind(values, at),
             Self::Packed { words, coefficient } => {
-                let high = at * coefficient;
-                let table = [F::ZERO, coefficient + high, high, coefficient];
-                let pairs = u64::BITS as usize / 2;
-                let mut values = Vec::with_capacity(words.len() * pairs);
-                for &word in words {
-                    let mut bits = word;
-                    for _ in 0..pairs {
-                        values.push(table[(bits & 3) as usize]);
-                        bits >>= 2;
+                if let Some(lookup) = unpack {
+                    let scaled;
+                    let lookup = if *coefficient == F::ONE {
+                        lookup
+                    } else {
+                        scaled = lookup.map(|value| value * *coefficient);
+                        &scaled
+                    };
+                    let mut values = Vec::with_capacity(words.len() * u64::BITS as usize / 8);
+                    for &word in words.iter() {
+                        for byte in word.to_le_bytes() {
+                            values.push(lookup[usize::from(byte)]);
+                        }
                     }
+                    *self = Self::Dense(values);
                 }
-                values
             }
         }
     }
@@ -403,12 +431,30 @@ mod tests {
             let mut columns = vec![F::ZERO; shape.columns()];
             columns[col] = F::from_bits((col as u128 + 1) * 0x2a7b);
             let mut dense = combine_columns(shape, &columns, &witness);
-            let packed = RowWitness::new(shape, &columns, &witness);
+            let mut weights = weights.clone();
+            let mut packed = RowWitness::new(shape, &columns, &witness);
             assert!(matches!(packed, RowWitness::Packed { .. }));
             assert_eq!(packed.round(&weights), round(&dense, &weights));
-            let challenge = F::from_bits(0x7753_39ea);
-            bind(&mut dense, challenge);
-            assert_eq!(packed.fold(challenge), dense);
+            let mut point = Vec::new();
+            for i in 0..PACKED_ROW_ROUNDS {
+                let challenge = F::from_bits(0x7753_39ea << i);
+                point.push(challenge);
+                bind(&mut dense, challenge);
+                bind(&mut weights, challenge);
+                let lookup = BitLinearMap::new(&equality_table(&point)).0.remove(0);
+                packed.advance(
+                    challenge,
+                    (point.len() == PACKED_ROW_ROUNDS).then_some(&lookup),
+                );
+                assert_eq!(
+                    packed.packed_round(&weights, point.len(), &lookup),
+                    round(&dense, &weights)
+                );
+            }
+            let RowWitness::Dense(values) = packed else {
+                unreachable!();
+            };
+            assert_eq!(values, dense);
         }
     }
 
