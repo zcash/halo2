@@ -33,6 +33,11 @@ pub fn hash(
         return Err("BLAKE2b input must contain whole bytes");
     }
 
+    if circuit.folds_constants() {
+        for wire in message {
+            circuit.validate(wire)?;
+        }
+    }
     let mut h = initial_state(personalization).map(constant_word::<WORD_BITS>);
     // BLAKE2b compresses one final block even when the message is empty.
     let blocks = message.len().div_ceil(BLOCK_BITS).max(1);
@@ -108,18 +113,22 @@ mod tests {
             let lengths = [0, 33, 65, 97, BLOCK_BYTES - 1, BLOCK_BYTES, BLOCK_BYTES + 1, MAX_MESSAGE_BYTES];
             for length in lengths {
                 for personalization in [*b"halo2:BLAKE2b-ok", alternate_personalization] {
-                    let mut builder = BinaryCircuitBuilder::new();
                     let inputs: Vec<_> = bytes[..length].iter().copied().flat_map(byte_bits).collect();
-                    let message: Vec<_> = inputs.iter().map(|_| builder.input().unwrap()).collect();
-                    let digest = hash(&mut builder, &personalization, &message).unwrap();
-                    let digest_slots: Vec<_> = digest.iter().flatten().map(|bit| builder.wire_index(bit).unwrap()).collect();
-                    let circuit = builder.build();
-                    let bits = circuit.evaluate(&inputs).unwrap();
-                    let actual: Vec<_> = digest_slots.into_iter().map(|slot| bits[slot]).collect();
-                    let expected = blake2b_simd::Params::new().personal(&personalization).hash(&bytes[..length]);
-                    let expected: Vec<_> = expected.as_bytes().iter().copied().flat_map(byte_bits).collect();
-                    prop_assert_eq!(actual, expected);
-                    prop_assert_eq!(circuit.input_count(), inputs.len());
+                    for mut builder in [
+                        BinaryCircuitBuilder::new(),
+                        BinaryCircuitBuilder::new().with_constant_folding(),
+                    ] {
+                        let message: Vec<_> = inputs.iter().map(|_| builder.input().unwrap()).collect();
+                        let digest = hash(&mut builder, &personalization, &message).unwrap();
+                        let digest_slots: Vec<_> = digest.iter().flatten().map(|bit| builder.wire_index(bit).unwrap()).collect();
+                        let circuit = builder.build();
+                        let bits = circuit.evaluate(&inputs).unwrap();
+                        let actual: Vec<_> = digest_slots.into_iter().map(|slot| bits[slot]).collect();
+                        let expected = blake2b_simd::Params::new().personal(&personalization).hash(&bytes[..length]);
+                        let expected: Vec<_> = expected.as_bytes().iter().copied().flat_map(byte_bits).collect();
+                        prop_assert_eq!(actual, expected);
+                        prop_assert_eq!(circuit.input_count(), inputs.len());
+                    }
                 }
             }
         }

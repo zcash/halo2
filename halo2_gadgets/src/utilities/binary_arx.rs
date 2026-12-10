@@ -41,12 +41,31 @@ pub(crate) fn xor_rotated_right<const N: usize>(
     })
 }
 
+fn is_zero<const N: usize>(word: &Word<N>) -> bool {
+    word.iter().all(|bit| bit.constant_value() == Some(false))
+}
+
 fn carry(
     circuit: &mut BinaryCircuitBuilder,
     a: &BinaryWire,
     b: &BinaryWire,
     c: &BinaryWire,
 ) -> Result<BinaryWire, &'static str> {
+    if circuit.folds_constants() {
+        let fixed = |x, y, remaining: &BinaryWire| {
+            if x == y {
+                BinaryWire::constant(x)
+            } else {
+                remaining.clone()
+            }
+        };
+        match (a.constant_value(), b.constant_value(), c.constant_value()) {
+            (Some(x), Some(y), _) => return Ok(fixed(x, y, c)),
+            (Some(x), _, Some(y)) => return Ok(fixed(x, y, b)),
+            (_, Some(x), Some(y)) => return Ok(fixed(x, y, a)),
+            _ => {}
+        }
+    }
     // In characteristic two, (a+b)(a+c)+a is the majority bit ab+ac+bc.
     circuit.assign(a.clone(), Some([a.clone().xor(b)?, a.clone().xor(c)?]))
 }
@@ -56,6 +75,14 @@ fn add<const N: usize>(
     a: &Word<N>,
     b: &Word<N>,
 ) -> Result<Word<N>, &'static str> {
+    if circuit.folds_constants() {
+        if is_zero(a) {
+            return Ok(b.clone());
+        }
+        if is_zero(b) {
+            return Ok(a.clone());
+        }
+    }
     let mut carry_in = BinaryWire::default();
     try_word(|i| {
         let sum = a[i].clone().xor(&b[i])?.xor(&carry_in)?;
@@ -72,6 +99,17 @@ fn add_three<const N: usize>(
     b: &Word<N>,
     c: &Word<N>,
 ) -> Result<Word<N>, &'static str> {
+    if circuit.folds_constants() {
+        if is_zero(a) {
+            return add(circuit, b, c);
+        }
+        if is_zero(b) {
+            return add(circuit, a, c);
+        }
+        if is_zero(c) {
+            return add(circuit, a, b);
+        }
+    }
     // Carry-save addition writes a+b+c as parity + 2*majority.
     let parity = try_word::<N>(|i| a[i].clone().xor(&b[i])?.xor(&c[i]))?;
     let shifted = try_word(|i| {

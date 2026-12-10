@@ -29,6 +29,11 @@ pub fn derive_key_block(
     context: &str,
     block: &[[BinaryWire; WORD_BITS]; BLOCK_WORDS],
 ) -> Result<[[BinaryWire; WORD_BITS]; CV_WORDS], &'static str> {
+    if circuit.folds_constants() {
+        for wire in block.iter().flatten() {
+            circuit.validate(wire)?;
+        }
+    }
     let key = ::blake3::hazmat::hash_derive_key_context(context);
     let key_words = key.as_chunks::<{ size_of::<u32>() }>().0;
     let mut state: [Word<WORD_BITS>; BLOCK_WORDS] = array::from_fn(|i| {
