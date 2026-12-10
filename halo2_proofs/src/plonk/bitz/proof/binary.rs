@@ -4,7 +4,7 @@ use maybe_rayon::prelude::*;
 
 use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
-    binary_field::{equality_table as eq_table, F128 as Gf},
+    binary_field::{equality_table as eq_table, interpolate, F128 as Gf},
     circuit::binary::{Affine, Wire},
     pcs::{CircuitMasks, Exchange, MaskState, Shape, SumClaimGf},
     transcript::Blake3Transcript,
@@ -182,16 +182,22 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     };
     let weights = eq_table(&point);
     let mut masks = MaskState::new(Some((layout, prover.map(|(_, masks)| masks))));
-    let mut tables = prover.map(|(operands, _)| product_tables(relation, operands, &weights));
-    let mut linear = masks.round_field(exchange, || {
-        let (left, right) = tables.as_ref().unwrap();
-        product_sum(left, right)
-    })?;
+    if prover.is_some_and(|(operands, _)| operands.len() != relation.products.len()) {
+        return None;
+    }
+    let source = prover.map(|(operands, _)| ProductSource {
+        operands,
+        gates: &relation.products,
+        weights: &weights,
+    });
+    let initial = source.as_ref().map(ProductSource::first_round);
+    let mut linear = masks.round_field(exchange, || initial.unwrap()[0])?;
     let mut claim = linear.clone();
-    let mut coefficients = tables.as_ref().map(|(left, right)| dot_round(left, right));
+    let mut coefficients = initial.map(|[_, c0, c2]| [c0, c2]);
+    let mut tables = None;
     let rounds = arity(relation.products.len());
     let mut point = Vec::with_capacity(rounds);
-    for _ in 0..rounds {
+    for round in 0..rounds {
         let constant = masks.round_field(exchange, || coefficients.unwrap()[0])?;
         let quadratic = masks.round_field(exchange, || coefficients.unwrap()[1])?;
         let x = exchange.scalar()?;
@@ -199,16 +205,25 @@ pub(in crate::plonk::bitz) fn masked_circuit(
         claim.add_scaled(&constant, Gf::ONE);
         claim.add_scaled(&quadratic, x * (Gf::ONE + x));
         point.push(x);
-        coefficients = tables
-            .as_mut()
-            .map(|(left, right)| fold_dot_round(left, right, x));
+        coefficients = if round == 0 {
+            tables = source.as_ref().map(|source| source.fold(x));
+            tables.as_ref().map(|(left, right)| dot_round(left, right))
+        } else {
+            tables
+                .as_mut()
+                .map(|(left, right)| fold_dot_round(left, right, x))
+        };
     }
-    let clear = tables.as_ref().map(|(left, right)| {
-        [
-            left.first().copied().unwrap_or(Gf::ZERO),
-            right.first().copied().unwrap_or(Gf::ZERO),
-        ]
+    let clear = source.as_ref().map(|source| {
+        tables.as_ref().map_or_else(
+            || {
+                let ([left, _], [right, _]) = source.pair(0);
+                [if left { Gf::ONE } else { Gf::ZERO }, right]
+            },
+            |(left, right)| [left[0], right[0]],
+        )
     });
+    drop(tables);
     let [left, right] = masks.children(exchange, 0, clear)?;
     masks.product(exchange, 0, &left, &right, &claim)?;
     let eta = exchange.scalar()?;
@@ -220,6 +235,57 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     Some(claim)
 }
 
+/// The first sumcheck round can read Boolean operands directly. Allocate the
+/// field tables only once those Boolean pairs have been bound.
+struct ProductSource<'a> {
+    operands: &'a [[bool; 2]],
+    gates: &'a [usize],
+    weights: &'a [Gf],
+}
+
+impl ProductSource<'_> {
+    fn pair(&self, pair: usize) -> ([bool; 2], [Gf; 2]) {
+        let mut left = [false; 2];
+        let mut right = [Gf::ZERO; 2];
+        for (lane, operand) in self.operands[2 * pair..].iter().take(2).enumerate() {
+            left[lane] = operand[0];
+            if operand[1] {
+                right[lane] = self.weights[self.gates[2 * pair + lane]];
+            }
+        }
+        (left, right)
+    }
+
+    fn first_round(&self) -> [Gf; 3] {
+        (0..self.operands.len().div_ceil(2))
+            .into_par_iter()
+            .map(|pair| {
+                let ([a0, a1], [b0, b1]) = self.pair(pair);
+                let c0 = if a0 { b0 } else { Gf::ZERO };
+                let at_one = if a1 { b1 } else { Gf::ZERO };
+                let c2 = if a0 ^ a1 { b0 + b1 } else { Gf::ZERO };
+                [c0 + at_one, c0, c2]
+            })
+            .the_best_reduce(
+                || [Gf::ZERO; 3],
+                |a, b| std::array::from_fn(|i| a[i] + b[i]),
+            )
+            .unwrap_or([Gf::ZERO; 3])
+    }
+
+    fn fold(&self, at: Gf) -> (Vec<Gf>, Vec<Gf>) {
+        let left = [Gf::ZERO, Gf::ONE + at, at, Gf::ONE];
+        (0..self.operands.len().div_ceil(2))
+            .into_par_iter()
+            .map(|pair| {
+                let ([a0, a1], [b0, b1]) = self.pair(pair);
+                let pattern = usize::from(a0) | (usize::from(a1) << 1);
+                (left[pattern], interpolate(b0, b1, at))
+            })
+            .unzip()
+    }
+}
+
 fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) -> Vec<Gf> {
     let point: Vec<_> = (0..arity(relation.gates.len()))
         .map(|_| Gf::challenge(transcript))
@@ -227,16 +293,31 @@ fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) ->
     eq_table(&point)
 }
 
+struct Projection {
+    rows: Vec<Vec<Gf>>,
+    row_log: usize,
+    offset: usize,
+}
+
+impl Projection {
+    fn add(&mut self, slot: u32, coefficient: Gf) {
+        let i = self.offset + slot as usize;
+        let column = i >> self.row_log;
+        let row = i & ((1 << self.row_log) - 1);
+        self.rows[column][row] += coefficient;
+    }
+}
+
 fn accumulate(
     relation: &BinaryCircuit,
-    coefficients: &mut [Gf],
+    coefficients: &mut Projection,
     derived: &mut [Gf],
     affine: &Affine,
     weight: Gf,
 ) -> Gf {
     for wire in relation.wires(affine) {
         match wire {
-            Wire::Witness(slot) => coefficients[slot as usize] += weight,
+            Wire::Witness(slot) => coefficients.add(slot, weight),
             Wire::Derived(index) => derived[index as usize] += weight,
         }
     }
@@ -256,10 +337,20 @@ fn project(
     eta: Gf,
     mut target: Gf,
 ) -> Option<SumClaimGf> {
-    let mut coefficients = vec![Gf::ZERO; relation.bits];
+    let rows = shape.rows();
+    let end = start.checked_add(relation.bits)?;
+    if end > (1usize << shape.log_bits()) {
+        return None;
+    }
+    let columns = start / rows..end.div_ceil(rows);
+    let mut coefficients = Projection {
+        rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
+        row_log: shape.log_rows(),
+        offset: start % rows,
+    };
     let mut derived = vec![Gf::ZERO; relation.derived.len()];
     for (gate, &weight) in relation.gates.iter().zip(weights) {
-        coefficients[gate.output as usize] += weight;
+        coefficients.add(gate.output, weight);
         target += accumulate(
             relation,
             &mut coefficients,
@@ -293,19 +384,9 @@ fn project(
         target += accumulate(relation, &mut coefficients, &mut derived, affine, weight);
     }
 
-    // Project the contiguous binary slice into one factored term per column.
-    let rows = shape.rows();
-    let end = start.checked_add(coefficients.len())?;
-    if end > (1usize << shape.log_bits()) {
-        return None;
-    }
-    let mut terms = Vec::new();
-    for column in start / rows..end.div_ceil(rows) {
-        let base = column * rows;
-        let lo = start.max(base);
-        let hi = end.min(base + rows);
-        let mut row_weights = vec![Gf::ZERO; rows];
-        row_weights[lo - base..hi - base].copy_from_slice(&coefficients[lo - start..hi - start]);
+    // Move the row buffers into the factored opening without copying them.
+    let mut terms = Vec::with_capacity(coefficients.rows.len());
+    for (column, row_weights) in columns.zip(coefficients.rows) {
         let mut column_weights = vec![Gf::ZERO; shape.columns()];
         *column_weights.get_mut(column)? = Gf::ONE;
         terms.push((row_weights, column_weights));
@@ -317,6 +398,50 @@ fn project(
 mod tests {
     use super::*;
     use crate::plonk::bitz::BinaryCircuitBuilder;
+
+    #[test]
+    fn streamed_binary_products_match_dense_rounds() {
+        let operands = [
+            [true, false],
+            [false, true],
+            [true, true],
+            [false, false],
+            [true, true],
+        ];
+        let gates = [1, 3, 5, 6, 7];
+        let weights: Vec<_> = (1..=8).map(Gf::from_bits).collect();
+        for len in 0..=operands.len() {
+            let source = ProductSource {
+                operands: &operands[..len],
+                gates: &gates[..len],
+                weights: &weights,
+            };
+            let left: Vec<_> = source
+                .operands
+                .iter()
+                .map(|value| if value[0] { Gf::ONE } else { Gf::ZERO })
+                .collect();
+            let right: Vec<_> = source
+                .operands
+                .iter()
+                .zip(source.gates)
+                .map(|(value, &gate)| if value[1] { weights[gate] } else { Gf::ZERO })
+                .collect();
+            let [c0, c2] = dot_round(&left, &right);
+            assert_eq!(source.first_round(), [product_sum(&left, &right), c0, c2]);
+            for at in [Gf::ZERO, Gf::ONE, Gf::from_bits(0x9c3)] {
+                let fold = |values: &[Gf]| {
+                    values
+                        .chunks(2)
+                        .map(|pair| {
+                            interpolate(pair[0], pair.get(1).copied().unwrap_or(Gf::ZERO), at)
+                        })
+                        .collect()
+                };
+                assert_eq!(source.fold(at), (fold(&left), fold(&right)));
+            }
+        }
+    }
 
     #[test]
     fn input_only_and_affine_gates_have_checked_zero_products() {
