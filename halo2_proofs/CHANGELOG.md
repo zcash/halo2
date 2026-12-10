@@ -27,6 +27,9 @@ and this project adheres to Rust's notion of
   handle the new variant.
 
 ### Changed
+- When a gate reads blinded advice, `MockProver` reports `ConstraintPoisoned`
+  unless the poisoned term is masked independently of advice and instance
+  values. A witness or public input that happens to be zero no longer hides it.
 - `MockProver::verify` checks gate advice reads against assignments by the
   region using the gate. An adjacent region's write or an implicit zero does
   not count; a term disabled by a known zero fixed coefficient or selector

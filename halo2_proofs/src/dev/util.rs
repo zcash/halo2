@@ -123,7 +123,10 @@ fn cell_value<'a, F: Field, Q: Into<AnyQuery> + Copy>(
                     cell.clone().into(),
                     match load(query) {
                         Value::Real(v) => format_value(v),
-                        Value::Poison => unreachable!(),
+                        // A fixed zero can mask this cell while another term makes the
+                        // constraint fail. Keep the cell in the renderer's layout without
+                        // inventing a numeric value for it.
+                        Value::Poison => "poison".into(),
                     },
                 )
             })
