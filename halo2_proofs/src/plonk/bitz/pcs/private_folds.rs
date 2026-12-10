@@ -441,6 +441,7 @@ fn reduce_joined(
         point,
         gkr::masking::Affine::public(root),
         &mut masks,
+        gkr::WitnessProducts::Stream,
     )?;
     let (mut target, mask_weights) = masks.finish(exchange, claim)?;
     let (lane_point, row_point) = data_point.split_at(shape.columns_log + FOLD_LOG);

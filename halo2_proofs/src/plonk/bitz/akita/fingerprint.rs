@@ -89,6 +89,26 @@ impl Canonical {
         prime.0[0] += 1;
         prime
     }
+
+    pub(in crate::plonk::bitz) fn double(self, modulus: Self) -> Self {
+        // These canonical Pallas integers are below 2^255, so doubling
+        // fits in four words and needs at most one modulus subtraction.
+        let mut carry = 0;
+        let doubled: [u64; 4] = self.0.map(|word| {
+            let next = word << 1 | carry;
+            carry = word >> 63;
+            next
+        });
+        debug_assert_eq!(carry, 0);
+        let mut borrow = false;
+        let reduced = std::array::from_fn(|i| {
+            let (difference, first) = doubled[i].overflowing_sub(modulus.0[i]);
+            let (difference, second) = difference.overflowing_sub(u64::from(borrow));
+            borrow = first || second;
+            difference
+        });
+        Self(if borrow { doubled } else { reduced })
+    }
 }
 
 /// Precompute the Montgomery weights for the upper three Pallas words.
@@ -246,5 +266,18 @@ mod tests {
         sum.add(Canonical::new(Fp::from(3)));
         assert_eq!(sum.quotient(Canonical::new(Fp::ONE), 3), Some(2));
         assert_eq!(sum.quotient(Canonical::new(Fp::from(2)), 3), None);
+    }
+
+    #[test]
+    fn canonical_doubling_matches_pallas() {
+        let modulus = Canonical::modulus();
+        for mut field in [Fp::ZERO, Fp::ONE, -Fp::ONE, Fp::from(u64::MAX)] {
+            let mut canonical = Canonical::new(field);
+            for _ in 0..256 {
+                field = field.double();
+                canonical = canonical.double(modulus);
+                assert_eq!(canonical.0, Canonical::new(field).0);
+            }
+        }
     }
 }
