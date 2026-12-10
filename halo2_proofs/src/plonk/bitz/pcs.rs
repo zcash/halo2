@@ -203,6 +203,7 @@ impl BinaryMasks {
 pub(super) struct CommittedWitness {
     message: Vec<F>,
     oracle: Oracle,
+    mixer_seed: Option<Hash>,
     binary_masks: Option<Vec<F>>,
 }
 
@@ -232,11 +233,12 @@ impl CommittedWitness {
         } else {
             None
         };
-        let message = policy.prepare_message(message)?;
+        let (message, mixer_seed) = policy.prepare_message(message)?;
         let oracle = policy.commit(policy.initial_params(), &message)?;
         Some(Self {
             message,
             oracle,
+            mixer_seed,
             binary_masks,
         })
     }
@@ -246,7 +248,7 @@ impl CommittedWitness {
     }
 
     pub(super) fn binding(&self, policy: &Policy) -> Binding {
-        policy.bind(self.root().0, &self.message)
+        policy.bind(self.root().0, &self.message, self.mixer_seed)
     }
 }
 
@@ -304,7 +306,7 @@ impl Opening<'_> {
         let mut transcript = Blake3Transcript::with_domain(domain);
         transcript.absorb_slice(&self.context);
         transcript.absorb_slice(&self.root.0);
-        transcript.absorb_slice(self.binding);
+        self.binding.absorb(&mut transcript);
         transcript.absorb_slice(&self.shape.frame());
         transcript.absorb_slice(&self.policy.frame());
         if self.compact_work {

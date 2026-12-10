@@ -136,6 +136,14 @@ linear checks share the witness opening. Additional pad words may
 enlarge the binary opening grid, while the Pallas bit sumcheck and the
 integer-fold witness trees use the original grid.
 
+The `beep-mask-pallas-compact:` profile uses the same transcript masks and
+a compact BEEP embedding. It adds a scaled pad to each occupied word and
+stores each of the 2,048 pads at an anchor in the same message. The verifier
+extends the opening weights to cancel the pad contributions. The proof
+carries the public mixer seed, which is bound into the transcript before
+the circuit reductions. Salted commitments encode one coset at a time and
+regenerate queried rows for the opening.
+
 These profiles are experimental. The full transcript still needs a
 composed zero-knowledge and soundness argument.
 

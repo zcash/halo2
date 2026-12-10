@@ -9,13 +9,16 @@ use super::{
     sumcheck::{arity, Round, SumcheckField},
     ClearPallasProof, Key, PallasProof, ProductProof, Proof,
 };
-use crate::plonk::bitz::pcs::{PairedProof, Root};
+use crate::plonk::bitz::pcs::{Binding, PairedProof, Root};
 
 impl Proof {
     /// Serialize the proof.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = self.root.0.to_vec();
-        bytes.extend_from_slice(&self.witness_binding);
+        if let Some(seed) = &self.witness_binding.mixer_seed {
+            bytes.extend_from_slice(seed);
+        }
+        bytes.extend_from_slice(&self.witness_binding.values);
         bytes.extend_from_slice(&self.batch_nonce.to_le_bytes());
         match &self.pallas {
             PallasProof::Clear(proof) => {
@@ -62,7 +65,15 @@ impl Proof {
     /// Deserialize a proof using the compiled relation and opening profile.
     pub fn from_bytes(key: &Key, mut bytes: &[u8]) -> Option<Self> {
         let root = Root(take(&mut bytes)?);
-        let witness_binding = take(&mut bytes)?;
+        let mixer_seed = if key.beep.uses_compact_mask() {
+            Some(take(&mut bytes)?)
+        } else {
+            None
+        };
+        let witness_binding = Binding {
+            mixer_seed,
+            values: take(&mut bytes)?,
+        };
         let batch_nonce = u64::from_le_bytes(take(&mut bytes)?);
         let pallas = if key.masks_pallas_arithmetic().is_some() {
             PallasProof::Masked(read_stream(&mut bytes)?)

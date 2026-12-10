@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use maybe_rayon::prelude::*;
 
-use crate::plonk::bitz::binary_field::F128 as F;
+use crate::plonk::bitz::binary_field::{ProductSum, F128 as F};
 
 pub(in crate::plonk::bitz) type Hash = [u8; 32];
 
@@ -26,10 +26,6 @@ impl Code {
     }
 
     pub(super) fn commit(self, message: &[F]) -> Oracle {
-        self.commit_with_salts(message, None)
-    }
-
-    pub(super) fn commit_with_salts(self, message: &[F], salts: Option<Vec<Hash>>) -> Oracle {
         assert_eq!(message.len(), 1 << self.message_log);
         let log = self.message_log - self.lanes_log;
         let basis = NovelBasis::new(log);
@@ -51,22 +47,75 @@ impl Code {
             .enumerate()
             .for_each(|(i, block)| transform(i, block));
 
-        let leaves = match &salts {
-            Some(salts) => {
-                assert_eq!(salts.len(), self.positions());
-                hash_salted_leaves(&codeword, salts, self.lanes())
-            }
-            None => hash_leaves(&codeword, self.lanes()),
+        let leaves = hash_leaves(&codeword, self.lanes());
+        Oracle::new(self, RowSource::Encoded(codeword), leaves)
+    }
+
+    /// Hash each coset as it is encoded. Keep the message and salt seed so
+    /// sampled rows can be regenerated after the root is bound.
+    pub(super) fn commit_salted(self, message: &[F], seed: Hash) -> Oracle {
+        assert_eq!(message.len(), 1 << self.message_log);
+        let log = self.message_log - self.lanes_log;
+        let rows_per_coset = 1 << log;
+        let basis = NovelBasis::new(log);
+        let twiddles = basis.twiddles(log);
+        let mut leaves = vec![[0; 32]; self.positions()];
+        let scratch = || (vec![F::ZERO; message.len()], vec![[0; 32]; rows_per_coset]);
+        let hash_coset = |(block, salts): &mut (Vec<F>, Vec<Hash>),
+                          (coset, leaves): (usize, &mut [Hash])| {
+            let first_row = coset * rows_per_coset;
+            block.copy_from_slice(message);
+            basis.evaluate_coset(
+                block,
+                self.lanes(),
+                F::from_bits(first_row as u128),
+                &twiddles,
+            );
+
+            let mut stream = blake3::Hasher::new_keyed(&seed).finalize_xof();
+            stream.set_position((first_row * size_of::<Hash>()) as u64);
+            stream.fill(salts.as_flattened_mut());
+            leaves.copy_from_slice(&hash_salted_leaves(block, salts, self.lanes()));
         };
-        let mut levels = vec![leaves];
-        while levels.last().unwrap().len() > 1 {
-            levels.push(hash_parents(levels.last().unwrap()));
+        #[cfg(feature = "multicore")]
+        leaves
+            .par_chunks_mut(rows_per_coset)
+            .enumerate()
+            .for_each_init(scratch, hash_coset);
+        #[cfg(not(feature = "multicore"))]
+        {
+            let mut scratch = scratch();
+            for coset in leaves.chunks_mut(rows_per_coset).enumerate() {
+                hash_coset(&mut scratch, coset);
+            }
         }
-        Oracle {
-            codeword,
-            levels,
-            salts,
+
+        Oracle::new(
+            self,
+            RowSource::Salted {
+                message: message.to_vec(),
+                seed,
+            },
+            leaves,
+        )
+    }
+
+    fn evaluate_rows(self, message: &[F], positions: &[usize]) -> Vec<F> {
+        let lanes = self.lanes();
+        let log = self.message_log - self.lanes_log;
+        let basis = NovelBasis::new(log);
+        let mut values = Vec::with_capacity(positions.len() * lanes);
+        for &position in positions {
+            let weights = basis.at(log, F::from_bits(position as u128));
+            let mut sums: Vec<_> = (0..lanes).map(|_| ProductSum::default()).collect();
+            for (words, weight) in message.chunks_exact(lanes).zip(weights) {
+                for (sum, &word) in sums.iter_mut().zip(words) {
+                    sum.add(word, weight);
+                }
+            }
+            values.extend(sums.into_iter().map(ProductSum::sum));
         }
+        values
     }
 }
 
@@ -332,15 +381,61 @@ fn hash_row(mut hash: blake3::Hasher, row: &[F]) -> Hash {
     *hash.finalize().as_bytes()
 }
 
+enum RowSource {
+    Encoded(Vec<F>),
+    Salted { message: Vec<F>, seed: Hash },
+}
+
 pub(super) struct Oracle {
-    pub(super) codeword: Vec<F>,
+    code: Code,
+    source: RowSource,
     levels: Vec<Vec<Hash>>,
-    salts: Option<Vec<Hash>>,
 }
 
 impl Oracle {
-    pub(super) fn salt(&self, position: usize) -> Hash {
-        self.salts.as_ref().expect("salted commitment")[position]
+    fn new(code: Code, source: RowSource, leaves: Vec<Hash>) -> Self {
+        let mut levels = vec![leaves];
+        while levels.last().unwrap().len() > 1 {
+            levels.push(hash_parents(levels.last().unwrap()));
+        }
+        Self {
+            code,
+            source,
+            levels,
+        }
+    }
+
+    pub(super) fn rows(&self, positions: &[usize]) -> Vec<F> {
+        match &self.source {
+            RowSource::Encoded(codeword) => {
+                let lanes = self.code.lanes();
+                positions
+                    .iter()
+                    .flat_map(|&position| {
+                        codeword[position * lanes..(position + 1) * lanes]
+                            .iter()
+                            .copied()
+                    })
+                    .collect()
+            }
+            RowSource::Salted { message, .. } => self.code.evaluate_rows(message, positions),
+        }
+    }
+
+    pub(super) fn salts(&self, positions: &[usize]) -> Vec<Hash> {
+        let RowSource::Salted { seed, .. } = &self.source else {
+            unreachable!("salted commitment");
+        };
+        let mut stream = blake3::Hasher::new_keyed(seed).finalize_xof();
+        positions
+            .iter()
+            .map(|&position| {
+                let mut salt = [0; 32];
+                stream.set_position((position * size_of::<Hash>()) as u64);
+                stream.fill(&mut salt);
+                salt
+            })
+            .collect()
     }
 
     pub(super) fn root(&self) -> Hash {
@@ -436,6 +531,8 @@ mod tests {
         };
         let message: Vec<_> = (0..64).map(|i| F::from_bits(i * 193 + 71)).collect();
         let oracle = code.commit(&message);
+        let all_positions: Vec<_> = (0..code.positions()).collect();
+        let codeword = oracle.rows(&all_positions);
         let basis = NovelBasis::new(4);
         for position in 0..code.positions() {
             let weights = basis.at(4, F::from_bits(position as u128));
@@ -447,7 +544,7 @@ mod tests {
                     .copied()
                     .collect();
                 assert_eq!(
-                    oracle.codeword[position * code.lanes() + lane],
+                    codeword[position * code.lanes() + lane],
                     dot(&coefficients, &weights)
                 );
             }
@@ -455,7 +552,7 @@ mod tests {
         let positions = [0, 1, 3, 5, 17, 18, 19, 63];
         let opened: Vec<_> = positions
             .iter()
-            .map(|&pos| hash_leaf(&oracle.codeword[pos * 4..][..4]))
+            .map(|&pos| hash_leaf(&codeword[pos * 4..][..4]))
             .collect();
         let mut proof = oracle.open(&positions);
         assert!(verify(
@@ -473,6 +570,54 @@ mod tests {
             &opened,
             &proof
         ));
+    }
+
+    #[test]
+    fn salted_streaming_matches_materialized_rows_and_leaves() {
+        for lanes_log in 0..=4 {
+            for rows_log in [0, 3] {
+                let code = Code {
+                    message_log: rows_log + lanes_log,
+                    lanes_log,
+                    log_inv_rate: 2,
+                };
+                let positions: Vec<_> = (0..code.positions()).collect();
+                let message: Vec<_> = (0..1 << code.message_log)
+                    .map(|i: u128| F::from_bits((i + 1) * 0x9912_ab43_dc67_8fc2_aa52_1829))
+                    .collect();
+                let encoded = code.commit(&message).rows(&positions);
+                let seed = [0x49; 32];
+                let mut stream = blake3::Hasher::new_keyed(&seed).finalize_xof();
+                let salts: Vec<_> = positions
+                    .iter()
+                    .map(|_| {
+                        let mut salt = [0; 32];
+                        stream.fill(&mut salt);
+                        salt
+                    })
+                    .collect();
+                let expected_leaves: Vec<_> = encoded
+                    .chunks_exact(code.lanes())
+                    .zip(&salts)
+                    .map(|(row, salt)| hash_salted_leaf(row, salt))
+                    .collect();
+
+                let streamed = code.commit_salted(&message, seed);
+                assert_eq!(streamed.levels[0], expected_leaves);
+                assert_eq!(streamed.rows(&positions), encoded);
+                assert_eq!(streamed.salts(&positions), salts);
+
+                let queried = [0, code.positions() / 2, code.positions() - 1];
+                let leaves: Vec<_> = queried.iter().map(|&i| expected_leaves[i]).collect();
+                assert!(verify(
+                    streamed.root(),
+                    code.positions(),
+                    &queried,
+                    &leaves,
+                    &streamed.open(&queried),
+                ));
+            }
+        }
     }
 }
 #[test]
