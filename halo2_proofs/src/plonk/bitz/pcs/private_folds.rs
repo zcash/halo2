@@ -207,7 +207,7 @@ impl Padding {
 }
 
 #[derive(Clone, Copy)]
-struct Factor {
+pub(super) struct Factor {
     // Constants have no address. A bit factor is one plus its coefficient
     // times the bit at this nonzero, one-based address.
     address: Option<NonZeroU32>,
@@ -217,14 +217,14 @@ struct Factor {
 impl Factor {
     const ONE: Self = Self::constant(F::ONE);
 
-    const fn constant(value: F) -> Self {
+    pub(super) const fn constant(value: F) -> Self {
         Self {
             address: None,
             coefficient: value.bits().to_le_bytes(),
         }
     }
 
-    fn power(bit: usize, selected: F) -> Self {
+    pub(super) fn power(bit: usize, selected: F) -> Self {
         let address = u32::try_from(bit + 1).expect("BitZ witness addresses fit u32");
         Self {
             address: NonZeroU32::new(address),
@@ -232,7 +232,7 @@ impl Factor {
         }
     }
 
-    fn value(self, witness: &Packed) -> F {
+    pub(super) fn value(self, witness: &Packed) -> F {
         let coefficient = F::from_bytes(self.coefficient);
         match self.address {
             Some(bit) if witness.bit((bit.get() - 1) as usize) => F::ONE + coefficient,
@@ -585,7 +585,7 @@ fn project(factors: &[Factor], point: &[F], batch: F, start: usize, weights: &mu
     constant
 }
 
-fn project_factor(factor: Factor, weight: F, start: usize, weights: &mut [F]) -> F {
+pub(super) fn project_factor(factor: Factor, weight: F, start: usize, weights: &mut [F]) -> F {
     let coefficient = F::from_bytes(factor.coefficient);
     match factor.address {
         Some(bit) => {
@@ -599,7 +599,7 @@ fn project_factor(factor: Factor, weight: F, start: usize, weights: &mut [F]) ->
     }
 }
 
-fn padding_terms(shape: Shape, start: usize, weights: &[F]) -> Vec<Weights> {
+pub(super) fn padding_terms(shape: Shape, start: usize, weights: &[F]) -> Vec<Weights> {
     let mut terms = Vec::new();
     let mut column = start / shape.rows();
     let mut row = start % shape.rows();

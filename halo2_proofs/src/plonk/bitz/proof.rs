@@ -1,5 +1,6 @@
 //! The Pallas PIOP checks the compiled circuit relation and opens its packed witness.
 
+pub(super) mod akita;
 pub(super) mod binary;
 #[cfg(test)]
 mod binary_tests;

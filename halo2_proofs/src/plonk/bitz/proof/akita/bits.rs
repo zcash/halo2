@@ -1,0 +1,277 @@
+//! The masked bridge into the fixed Akita bit sumcheck.
+//!
+//! Split each Pallas slot and coefficient into small digits. The verifier
+//! batches the resulting bounded integer column identities in Fq² after
+//! receiving the XOR-masked column sums.
+
+pub(super) use super::super::sumcheck::eq_table;
+
+use ff::PrimeField;
+use pasta_curves::pallas::Base as Fp;
+
+use super::super::{
+    bit_sumcheck::BitChunks,
+    codec::{read_rounds, take, write_rounds},
+    sumcheck::{eval_round, replay, Round, SumcheckField},
+};
+use crate::plonk::bitz::{
+    akita::{field::Fq2, COLUMNS, LIMBS, LIMB_BITS},
+    circuit::relation::{Packed, Relation, WordShape},
+    transcript::Blake3Transcript,
+};
+
+const LIMB_MASK: u64 = (1 << LIMB_BITS) - 1;
+
+impl SumcheckField for Fq2 {
+    const SC_ZERO: Self = Self::ZERO;
+    const SC_ONE: Self = Self::ONE;
+    type Bytes = [u8; 16];
+
+    fn encode(self) -> Self::Bytes {
+        self.to_bytes()
+    }
+
+    fn decode(bytes: &mut &[u8]) -> Option<Self> {
+        Self::from_bytes(&take(bytes)?)
+    }
+
+    fn challenge(transcript: &mut Blake3Transcript) -> Self {
+        Self::sample(transcript)
+    }
+}
+
+struct Limb {
+    word: WordShape,
+    slot: usize,
+    digit: usize,
+}
+
+pub(super) struct Layout {
+    limbs: Vec<Limb>,
+    chunks: BitChunks,
+    pub(super) column_bits: usize,
+}
+
+pub(super) struct Proof {
+    pub(super) columns: [u64; COLUMNS],
+    rounds: Vec<Round<Fq2>>,
+}
+
+pub(super) struct Terminal {
+    pub(super) value: Fq2,
+    pub(super) point: Vec<Fq2>,
+    pub(super) weight: Fq2,
+    pub(super) round_weights: Vec<Fq2>,
+    pub(super) bridge_weights: [Fq2; COLUMNS],
+}
+
+impl Layout {
+    pub(super) fn new(relation: &Relation, log: usize) -> Option<Self> {
+        let mut limbs = Vec::new();
+        for (slot, shape) in relation.slots.iter().enumerate() {
+            if shape.width > LIMBS * LIMB_BITS {
+                return None;
+            }
+            for (digit, offset) in (0..shape.width).step_by(LIMB_BITS).enumerate() {
+                limbs.push(Limb {
+                    word: WordShape {
+                        bit: shape.bit + offset,
+                        width: (shape.width - offset).min(LIMB_BITS) as u8,
+                    },
+                    slot,
+                    digit,
+                });
+            }
+        }
+        let bound = limbs.len() as u128 * u128::from(LIMB_MASK).pow(2);
+        let column_bits = bound.checked_ilog2().map_or(1, |log| log as usize + 1);
+        // Both the genuine and opened integer columns must fit below q.
+        if column_bits > 63 {
+            return None;
+        }
+        let chunks =
+            BitChunks::from_intervals(limbs.iter().map(|limb| limb.word), relation.bits, log);
+        Some(Self {
+            limbs,
+            chunks,
+            column_bits,
+        })
+    }
+
+    fn column_sums(&self, digits: &[[u32; LIMBS]], witness: &Packed) -> [u64; COLUMNS] {
+        let mut sums = [0; COLUMNS];
+        for limb in &self.limbs {
+            let value = witness.read(limb.word);
+            let columns = &mut sums[limb.digit..limb.digit + LIMBS];
+            for (&digit, sum) in digits[limb.slot].iter().zip(columns) {
+                *sum += value * u64::from(digit);
+            }
+        }
+        sums
+    }
+
+    fn projection(
+        &self,
+        digits: &[[u32; LIMBS]],
+        columns: &[u64; COLUMNS],
+        transcript: &mut Blake3Transcript,
+    ) -> Option<(Vec<Fq2>, [Fq2; COLUMNS])> {
+        if columns
+            .iter()
+            .any(|&column| column >= 1 << self.column_bits)
+        {
+            return None;
+        }
+        for column in columns {
+            transcript.absorb_slice(&column.to_le_bytes());
+        }
+        let mixes = columns.map(|_| Fq2::sample(transcript));
+        let coordinates = mixes.map(Fq2::coordinates);
+        let weights = self
+            .limbs
+            .iter()
+            .map(|limb| {
+                let mut weighted = [0; 2];
+                for (&digit, mix) in digits[limb.slot]
+                    .iter()
+                    .zip(&coordinates[limb.digit..limb.digit + LIMBS])
+                {
+                    weighted[0] += u128::from(digit) * mix[0];
+                    weighted[1] += u128::from(digit) * mix[1];
+                }
+                Fq2::from_coordinates(weighted)
+            })
+            .collect();
+        Some((weights, mixes))
+    }
+
+    pub(super) fn prove(
+        &self,
+        pallas_weights: &[Fp],
+        witness: &Packed,
+        column_pads: &[u64],
+        masks: &[[Fq2; 2]],
+        transcript: &mut Blake3Transcript,
+    ) -> Option<(Proof, Terminal)> {
+        let digit_table: Vec<_> = pallas_weights.iter().copied().map(digits).collect();
+        let clear = self.column_sums(&digit_table, witness);
+        let mask = (1 << self.column_bits) - 1;
+        let columns = std::array::from_fn(|i| clear[i] ^ (column_pads[i] & mask));
+        let (weights, mixes) = self.projection(&digit_table, &columns, transcript)?;
+        let target = combine_columns(&clear, &mixes);
+        let (rounds, point, [weight, _]) = self
+            .chunks
+            .prove(&weights, witness, target, transcript, masks)
+            .ok()?;
+        let proof = Proof { columns, rounds };
+        let value = proof.rounds.iter().zip(&point).fold(
+            combine_columns(&proof.columns, &mixes),
+            |value, (round, &at)| eval_round(value, round.coefficients, at),
+        );
+        Some((proof, terminal(value, point, weight, mixes)))
+    }
+
+    pub(super) fn verify(
+        &self,
+        pallas_weights: &[Fp],
+        log_bits: usize,
+        proof: &Proof,
+        transcript: &mut Blake3Transcript,
+    ) -> Option<Terminal> {
+        let digit_table: Vec<_> = pallas_weights.iter().copied().map(digits).collect();
+        let (weights, mixes) = self.projection(&digit_table, &proof.columns, transcript)?;
+        let initial = combine_columns(&proof.columns, &mixes);
+        let (value, point) = replay(&proof.rounds, log_bits, initial, transcript)?;
+        let weight = self.evaluate_weights(&weights, &point);
+        Some(terminal(value, point, weight, mixes))
+    }
+
+    fn evaluate_weights(&self, weights: &[Fq2], point: &[Fq2]) -> Fq2 {
+        let (low, high) = point.split_at(point.len().div_ceil(2));
+        let low = eq_table(low);
+        let high = eq_table(high);
+        let mut suffix = vec![Fq2::ZERO; low.len() + 1];
+        for (i, &value) in low.iter().enumerate().rev() {
+            suffix[i] = value + suffix[i + 1].double();
+        }
+        let mut sum = Fq2::ZERO;
+        for (limb, &weight) in self.limbs.iter().zip(weights) {
+            if weight == Fq2::ZERO {
+                continue;
+            }
+            let mut bit = limb.word.bit;
+            let mut remaining = usize::from(limb.word.width);
+            let mut offset = 0;
+            while remaining != 0 {
+                let start = bit % low.len();
+                let len = remaining.min(low.len() - start);
+                let interval = suffix[start] - suffix[start + len].scale(1 << len);
+                let evaluation = high[bit / low.len()] * interval;
+                sum = sum + (weight * evaluation).scale(1 << offset);
+                bit += len;
+                remaining -= len;
+                offset += len;
+            }
+        }
+        sum
+    }
+}
+
+fn terminal(value: Fq2, point: Vec<Fq2>, weight: Fq2, mixes: [Fq2; COLUMNS]) -> Terminal {
+    let mut round_weights = vec![Fq2::ZERO; 2 * point.len()];
+    let mut suffix = Fq2::ONE;
+    for (&at, pair) in point.iter().zip(round_weights.chunks_exact_mut(2)).rev() {
+        pair[0] = suffix * (Fq2::ONE - at.double());
+        pair[1] = suffix * at * (at - Fq2::ONE);
+        suffix = suffix * at;
+    }
+    let bridge_weights = mixes.map(|mix| Fq2::ZERO - suffix * mix);
+    Terminal {
+        value,
+        point,
+        weight,
+        round_weights,
+        bridge_weights,
+    }
+}
+
+fn combine_columns(columns: &[u64; COLUMNS], mixes: &[Fq2; COLUMNS]) -> Fq2 {
+    columns
+        .iter()
+        .zip(mixes)
+        .fold(Fq2::ZERO, |sum, (&column, &mix)| {
+            sum + mix.scale(u128::from(column))
+        })
+}
+
+impl Proof {
+    pub(super) fn write(&self, out: &mut Vec<u8>) {
+        for &column in &self.columns {
+            out.extend_from_slice(&column.to_le_bytes());
+        }
+        write_rounds(out, &self.rounds);
+    }
+
+    pub(super) fn read(input: &mut &[u8], log_bits: usize) -> Option<Self> {
+        let mut columns = [0; COLUMNS];
+        for column in &mut columns {
+            *column = u64::from_le_bytes(take(input)?);
+        }
+        Some(Self {
+            columns,
+            rounds: read_rounds(input, log_bits)?,
+        })
+    }
+}
+
+fn digits(value: Fp) -> [u32; LIMBS] {
+    let repr = value.to_repr();
+    std::array::from_fn(|limb| {
+        let bit = limb * LIMB_BITS;
+        let byte = bit / 8;
+        let word = u32::from_le_bytes(std::array::from_fn(|i| {
+            repr.as_ref().get(byte + i).copied().unwrap_or(0)
+        }));
+        (word >> (bit % 8)) & LIMB_MASK as u32
+    })
+}

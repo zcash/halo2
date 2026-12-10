@@ -14,7 +14,7 @@ use super::{
 
 struct Forest<'a> {
     shape: Shape,
-    images: &'a [Vec<F>; ARITHMETIC_FOLDS],
+    images: &'a [Vec<F>],
     witness: &'a Packed,
     columns: Vec<Vec<u64>>,
     internal: Vec<Vec<F>>,
@@ -65,7 +65,7 @@ impl PackedLayer {
 }
 
 impl<'a> Forest<'a> {
-    fn new(shape: Shape, images: &'a [Vec<F>; ARITHMETIC_FOLDS], witness: &'a Packed) -> Self {
+    fn new(shape: Shape, images: &'a [Vec<F>], witness: &'a Packed) -> Self {
         // Transpose groups of 64 columns into row masks. Grids with fewer
         // than eight columns can read the bits directly.
         let columns = if shape.columns() >= 8 {
@@ -141,10 +141,11 @@ impl<'a> Forest<'a> {
     ) {
         debug_assert!(ROWS <= 4 && CASES == 1 << ROWS);
         let width = self.shape.columns();
-        let cases = self
-            .images
-            .each_ref()
-            .map(|images| cases(rows.map(|row| images[row])));
+        let cases: [[F; CASES]; ARITHMETIC_FOLDS] = std::array::from_fn(|i| {
+            self.images
+                .get(i)
+                .map_or([F::ONE; CASES], |images| cases(rows.map(|row| images[row])))
+        });
         for block in 0..width.div_ceil(64) {
             let masks = rows.map(|row| self.mask(row, block));
             let cols = 64.min(width - 64 * block);
@@ -156,7 +157,7 @@ impl<'a> Forest<'a> {
                 for col in group..cols.min(group + 16) {
                     let pattern = (patterns & 15) as usize;
                     let start = block * 64 + col;
-                    for (fold, table) in cases.iter().enumerate() {
+                    for (fold, table) in cases[..self.images.len()].iter().enumerate() {
                         output[fold * width + start] = table[pattern];
                     }
                     patterns >>= 4;
@@ -257,7 +258,7 @@ impl<'a> Forest<'a> {
         indices: impl Fn(usize) -> [usize; 2] + Sync,
         combine: impl Fn(F, F) -> F + Sync,
     ) -> Vec<F> {
-        let width = self.shape.columns() * ARITHMETIC_FOLDS;
+        let width = self.shape.columns() * self.images.len();
         let mut output = vec![F::ZERO; rows * width];
         let scratch = || vec![F::ZERO; 2 * width];
         let fill = |scratch: &mut Vec<F>, (row, values): (usize, &mut [F])| {
@@ -285,7 +286,7 @@ impl<'a> Forest<'a> {
     }
 
     fn materialize_packed_rows(&self, layer: PackedLayer) -> Vec<F> {
-        let width = self.shape.columns() * ARITHMETIC_FOLDS;
+        let width = self.shape.columns() * self.images.len();
         let mut values = vec![F::ZERO; layer.rows(self.shape) * width];
         #[cfg(feature = "multicore")]
         let chunks = values.par_chunks_exact_mut(width);
@@ -309,7 +310,7 @@ impl<'a> Forest<'a> {
 
     fn packed_round(&self, layer: PackedLayer, point: &[F], send_one: bool) -> [F; 2] {
         let lane_log = self.shape.columns_log + FOLD_LOG;
-        let width = self.shape.columns() * ARITHMETIC_FOLDS;
+        let width = self.shape.columns() * self.images.len();
         let (lanes, rows) = point.split_at(lane_log);
         let mut low = equality_table(lanes);
         low.truncate(width);
@@ -317,7 +318,7 @@ impl<'a> Forest<'a> {
             low,
             high: equality_table(rows),
             send_one,
-            constant: lanes[lane_log - 2] * lanes[lane_log - 1],
+            constant: unit_lane_weight(&lanes[lane_log - FOLD_LOG..], self.images.len()),
         };
 
         let stride = weights.high.len();
@@ -352,7 +353,7 @@ impl<'a> Forest<'a> {
         base_row: impl Fn(usize) -> usize,
         cases: impl Fn([F; ROWS]) -> [F; CASES],
     ) -> Vec<F> {
-        let width = self.shape.columns() * ARITHMETIC_FOLDS;
+        let width = self.shape.columns() * self.images.len();
         let mut values = vec![F::ZERO; rows * width];
         for (row, output) in values.chunks_exact_mut(width).enumerate() {
             self.fill_leaf_row(output, offsets.map(|i| base_row(row) + i), &cases);
@@ -372,11 +373,13 @@ impl<'a> Forest<'a> {
             .into_par_iter()
             .enumerate()
             .map(|(row, &row_weight)| {
-                let cases = self.images.each_ref().map(|images| {
-                    std::array::from_fn::<_, 4, _>(|i| {
-                        let left = images[row + i * octant];
-                        let right = images[row + (i + 4) * octant];
-                        [F::ONE, left, right, left * right]
+                let cases: [[[F; 4]; 4]; ARITHMETIC_FOLDS] = std::array::from_fn(|fold| {
+                    self.images.get(fold).map_or([[F::ONE; 4]; 4], |images| {
+                        std::array::from_fn(|i| {
+                            let left = images[row + i * octant];
+                            let right = images[row + (i + 4) * octant];
+                            [F::ONE, left, right, left * right]
+                        })
                     })
                 });
                 let mut terms: [[ProductSum; 2]; ARITHMETIC_FOLDS] = Default::default();
@@ -391,7 +394,9 @@ impl<'a> Forest<'a> {
                         let patterns = masks.map(|[low, high]| {
                             (((low >> column) & 1) | (((high >> column) & 1) << 1)) as usize
                         });
-                        for (table, [endpoint, quadratic]) in cases.iter().zip(&mut terms) {
+                        for (table, [endpoint, quadratic]) in
+                            cases[..self.images.len()].iter().zip(&mut terms)
+                        {
                             let [a, b, c, d] = std::array::from_fn(|i| table[i][patterns[i]]);
                             let chosen = if end == 0 { a * c } else { b * d };
                             endpoint.add(weight, chosen);
@@ -399,8 +404,10 @@ impl<'a> Forest<'a> {
                         }
                     }
                 }
-                let mut result = [folds[ARITHMETIC_FOLDS], F::ZERO];
-                for (&fold_weight, [endpoint, quadratic]) in folds.iter().zip(terms) {
+                let mut result = [unit_lane_weight(fold_point, self.images.len()), F::ZERO];
+                for (&fold_weight, [endpoint, quadratic]) in
+                    folds.iter().zip(terms).take(self.images.len())
+                {
                     result[0] += endpoint.sum() * fold_weight;
                     result[1] += quadratic.sum() * fold_weight;
                 }
@@ -457,7 +464,7 @@ impl<'a> Forest<'a> {
                 // A pair of leaves expands as 1 + a*x + b*y + a*b*x*y.
                 // The ones cancel in the quadratic term. Both coefficients
                 // use the same weighted intersections for all integer folds.
-                let mut result = [fold_weights[ARITHMETIC_FOLDS], F::ZERO];
+                let mut result = [unit_lane_weight(fold_point, self.images.len()), F::ZERO];
                 for (&fold_weight, images) in fold_weights.iter().zip(self.images.iter()) {
                     let [left, left_other, right, right_other] = pairs.map(|rows| {
                         let [a, b] = rows.map(|row| images[row] + F::ONE);
@@ -546,7 +553,7 @@ impl<'a> Forest<'a> {
                     }
                 }
 
-                let mut result = [fold_weights[ARITHMETIC_FOLDS], F::ZERO];
+                let mut result = [unit_lane_weight(fold_point, self.images.len()), F::ZERO];
                 for (&fold_weight, images) in fold_weights.iter().zip(self.images.iter()) {
                     let coefficients = |rows: [usize; 4]| {
                         std::array::from_fn::<_, 4, _>(|i| {
@@ -605,7 +612,7 @@ impl<'a> Forest<'a> {
                 // the leading coefficient. The sums are shared by the folds.
                 let [left, right, ac, ad, bc, bd] = column_sums;
                 let endpoint_intersection = if end == 0 { ac } else { bd };
-                let mut result = [fold_weights[ARITHMETIC_FOLDS], F::ZERO];
+                let mut result = [unit_lane_weight(fold_point, self.images.len()), F::ZERO];
                 for (&fold_weight, images) in fold_weights.iter().zip(self.images.iter()) {
                     let [a, b, c, d] = rows.map(|r| images[r] + F::ONE);
                     let (l, r) = if end == 0 { (a, c) } else { (b, d) };
@@ -706,7 +713,7 @@ struct ExtraLanes {
 pub(super) fn reduce_witness_with_auxiliary(
     exchange: &mut Exchange<'_>,
     shape: Shape,
-    images: &[Vec<F>; ARITHMETIC_FOLDS],
+    images: &[Vec<F>],
     prover: Option<(&Packed, Vec<AuxiliaryTree>)>,
     mut point: Vec<F>,
     mut claim: Affine,
@@ -758,6 +765,12 @@ fn reduce_forest(
     mut extra: Option<&mut ExtraLanes>,
 ) -> Option<(Vec<F>, Affine)> {
     let column_and_fold = shape.columns_log + FOLD_LOG;
+    // The omitted lanes all have constant-one leaves. Only the prover
+    // materializes their complement.
+    let active_folds = forest
+        .as_ref()
+        .map_or(ARITHMETIC_FOLDS, |forest| forest.images.len());
+    let packed_lanes = Some((shape.columns_log, active_folds));
     let first_depth = usize::from(extra.is_some());
     for depth in 0..shape.rows_log {
         let branch = extra.as_ref().map(|e| e.coordinate);
@@ -867,11 +880,10 @@ fn reduce_forest(
         };
         let mut layer = FoldedLayer::new(children.as_deref_mut());
         for i in (column_and_fold..rounds).rev() {
-            let coefficients =
-                layer.coefficients(&point[..i], point[i] == F::ZERO, Some(shape.columns_log));
+            let coefficients = layer.coefficients(&point[..i], point[i] == F::ZERO, packed_lanes);
             layer.pending = Some(row_round(&mut point, i, coefficients)?);
         }
-        let mut padded = layer.pad(shape.columns());
+        let mut padded = layer.pad(shape.columns(), active_folds);
         if let Some(auxiliary) = auxiliary {
             let witness_lanes = padded.as_mut().unwrap();
             let width = shape.columns() * FOLD_LANES;
@@ -903,7 +915,7 @@ fn reduce_forest(
                 &mut claim,
                 &mut point,
                 0..column_and_fold,
-                Some(shape.columns_log),
+                packed_lanes,
             )?;
         }
         let (joined, next) =
@@ -983,11 +995,11 @@ impl<'a> FoldedLayer<'a> {
         claim: &mut Affine,
         point: &mut [F],
         coordinates: Range<usize>,
-        columns_log: Option<usize>,
+        packed_lanes: Option<(usize, usize)>,
     ) -> Option<()> {
         for i in coordinates.rev() {
             let y = point[i];
-            let coefficients = self.coefficients(&point[..i], y == F::ZERO, columns_log);
+            let coefficients = self.coefficients(&point[..i], y == F::ZERO, packed_lanes);
             let challenge = reduce_round(exchange, masks, claim, y, coefficients)?;
             self.pending = Some(challenge);
             point[i] = challenge;
@@ -999,10 +1011,10 @@ impl<'a> FoldedLayer<'a> {
         &mut self,
         tail: &[F],
         send_one: bool,
-        columns_log: Option<usize>,
+        packed_lanes: Option<(usize, usize)>,
     ) -> Option<[F; 2]> {
         let (left, right) = self.children.take()?;
-        let weights = RoundWeights::new(tail, send_one, columns_log);
+        let weights = RoundWeights::new(tail, send_one, packed_lanes);
         let (round, left, right) = if let Some(at) = self.pending {
             weights.fold_round(left, right, at)
         } else {
@@ -1012,12 +1024,12 @@ impl<'a> FoldedLayer<'a> {
         Some(round)
     }
 
-    /// The fourth fold lane stays implicit until only one row remains.
+    /// Unused fold lanes stay implicit until only one row remains.
     /// Apply the last row challenge and restore the unit entries before
     /// reducing the fold and column coordinates.
-    fn pad(self, columns: usize) -> Option<Vec<F>> {
+    fn pad(self, columns: usize, active_folds: usize) -> Option<Vec<F>> {
         let (left, right) = self.children?;
-        let active = columns * ARITHMETIC_FOLDS;
+        let active = columns * active_folds;
         let width = columns * FOLD_LANES;
         let mut padded = vec![F::ONE; 2 * width];
         for (row, child) in padded.chunks_exact_mut(width).zip([left, right]) {
@@ -1074,6 +1086,15 @@ fn add_round([a, b]: [F; 2], [c, d]: [F; 2]) -> [F; 2] {
     [a + c, b + d]
 }
 
+fn unit_lane_weight(fold_point: &[F], active_folds: usize) -> F {
+    debug_assert!(matches!(active_folds, 2 | 3));
+    if active_folds == 2 {
+        fold_point[1]
+    } else {
+        fold_point[0] * fold_point[1]
+    }
+}
+
 struct RoundWeights {
     low: Vec<F>,
     high: Vec<F>,
@@ -1082,10 +1103,10 @@ struct RoundWeights {
 }
 
 impl RoundWeights {
-    fn new(tail: &[F], send_one: bool, columns_log: Option<usize>) -> Self {
-        let row_log = columns_log.unwrap_or(0) + FOLD_LOG;
-        let row_round = columns_log.is_some() && tail.len() >= row_log;
-        let columns_log = columns_log.unwrap_or(0);
+    fn new(tail: &[F], send_one: bool, packed_lanes: Option<(usize, usize)>) -> Self {
+        let (columns_log, active_folds) = packed_lanes.unwrap_or((0, ARITHMETIC_FOLDS));
+        let row_log = columns_log + FOLD_LOG;
+        let row_round = packed_lanes.is_some() && tail.len() >= row_log;
         let mut split = tail.len().div_ceil(2);
         if row_round && split > columns_log && split < row_log {
             // Keep both fold coordinates on the same side of the split.
@@ -1101,14 +1122,14 @@ impl RoundWeights {
             } else {
                 (&mut high, 1 << (row_log - split))
             };
-            let active = width / FOLD_LANES * ARITHMETIC_FOLDS;
+            let active = width / FOLD_LANES * active_folds;
             let rows = weights.len() / width;
             for row in 1..rows {
                 let start = row * width;
                 weights.copy_within(start..start + active, row * active);
             }
             weights.truncate(rows * active);
-            tail[columns_log] * tail[columns_log + 1]
+            unit_lane_weight(&tail[columns_log..row_log], active_folds)
         } else {
             F::ZERO
         };
@@ -1280,7 +1301,8 @@ mod tests {
                 let point: Vec<_> = (0..columns_log + FOLD_LOG + row_log)
                     .map(|i| F::from_bits((i + 1) as u128 * 0x39f2_b4c6_ad72))
                     .collect();
-                let weights = RoundWeights::new(&point, false, Some(columns_log));
+                let weights =
+                    RoundWeights::new(&point, false, Some((columns_log, ARITHMETIC_FOLDS)));
                 let dense = equality_table(&point);
                 let mut active = dense
                     .chunks_exact(width * FOLD_LANES)
@@ -1418,7 +1440,8 @@ mod tests {
                 let (left, right) = packed.split_at(packed.len() / 2);
                 for send_one in [false, true] {
                     let point = &tail[..tail.len() - 1];
-                    let weights = RoundWeights::new(point, send_one, Some(columns_log));
+                    let weights =
+                        RoundWeights::new(point, send_one, Some((columns_log, ARITHMETIC_FOLDS)));
                     assert_eq!(
                         forest.packed_round(layer, point, send_one),
                         weights.evaluate(left, right)
