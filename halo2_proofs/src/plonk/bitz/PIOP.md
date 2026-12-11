@@ -1,99 +1,141 @@
 # BitZ + BEEP proof flow
 
-The prover and verifier share a key compiled once from the Halo2 layout. Both receive the public instance, and the prover supplies private advice.
+The prover and verifier share a key compiled from the Halo 2 circuit layout.
+Both receive the public instance. For each proof, synthesis retains the advice
+cells read by the compiled relation. The prover packs the resulting witness
+into bits.
 
-Pallas is the field for circuit arithmetic. The packed witness commitment and its opening use the binary field $\mathbb{F}_{2^{128}}$. Expand each stage to see what changes hands and what the verifier checks.
+Pallas handles the circuit arithmetic. The masked Recovery bit sumcheck uses
+$\mathbb{F}_{q^2}$ with $q = 2^{64} - 59$. The binary hash checks, GKR, ring
+switching, and BEEP use $\mathbb{F}_{2^{128}}$.
 
 ```mermaid
 sequenceDiagram
     participant P as Prover
     participant V as Verifier
     Note over P,V: Compiled relation key and public instance
-    P->>V: Witness Merkle root and binding evaluations
-    Note over P,V: Derive circuit challenges with Fiat-Shamir
-    P->>V: Pallas gate, lookup, and bit sumcheck messages
-    Note right of V: Check claimed Pallas evaluation
-    opt Key includes a binary circuit
-        P->>V: Binary gate sumcheck messages
-    end
-    P->>V: Integer folds and GKR product checks
-    P->>V: Binary sumcheck and ring-switch slice claims
-    P->>V: BEEP fold messages, authenticated rows, final message
-    Note right of V: Check opening and recompose the Pallas evaluation
+    P->>V: Witness Merkle root, mixer seed, and binding evaluations
+    P->>V: Masked Pallas gate sumcheck
+    P->>V: Masked bridge column sums and fp64 bit sumcheck
+    P->>V: Masked integer row folds and Pallas bridge quotient
+    Note over P,V: Sample three fingerprint primes
+    P->>V: Masked congruence quotients and GKR product checks
+    P->>V: Masked binary hash sumcheck
+    P->>V: Binary opening sumcheck and ring-switch slice claims
+    P->>V: BEEP fold messages and authenticated openings
+    Note right of V: Authenticate the packed-witness claim
 ```
 
-Fiat–Shamir gives both sides the same challenges from the transcript. The arrows show the order in which the verifier reads the proof messages.
+The diagram follows the main proof messages for masked Recovery. Fiat–Shamir
+gives both sides the same challenges from the transcript.
 
 <details>
 <summary>Witness commitment</summary>
 
 | Prover | Verifier |
 | --- | --- |
-| Materializes the circuit witness. Packs groups of 128 bits into binary-field elements, Reed–Solomon encodes the interleaved message, and builds a BLAKE3 Merkle tree. Sends its root and the witness binding evaluations. | Absorbs the root, binding evaluations, and public instance into the circuit transcript. Saves the root and evaluations for the final opening. |
+| Packs groups of 128 witness bits into binary-field elements. In masked profiles, includes the pads and masks the message before encoding. Reed–Solomon encodes the interleaved message and builds a BLAKE3 Merkle tree. Sends its root and two binding evaluations, with the public mixer seed for the compact mask. | Absorbs the public instance, root, and binding data before deriving circuit challenges. Saves the root and evaluations for the final opening. |
 
-The binding evaluations are claims at points derived from the root. BEEP authenticates them against the same committed message.
+The binding points are derived from the root and opening profile, including the
+mixer seed when present. BEEP authenticates the two evaluations against the same
+commitment.
 
 [Commitment](pcs/commitment.rs) · [Witness binding](pcs/beep.rs)
 
 </details>
 
 <details>
-<summary>Pallas gate, lookup, and bit sumchecks</summary>
+<summary>Pallas gates, lookups, and the bit sumcheck</summary>
 
-| Prover | Verifier |
-| --- | --- |
-| Randomly batches circuit equations. Reduces products with sumcheck and proves indexed lookups where present. Projects the terminal claims onto the packed witness bits. Sends the bit sumcheck rounds and the claimed witness evaluation $v = W_p(r)$. | Replays the product and lookup reductions. Recomputes the public bit weights. At the bit sumcheck endpoint, checks that the weight evaluation at $r$ times $v$ gives the reduced claim. |
+The prover batches the Pallas equations and uses sumcheck to reduce the gate
+products. This leaves a claim about a weighted sum of the values in the packed
+witness slots. The native path projects that claim onto the bits and runs a
+Pallas bit sumcheck. With a clear bit sumcheck, the prover sends
+$v = W_p(r)$, where $W_p$ is the multilinear extension of the witness bits over
+Pallas. The verifier checks the sumcheck endpoint using $v$ and the public weight
+evaluation, and the opening authenticates $v$.
 
-Here $W_p$ is the multilinear extension of the witness bits over Pallas. The later opening binds $v$ to the committed bits.
-
-Key generation recognizes two fixed table formats with declared key positions:
-`(index, x, y)` with exactly `[0]`, and `(1, index, x, y)` with exactly `[0, 1]`
-and an additional all-zero disabled row. The declaration only selects a candidate:
-all tuples are validated, and every ten-bit index must occur exactly once. The
-proof uses the circuit's own `x` and `y` values. Lookup inputs share a group only
-when both the complete tuple sets and declared key positions match. Unkeyed
-lookups, other declarations, and other tables keep their existing membership checks.
+`lookup_with_key` marks the positions whose values together identify a table
+tuple. Membership covers the complete tuple. At key generation, Hinoki
+validates the indexed table after deduplicating identical tuples. It recognizes two forms.
+The plain table `(index, x, y)` declares key positions `[0]` and contains one
+tuple for each index from 0 through 1023. The tagged table
+`(enabled, index, x, y)` declares `[0, 1]` and contains one enabled tuple for
+each index and one all-zero disabled tuple. Enabled tuples have a tag of 1.
+Row order is immaterial. Lookups
+share a group only when their complete tuple sets and declared key positions
+match. Tables outside those two formats use the general membership checks.
 
 Native Hinoki uses LogUp for these indexed tables. In Recovery with separate
 binary columns, the compiler splits the ten-bit index into groups of three,
-three, and four bits. It commits to products within each group and checks the
-selected coordinates in the Pallas gate sumcheck using one coefficient table
-shared by all queries.
+three, and four bits. It commits to products within each group and uses the
+factored Pallas gate sumcheck to check the selected coordinates. Queries to the
+same table share the selection coefficients.
 
-The Recovery bit sumcheck uses the quadratic extension of the fp64 field
-$\mathbb{F}_q$ with $q = 2^{64} - 59$. Prime fingerprints bind the fp64 claim
-to the Pallas claim through bounded integer column sums.
+For Recovery, the prover splits the Pallas weights and the corresponding
+witness slot values into 20-bit digits. It multiplies the digits and collects
+terms at each power of $2^{20}$ into bounded integer sums. The prover announces
+these bridge column sums XORed with committed pads. The verifier absorbs the
+announcements and derives weights to batch the sums in $\mathbb{F}_{q^2}$.
+The masked fp64 bit sumcheck reduces that batched claim to a witness evaluation
+claim in the extension field. The opening checks the terminal claim and links
+the bridge column sums back to Pallas.
 
-[Circuit proof and verifier](proof.rs) · [Bit sumcheck](proof/bit_sumcheck.rs) · [Indexed lookup reduction](proof/lookup.rs)
+[Circuit proof](proof.rs) · [Lookup key declaration](../circuit.rs) · [Table validation](circuit/relation.rs) · [Factored lookup checks](circuit/relation/split_lookup.rs) · [fp64 bit sumcheck](proof/fp64/bits.rs)
 
 </details>
 
 <details>
 <summary>Optional binary circuit</summary>
 
-At key generation the application specifies binary gates and binds groups of bits to
-Halo2 cells. The prover supplies the private binary inputs, not the gates or bindings.
-A Pallas equality checks each binding against a view of the committed bits. A separate
-sumcheck checks the binary gates and reduces their terminal evaluations to a claim on
-those same bits. The verifier combines that claim with the GKR claim in the shared
-opening; it does not accept an independently committed binary witness.
+At key generation the application specifies the binary gates and binds groups
+of bits to Halo 2 cells. The prover supplies the private binary inputs.
+The native layout checks the bindings with Pallas equalities. Recovery's
+separated layout checks them as bit equalities in the binary opening. Selected
+wrapping word additions use Pallas equations. The hash-only bits skip the
+fp64 bit sumcheck and the arithmetic row folds and GKR. They share the packed
+commitment with the arithmetic bits.
 
-[Binary circuit](circuit/binary.rs) · [Binary sumcheck](proof/binary.rs)
+A standalone binary hash sumcheck runs before the integer folds. The masked
+binary hash sumcheck used by Recovery runs after the arithmetic GKR reduction.
+Both reduce the hash checks to a claim on the committed bits, which is batched
+with the arithmetic claim before ring switching.
+
+[Binary circuit](circuit/binary.rs) · [Separated layout](circuit/relation/separated.rs) · [Binary sumcheck](proof/binary.rs)
 
 </details>
 
 <details>
-<summary>BitZ integer folds and GKR</summary>
+<summary>BitZ integer folds, fingerprints, and GKR</summary>
 
-| Prover | Verifier |
-| --- | --- |
-| Splits each Pallas row weight into three integer digits. Sends a weighted sum of the bits in each column for each digit. Uses GKR sumchecks down the corresponding product trees. | Checks the fold bounds and exponentiates the claimed sums to obtain claimed product roots. Replays the GKR sumchecks against those roots and derives a weighted binary-field claim on the witness bits. |
+The native path lifts each Pallas row weight to its canonical integer and
+splits it into three radix-$2^{86}$ digits. The fp64 path lifts the two
+base-field coordinates of each $\mathbb{F}_{q^2}$ row weight to integers.
+Each arithmetic witness column has one fold sum for each digit or coordinate.
 
-For digit weights $d_i$ and witness bits $b_i$ in a column, the fold is $s = \sum_i d_i b_i$. The product tree has leaves $1+(g^{d_i}-1)b_i$, so its claimed root is $g^s$. A zero bit contributes $1$ and a one bit contributes $g^{d_i}$.
+Given integer weights $d_i$ and witness bits $b_i$ in a column, the fold is
+$s = \sum_i d_i b_i$. The product tree has leaves $1+(g^{d_i}-1)b_i$, so its
+claimed root is $g^s$. A zero bit contributes $1$ and a one bit contributes
+$g^{d_i}$. The fold bound keeps $s$ below the multiplicative group order
+$2^{128}-1$. In the clear native path, the verifier checks the Pallas recomposition
+before verifying the shared opening. Masked native profiles check it with
+auxiliary products over committed pads.
 
-After the shared opening succeeds, the verifier recombines the digit folds and column weights in Pallas and checks that the result equals $v$.
+In Recovery, the prover announces the row fold sums XORed with their pads.
+The bridge column sums from before the bit sumcheck also have to recompose
+the Pallas claim, including its mask corrections. The prover binds a masked
+quotient for the multiple of the Pallas modulus in the lifted integer
+equation. This fixes the integer residual before both sides derive three
+distinct 64-bit primes from the transcript. Each prime gives a fingerprint
+of the same equality. Two further congruences check the fp64 terminal claim by
+recombining the row folds with the column weights and mask corrections, one
+congruence per base-field coordinate.
 
-[Integer reduction](pcs.rs) · [GKR sumchecks](pcs/gkr.rs) · [Pallas recomposition](proof.rs)
+Masked GKR batches the row-fold products and the auxiliary product checks
+for those congruences. It reduces them to a binary-field weighted sum of
+witness and pad bits for the shared opening.
+
+[Native integer reduction](pcs.rs) · [fp64 opening](pcs/fp64.rs) · [Prime fingerprints](fp64/fingerprint.rs) · [GKR](pcs/gkr.rs)
 
 </details>
 
@@ -102,7 +144,7 @@ After the shared opening succeeds, the verifier recombines the digit folds and c
 
 | Prover | Verifier |
 | --- | --- |
-| Reduces the GKR bit claim to a binary multilinear evaluation and sends the packed-witness slice evaluations. | Replays the binary sumcheck and reconstructs its endpoint from the slices. Randomly batches the slices into one inner-product claim over the committed 128-bit words. |
+| Runs a binary opening sumcheck on the batched claim from GKR and any binary circuit. Sends the packed-witness slice evaluations. | Replays the sumcheck and reconstructs its endpoint from the slices. Randomly batches the slices into one inner-product claim over the committed 128-bit words. |
 
 [Ring switch](pcs/ring_switch.rs) · [Shared opening](pcs.rs)
 
@@ -113,7 +155,10 @@ After the shared opening succeeds, the verifier recombines the digit folds and c
 
 | Prover | Verifier |
 | --- | --- |
-| Supplies fold and evaluation messages for the packed inner product. Commits to the intermediate folded message. Reveals sampled codeword rows with Merkle multiproofs and sends the final folded message. | Replays the folds, challenge sampling, and proof-of-work checks. Authenticates the sampled rows against the commitments and checks their fold consistency. Evaluates the final inner product and binds the initial binding evaluations to the same oracle. |
+| Supplies fold and evaluation messages for the packed inner product. Commits to the intermediate folded message and sends the final folded message. Supplies the sampled codeword values and Merkle multiproofs at each level. | Replays the folds, challenge sampling, and proof-of-work checks. Authenticates the sampled rows and checks that they fold consistently. Computes the final inner product directly. This also authenticates the two initial binding evaluations. |
+
+The final folded message lets the verifier reconstruct one lane of each row
+sampled at the final level before checking the Merkle multiproof.
 
 [BEEP opening](pcs/beep.rs)
 
@@ -154,7 +199,11 @@ carries the public mixer seed, which is bound into the transcript before
 the circuit reductions. Salted commitments encode one coset at a time and
 regenerate queried rows for the opening.
 
+The masked fp64 proof uses the compact BEEP embedding with committed pads
+for the Pallas reductions, fp64 bit sumcheck, bridge sums, row folds,
+quotients, GKR, and binary hash checks.
+
 These profiles are experimental. The full transcript still needs a
 composed zero-knowledge and soundness argument.
 
-[BEEP masks](pcs/beep/masking.rs) · [GKR masks](pcs/gkr/masking.rs) · [Ring-switch masks](pcs/trace.rs) · [Private integer folds](pcs/private_folds.rs) · [Pallas masks](proof/masked_pallas.rs)
+[BEEP masks](pcs/beep/masking.rs) · [Compact BEEP embedding](pcs/beep/compact.rs) · [GKR masks](pcs/gkr/masking.rs) · [Ring-switch masks](pcs/trace.rs) · [Private integer folds](pcs/private_folds.rs) · [Pallas masks](proof/masked_pallas.rs)
