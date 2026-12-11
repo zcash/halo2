@@ -6,7 +6,7 @@ use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
     binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
     circuit::{
-        binary::Affine,
+        binary::{Affine, Wire},
         relation::{BoundBits, SeparatedBinary},
     },
     pcs::{CircuitMasks, Exchange, MaskState, MaskedCircuit, Shape, SumClaimGf},
@@ -459,12 +459,16 @@ impl Projection<'_> {
 
 fn accumulate(
     relation: &BinaryCircuit,
-    coefficients: &mut Projection<'_>,
+    coefficients: &mut [Gf],
+    derived: &mut [Gf],
     affine: &Affine,
     weight: Gf,
 ) -> Gf {
-    for slot in relation.slots(affine) {
-        coefficients.add(slot, weight);
+    for wire in relation.wires(affine) {
+        match wire {
+            Wire::Witness(slot) => coefficients[slot as usize] += weight,
+            Wire::Derived(index) => derived[index as usize] += weight,
+        }
     }
     if affine.constant() {
         weight
@@ -492,19 +496,16 @@ fn project(
         return None;
     }
     let columns = first / rows..end.div_ceil(rows);
-    let mut coefficients = Projection {
-        rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
-        row_log: shape.log_rows(),
-        first_bit: columns.start * rows,
-        binary_start: start,
-        placement,
-    };
+    // Sum contributions to each circuit slot before projecting the slots
+    // to packed addresses. Multiple forms often reference the same slot.
+    let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
+    let mut derived = vec![Gf::ZERO; relation.derived.len()];
     let mut product_weights = match weights {
         GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
         GateWeights::Factored { .. } => GateWeights::factored(point),
     };
-    // Apply eta once to the product weights. For factored weights the
-    // scalar only needs to be applied to one of the two short tables.
+    // Both product projections use eta times the product equality weight.
+    // Apply eta once to one factor of the short table when it is factored.
     let scaled = match &mut product_weights {
         GateWeights::Dense(table) => table,
         GateWeights::Factored { hi, .. } => hi,
@@ -513,20 +514,56 @@ fn project(
     let mut product = 0;
     for (i, gate) in relation.gates.iter().enumerate() {
         let weight = weights.at(i);
-        coefficients.add(gate.output, weight);
-        target += accumulate(relation, &mut coefficients, &gate.linear, weight);
+        binary_coefficients[gate.output as usize] += weight;
+        target += accumulate(
+            relation,
+            &mut binary_coefficients,
+            &mut derived,
+            &gate.linear,
+            weight,
+        );
         if let Some([left, right]) = &gate.product {
             debug_assert_eq!(relation.products[product] as usize, i);
             let product_weight = product_weights.at(product);
-            target += accumulate(relation, &mut coefficients, left, product_weight);
             target += accumulate(
                 relation,
-                &mut coefficients,
+                &mut binary_coefficients,
+                &mut derived,
+                left,
+                product_weight,
+            );
+            target += accumulate(
+                relation,
+                &mut binary_coefficients,
+                &mut derived,
                 right,
                 product_weight * (eta * weight),
             );
             product += 1;
         }
+    }
+    // Substitute each derived definition once in reverse construction order.
+    for (i, affine) in relation.derived.iter().enumerate().rev() {
+        let weight = derived[i];
+        target += accumulate(
+            relation,
+            &mut binary_coefficients,
+            &mut derived,
+            affine,
+            weight,
+        );
+    }
+    drop(derived);
+
+    let mut coefficients = Projection {
+        rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
+        row_log: shape.log_rows(),
+        first_bit: columns.start * rows,
+        binary_start: start,
+        placement,
+    };
+    for (slot, weight) in binary_coefficients.into_iter().enumerate() {
+        coefficients.add(slot as u32, weight);
     }
     if let Some((placement, transcript)) = separated {
         // Draw independent coefficients after the witness commitment. The
