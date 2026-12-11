@@ -7,7 +7,7 @@ use ff::{Field, FromUniformBytes, PrimeField};
 use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
-use super::codec::take;
+use super::proof_encoding::take;
 use crate::{
     multicore::TheBestReduce,
     plonk::bitz::{binary_field::F128, transcript::Blake3Transcript},

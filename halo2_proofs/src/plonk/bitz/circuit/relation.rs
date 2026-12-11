@@ -1,9 +1,9 @@
 //! Lift the Halo2 layout to equations over Pallas itself.
 
-mod separated;
+mod separated_binary;
 mod split_lookup;
 
-pub(in crate::plonk::bitz) use separated::{BoundBits, SeparatedBinary};
+pub(in crate::plonk::bitz) use separated_binary::{BoundBits, SeparatedBinary};
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -714,10 +714,10 @@ impl Compiler {
     fn emit_word_addition(
         &mut self,
         offset: usize,
-        add: &super::binary::word::Addition,
+        add: &super::binary_circuit::word_additions::Addition,
         words: &mut BTreeMap<(usize, usize), Var>,
     ) -> Result<(), &'static str> {
-        use super::binary::word::Bit;
+        use super::binary_circuit::word_additions::Bit;
 
         let mut equation = Poly::default();
         for input in add.inputs() {

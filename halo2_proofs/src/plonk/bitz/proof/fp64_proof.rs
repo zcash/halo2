@@ -3,8 +3,6 @@
 //! column sums. A shared masked GKR and BEEP opening authenticates the
 //! bridge, the prime fingerprints, and the binary hash constraints.
 
-mod bits;
-
 use std::fmt;
 
 use pasta_curves::pallas::Base as Fp;
@@ -12,18 +10,21 @@ use pasta_curves::pallas::Base as Fp;
 use crate::plonk::{
     bitz::{
         circuit::relation::{Packed, Relation},
-        fp64::COLUMNS,
-        pcs::{fp64, BinaryMasks, Binding, CommittedWitness, Opening, PairedProof, Root},
+        fp64_field::Fq2,
+        pcs::{
+            fp64_opening::{self, COLUMNS},
+            BinaryMasks, Binding, CommittedWitness, Opening, PairedProof, Root,
+        },
         BinaryCircuit, InstanceShape, OpeningProfile,
     },
     Circuit, ConstraintSystem,
 };
 
 use super::{
-    assemble,
-    codec::{read_stream, take, write_stream},
-    debug_error, masked_pallas, stage,
-    sumcheck::{arity, check_work, grind},
+    assemble, debug_error, fp64_bit_sumcheck, masked_pallas,
+    proof_encoding::{read_stream, take, write_stream},
+    stage,
+    sumcheck::{arity, check_work, eq_table, grind},
     Key,
 };
 
@@ -34,8 +35,8 @@ const TRANSCRIPT_TAG: &[u8] = b"Halo2 BitZ masked Akita bridge v1";
 pub struct Fp64Key {
     native: Key,
     pallas: masked_pallas::Layout,
-    bits: bits::Layout,
-    opening: fp64::Layout,
+    bits: fp64_bit_sumcheck::Layout,
+    opening: fp64_opening::Layout,
 }
 
 /// Experimental fp64 proof, including the shared packed witness opening.
@@ -44,7 +45,7 @@ pub struct Fp64Proof {
     binding: Binding,
     nonce: u64,
     pallas: Vec<u8>,
-    bits: bits::Proof,
+    bits: fp64_bit_sumcheck::Proof,
     opening: PairedProof,
 }
 
@@ -94,7 +95,7 @@ impl Fp64Key {
             .masks_pallas_arithmetic()
             .ok_or("fp64 requires masked Pallas gates")?;
         native.chunks = None;
-        let bits = bits::Layout::new(&native.relation, native.shape.log_bits())
+        let bits = fp64_bit_sumcheck::Layout::new(&native.relation, native.shape.log_bits())
             .ok_or("fp64 bridge column bound exceeds the small field")?;
         let active_columns =
             native
@@ -107,7 +108,7 @@ impl Fp64Key {
                         .div_ceil(native.shape.rows())
                         .max(1)
                 });
-        let opening = fp64::Layout::new(
+        let opening = fp64_opening::Layout::new(
             native.shape,
             native.relation.bits,
             pallas,
@@ -285,12 +286,13 @@ impl Fp64Key {
     }
 }
 
-use crate::plonk::bitz::fp64::field::Fq2;
-
-fn opening_weights(key: &Key, terminal: &bits::Terminal) -> ([Vec<u128>; 2], Vec<Fq2>) {
+fn opening_weights(
+    key: &Key,
+    terminal: &fp64_bit_sumcheck::Terminal,
+) -> ([Vec<u128>; 2], Vec<Fq2>) {
     let (row, col) = terminal.point.split_at(key.shape.log_rows());
-    let row = bits::eq_table(row);
-    let columns = bits::eq_table(col)
+    let row = eq_table(row);
+    let columns = eq_table(col)
         .into_iter()
         .map(|w| w * terminal.weight)
         .collect();
@@ -302,13 +304,13 @@ fn opening_weights(key: &Key, terminal: &bits::Terminal) -> ([Vec<u128>; 2], Vec
 }
 
 fn open_claim<'a>(
-    bits: &'a bits::Proof,
-    terminal: &'a bits::Terminal,
+    bits: &'a fp64_bit_sumcheck::Proof,
+    terminal: &'a fp64_bit_sumcheck::Terminal,
     pallas: &'a masked_pallas::Claim,
     rows: &'a [Vec<u128>; 2],
     columns: &'a [Fq2],
-) -> fp64::Claim<'a> {
-    fp64::Claim {
+) -> fp64_opening::Claim<'a> {
+    fp64_opening::Claim {
         rows,
         columns,
         terminal: terminal.value,
@@ -344,7 +346,7 @@ impl Fp64Proof {
             },
             nonce: u64::from_le_bytes(take(&mut bytes)?),
             pallas: read_stream(&mut bytes)?,
-            bits: bits::Proof::read(&mut bytes, key.native.shape.log_bits())?,
+            bits: fp64_bit_sumcheck::Proof::read(&mut bytes, key.native.shape.log_bits())?,
             opening: PairedProof {
                 reduction: read_stream(&mut bytes)?,
                 opening: read_stream(&mut bytes)?,

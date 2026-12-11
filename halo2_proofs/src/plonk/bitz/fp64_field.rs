@@ -2,7 +2,7 @@
 
 use std::ops::{Add, Mul, Sub};
 
-use super::super::transcript::Blake3Transcript;
+use super::transcript::Blake3Transcript;
 
 pub(in crate::plonk::bitz) const MODULUS: u64 = u64::MAX - 58;
 const RADIX_RESIDUE: u64 = MODULUS.wrapping_neg();

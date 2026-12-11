@@ -1,4 +1,4 @@
-//! Reduce the batched Pallas constraints to an evaluation of the packed witness bits.
+//! Packed witness bit sumcheck kernels for the Pallas and fp64 proofs.
 
 use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
@@ -11,7 +11,7 @@ use crate::{
     multicore::TheBestReduce,
     plonk::bitz::{
         circuit::relation::{Packed, Relation, WordShape},
-        fp64::field::Fq2,
+        fp64_field::Fq2,
         transcript::Blake3Transcript,
     },
 };

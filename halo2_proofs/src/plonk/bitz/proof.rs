@@ -1,14 +1,17 @@
 //! The Pallas PIOP checks the compiled circuit relation and opens its packed witness.
 
-pub(super) mod binary;
 #[cfg(test)]
-mod binary_tests;
+mod binary_circuit_tests;
+pub(super) mod binary_sumcheck;
 mod bit_sumcheck;
-mod codec;
 mod factored_sumcheck;
-pub(super) mod fp64;
-mod lookup;
+mod fp64_bit_sumcheck;
+pub(super) mod fp64_proof;
+mod indexed_lookup;
+#[cfg(test)]
+mod indexed_lookup_tests;
 pub(super) mod masked_pallas;
+mod proof_encoding;
 mod sumcheck;
 
 use std::fmt;
@@ -26,7 +29,7 @@ use pasta_curves::pallas::Base as Fp;
 use crate::multicore::TheBestReduce;
 
 use self::{
-    binary::BinaryProof,
+    binary_sumcheck::BinaryProof,
     bit_sumcheck::BitChunks,
     sumcheck::{
         absorb, arity, check_work, combine, eq_table, grind, prove_dot, replay, sample, sample_eq,
@@ -37,8 +40,8 @@ use self::{
 use crate::plonk::bitz::{
     circuit::relation::{linear_value, Product, Relation, Value},
     pcs::{
-        digits, private_folds, ArithmeticClaim, BinaryMasks, Binding, CommittedWitness,
-        MaskedCircuit, Opening, PairedProof, Policy, Root, RowExponents, Shape,
+        integer_folds::digits, masked_pallas_folds, ArithmeticClaim, BinaryMasks, Binding,
+        CommittedWitness, MaskedCircuit, Opening, PairedProof, Policy, Root, RowExponents, Shape,
     },
     transcript::Blake3Transcript,
     BinaryCircuit, InstanceShape,
@@ -104,7 +107,7 @@ enum PallasProof {
 struct ClearPallasProof {
     linear: Fp,
     products: ProductProof,
-    lookups: Vec<lookup::Proof>,
+    lookups: Vec<indexed_lookup::Proof>,
     combine_nonce: u64,
 }
 
@@ -305,8 +308,13 @@ impl Key {
         let shape = Shape::new(log_rows, log_columns).ok_or("invalid BitZ witness shape")?;
         let private = if private_folds {
             Some(
-                private_folds::Layout::new(shape, witness_bits, pallas_bits, pallas_arithmetic)
-                    .ok_or("invalid padded BitZ opening shape")?,
+                masked_pallas_folds::Layout::new(
+                    shape,
+                    witness_bits,
+                    pallas_bits,
+                    pallas_arithmetic,
+                )
+                .ok_or("invalid padded BitZ opening shape")?,
             )
         } else {
             None
@@ -362,7 +370,7 @@ impl Key {
             None => first.checked_add(1).ok_or("invalid BEEP parameters")?,
         };
         let packed_log = private
-            .map_or(shape, private_folds::Layout::opening_shape)
+            .map_or(shape, masked_pallas_folds::Layout::opening_shape)
             .log_packed_len();
         let second_fold_log = profile.recursive_k;
         let rates = [first, second];
@@ -394,13 +402,13 @@ impl Key {
     fn masks_pallas_bits(&self) -> bool {
         self.binary_masks
             .and_then(BinaryMasks::private_folds)
-            .is_some_and(private_folds::Layout::masks_pallas_bits)
+            .is_some_and(masked_pallas_folds::Layout::masks_pallas_bits)
     }
 
     fn masks_pallas_arithmetic(&self) -> Option<masked_pallas::Layout> {
         self.binary_masks
             .and_then(BinaryMasks::private_folds)
-            .and_then(private_folds::Layout::pallas_arithmetic)
+            .and_then(masked_pallas_folds::Layout::pallas_arithmetic)
     }
 
     fn ordinary_binary_proof(&self) -> bool {
@@ -726,7 +734,7 @@ impl Key {
             .relation
             .lookups
             .iter()
-            .map(|lookup| lookup::Proof::prove(lookup, values, transcript))
+            .map(|lookup| indexed_lookup::Proof::prove(lookup, values, transcript))
             .collect::<Option<Vec<_>>>()
             .ok_or("indexed lookup reduction failed")?
             .into_iter()
@@ -741,7 +749,7 @@ impl Key {
             .project_products(linear, &products, &product_point, eta, batch)
             .ok_or("wrong Pallas sumcheck mode")?;
         let claim = claim
-            + lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)
+            + indexed_lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)
                 .ok_or("invalid indexed lookup claim")?;
         Ok((
             ClearPallasProof {
@@ -799,8 +807,8 @@ impl Key {
         let eta = sample(transcript);
         let initial =
             self.project_products(proof.linear, &proof.products, &product_point, eta, batch)?;
-        let initial =
-            initial + lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)?;
+        let initial = initial
+            + indexed_lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)?;
         Some(initial)
     }
 

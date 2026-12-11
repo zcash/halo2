@@ -81,7 +81,7 @@ The masked fp64 bit sumcheck reduces that batched claim to a witness evaluation
 claim in the extension field. The opening checks the terminal claim and links
 the bridge column sums back to Pallas.
 
-[Circuit proof](proof.rs) · [Lookup key declaration](../circuit.rs) · [Table validation](circuit/relation.rs) · [Factored lookup checks](circuit/relation/split_lookup.rs) · [fp64 bit sumcheck](proof/fp64/bits.rs)
+[Circuit proof](proof.rs) · [Lookup key declaration](../circuit.rs) · [Table validation](circuit/relation.rs) · [Factored lookup checks](circuit/relation/split_lookup.rs) · [fp64 bit sumcheck](proof/fp64_bit_sumcheck.rs)
 
 </details>
 
@@ -101,7 +101,7 @@ binary hash sumcheck used by Recovery runs after the arithmetic GKR reduction.
 Both reduce the hash checks to a claim on the committed bits, which is batched
 with the arithmetic claim before ring switching.
 
-[Binary circuit](circuit/binary.rs) · [Separated layout](circuit/relation/separated.rs) · [Binary sumcheck](proof/binary.rs)
+[Binary circuit](circuit/binary_circuit.rs) · [Separated layout](circuit/relation/separated_binary.rs) · [Binary sumcheck](proof/binary_sumcheck.rs)
 
 </details>
 
@@ -135,7 +135,7 @@ Masked GKR batches the row-fold products and the auxiliary product checks
 for those congruences. It reduces them to a binary-field weighted sum of
 witness and pad bits for the shared opening.
 
-[Native integer reduction](pcs.rs) · [fp64 opening](pcs/fp64.rs) · [Prime fingerprints](fp64/fingerprint.rs) · [GKR](pcs/gkr.rs)
+[Native integer reduction](pcs/integer_folds.rs) · [fp64 opening](pcs/fp64_opening.rs) · [Prime fingerprints](pcs/prime_fingerprints.rs) · [GKR](pcs/gkr.rs)
 
 </details>
 
@@ -206,4 +206,4 @@ quotients, GKR, and binary hash checks.
 These profiles are experimental. The full transcript still needs a
 composed zero-knowledge and soundness argument.
 
-[BEEP masks](pcs/beep/masking.rs) · [Compact BEEP embedding](pcs/beep/compact.rs) · [GKR masks](pcs/gkr/masking.rs) · [Ring-switch masks](pcs/trace.rs) · [Private integer folds](pcs/private_folds.rs) · [Pallas masks](proof/masked_pallas.rs)
+[BEEP masks](pcs/beep/witness_masking.rs) · [Compact BEEP embedding](pcs/beep/compact_mask.rs) · [GKR masks](pcs/gkr/transcript_masks.rs) · [Ring-switch masks](pcs/trace_packing.rs) · [Private integer folds](pcs/masked_pallas_folds.rs) · [Pallas masks](proof/masked_pallas.rs)

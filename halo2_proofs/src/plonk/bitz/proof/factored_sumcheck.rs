@@ -2,7 +2,7 @@
 //! Grouping terms by degree avoids evaluating padded factors for the
 //! quadratic terms.
 
-mod selection;
+mod lookup_selection;
 
 use std::ops::Range;
 
@@ -10,8 +10,8 @@ use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
 use super::{
-    codec::take,
     masked_pallas::{Affine, Exchange},
+    proof_encoding::take,
     sumcheck::{
         absorb, arity, check_work, dot_round, eq_table, fold, grind, sample, SumcheckField,
     },
@@ -60,7 +60,7 @@ fn weighted_bit_sum<F: Field>(products: &[BitProduct], weights: &[F], values: &[
 
 struct ProverTables {
     gates: Vec<Vec<Vec<Fp>>>,
-    selections: Vec<selection::Prover>,
+    selections: Vec<lookup_selection::Prover>,
 }
 
 impl ProverTables {
@@ -89,7 +89,11 @@ impl ProverTables {
             .iter()
             .flatten()
             .map(|table| table[0])
-            .chain(self.selections.iter().flat_map(selection::Prover::values))
+            .chain(
+                self.selections
+                    .iter()
+                    .flat_map(lookup_selection::Prover::values),
+            )
             .collect()
     }
 }
@@ -184,7 +188,7 @@ impl Layout {
         let selections = relation
             .selections
             .iter()
-            .map(|selected| selection::Prover::new(selected, batch, witness))
+            .map(|selected| lookup_selection::Prover::new(selected, batch, witness))
             .collect();
         ProverTables { gates, selections }
     }
@@ -375,7 +379,7 @@ impl Layout {
                 next += 1;
                 power
             });
-            selection::project(selected, point, weights, batch);
+            lookup_selection::project(selected, point, weights, batch);
         }
         debug_assert_eq!(next, self.terminals);
     }

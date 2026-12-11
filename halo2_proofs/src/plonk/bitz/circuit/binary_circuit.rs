@@ -8,7 +8,7 @@ use pasta_curves::Fp;
 use super::layout::CellAddress;
 
 mod span;
-pub(super) mod word;
+pub(super) mod word_additions;
 use span::Span;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -132,7 +132,7 @@ pub struct BinaryCircuit {
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
-    pub(crate) additions: Vec<word::Addition>,
+    pub(crate) additions: Vec<word_additions::Addition>,
 }
 
 impl BinaryCircuit {
