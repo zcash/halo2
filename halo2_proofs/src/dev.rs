@@ -21,6 +21,8 @@ pub use crate::circuit::{
 };
 
 pub mod metadata;
+
+pub mod lean;
 mod util;
 
 mod failure;

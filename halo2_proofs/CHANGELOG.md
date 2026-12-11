@@ -37,6 +37,12 @@ and this project adheres to Rust's notion of
   compare.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
+- `dev::lean::transcribe` runs a circuit's `configure` and synthesizes it
+  without invoking its floor planner, returning a `Transcription`: the
+  constraint system before selector compression, and the logical layout by
+  region index and offset, with the annotations supplied through the assignment
+  API and the values the circuit fixes. The layout is recorded by the same
+  synthesis pass that collects the logical region footprints `MockProver` uses.
 
 ### Changed
 - **Breaking change:** `VerifyFailure::CellNotAssigned` names the gate or the
