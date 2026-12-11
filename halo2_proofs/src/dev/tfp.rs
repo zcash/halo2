@@ -208,9 +208,13 @@ impl<F: Field, L: Layouter<F>> Layouter<F> for TracingLayouter<F, L> {
         NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
-        let name = name_fn().as_str().to_string();
-        self.namespace_spans.push(debug_span!("ns", name).entered());
-        self.layouter.push_namespace(|| name);
+        // The span is labelled by name; the annotation is forwarded intact so the
+        // wrapped layouter receives any component it carries.
+        let annotation = name_fn();
+        let span_name = annotation.as_str().to_string();
+        self.namespace_spans
+            .push(debug_span!("ns", name = span_name).entered());
+        self.layouter.push_namespace(|| annotation);
     }
 
     fn pop_namespace(&mut self, gadget_name: Option<String>) {
@@ -396,11 +400,11 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         A: FnOnce() -> AR,
         AR: SelectorAnnotation,
     {
-        let annotation = annotation().as_str().to_string();
+        let annotation = annotation();
         if self.in_region {
             debug!(target: "position", row = row);
         } else {
-            debug!(target: "enable_selector", name = annotation, row = row);
+            debug!(target: "enable_selector", name = annotation.as_str(), row = row);
         }
         self.cs.enable_selector(|| annotation, selector, row)
     }
@@ -426,11 +430,11 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         A: FnOnce() -> AR,
         AR: CellAnnotation,
     {
-        let annotation = annotation().as_str().to_string();
+        let annotation = annotation();
         if self.in_region {
             debug!(target: "position", row = row);
         } else {
-            debug!(target: "assign_advice", name = annotation, column = ?column, row = row);
+            debug!(target: "assign_advice", name = annotation.as_str(), column = ?column, row = row);
         }
         self.cs
             .assign_advice(|| annotation, column, row, to, cell, copied_from)
@@ -449,11 +453,11 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         A: FnOnce() -> AR,
         AR: CellAnnotation,
     {
-        let annotation = annotation().as_str().to_string();
+        let annotation = annotation();
         if self.in_region {
             debug!(target: "position", row = row);
         } else {
-            debug!(target: "assign_fixed", name = annotation, column = ?column, row = row);
+            debug!(target: "assign_fixed", name = annotation.as_str(), column = ?column, row = row);
         }
         self.cs.assign_fixed(|| annotation, column, row, to)
     }
