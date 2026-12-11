@@ -43,7 +43,8 @@ use std::{collections::BTreeSet, fmt};
 use ff::Field;
 
 use super::{
-    layouter::RegionLayouter, Cell, Layouter, Region, RegionIndex, Table, TableLayouter, Value,
+    layouter::RegionLayouter, Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region,
+    RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value,
 };
 use crate::plonk::{
     Advice, Any, Assigned, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, Selector,
@@ -273,10 +274,10 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         let mut footprint = RegionFootprint {
-            name: name().into(),
+            name: name().as_str().to_string(),
             cells: BTreeSet::new(),
             selectors: BTreeSet::new(),
             required: BTreeSet::new(),
@@ -297,10 +298,10 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         // Keep tables in placement order without allocating a logical region index.
-        self.assignments.push((name().into(), None));
+        self.assignments.push((name().as_str().to_string(), None));
         // Tables are external to region footprints, but their closures still run
         // once so that synthesis observes their effects and errors.
         let mut table = FootprintTable;
@@ -323,7 +324,7 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
 
     fn push_namespace<NR, N>(&mut self, _name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
     }
@@ -366,9 +367,9 @@ impl<F: Field> FootprintRegion<'_, F> {
 }
 
 impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
-    fn enable_selector<'v>(
+    fn enable_selector<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> String + 'v),
+        _annotation: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error> {
@@ -376,9 +377,9 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         Ok(())
     }
 
-    fn assign_advice<'v>(
+    fn assign_advice<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> String + 'v),
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -392,9 +393,9 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         Ok(self.record_assignment(column.into(), offset))
     }
 
-    fn assign_advice_from_constant<'v>(
+    fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> String + 'v),
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         _constant: Assigned<F>,
@@ -403,9 +404,9 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         Ok(self.record_assignment(column.into(), offset))
     }
 
-    fn assign_advice_from_instance<'v>(
+    fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        _annotation: &'v (dyn Fn() -> String + 'v),
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         instance: Column<Instance>,
         row: usize,
         advice: Column<Advice>,
@@ -423,9 +424,9 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         (self.instance_value)(instance, row)
     }
 
-    fn assign_fixed<'v>(
+    fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> String + 'v),
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Fixed>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -448,9 +449,9 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
 struct FootprintTable;
 
 impl<F: Field> TableLayouter<F> for FootprintTable {
-    fn assign_cell<'v>(
+    fn assign_cell<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> String + 'v),
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _column: TableColumn,
         _offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -869,11 +870,23 @@ mod tests {
             Value::unknown(),
         );
         let (_, value) = region
-            .assign_advice_from_instance(&|| "unknown".into(), instance, 0, advice, 2)
+            .assign_advice_from_instance(
+                &|| Box::new("unknown") as Box<dyn CellAnnotation>,
+                instance,
+                0,
+                advice,
+                2,
+            )
             .unwrap();
         assert_value_eq(value, Value::unknown());
         assert!(matches!(
-            region.assign_advice_from_instance(&|| "error".into(), instance, 1, advice, 3),
+            region.assign_advice_from_instance(
+                &|| Box::new("error") as Box<dyn CellAnnotation>,
+                instance,
+                1,
+                advice,
+                3,
+            ),
             Err(Error::Synthesis)
         ));
         assert_eq!(calls, 3);
@@ -914,7 +927,7 @@ mod tests {
         source.row_offset = 9;
         region
             .assign_advice(
-                &|| "local copy".into(),
+                &|| Box::new("local copy") as Box<dyn CellAnnotation>,
                 advice,
                 1,
                 &mut || Value::unknown(),
@@ -923,7 +936,7 @@ mod tests {
             .unwrap();
         region
             .assign_advice(
-                &|| "foreign copy".into(),
+                &|| Box::new("foreign copy") as Box<dyn CellAnnotation>,
                 advice,
                 2,
                 &mut || Value::unknown(),

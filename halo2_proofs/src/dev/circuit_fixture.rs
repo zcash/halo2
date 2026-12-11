@@ -6,7 +6,7 @@ use ff::{Field, PrimeFieldBits};
 use pasta_curves::arithmetic::VartimeField;
 
 use crate::{
-    circuit::Value,
+    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
     plonk::{
         Advice, Any, Assigned, Assignment, Column, ConstraintSystem, Error, Fixed, Instance,
         Selector, SelectorAssignmentData,
@@ -70,11 +70,11 @@ impl<F: Field> CircuitFixtureRecorder<F> {
 impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
     fn enter_region<NR, N>(&mut self, name: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         self.in_region = true;
-        self.regions.push((name().into(), None));
+        self.regions.push((name().as_str().to_owned(), None));
     }
 
     fn exit_region(&mut self) {
@@ -84,7 +84,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         self.touch(row);
         self.selectors.push((selector.0, row));
@@ -108,7 +108,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.touch(row);
         Ok(())
@@ -125,7 +125,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.touch(row);
         let mut assigned = F::ZERO;
@@ -163,7 +163,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
     }
