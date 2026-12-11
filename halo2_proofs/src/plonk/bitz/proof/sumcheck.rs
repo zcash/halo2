@@ -39,8 +39,10 @@ pub(super) fn eq_table<S: SumcheckField>(point: &[S]) -> Vec<S> {
     table
 }
 
-pub(super) fn sample_eq(transcript: &mut Blake3Transcript, log: usize) -> Vec<Fp> {
-    eq_table(&(0..log).map(|_| sample(transcript)).collect::<Vec<_>>())
+pub(super) fn sample_eq(transcript: &mut Blake3Transcript, log: usize) -> (Vec<Fp>, Fp) {
+    let point = (0..log).map(|_| sample(transcript)).collect::<Vec<_>>();
+    let low = point.first().copied().unwrap_or(Fp::ZERO);
+    (eq_table(&point), low)
 }
 
 fn work(transcript: &mut Blake3Transcript) -> blake3::Hasher {

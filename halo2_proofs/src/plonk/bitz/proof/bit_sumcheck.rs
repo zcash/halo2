@@ -24,7 +24,8 @@ const MAX_PACKED_ROUNDS: usize = 5;
 /// Run the early rounds over packed words, then materialize the smaller
 /// folded tables in independent chunks.
 pub(super) struct BitChunks {
-    words: Vec<(WordShape, usize, Fp)>,
+    words: Vec<WordShape>,
+    pallas_bases: Vec<(usize, Fp)>,
     order: Vec<u32>,
     offsets: Vec<std::ops::Range<usize>>,
     log: usize,
@@ -34,47 +35,51 @@ impl BitChunks {
     pub(super) fn new(relation: &Relation, log: usize) -> Self {
         let radix = Fp::from_u128(1u128 << u64::BITS);
         let mut words = Vec::new();
+        let mut pallas_bases = Vec::new();
         for (slot, span) in relation.slots.iter().enumerate() {
             let mut basis = Fp::ONE;
             for word in span.words() {
-                words.push((word, slot, basis));
+                words.push(word);
+                pallas_bases.push((slot, basis));
                 basis *= radix;
             }
         }
-        Self::from_words(words, relation.bits, log)
+        Self::from_words(words, pallas_bases, relation.bits, log)
     }
 
-    pub(super) fn from_intervals(
-        words: impl Iterator<Item = WordShape>,
+    pub(super) fn from_intervals(words: Vec<WordShape>, bits: usize, log: usize) -> Self {
+        Self::from_words(words, Vec::new(), bits, log)
+    }
+
+    pub(super) fn intervals(&self) -> &[WordShape] {
+        &self.words
+    }
+
+    fn from_words(
+        words: Vec<WordShape>,
+        pallas_bases: Vec<(usize, Fp)>,
         bits: usize,
         log: usize,
     ) -> Self {
-        let words = words
-            .enumerate()
-            .map(|(i, word)| (word, i, Fp::ONE))
-            .collect();
-        Self::from_words(words, bits, log)
-    }
-
-    fn from_words(words: Vec<(WordShape, usize, Fp)>, bits: usize, log: usize) -> Self {
         let live = bits.max(1 + (1 << (log - 1)));
         let mut order: Vec<_> = (0..words.len() as u32).collect();
         #[cfg(feature = "multicore")]
-        order.par_sort_unstable_by_key(|&i| words[i as usize].0.bit);
+        order.par_sort_unstable_by_key(|&i| words[i as usize].bit);
         #[cfg(not(feature = "multicore"))]
-        order.sort_unstable_by_key(|&i| words[i as usize].0.bit);
+        order.sort_unstable_by_key(|&i| words[i as usize].bit);
         let offsets = (0..live.div_ceil(CHUNK_BITS))
             .map(|chunk| {
                 let start = chunk * CHUNK_BITS;
                 let end = start + CHUNK_BITS;
                 let preceding = start.saturating_sub(63);
-                let first = order.partition_point(|&i| words[i as usize].0.bit < preceding);
-                let last = order.partition_point(|&i| words[i as usize].0.bit < end);
+                let first = order.partition_point(|&i| words[i as usize].bit < preceding);
+                let last = order.partition_point(|&i| words[i as usize].bit < end);
                 first..last
             })
             .collect();
         Self {
             words,
+            pallas_bases,
             order,
             offsets,
             log,
@@ -82,9 +87,10 @@ impl BitChunks {
     }
 
     pub(super) fn word_weights(&self, slots: &[Fp]) -> Vec<Fp> {
-        (&self.words)
+        debug_assert_eq!(self.pallas_bases.len(), self.words.len());
+        (&self.pallas_bases)
             .into_par_iter()
-            .map(|&(_, slot, basis)| slots[slot] * basis)
+            .map(|&(slot, basis)| slots[slot] * basis)
             .collect()
     }
 
@@ -102,7 +108,7 @@ impl BitChunks {
         (&self.words)
             .into_par_iter()
             .zip(coefficients)
-            .map(|(&(word, _, _), &coefficient)| {
+            .map(|(&word, &coefficient)| {
                 let chunk = word.bit >> CHUNK_LOG;
                 let start = word.bit & (CHUNK_BITS - 1);
                 let width = usize::from(word.width);
@@ -133,7 +139,7 @@ impl BitChunks {
         (&self.words)
             .into_par_iter()
             .zip(coefficients)
-            .map(|(&(word, _, _), &weight)| {
+            .map(|(&word, &weight)| {
                 if S::SKIP_ZERO && weight == S::SC_ZERO {
                     return [S::SC_ZERO; 2];
                 }
@@ -184,7 +190,7 @@ impl BitChunks {
         (&self.words)
             .into_par_iter()
             .zip(coefficients)
-            .map(|(&(word, _, _), &coefficient)| {
+            .map(|(&word, &coefficient)| {
                 if S::SKIP_ZERO && coefficient == S::SC_ZERO {
                     return [S::SC_ZERO; 2];
                 }
@@ -257,7 +263,7 @@ impl BitChunks {
         let width = fold.width;
         for &index in &self.order[self.offsets[chunk].clone()] {
             let index = index as usize;
-            let word = self.words[index].0;
+            let word = self.words[index];
             let lo = word.bit.max(start);
             let hi = (word.bit + usize::from(word.width)).min(end);
             if lo < hi {
@@ -531,14 +537,10 @@ mod tests {
         for bit in 0..64 {
             for width in 1..=64 {
                 let coefficient = Fp::from((bit * 13 + width * 19) as u64);
-                words.push((
-                    WordShape {
-                        bit,
-                        width: width as u8,
-                    },
-                    coefficients.len(),
-                    Fp::ONE,
-                ));
+                words.push(WordShape {
+                    bit,
+                    width: width as u8,
+                });
                 coefficients.push(coefficient);
                 let mut weight = coefficient;
                 for entry in &mut weights[bit..bit + width] {
@@ -549,6 +551,7 @@ mod tests {
         }
         let chunks = BitChunks {
             words,
+            pallas_bases: Vec::new(),
             order: Vec::new(),
             offsets: Vec::new(),
             log: 7,
