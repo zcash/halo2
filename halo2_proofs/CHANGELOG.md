@@ -25,6 +25,12 @@ and this project adheres to Rust's notion of
   each lookup table column used by a lookup but never assigned. An explicitly
   loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
   handle the new variant.
+- `dev::lean::transcribe` runs a circuit's `configure` and synthesizes it
+  without invoking its floor planner, returning a `Transcription`: the
+  constraint system before selector compression, and the logical layout by
+  region index and offset, with the annotations supplied through the assignment
+  API and the values the circuit fixes. The layout is recorded by the same
+  synthesis pass that collects the logical region footprints `MockProver` uses.
 
 ### Changed
 - When a gate reads blinded advice, `MockProver` reports `ConstraintPoisoned`
