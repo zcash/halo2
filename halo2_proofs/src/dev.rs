@@ -20,6 +20,10 @@ use crate::{
     },
 };
 
+pub use crate::circuit::{
+    CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
+};
+
 pub mod metadata;
 mod util;
 
@@ -456,12 +460,12 @@ impl<F: Field> MockProver<F> {
 impl<F: VartimeField> Assignment<F> for MockProver<F> {
     fn enter_region<NR, N>(&mut self, name: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         self.abandon_open_region();
         self.current_region = Some(Region {
-            name: name().into(),
+            name: name().as_str().to_string(),
             columns: HashSet::default(),
             rows: None,
             enabled_selectors: HashMap::default(),
@@ -480,7 +484,7 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -533,7 +537,7 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         V: FnOnce() -> circuit::Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -576,7 +580,7 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         V: FnOnce() -> circuit::Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -634,10 +638,10 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
-        self.namespaces.push(name_fn().into());
+        self.namespaces.push(name_fn().as_str().to_string());
     }
 
     fn pop_namespace(&mut self, _: Option<String>) {

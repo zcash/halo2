@@ -3,7 +3,10 @@ use std::marker::PhantomData;
 use ff::Field;
 use pasta_curves::Fp;
 
-use super::{floor_planner, Cell, Layouter, SimpleFloorPlanner, Value};
+use super::{
+    floor_planner, Cell, CellAnnotation, Layouter, NamespaceAnnotation, RegionAnnotation,
+    SelectorAnnotation, SimpleFloorPlanner, Value,
+};
 use crate::{
     dev::TracingFloorPlanner,
     plonk::{
@@ -16,12 +19,14 @@ use crate::{
 struct Recorder {
     writes: Vec<(Column<Advice>, usize, Cell, Option<Cell>)>,
     copies: Vec<(Column<Any>, usize, Column<Any>, usize)>,
+    /// Names entered as namespaces, in order.
+    namespaces: Vec<String>,
 }
 
 impl Assignment<Fp> for Recorder {
-    fn enter_region<NR: Into<String>, N: FnOnce() -> NR>(&mut self, _: N) {}
+    fn enter_region<NR: RegionAnnotation, N: FnOnce() -> NR>(&mut self, _: N) {}
     fn exit_region(&mut self) {}
-    fn enable_selector<A: FnOnce() -> AR, AR: Into<String>>(
+    fn enable_selector<A: FnOnce() -> AR, AR: SelectorAnnotation>(
         &mut self,
         _: A,
         _: &Selector,
@@ -45,7 +50,7 @@ impl Assignment<Fp> for Recorder {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<Fp>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         to().assign()?;
         self.writes.push((column, row, cell, copied_from));
@@ -62,7 +67,7 @@ impl Assignment<Fp> for Recorder {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<Fp>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         Ok(())
     }
@@ -84,7 +89,9 @@ impl Assignment<Fp> for Recorder {
     ) -> Result<(), Error> {
         Ok(())
     }
-    fn push_namespace<NR: Into<String>, N: FnOnce() -> NR>(&mut self, _: N) {}
+    fn push_namespace<NR: NamespaceAnnotation, N: FnOnce() -> NR>(&mut self, name_fn: N) {
+        self.namespaces.push(name_fn().as_str().to_owned());
+    }
     fn pop_namespace(&mut self, _: Option<String>) {}
 }
 
