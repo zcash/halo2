@@ -4,8 +4,8 @@ use ff::Field;
 use pasta_curves::Fp;
 
 use super::{
-    floor_planner, Cell, CellAnnotation, Layouter, NamespaceAnnotation, RegionAnnotation,
-    SelectorAnnotation, SimpleFloorPlanner, Value,
+    floor_planner, Cell, CellAnnotation, ComponentId, Layouter, NamespaceAnnotation,
+    RegionAnnotation, SelectorAnnotation, SimpleFloorPlanner, Value,
 };
 use crate::{
     dev::TracingFloorPlanner,
@@ -19,8 +19,11 @@ use crate::{
 struct Recorder {
     writes: Vec<(Column<Advice>, usize, Cell, Option<Cell>)>,
     copies: Vec<(Column<Any>, usize, Column<Any>, usize)>,
-    /// Names entered as namespaces, in order.
-    namespaces: Vec<String>,
+    /// Namespaces entered, as `(name, component)` pairs. The component is cloned out
+    /// because the annotation itself only lives for the duration of the call.
+    namespaces: Vec<(String, Option<ComponentId>)>,
+    /// The name and the type of each advice cell written, in order.
+    cell_types: Vec<(String, Option<String>)>,
 }
 
 impl Assignment<Fp> for Recorder {
@@ -39,7 +42,7 @@ impl Assignment<Fp> for Recorder {
     }
     fn assign_advice<V, VR, A, AR>(
         &mut self,
-        _: A,
+        annotation: A,
         column: Column<Advice>,
         row: usize,
         to: V,
@@ -53,6 +56,11 @@ impl Assignment<Fp> for Recorder {
         AR: CellAnnotation,
     {
         to().assign()?;
+        let annotation = annotation();
+        self.cell_types.push((
+            annotation.as_str().to_owned(),
+            annotation.cell_type().map(str::to_owned),
+        ));
         self.writes.push((column, row, cell, copied_from));
         Ok(())
     }
@@ -90,12 +98,42 @@ impl Assignment<Fp> for Recorder {
         Ok(())
     }
     fn push_namespace<NR: NamespaceAnnotation, N: FnOnce() -> NR>(&mut self, name_fn: N) {
-        self.namespaces.push(name_fn().as_str().to_owned());
+        let annotation = name_fn();
+        self.namespaces.push((
+            annotation.as_str().to_owned(),
+            annotation.component().cloned(),
+        ));
     }
     fn pop_namespace(&mut self, _: Option<String>) {}
 }
 
 struct MetadataCircuit<P>(PhantomData<P>);
+
+/// A namespace annotation that carries a component.
+struct SinsemillaNamespace(ComponentId);
+
+impl NamespaceAnnotation for SinsemillaNamespace {
+    fn as_str(&self) -> &str {
+        "sinsemilla"
+    }
+
+    fn component(&self) -> Option<&ComponentId> {
+        Some(&self.0)
+    }
+}
+
+/// A cell annotation that borrows its name and carries the type of the cell's value.
+struct TypedCell<'a>(&'a str);
+
+impl CellAnnotation for TypedCell<'_> {
+    fn as_str(&self) -> &str {
+        self.0
+    }
+
+    fn cell_type(&self) -> Option<&str> {
+        Some("pallas::Base")
+    }
+}
 
 impl<P: FloorPlanner> Circuit<Fp> for MetadataCircuit<P> {
     type Config = (Column<Advice>, Column<Instance>, Column<Fixed>);
@@ -118,10 +156,17 @@ impl<P: FloorPlanner> Circuit<Fp> for MetadataCircuit<P> {
         (advice, instance, _): Self::Config,
         mut layouter: impl Layouter<Fp>,
     ) -> Result<(), Error> {
+        // The name is borrowed from a local, so the annotation is not `'static`.
+        let name = String::from("ordinary");
+        let name = name.as_str();
         let source = layouter.assign_region(
             || "source",
-            |mut region| region.assign_advice(|| "ordinary", advice, 2, || Value::known(Fp::ONE)),
+            |mut region| {
+                region.assign_advice(|| TypedCell(name), advice, 2, || Value::known(Fp::ONE))
+            },
         )?;
+        let mut layouter =
+            layouter.namespace(|| SinsemillaNamespace(ComponentId::new("sinsemilla")));
         layouter.assign_region(
             || "copies and non-copies",
             |mut region| {
@@ -176,6 +221,23 @@ fn check_metadata<P: FloorPlanner>() {
         config.0.into(),
         writes[1].1,
     )));
+    // A cell annotation's type must reach the backend with its name.
+    assert_eq!(
+        recorder.cell_types[0],
+        ("ordinary".to_owned(), Some("pallas::Base".to_owned()))
+    );
+    assert_eq!(recorder.cell_types[1], ("cross-region".to_owned(), None));
+    // A namespace annotation's component must reach the backend, so a transcription
+    // can group the regions beneath it under one component.
+    assert_eq!(
+        recorder.namespaces,
+        [(
+            "sinsemilla".to_owned(),
+            Some(ComponentId::new("sinsemilla"))
+        )]
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
 }
 
 #[test]
