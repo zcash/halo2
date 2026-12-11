@@ -64,7 +64,15 @@ tuple for each index from 0 through 1023. The tagged table
 each index and one all-zero disabled tuple. Enabled tuples have a tag of 1.
 Row order is immaterial. Lookups
 share a group only when their complete tuple sets and declared key positions
-match. Tables outside those two formats use the general membership checks.
+match.
+
+Other tables take one of three paths. A slot holds exactly its declared number
+of bits, so a lookup of a single cell in the complete table $0, \ldots, 2^k - 1$
+needs no equation once the cell's slot is $k$ bits wide. The same holds for a
+gate whose roots are exactly $0, \ldots, 2^k - 1$. A public cell checked this
+way still receives a slot and its instance equation, even when nothing else
+reads it. A table of all four-bit XOR tuples `(a, b, a ^ b, msb)` is checked
+with bit equations. Any remaining table commits to one selector bit per row.
 
 Native Hinoki uses LogUp for these indexed tables. In Recovery with separate
 binary columns, the compiler splits the ten-bit index into groups of three,
@@ -185,9 +193,10 @@ The `beep-mask-pallas-bits:` profile masks the Pallas bit sumcheck and omits
 the clear witness evaluation. The final opening binds the mask corrections
 alongside the witness evaluation. The `beep-mask-pallas:` profile extends
 this to the Pallas gate and lookup messages. It verifies their product
-checks with committed multiplication triples. A batched sumcheck
-authenticates the triple products with one terminal sacrifice. Its
-linear checks share the witness opening. Additional pad words may
+checks with committed multiplication triples. With four or more products, a
+batched sumcheck authenticates the triple products and sacrifices one further
+triple for its terminal product. With fewer, each product sacrifices a second
+triple of its own. The linear checks share the witness opening. Additional pad words may
 enlarge the binary opening grid, while the Pallas bit sumcheck and the
 integer-fold witness trees use the original grid.
 
@@ -205,5 +214,22 @@ quotients, GKR, and binary hash checks.
 
 These profiles are experimental. The full transcript still needs a
 composed zero-knowledge and soundness argument.
+
+### Error budget
+
+Each challenge aims for a round-by-round error of about $2^{-128}$, with no
+margin for the losses of a composed analysis.
+
+- Sumcheck and GKR rounds over $\mathbb{F}_{2^{128}}$ and $\mathbb{F}_{q^2}$
+  have statistical error between $2^{-126}$ and $2^{-128}$. They reach the
+  target with 2 to 10 bits of proof of work for each challenge.
+- The scalar that batches the arithmetic and binary claims and the weights
+  for the separated cell bindings are sampled without proof of work, at
+  error $2^{-128}$.
+- A nonzero bridge residual is below $2^{280}$ and has at most four prime
+  factors above $2^{63}$. About $2^{57.5}$ primes can be sampled, so three
+  distinct primes all divide it with probability about $2^{-168}$.
+- BEEP follows the round errors of Theorem 4.6 of its paper, with proof of
+  work before each fold, batching and query challenge.
 
 [BEEP masks](pcs/beep/witness_masking.rs) · [Compact BEEP embedding](pcs/beep/compact_mask.rs) · [GKR masks](pcs/gkr/transcript_masks.rs) · [Ring-switch masks](pcs/trace_packing.rs) · [Private integer folds](pcs/masked_pallas_folds.rs) · [Pallas masks](proof/masked_pallas.rs)

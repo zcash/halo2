@@ -347,11 +347,12 @@ impl Layout {
         let rows = data.rows;
         let active = data.usable_rows.end;
         let perm = &data.permutation.0;
-        if instance.is_some_and(|shape| !shape.fits(cs.num_instance_columns, rows)) {
-            return Err("unexpected instance layout");
-        }
         if rows == 0 || active > rows {
             return Err("invalid layout rows");
+        }
+        // As in Halo 2, public inputs occupy usable rows only.
+        if instance.is_some_and(|shape| !shape.fits(cs.num_instance_columns, active)) {
+            return Err("unexpected instance layout");
         }
         let advice_len = cs
             .num_advice_columns

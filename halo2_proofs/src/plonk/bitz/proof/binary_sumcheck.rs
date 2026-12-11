@@ -698,4 +698,93 @@ mod tests {
             .is_err());
         }
     }
+
+    #[test]
+    fn separated_bindings_reject_mismatched_bits() {
+        use crate::plonk::{
+            bitz::circuit::relation::{Packed, Relation},
+            keygen::assembly::Assembly,
+            Assignment, ConstraintSystem,
+        };
+        use pasta_curves::pallas::Base as Fp;
+
+        // Advice row 0 is free and row 1 is copied from the fixed value 5.
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        let fixed = cs.fixed_column();
+        cs.enable_equality(advice);
+        cs.enable_equality(fixed);
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly
+            .assign_fixed(
+                || "fixed binding",
+                fixed,
+                1,
+                || crate::circuit::Value::known(Fp::from(5)),
+            )
+            .unwrap();
+        assembly.copy(advice.into(), 1, fixed.into(), 1).unwrap();
+        let data = assembly.finish(cs);
+
+        // No gates, so the projected claim holds only the bit equalities. The
+        // narrower second binding gives the cell a four-bit slot, and the
+        // first binding zero-extends it to a byte.
+        let mut builder = BinaryCircuitBuilder::new();
+        let bits: Vec<_> = (0..16).map(|_| builder.input().unwrap()).collect();
+        builder.bind((0, 0), &bits[..8]).unwrap();
+        builder.bind((0, 0), &bits[8..12]).unwrap();
+        builder.bind((0, 1), &bits[12..]).unwrap();
+        let relation = Relation::compile_binary(&data, None, builder.build(), false, Some(128))
+            .expect("separated relation");
+        let placement = relation.separated_binary.as_ref().unwrap();
+        let BoundBits::Cell(cell) = &placement.bindings[0].bits else {
+            panic!("the first binding refers to a committed cell");
+        };
+        assert_eq!(cell.width, 4);
+        assert!(matches!(placement.bindings[2].bits, BoundBits::Constant(_)));
+
+        let inputs: Vec<_> = [0b0000_1011u16, 0b1011, 0b0101]
+            .into_iter()
+            .zip([8, 4, 4])
+            .flat_map(|(value, width)| (0..width).map(move |i| (value >> i) & 1 != 0))
+            .collect();
+        let (mut packed, _, _) = relation
+            .witness_from_advice(&[], &inputs, |_| Fp::from(0b1011))
+            .unwrap();
+        let shape = Shape::new(7, 3).unwrap();
+        packed.words.resize((1 << shape.log_bits()) / 64, 0);
+        let holds = |packed: &Packed| {
+            let mut transcript = Blake3Transcript::with_domain("separated binding test");
+            project(
+                &relation.binary,
+                relation.binary_start,
+                &shape,
+                &GateWeights::Dense(Vec::new()),
+                &[],
+                Gf::from_bits(7),
+                Gf::ZERO,
+                Some((placement, &mut transcript)),
+            )
+            .unwrap()
+            .holds(packed)
+        };
+        assert!(holds(&packed));
+
+        let binary = |slot: usize| placement.address(slot);
+        for bit in [
+            // A bound bit, a zero-extended bit, and a bit bound to the constant.
+            binary(1),
+            binary(6),
+            binary(9),
+            binary(13),
+            // The cell's own slot, which two bindings read.
+            cell.bit,
+            cell.bit + 3,
+        ] {
+            packed.words[bit / 64] ^= 1 << (bit % 64);
+            assert!(!holds(&packed), "bit {bit}");
+            packed.words[bit / 64] ^= 1 << (bit % 64);
+        }
+        assert!(holds(&packed));
+    }
 }

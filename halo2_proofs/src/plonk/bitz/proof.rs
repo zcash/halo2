@@ -241,24 +241,26 @@ impl Key {
         let chunks = build_pallas_chunks.then(|| BitChunks::new(&relation, shape.log_bits()));
         let advice_selection =
             AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
-        println!(
-            "native relation equations={} linear_terms={} products={} slots={} packed_bits={} padded_bits={}",
-            relation.equations.len(),
-            relation
-                .equations
-                .iter()
-                .map(|e| e.linear.len())
-                .sum::<usize>(),
-            relation.products.len(),
-            relation.slots.len(),
-            relation.bits,
-            1usize << log,
-        );
-        if let Some(layout) = &factored {
+        if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
             println!(
-                "Pallas factored sumcheck degree={} rounds={} terminal_values={}",
-                layout.degree, layout.rounds, layout.terminals,
+                "native relation equations={} linear_terms={} products={} slots={} packed_bits={} padded_bits={}",
+                relation.equations.len(),
+                relation
+                    .equations
+                    .iter()
+                    .map(|e| e.linear.len())
+                    .sum::<usize>(),
+                relation.products.len(),
+                relation.slots.len(),
+                relation.bits,
+                1usize << log,
             );
+            if let Some(layout) = &factored {
+                println!(
+                    "Pallas factored sumcheck degree={} rounds={} terminal_values={}",
+                    layout.degree, layout.rounds, layout.terminals,
+                );
+            }
         }
         Ok(Self {
             relation,
@@ -395,6 +397,13 @@ impl Key {
         .ok_or("invalid BEEP parameters")?;
         if profile.final_log != 0 && policy.final_log() != profile.final_log {
             return Err("invalid BEEP final message length".into());
+        }
+        // Only the masked binary sumcheck applies the separated addresses and
+        // checks the cell bindings as bit equalities in the opening.
+        if relation.separated_binary.is_some()
+            && !binary_masks.is_some_and(BinaryMasks::masks_circuit)
+        {
+            return Err("separated binary layout requires a masked binary circuit".into());
         }
         Ok((shape, policy, binary_masks))
     }
@@ -1211,6 +1220,86 @@ mod tests {
         }
     }
 
+    /// Each public cell is constrained only by a range check that the packed
+    /// witness discharges through its slot width.
+    struct PublicRangeCircuit(Fp);
+
+    #[derive(Clone)]
+    struct PublicRangeConfig {
+        advice: Column<Advice>,
+        public: Column<Instance>,
+        table: crate::plonk::TableColumn,
+        bit: Selector,
+        lookup: Selector,
+    }
+
+    impl Circuit<Fp> for PublicRangeCircuit {
+        type Config = PublicRangeConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self(Fp::ZERO)
+        }
+
+        fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let config = PublicRangeConfig {
+                advice: cs.advice_column(),
+                public: cs.instance_column(),
+                table: cs.lookup_table_column(),
+                bit: cs.selector(),
+                lookup: cs.complex_selector(),
+            };
+            cs.enable_equality(config.advice);
+            cs.enable_equality(config.public);
+            cs.create_gate("public bit", |meta| {
+                let q = meta.query_selector(config.bit);
+                let p = meta.query_instance(config.public, Rotation::cur());
+                [q * p.clone() * (Expression::Constant(Fp::ONE) - p)]
+            });
+            cs.lookup(|meta| {
+                let q = meta.query_selector(config.lookup);
+                let a = meta.query_advice(config.advice, Rotation::cur());
+                vec![(q * a, config.table)]
+            });
+            config
+        }
+
+        fn synthesize(
+            &self,
+            config: PublicRangeConfig,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            layouter.assign_table(
+                || "two-bit range",
+                |mut table| {
+                    for value in 0..4 {
+                        table.assign_cell(
+                            || "range value",
+                            config.table,
+                            value,
+                            || CircuitValue::known(Fp::from(value as u64)),
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let copied = layouter.assign_region(
+                || "public range checks",
+                |mut region| {
+                    config.bit.enable(&mut region, 0)?;
+                    config.lookup.enable(&mut region, 1)?;
+                    region.assign_advice(
+                        || "copied public input",
+                        config.advice,
+                        1,
+                        || CircuitValue::known(self.0),
+                    )
+                },
+            )?;
+            layouter.constrain_instance(copied.cell(), config.public, 1)
+        }
+    }
+
     #[test]
     fn circuit_layout_reports_assigned_advice_locations() {
         let circuit = StaticCircuit;
@@ -1418,10 +1507,56 @@ mod tests {
         let longer = [column[0], column[1], column[2], column[3], Fp::ZERO];
         assert!(unshaped.accepts_instance(&[&column[..3]]));
         assert!(unshaped.accepts_instance(&[&longer]));
+        // As in Halo 2, public inputs cannot extend past the usable rows.
+        let usable = unshaped.relation.usable_rows_end;
+        assert!(usable < unshaped.relation.rows);
+        assert!(unshaped.accepts_instance(&[&vec![Fp::ZERO; usable]]));
+        assert!(!unshaped.accepts_instance(&[&vec![Fp::ZERO; usable + 1]]));
         for instance in [&[&column[..3]][..], &[&longer[..]][..], &[][..]] {
             assert!(!key.accepts_instance(instance));
             assert!(key.prove_circuit(&circuit, instance).is_err());
             assert!(!key.verify(instance, &proof));
+        }
+    }
+
+    #[test]
+    fn range_checks_bind_public_cells_without_other_readers() {
+        let circuit = PublicRangeCircuit(Fp::from(3));
+        let profile = OpeningProfile {
+            ladder: "beep:6-8",
+            row_log: None,
+            recursive_k: 3,
+            query_grinding: 0,
+            final_log: 0,
+        };
+        let keys = [
+            Key::from_circuit(4, &circuit, b"test circuit", profile).unwrap(),
+            Key::from_circuit_with_linear_advice_elimination(
+                4,
+                &circuit,
+                b"test circuit",
+                None,
+                BinaryCircuit::default(),
+                profile,
+            )
+            .unwrap(),
+        ];
+        let column = [Fp::ONE, Fp::from(3)];
+        let instance: &[&[Fp]] = &[&column];
+        for key in &keys {
+            // The gate and the lookup each leave one public cell with no other
+            // reader. Both still need a slot and an instance equation.
+            assert_eq!(key.relation.public.len(), 2);
+            let proof = key.prove_circuit(&circuit, instance).unwrap();
+            assert!(key.verify(instance, &proof));
+
+            for invalid in [[Fp::from(2), column[1]], [column[0], Fp::from(4)]] {
+                let instance: &[&[Fp]] = &[&invalid];
+                assert!(key
+                    .prove_circuit(&PublicRangeCircuit(invalid[1]), instance)
+                    .is_err());
+                assert!(!key.verify(instance, &proof));
+            }
         }
     }
 
@@ -1447,6 +1582,13 @@ mod tests {
             );
         }
         let unshaped = Key::from_circuit(4, &circuit, b"test circuit", profile).unwrap();
+        // A declared column may fill the usable rows but not the rows after them.
+        let usable = unshaped.relation.usable_rows_end;
+        for (len, accepted) in [(usable, true), (usable + 1, false)] {
+            let shape = InstanceShape::new([vec![Field; len]]);
+            let key = Key::from_circuit_with_shape(4, &circuit, b"test circuit", shape, profile);
+            assert_eq!(key.is_ok(), accepted);
+        }
         let field = Key::from_circuit_with_shape(
             4,
             &circuit,

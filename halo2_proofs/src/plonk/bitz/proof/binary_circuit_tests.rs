@@ -1,13 +1,16 @@
 use super::{
+    assemble,
     fp64_proof::{Fp64Key, Fp64Proof},
-    Key, OpeningProfile, Proof,
+    Key, OpeningProfile, Proof, Relation,
 };
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{
-        bitz::BinaryCircuitBuilder, Advice, Circuit, Column, ConstraintSystem, Error, Instance,
+        bitz::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire},
+        Advice, Circuit, Column, ConstraintSystem, Error, Instance,
     },
 };
+use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
 // Halo2 only copies the third cell to the instance. The AND is enforced by BitZ.
@@ -99,11 +102,13 @@ fn separated_binary_claim_binds_halo2_cells() {
     assert!(key.verify(&[&public], &proof));
 
     let zero = [Fp::from(0)];
+    assert!(!key.verify(&[&zero], &proof));
     // Both witnesses satisfy their own relations, but their bound bits differ.
-    if let Ok(proof) = key.prove_circuit_with_binary(&Cells([true, true, false]), &[&zero], &inputs)
-    {
-        assert!(!key.verify(&[&zero], &proof));
-    }
+    // The opening has no accepting transcript for them, so the prover stops.
+    // `separated_bindings_reject_mismatched_bits` checks the claim directly.
+    assert!(key
+        .prove_circuit_with_binary(&Cells([true, true, false]), &[&zero], &inputs)
+        .is_err());
 }
 
 fn check_binary_binding(ladder: &str) {
@@ -148,4 +153,238 @@ fn check_binary_binding(ladder: &str) {
     assert!(key
         .prove_circuit_with_binary(&cells, &[&one], &[true])
         .is_err());
+}
+
+const BYTE: usize = 8;
+
+/// Two byte operands, their mixed byte, and a full-width field element. Halo2
+/// only copies the mixed byte to the instance. BitZ enforces the gates.
+#[derive(Clone, Default)]
+struct Words {
+    x: u8,
+    y: u8,
+    z: u8,
+    w: Fp,
+}
+
+impl Circuit<Fp> for Words {
+    type Config = (Column<Advice>, Column<Instance>);
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn without_witnesses(&self) -> Self {
+        Self::default()
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        Cells::configure(meta)
+    }
+
+    fn synthesize(
+        &self,
+        (advice, instance): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        let values = [self.x, self.y, self.z]
+            .map(|byte| Fp::from(u64::from(byte)))
+            .into_iter()
+            .chain([self.w]);
+        let output = layouter.assign_region(
+            || "bound words",
+            |mut region| {
+                let mut cells = Vec::new();
+                for (row, value) in values.clone().enumerate() {
+                    cells.push(region.assign_advice(
+                        || "word",
+                        advice,
+                        row,
+                        || Value::known(value),
+                    )?);
+                }
+                Ok(cells[2].cell())
+            },
+        )?;
+        layouter.constrain_instance(output, instance, 0)
+    }
+}
+
+/// `z_i = ((x_i ^ y_{i+3}) & y_i) ^ x_{i+1} ^ 1`, with indices modulo eight.
+fn mix(x: u8, y: u8) -> u8 {
+    let bit = |word: u8, index: usize| (word >> (index % BYTE)) & 1;
+    (0..BYTE).fold(0, |z, i| {
+        z | ((((bit(x, i) ^ bit(y, i + 3)) & bit(y, i)) ^ bit(x, i + 1) ^ 1) << i)
+    })
+}
+
+/// Eight product gates with a derived operand, a committed operand and an
+/// affine part that has a constant. Rows 0 to 3 hold `x`, `y`, `z` and `w`.
+fn word_circuit() -> BinaryCircuit {
+    let mut builder = BinaryCircuitBuilder::new();
+    let mut inputs = |count: usize| -> Vec<BinaryWire> {
+        (0..count).map(|_| builder.input().unwrap()).collect()
+    };
+    let x = inputs(BYTE);
+    let y = inputs(BYTE);
+    let w = inputs(Fp::NUM_BITS as usize);
+    let z: Vec<_> = (0..BYTE)
+        .map(|i| {
+            let parity = builder.xor(&x[i], &y[(i + 3) % BYTE]).unwrap();
+            let left = builder.derive(parity).unwrap();
+            let linear = builder
+                .xor(&x[(i + 1) % BYTE], &BinaryWire::constant(true))
+                .unwrap();
+            builder.assign(linear, Some([left, y[i].clone()])).unwrap()
+        })
+        .collect();
+    for (row, bits) in [&x, &y, &z, &w].into_iter().enumerate() {
+        builder.bind((0, row), bits).unwrap();
+    }
+    builder.build()
+}
+
+/// The binary inputs in allocation order, with `w` as a 255-bit integer.
+fn word_inputs(x: u8, y: u8, w: [u8; 32]) -> Vec<bool> {
+    let bits = |bytes: &[u8], count: usize| {
+        (0..count)
+            .map(|i| (bytes[i / 8] >> (i % 8)) & 1 != 0)
+            .collect::<Vec<_>>()
+    };
+    [
+        bits(&[x], BYTE),
+        bits(&[y], BYTE),
+        bits(&w, Fp::NUM_BITS as usize),
+    ]
+    .concat()
+}
+
+/// The integer `w + p`, which fits in 255 bits and reduces to `w`.
+fn modulus_alias(w: u32) -> [u8; 32] {
+    let mut bytes = (-Fp::ONE).to_repr();
+    let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let sum = low.checked_add(u64::from(w) + 1).expect("no carry");
+    bytes[..8].copy_from_slice(&sum.to_le_bytes());
+    bytes
+}
+
+fn word_profile(ladder: &str, row_log: Option<usize>) -> OpeningProfile<'_> {
+    OpeningProfile {
+        ladder,
+        row_log,
+        recursive_k: 3,
+        query_grinding: 0,
+        final_log: 0,
+    }
+}
+
+/// Exercise one key with several batched gates and multi-bit bindings.
+fn check_words(
+    prove: impl Fn(&Words, &[Fp], &[bool]) -> Option<Vec<u8>>,
+    verify: impl Fn(&[Fp], &[u8]) -> bool,
+) {
+    let (x, y) = (0xb5, 0x6e);
+    let z = mix(x, y);
+    let cells = Words {
+        x,
+        y,
+        z,
+        w: -Fp::from(7),
+    };
+    let public = [Fp::from(u64::from(z))];
+    let inputs = word_inputs(x, y, cells.w.to_repr());
+    let bytes = prove(&cells, &public, &inputs).expect("consistent words");
+    assert!(verify(&public, &bytes));
+
+    // A different public output and every changed proof byte are rejected.
+    assert!(!verify(&[public[0] + Fp::ONE], &bytes));
+    assert!(!verify(&public, &bytes[..bytes.len() - 1]));
+    let last = bytes.len() - 1;
+    for position in (0..=8).map(|i| i * last / 8).chain([40, 80]) {
+        let mut tampered = bytes.clone();
+        tampered[position] ^= 1;
+        assert!(!verify(&public, &tampered), "byte {position}");
+    }
+
+    // The prover has no accepting transcript when a Halo2 cell disagrees
+    // with a gate output or with the operand bits bound to it.
+    let wrong_output = Words {
+        z: z ^ 1,
+        ..cells.clone()
+    };
+    let wrong_public = [Fp::from(u64::from(z ^ 1))];
+    assert!(prove(&wrong_output, &wrong_public, &inputs).is_none());
+    let wrong_operand = Words {
+        x: x ^ 0x10,
+        ..cells.clone()
+    };
+    assert!(prove(&wrong_operand, &public, &inputs).is_none());
+
+    // A full-width binding accepts only the canonical 255-bit encoding.
+    let small = Words {
+        w: Fp::from(5),
+        ..cells
+    };
+    let canonical = word_inputs(x, y, small.w.to_repr());
+    assert!(prove(&small, &public, &canonical).is_some_and(|bytes| verify(&public, &bytes)));
+    let alias = word_inputs(x, y, modulus_alias(5));
+    assert!(prove(&small, &public, &alias).is_none());
+}
+
+#[test]
+fn batched_binary_gates_bind_words_and_reject_tampering() {
+    for ladder in ["beep:6-8", "beep-mask-gkr:6-8"] {
+        let key = Key::from_circuit_with_binary(
+            4,
+            &Words::default(),
+            b"test words",
+            None,
+            word_circuit(),
+            word_profile(ladder, None),
+        )
+        .unwrap();
+        check_words(
+            |cells, public, inputs| {
+                let proof = key.prove_circuit_with_binary(cells, &[public], inputs);
+                proof.ok().map(|proof| proof.to_bytes())
+            },
+            |public, bytes| {
+                Proof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
+            },
+        );
+    }
+}
+
+#[test]
+fn separated_binary_gates_bind_words_and_reject_tampering() {
+    let key = Fp64Key::from_circuit_with_separated_binary(
+        4,
+        &Words::default(),
+        b"test separated words",
+        None,
+        word_circuit(),
+        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
+    )
+    .unwrap();
+    check_words(
+        |cells, public, inputs| {
+            let proof = key.prove_circuit_with_binary(cells, &[public], inputs);
+            proof.ok().map(|proof| proof.to_bytes())
+        },
+        |public, bytes| {
+            Fp64Proof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
+        },
+    );
+}
+
+#[test]
+fn separated_layout_requires_the_masked_binary_sumcheck() {
+    let mut cs = ConstraintSystem::default();
+    let config = Words::configure(&mut cs);
+    let data = assemble(4, cs, config, &Words::default()).unwrap();
+    let compile = || Relation::compile_binary(&data, None, word_circuit(), true, Some(1 << 16));
+    // Only the masked binary sumcheck checks the separated cell bindings.
+    for ladder in ["beep:6-8", "beep-mask:6-8", "beep-mask-binary:6-8"] {
+        let profile = word_profile(ladder, Some(16));
+        assert!(Key::from_relation(compile().unwrap(), b"test words", profile, true).is_err());
+    }
+    let profile = word_profile("beep-mask-gkr:6-8", Some(16));
+    assert!(Key::from_relation(compile().unwrap(), b"test words", profile, true).is_ok());
 }

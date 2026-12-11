@@ -388,6 +388,8 @@ struct Compiler {
     sources: Vec<Option<Var>>,
     views: BTreeMap<usize, Var>,
     materialized: BTreeMap<Vec<u8>, Var>,
+    // Public cells whose range checks are discharged by their slot widths.
+    packed_public: Vec<Cell>,
 }
 
 impl Relation {
@@ -439,6 +441,7 @@ impl Relation {
             sources: vec![None; layout.widths.len()],
             views: BTreeMap::new(),
             materialized: BTreeMap::new(),
+            packed_public: Vec::new(),
             widths: layout.widths,
             relation: Self {
                 equations: Vec::new(),
@@ -466,6 +469,7 @@ impl Relation {
             // slot widths were inferred. Use the packed range checks only when
             // the stored width is already small enough. Keep public checks
             // explicit in the reduced layout so they bind to their instances.
+            // A packed range on a public cell still needs its bound slot.
             let range = gate.range().filter(|&(cell, mask)| {
                 let largest_root = mask.ilog2();
                 let width = u32::BITS - largest_root.leading_zeros();
@@ -495,11 +499,14 @@ impl Relation {
                     let poly = c.expression(gate)?;
                     c.emit(poly)?;
                 }
+            } else if let Some((cell, _)) = range {
+                c.pack_public(cell);
             }
         }
         for (lookup, table) in layout.lookups.into_iter().zip(tables) {
             c.lookup(lookup, table, separate_at.is_some())?;
         }
+        c.bind_packed_public()?;
         match separate_at.filter(|_| c.relation.binary.bits != 0) {
             Some(rows) => c.bind_separated_binary(bindings, rows)?,
             None => c.bind_binary(bindings)?,
@@ -510,11 +517,13 @@ impl Relation {
         c.relation
             .bit_products
             .sort_unstable_by_key(|p| (p.right, p.equation));
-        println!(
-            "layout active_rows={} materialized_fields={}",
-            layout.active,
-            c.materialized.len(),
-        );
+        if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
+            println!(
+                "layout active_rows={} materialized_fields={}",
+                layout.active,
+                c.materialized.len(),
+            );
+        }
         Ok(c.relation)
     }
 
@@ -523,9 +532,12 @@ impl Relation {
     }
 
     /// Check public-input dimensions and any declared lengths and value bounds.
+    /// As in Halo 2, public inputs occupy usable rows only.
     pub(crate) fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
         instance.len() == self.instance_columns
-            && instance.iter().all(|column| column.len() <= self.rows)
+            && instance
+                .iter()
+                .all(|column| column.len() <= self.usable_rows_end)
             && self
                 .instance_shape
                 .as_ref()
@@ -836,6 +848,24 @@ impl Compiler {
         Ok(Value::Var(var))
     }
 
+    /// A range check discharged by a slot's width emits no equation. Remember a
+    /// public cell, so that the check binds its instance value even when no
+    /// other constraint reads the cell.
+    fn pack_public(&mut self, cell: Cell) {
+        if cell as usize >= self.relation.advice_len {
+            self.packed_public.push(cell);
+        }
+    }
+
+    /// Give each remembered public cell its slot and instance equation. Doing
+    /// this after the gates and lookups keeps every slot they read in place.
+    fn bind_packed_public(&mut self) -> Result<(), &'static str> {
+        for cell in std::mem::take(&mut self.packed_public) {
+            self.read(Atom::Cell(cell))?;
+        }
+        Ok(())
+    }
+
     fn bit(&mut self, value: Value, index: usize) -> Value {
         match value {
             Value::Constant(value) => Value::Constant(Fp::from(u64::from(
@@ -1040,10 +1070,13 @@ impl Compiler {
                 let mut row = row.into_iter();
                 let expression = row.next().ok_or("missing range input")?;
                 if let Some(atom) = expression.atom() {
-                    if let Atom::Const(x) = atom {
-                        if u32::from(layout::bits(x)) > length.ilog2() {
-                            return Err("constant outside range table");
+                    match atom {
+                        Atom::Const(x) => {
+                            if u32::from(layout::bits(x)) > length.ilog2() {
+                                return Err("constant outside range table");
+                            }
                         }
+                        Atom::Cell(cell) => self.pack_public(cell),
                     }
                 } else {
                     let expression = self.expression(expression)?;
@@ -1210,6 +1243,7 @@ mod tests {
                 widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
                 views: BTreeMap::new(),
                 materialized: BTreeMap::new(),
+                packed_public: Vec::new(),
                 relation,
             };
             let inputs = std::array::from_fn(|i| {
