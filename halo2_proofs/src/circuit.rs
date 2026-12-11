@@ -7,6 +7,11 @@ use pasta_curves::arithmetic::VartimeField;
 
 use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Selector, TableColumn};
 
+pub mod annotation;
+pub use annotation::{
+    CellAnnotation, ComponentId, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
+};
+
 mod value;
 pub use value::Value;
 
@@ -196,7 +201,7 @@ where
     ) -> Result<Self, Error>
     where
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let assigned_cell = region.assign_advice_with_metadata(
             annotation,
@@ -243,10 +248,13 @@ impl<'r, F: Field> Region<'r, F> {
     ) -> Result<(), Error>
     where
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
-        self.region
-            .enable_selector(&|| annotation().into(), selector, offset)
+        self.region.enable_selector(
+            &|| Box::new(annotation()) as Box<dyn SelectorAnnotation + '_>,
+            selector,
+            offset,
+        )
     }
 
     /// Assign an advice column value (witness).
@@ -263,7 +271,7 @@ impl<'r, F: Field> Region<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.assign_advice_with_metadata(annotation, column, offset, to, None)
     }
@@ -280,11 +288,11 @@ impl<'r, F: Field> Region<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let mut value = Value::unknown();
         let cell = self.region.assign_advice(
-            &|| annotation().into(),
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
             column,
             offset,
             &mut || {
@@ -319,10 +327,10 @@ impl<'r, F: Field> Region<'r, F> {
     where
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let cell = self.region.assign_advice_from_constant(
-            &|| annotation().into(),
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
             column,
             offset,
             (&constant).into(),
@@ -349,10 +357,10 @@ impl<'r, F: Field> Region<'r, F> {
     ) -> Result<AssignedCell<F, F>, Error>
     where
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let (cell, value) = self.region.assign_advice_from_instance(
-            &|| annotation().into(),
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
             instance,
             row,
             advice,
@@ -393,17 +401,20 @@ impl<'r, F: Field> Region<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let mut value = Value::unknown();
-        let cell =
-            self.region
-                .assign_fixed(&|| annotation().into(), column, offset, &mut || {
-                    let v = to();
-                    let value_f = v.to_field();
-                    value = v;
-                    value_f
-                })?;
+        let cell = self.region.assign_fixed(
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
+            column,
+            offset,
+            &mut || {
+                let v = to();
+                let value_f = v.to_field();
+                value = v;
+                value_f
+            },
+        )?;
 
         Ok(AssignedCell {
             value,
@@ -460,12 +471,14 @@ impl<'r, F: Field> Table<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         VR: Into<Assigned<F>>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
-        self.table
-            .assign_cell(&|| annotation().into(), column, offset, &mut || {
-                to().into_field()
-            })
+        self.table.assign_cell(
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
+            column,
+            offset,
+            &mut || to().into_field(),
+        )
     }
 }
 
@@ -495,7 +508,7 @@ pub trait Layouter<F: Field> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>;
+        NR: RegionAnnotation;
 
     /// Assign a table region to an absolute row number.
     ///
@@ -509,7 +522,7 @@ pub trait Layouter<F: Field> {
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>;
+        NR: RegionAnnotation;
 
     /// Constrains a [`Cell`] to equal an instance column's row value at an
     /// absolute position.
@@ -530,7 +543,7 @@ pub trait Layouter<F: Field> {
     /// Not intended for downstream consumption; use [`Layouter::namespace`] instead.
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR;
 
     /// Exits out of the existing namespace.
@@ -541,7 +554,7 @@ pub trait Layouter<F: Field> {
     /// Enters into a namespace.
     fn namespace<NR, N>(&mut self, name_fn: N) -> NamespacedLayouter<'_, F, Self::Root>
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         self.get_root().push_namespace(name_fn);
@@ -562,7 +575,7 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         self.0.assign_region(name, assignment)
     }
@@ -571,7 +584,7 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         self.0.assign_table(name, assignment)
     }
@@ -591,7 +604,7 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
 
     fn push_namespace<NR, N>(&mut self, _name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         panic!("Only the root's push_namespace should be called");

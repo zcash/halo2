@@ -2,13 +2,12 @@ use ff::Field;
 use tabbycat::{AttrList, Edge, GraphBuilder, GraphType, Identity, StmtList};
 
 use crate::{
-    circuit::Value,
+    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
         FloorPlanner, Instance, Selector,
     },
 };
-
 pub mod layout;
 
 /// Builds a dot graph string representing the given circuit.
@@ -80,7 +79,7 @@ struct Graph {
 impl<F: Field> Assignment<F> for Graph {
     fn enter_region<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about regions in this context.
@@ -93,7 +92,7 @@ impl<F: Field> Assignment<F> for Graph {
     fn enable_selector<A, AR>(&mut self, _: A, _: &Selector, _: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         // Do nothing; we don't care about cells in this context.
         Ok(())
@@ -116,7 +115,7 @@ impl<F: Field> Assignment<F> for Graph {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         // Do nothing; we don't care about cells in this context.
         Ok(())
@@ -133,7 +132,7 @@ impl<F: Field> Assignment<F> for Graph {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         // Do nothing; we don't care about cells in this context.
         Ok(())
@@ -161,12 +160,12 @@ impl<F: Field> Assignment<F> for Graph {
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         // Store the new node.
         let new_node = self.nodes.len();
-        self.nodes.push((name_fn().into(), None));
+        self.nodes.push((name_fn().as_str().to_owned(), None));
 
         // Create an edge from the parent, if any.
         if let Some(parent) = self.current_namespace.last() {

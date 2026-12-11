@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     arithmetic::CurveAffine,
-    circuit::Value,
+    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
     poly::{
         batch_invert_assigned,
         commitment::{Blind, Params},
@@ -58,7 +58,7 @@ struct Assembly<F: Field> {
 impl<F: Field> Assignment<F> for Assembly<F> {
     fn enter_region<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about regions in this context.
@@ -71,7 +71,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -104,7 +104,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         // We only care about fixed columns here
         Ok(())
@@ -121,7 +121,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -176,7 +176,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about namespaces in this context.

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     arithmetic::{eval_polynomial, CurveAffine, CurveExt},
-    circuit::Value,
+    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
     plonk::Assigned,
     poly::{
         self,
@@ -149,7 +149,7 @@ pub fn create_proof<
             impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {
                 fn enter_region<NR, N>(&mut self, _: N)
                 where
-                    NR: Into<String>,
+                    NR: RegionAnnotation,
                     N: FnOnce() -> NR,
                 {
                     // Do nothing; we don't care about regions in this context.
@@ -167,7 +167,7 @@ pub fn create_proof<
                 ) -> Result<(), Error>
                 where
                     A: FnOnce() -> AR,
-                    AR: Into<String>,
+                    AR: SelectorAnnotation,
                 {
                     // We only care about advice columns here
 
@@ -203,7 +203,7 @@ pub fn create_proof<
                     V: FnOnce() -> Value<VR>,
                     VR: Into<Assigned<F>>,
                     A: FnOnce() -> AR,
-                    AR: Into<String>,
+                    AR: CellAnnotation,
                 {
                     if !self.usable_rows.contains(&row) {
                         return Err(Error::not_enough_rows_available(self.k));
@@ -229,7 +229,7 @@ pub fn create_proof<
                     V: FnOnce() -> Value<VR>,
                     VR: Into<Assigned<F>>,
                     A: FnOnce() -> AR,
-                    AR: Into<String>,
+                    AR: CellAnnotation,
                 {
                     // We only care about advice columns here
 
@@ -259,7 +259,7 @@ pub fn create_proof<
 
                 fn push_namespace<NR, N>(&mut self, _: N)
                 where
-                    NR: Into<String>,
+                    NR: NamespaceAnnotation,
                     N: FnOnce() -> NR,
                 {
                     // Do nothing; we don't care about namespaces in this context.

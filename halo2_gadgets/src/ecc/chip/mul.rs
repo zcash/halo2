@@ -640,7 +640,10 @@ pub mod tests {
         };
         use group::Group;
         use halo2_proofs::{
-            circuit::{Layouter, SimpleFloorPlanner, Value},
+            circuit::{
+                CellAnnotation, Layouter, NamespaceAnnotation, RegionAnnotation,
+                SelectorAnnotation, SimpleFloorPlanner, Value,
+            },
             plonk::{
                 Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
                 FloorPlanner, Instance, Selector,
@@ -660,7 +663,7 @@ pub mod tests {
         impl Assignment<pallas::Base> for CopyRecorder {
             fn enter_region<NR, N>(&mut self, _: N)
             where
-                NR: Into<String>,
+                NR: RegionAnnotation,
                 N: FnOnce() -> NR,
             {
             }
@@ -673,7 +676,7 @@ pub mod tests {
             ) -> Result<(), Error>
             where
                 A: FnOnce() -> AR,
-                AR: Into<String>,
+                AR: SelectorAnnotation,
             {
                 self.selectors.push((*selector, row));
                 Ok(())
@@ -698,7 +701,7 @@ pub mod tests {
                 V: FnOnce() -> Value<VR>,
                 VR: Into<Assigned<pallas::Base>>,
                 A: FnOnce() -> AR,
-                AR: Into<String>,
+                AR: CellAnnotation,
             {
                 self.advice_writes.push((column, row));
                 Ok(())
@@ -714,7 +717,7 @@ pub mod tests {
                 V: FnOnce() -> Value<VR>,
                 VR: Into<Assigned<pallas::Base>>,
                 A: FnOnce() -> AR,
-                AR: Into<String>,
+                AR: CellAnnotation,
             {
                 Ok(())
             }
@@ -739,7 +742,7 @@ pub mod tests {
             }
             fn push_namespace<NR, N>(&mut self, _: N)
             where
-                NR: Into<String>,
+                NR: NamespaceAnnotation,
                 N: FnOnce() -> NR,
             {
             }
