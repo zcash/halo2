@@ -1,0 +1,124 @@
+diff --git a/src/fields/fp.rs b/src/fields/fp.rs
+index 5a59121..898645d 100644
+--- a/src/fields/fp.rs
++++ b/src/fields/fp.rs
+@@ -164,6 +164,7 @@ impl Mul<&Fp> for &Fp {
+ 
+     #[inline]
+     fn mul(self, rhs: &Fp) -> Fp {
++        crate::opcount::add(&crate::opcount::MUL, 1);
+         self.mul_runtime(rhs)
+     }
+ }
+@@ -325,8 +326,8 @@ impl Fp {
+     /// Squares this element.
+     #[inline]
+     pub const fn square(&self) -> Fp {
+-        // If `core::intrinsics::const_eval_select` (or equiv) is ever stablilised, we
+-        // could use it here to switch in the assembly backend at runtime.
++        // EXPERIMENT (local patch): a `const fn` cannot count. A caller of
++        // this inherent function must count the squaring itself.
+         self.square_portable()
+     }
+ 
+@@ -573,11 +574,13 @@ impl DeferredField for Fp {
+ 
+     #[cfg_attr(not(feature = "uninline-portable"), inline)]
+     fn mul_accumulate(acc: &mut Self::Accumulator, a: &Fp, b: &Fp) {
++        crate::opcount::add(&crate::opcount::MUL, 1);
+         acc.accumulate(a.mul_unreduced(b));
+     }
+ 
+     #[cfg_attr(not(feature = "uninline-portable"), inline)]
+     fn square_accumulate(acc: &mut Self::Accumulator, a: &Fp) {
++        crate::opcount::add(&crate::opcount::SQUARE, 1);
+         acc.accumulate(a.square_unreduced());
+     }
+ 
+@@ -639,6 +642,7 @@ impl ff::Field for Fp {
+ 
+     #[inline(always)]
+     fn square(&self) -> Self {
++        crate::opcount::add(&crate::opcount::SQUARE, 1);
+         self.square_runtime()
+     }
+ 
+@@ -672,6 +676,7 @@ impl ff::Field for Fp {
+     /// Computes the multiplicative inverse of this element,
+     /// failing if the element is zero.
+     fn invert(&self) -> CtOption<Self> {
++        crate::opcount::add(&crate::opcount::INVERT, 1);
+         let tmp = Fp(crate::inversion::invert(&self.0, &MODULUS.0, INV, &E0.0));
+         CtOption::new(tmp, !self.ct_eq(&Self::zero()))
+     }
+@@ -693,6 +698,8 @@ impl ff::Field for Fp {
+                 if ((*e >> i) & 1) == 1 {
+                     res = Some(match res {
+                         Some(res) => {
++                            crate::opcount::add(&crate::opcount::SQUARE, squares as u64);
++                            crate::opcount::add(&crate::opcount::MUL, 1);
+                             let res = res.sqr_n_mul_runtime(squares, self);
+                             squares = 0;
+                             res
+@@ -708,6 +715,7 @@ impl ff::Field for Fp {
+             None => return Self::one(),
+         };
+         // Flush the squarings for any trailing zero bits.
++        crate::opcount::add(&crate::opcount::SQUARE, squares as u64);
+         for _ in 0..squares {
+             res = res.square_runtime();
+         }
+@@ -717,6 +725,7 @@ impl ff::Field for Fp {
+ 
+ impl VartimeField for Fp {
+     fn invert_vartime(&self) -> Option<Self> {
++        crate::opcount::add(&crate::opcount::INVERT, 1);
+         super::modinv62::invert::<super::modinv62::FpParams>(&self.0).map(Self)
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 184c752..6bb8a00 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -40,6 +40,7 @@ mod fields;
+ mod scalar_mul;
+ 
+ pub mod arithmetic;
++pub mod opcount;
+ #[cfg(feature = "deferred")]
+ #[cfg_attr(docsrs, doc(cfg(feature = "deferred")))]
+ pub mod deferred;
+diff --git a/src/opcount.rs b/src/opcount.rs
+new file mode 100644
+index 0000000..f102e75
+--- /dev/null
++++ b/src/opcount.rs
+@@ -0,0 +1,28 @@
++//! EXPERIMENT (local patch, not for upstream): counters for the operations
++//! of the Pallas base field `Fp`.
++//!
++//! The counters see the `*` operators, `Field::square` and the steps of
++//! `pow_vartime`. An inversion counts one time and its inner steps do not
++//! count. Changes of representation (`from_repr`, `to_repr`, `from_u128`,
++//! `from_uniform_bytes`) do not count.
++//!
++//! The inherent functions `Fp::square` and `Fp::mul` are `const fn`. They
++//! cannot count. A caller of `x.square()` on a value of type `Fp` gets the
++//! inherent function, so that caller must count the squaring itself.
++
++use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++pub(crate) static MUL: AtomicU64 = AtomicU64::new(0);
++pub(crate) static SQUARE: AtomicU64 = AtomicU64::new(0);
++pub(crate) static INVERT: AtomicU64 = AtomicU64::new(0);
++
++#[inline(always)]
++pub(crate) fn add(counter: &AtomicU64, count: u64) {
++    counter.fetch_add(count, Relaxed);
++}
++
++/// Return the number of multiplications, squarings and inversions of `Fp`
++/// since the start of the process.
++pub fn fp() -> [u64; 3] {
++    [MUL.load(Relaxed), SQUARE.load(Relaxed), INVERT.load(Relaxed)]
++}

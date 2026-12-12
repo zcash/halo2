@@ -1,0 +1,37 @@
+[package]
+name = "verifier"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+recursion = { path = "../recursion" }
+halo2_proofs = { path = "../../halo2_proofs", default-features = false, features = ["unstable-hinoki", "multicore", "batch", "floor-planner-v1-legacy-pdqsort"] }
+pasta_curves = "0.6.4"
+ff = "0.14"
+blake3 = "1.8"
+libc = "0.2"
+# EXPERIMENT (engineering pass): other allocators for the experiment
+# binaries only. The library does not name an allocator.
+mimalloc = { version = "0.1", optional = true, default-features = false }
+tikv-jemallocator = { version = "0.6", optional = true }
+
+[features]
+# Operation counters of the native verifier. See ../README.md.
+count = ["halo2_proofs/unstable-bitz-counters"]
+# EXPERIMENT (prover memory): the heap probe. See ../README.md.
+memprobe = ["halo2_proofs/unstable-bitz-memprobe"]
+# EXPERIMENT (engineering pass): the global allocator of the binaries.
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+# This one needs the patched pasta_curves.
+count-pallas = ["count", "halo2_proofs/unstable-bitz-counters-pallas"]
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[profile.test]
+opt-level = 3
+
+[workspace]
