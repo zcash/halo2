@@ -39,7 +39,7 @@ impl BinaryProof {
         transcript: &mut Blake3Transcript,
     ) -> Result<(Self, SumClaimGf), &'static str> {
         let batch_nonce = grind(transcript);
-        let weights = batch_weights(relation, transcript);
+        let weights = GateWeights::factored(&batch_point(relation, transcript));
         let end = start
             .checked_add(relation.bits)
             .ok_or("binary witness overflow")?;
@@ -69,7 +69,6 @@ impl BinaryProof {
         let combine_nonce = grind(transcript);
         let eta = Gf::challenge(transcript);
         let target = combine(linear, product_values, eta);
-        let weights = GateWeights::Dense(weights);
         let claim = project(relation, start, shape, &weights, &point, eta, target, None)
             .ok_or("binary opening shape mismatch")?;
 
@@ -93,7 +92,7 @@ impl BinaryProof {
         transcript: &mut Blake3Transcript,
     ) -> Option<SumClaimGf> {
         check_work(transcript, self.batch_nonce)?;
-        let weights = batch_weights(relation, transcript);
+        let weights = GateWeights::factored(&batch_point(relation, transcript));
         absorb(transcript, self.linear);
         let (claim, point) = replay(
             &self.products,
@@ -113,7 +112,6 @@ impl BinaryProof {
         check_work(transcript, self.combine_nonce)?;
         let eta = Gf::challenge(transcript);
         let target = combine(self.linear, self.product_values, eta);
-        let weights = GateWeights::Dense(weights);
         project(relation, start, shape, &weights, &point, eta, target, None)
     }
 
@@ -146,7 +144,7 @@ impl BinaryProof {
 fn product_tables(
     relation: &BinaryCircuit,
     operands: &[[bool; 2]],
-    weights: &[Gf],
+    weights: &GateWeights,
 ) -> (Vec<Gf>, Vec<Gf>) {
     operands
         .into_par_iter()
@@ -154,7 +152,7 @@ fn product_tables(
         .map(|(&[a, b], &i)| {
             (
                 if a { Gf::ONE } else { Gf::ZERO },
-                if b { weights[i as usize] } else { Gf::ZERO },
+                if b { weights.at(i as usize) } else { Gf::ZERO },
             )
         })
         .unzip()
@@ -249,21 +247,20 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     Some(claim)
 }
 
-/// Split an equality table into its low and high address coordinates.
-enum GateWeights {
-    Dense(Vec<Gf>),
-    Factored {
-        lo: Vec<Gf>,
-        hi: Vec<Gf>,
-        split: usize,
-    },
+/// An equality table split into its low and high address coordinates. Each
+/// weight is the product of one entry of each half, so the tables hold about
+/// twice the square root of the number of gates.
+struct GateWeights {
+    lo: Vec<Gf>,
+    hi: Vec<Gf>,
+    split: usize,
 }
 
 impl GateWeights {
     fn factored(point: &[Gf]) -> Self {
         let split = point.len().div_ceil(2);
         let (lo, hi) = point.split_at(split);
-        Self::Factored {
+        Self {
             lo: eq_table(lo),
             hi: eq_table(hi),
             split,
@@ -272,10 +269,7 @@ impl GateWeights {
 
     #[inline]
     fn at(&self, i: usize) -> Gf {
-        match self {
-            Self::Dense(table) => table[i],
-            Self::Factored { lo, hi, split } => lo[i & (lo.len() - 1)] * hi[i >> split],
-        }
+        self.lo[i & (self.lo.len() - 1)] * self.hi[i >> self.split]
     }
 }
 
@@ -423,11 +417,10 @@ impl ProductTables {
     }
 }
 
-fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) -> Vec<Gf> {
-    let point: Vec<_> = (0..arity(relation.gates.len()))
+fn batch_point(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) -> Vec<Gf> {
+    (0..arity(relation.gates.len()))
         .map(|_| Gf::challenge(transcript))
-        .collect();
-    eq_table(&point)
+        .collect()
 }
 
 struct Projection<'a> {
@@ -457,16 +450,45 @@ impl Projection<'_> {
     }
 }
 
-fn accumulate(
+/// A place for the coefficient of each circuit slot.
+trait SlotSums {
+    fn add_slot(&mut self, slot: u32, coefficient: Gf);
+}
+
+/// One coefficient for each slot, in slot order.
+impl SlotSums for [Gf] {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        self[slot as usize] += coefficient;
+    }
+}
+
+/// The row weights of the claim, for a circuit without a placement. Slot `s`
+/// is the bit `offset + s` of the rows.
+struct GridSums<'a> {
+    rows: &'a mut [Vec<Gf>],
+    row_log: usize,
+    offset: usize,
+}
+
+impl SlotSums for GridSums<'_> {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        let i = self.offset + slot as usize;
+        self.rows[i >> self.row_log][i & ((1 << self.row_log) - 1)] += coefficient;
+    }
+}
+
+fn accumulate<S: SlotSums + ?Sized>(
     relation: &BinaryCircuit,
-    coefficients: &mut [Gf],
+    coefficients: &mut S,
     derived: &mut [Gf],
     affine: &Affine,
     weight: Gf,
 ) -> Gf {
     for wire in relation.wires(affine) {
         match wire {
-            Wire::Witness(slot) => coefficients[slot as usize] += weight,
+            Wire::Witness(slot) => coefficients.add_slot(slot, weight),
             Wire::Derived(index) => derived[index as usize] += weight,
         }
     }
@@ -475,6 +497,45 @@ fn accumulate(
     } else {
         Gf::ZERO
     }
+}
+
+/// Add the weight of each gate, of its linear form and of its two product
+/// forms to the coefficients of the slots, then substitute the derived
+/// definitions. Return the sum of the constant terms.
+fn gate_sums<S: SlotSums + ?Sized>(
+    relation: &BinaryCircuit,
+    weights: &GateWeights,
+    product_weights: &GateWeights,
+    eta: Gf,
+    coefficients: &mut S,
+) -> Gf {
+    let mut derived = vec![Gf::ZERO; relation.derived.len()];
+    let mut constant = Gf::ZERO;
+    let mut product = 0;
+    for (i, gate) in relation.gates.iter().enumerate() {
+        let weight = weights.at(i);
+        coefficients.add_slot(gate.output, weight);
+        constant += accumulate(relation, coefficients, &mut derived, &gate.linear, weight);
+        if let Some([left, right]) = &gate.product {
+            debug_assert_eq!(relation.products[product] as usize, i);
+            let product_weight = product_weights.at(product);
+            constant += accumulate(relation, coefficients, &mut derived, left, product_weight);
+            constant += accumulate(
+                relation,
+                coefficients,
+                &mut derived,
+                right,
+                product_weight * (eta * weight),
+            );
+            product += 1;
+        }
+    }
+    // Substitute each derived definition once in reverse construction order.
+    for (i, affine) in relation.derived.iter().enumerate().rev() {
+        let weight = derived[i];
+        constant += accumulate(relation, coefficients, &mut derived, affine, weight);
+    }
+    constant
 }
 
 fn project(
@@ -496,65 +557,27 @@ fn project(
         return None;
     }
     let columns = first / rows..end.div_ceil(rows);
+    let mut product_weights = GateWeights::factored(point);
+    // Both product projections use eta times the product equality weight.
+    // Apply eta once to one factor of the short table.
+    product_weights
+        .hi
+        .iter_mut()
+        .for_each(|value| *value *= eta);
     // Sum contributions to each circuit slot before projecting the slots
     // to packed addresses. Multiple forms often reference the same slot.
-    let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
-    let mut derived = vec![Gf::ZERO; relation.derived.len()];
-    let mut product_weights = match weights {
-        GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
-        GateWeights::Factored { .. } => GateWeights::factored(point),
-    };
-    // Both product projections use eta times the product equality weight.
-    // Apply eta once to one factor of the short table when it is factored.
-    let scaled = match &mut product_weights {
-        GateWeights::Dense(table) => table,
-        GateWeights::Factored { hi, .. } => hi,
-    };
-    scaled.iter_mut().for_each(|value| *value *= eta);
-    let mut product = 0;
-    for (i, gate) in relation.gates.iter().enumerate() {
-        let weight = weights.at(i);
-        binary_coefficients[gate.output as usize] += weight;
-        target += accumulate(
+    // `gate_sums` frees its table of derived weights before the rows exist.
+    let slot_coefficients = placement.map(|_| {
+        let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
+        target += gate_sums(
             relation,
-            &mut binary_coefficients,
-            &mut derived,
-            &gate.linear,
-            weight,
+            weights,
+            &product_weights,
+            eta,
+            &mut binary_coefficients[..],
         );
-        if let Some([left, right]) = &gate.product {
-            debug_assert_eq!(relation.products[product] as usize, i);
-            let product_weight = product_weights.at(product);
-            target += accumulate(
-                relation,
-                &mut binary_coefficients,
-                &mut derived,
-                left,
-                product_weight,
-            );
-            target += accumulate(
-                relation,
-                &mut binary_coefficients,
-                &mut derived,
-                right,
-                product_weight * (eta * weight),
-            );
-            product += 1;
-        }
-    }
-    // Substitute each derived definition once in reverse construction order.
-    for (i, affine) in relation.derived.iter().enumerate().rev() {
-        let weight = derived[i];
-        target += accumulate(
-            relation,
-            &mut binary_coefficients,
-            &mut derived,
-            affine,
-            weight,
-        );
-    }
-    drop(derived);
-
+        binary_coefficients
+    });
     let mut coefficients = Projection {
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
         row_log: shape.log_rows(),
@@ -562,9 +585,31 @@ fn project(
         binary_start: start,
         placement,
     };
-    for (slot, weight) in binary_coefficients.into_iter().enumerate() {
-        coefficients.add(slot as u32, weight);
+    match slot_coefficients {
+        Some(binary_coefficients) => {
+            for (slot, weight) in binary_coefficients.into_iter().enumerate() {
+                coefficients.add(slot as u32, weight);
+            }
+        }
+        None => {
+            // Slot `s` is the bit `start + s` of the grid, so each term goes
+            // to its row at once. An addition in GF(2^128) is an XOR, so the
+            // sums do not depend on the order of the terms, and the claim
+            // needs no buffer with one coefficient for each slot.
+            target += gate_sums(
+                relation,
+                weights,
+                &product_weights,
+                eta,
+                &mut GridSums {
+                    rows: &mut coefficients.rows,
+                    row_log: shape.log_rows(),
+                    offset: start - columns.start * rows,
+                },
+            );
+        }
     }
+    drop(product_weights);
     if let Some((placement, transcript)) = separated {
         // Draw independent coefficients after the witness commitment. The
         // bitwise equalities have a public zero target, so no additional
@@ -612,7 +657,6 @@ mod tests {
         let operands: [[bool; 2]; 33] =
             std::array::from_fn(|i| [i.wrapping_mul(17) % 7 < 3, i.wrapping_mul(31) % 11 < 5]);
         let gates: [u32; 33] = std::array::from_fn(|i| (2 * i + (i % 2)) as u32);
-        let weights = GateWeights::Dense((1..=128).map(Gf::from_bits).collect());
         let coordinates = [Gf::from_bits(3), Gf::from_bits(4), Gf::from_bits(7)];
         let dense = eq_table(&coordinates);
         let factored = GateWeights::factored(&coordinates);
@@ -620,6 +664,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .all(|(i, value)| factored.at(i) == value));
+        let weights = GateWeights::factored(&(1..=7).map(Gf::from_bits).collect::<Vec<_>>());
         for len in 0..=operands.len() {
             let source = ProductSource {
                 operands: &operands[..len],
@@ -759,7 +804,7 @@ mod tests {
                 &relation.binary,
                 relation.binary_start,
                 &shape,
-                &GateWeights::Dense(Vec::new()),
+                &GateWeights::factored(&[]),
                 &[],
                 Gf::from_bits(7),
                 Gf::ZERO,
