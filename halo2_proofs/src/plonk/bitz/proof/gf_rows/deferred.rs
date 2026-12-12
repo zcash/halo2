@@ -21,9 +21,11 @@
 //! in one sum with the values of the bit gates. `RowPoint::project`
 //! computes them (settle).
 
+// The projection into the rows of a claim has only tests as users.
+#[cfg_attr(not(test), allow(unused_imports))]
 use super::{
-    absorb, arity, check_work, combine, eq_table, project, replay, BinaryCircuit, Blake3Transcript,
-    Gf, GfRowsProof, Shape, SumClaimGf, SumcheckField, DOMAIN,
+    absorb, arity, check_work, combine, eq_table, project, project_into, replay, BinaryCircuit,
+    BitSums, Blake3Transcript, Gf, GfRowsProof, Shape, SumClaimGf, SumcheckField, DOMAIN,
 };
 
 /// The challenges of one product-row proof.
@@ -73,9 +75,34 @@ impl GfRowsProof {
 }
 
 impl RowPoint {
+    /// EXPERIMENT (prover memory): `project` into any place for the
+    /// weights of the bits. Return the constant of the rows.
+    pub(in crate::plonk::bitz::proof) fn project_into<S: BitSums + ?Sized>(
+        &self,
+        relation: &BinaryCircuit,
+        start: usize,
+        sums: &mut S,
+    ) -> Option<Gf> {
+        let rounds = arity(relation.gf_rows.rows.len());
+        if self.tau.len() != rounds || self.r.len() != rounds {
+            return None;
+        }
+        project_into(
+            relation,
+            start,
+            &eq_table(&self.tau),
+            &self.r,
+            self.eta,
+            Gf::ZERO,
+            [Gf::ZERO; 2],
+            sums,
+        )
+    }
+
     /// Add the weights of the rows at this point to a claim on the witness
     /// bits, and the constant of the rows to its target. This is the
     /// public work that the core does not do.
+    #[cfg(test)]
     pub(in crate::plonk::bitz::proof) fn project(
         &self,
         relation: &BinaryCircuit,

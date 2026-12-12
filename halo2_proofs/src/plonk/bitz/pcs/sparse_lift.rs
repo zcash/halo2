@@ -168,13 +168,37 @@ impl SparseLift {
             return None;
         }
         let mut claim = batch(exchange, arithmetic, binary);
-        self.embed(shape, &rows, &columns, &mut claim.terms);
+        let lazy = self.embed(shape, &rows, &columns, &mut claim.terms);
+        // EXPERIMENT (prover memory): the blocks in the column of a lazy
+        // term go to the sums of the lazy rows, and to their second run.
+        if !lazy.is_empty() {
+            let rows_of = claim.lazy_rows()?;
+            for &(bit, weight) in &lazy {
+                for (i, &row) in rows.iter().enumerate() {
+                    rows_of.add(bit + i, weight * row)?;
+                }
+            }
+            // The blocks share the row weights.
+            rows_of.record(Box::new(move |_, _, low| {
+                low.add_runs(lazy.iter().copied(), &rows)
+            }));
+        }
         Some(claim)
     }
 
     /// Bit `row` of live block `j` has the weight `rows[row] * columns[j]`.
     /// All other bits have the weight zero.
-    fn embed(&self, shape: Shape, rows: &[F], columns: &[F], terms: &mut Vec<Weights>) {
+    ///
+    /// Return the blocks that are in the column of a term with no rows (a
+    /// lazy term): the first bit of the block and its weight.
+    fn embed(
+        &self,
+        shape: Shape,
+        rows: &[F],
+        columns: &[F],
+        terms: &mut Vec<Weights>,
+    ) -> Vec<(usize, F)> {
+        let mut lazy = Vec::new();
         // A term with one nonzero column weight can take more row weights.
         // This keeps the number of terms of the ring switch small.
         let mut owner = vec![None; shape.columns()];
@@ -199,9 +223,14 @@ impl SparseLift {
                 (terms.len() - 1, F::ONE)
             });
             let weight = column_weight * scale;
+            if terms[index].0.is_empty() {
+                lazy.push((bit, weight));
+                continue;
+            }
             for (target, &row) in terms[index].0[offset..offset + block].iter_mut().zip(rows) {
                 *target += weight * row;
             }
         }
+        lazy
     }
 }

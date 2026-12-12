@@ -16,10 +16,14 @@ mod trace_packing;
 
 use pasta_curves::pallas::Base as Fp;
 
+#[cfg(test)]
+pub(in crate::plonk::bitz) use self::beep::FIXED_SEED;
 pub(super) use self::beep::{Binding, Policy};
 pub(super) use self::gkr::transcript_masks::{
     Affine as MaskedValue, Layout as CircuitMasks, State as MaskState,
 };
+#[cfg(test)]
+pub(in crate::plonk::bitz) use self::ring_switch::LAZY_CLAIMS;
 #[cfg(test)]
 pub(super) use self::ring_switch::UNCHECKED_PROVER as UNCHECKED_BIT_CLAIM;
 pub(super) use self::sparse_lift::SparseLift;
@@ -30,7 +34,7 @@ use self::{
 };
 
 use super::{
-    binary_field::{dot, equality_table, F128 as F},
+    binary_field::{dot, equality_table, interpolate, ProductSum, F128 as F},
     circuit::relation::Packed,
     transcript::Blake3Transcript,
 };
@@ -106,6 +110,354 @@ pub(super) struct SumClaimGf {
     terms: Vec<Weights>,
     target: F,
     pub(super) mask_weights: Vec<F>,
+    /// EXPERIMENT (prover memory): the row weights of the terms that have
+    /// no rows yet. Only a claim of the prover has this part.
+    lazy: Option<LazyRows>,
+}
+
+/// EXPERIMENT (prover memory): the number of rounds of the ring switch that
+/// the prover runs on sums, with no table of the row weights.
+pub(super) const LAZY_ROUNDS: usize = 3;
+pub(super) const LAZY_SIZE: usize = 1 << LAZY_ROUNDS;
+/// The bits of a word of the product rows.
+const WORD_BITS: usize = 128;
+
+/// EXPERIMENT (prover memory): a second run of one projection, into the
+/// folded rows. It receives the binary circuit and the place of its first
+/// bit on the grid.
+pub(super) type Replay = Box<dyn Fn(&super::BinaryCircuit, usize, &mut LowRows) -> Option<()>>;
+
+/// EXPERIMENT (prover memory): the row weights of a claim, with no table
+/// of 16 bytes for each witness bit.
+///
+/// The sumcheck of the ring switch is on `sum_b weight(b) * witness(b)`.
+/// Its first rounds bind the low coordinates of the row index. A round
+/// message is a sum that is linear in the weights. So a projection adds
+/// each weight at once to a sum: `sums[a][v]` holds the weights of the
+/// bits whose row index has the low part `a`, and whose group of
+/// `LAZY_SIZE` witness bits has the value `v`. These sums give the
+/// messages of the first `LAZY_ROUNDS` rounds. Then the prover runs each
+/// projection one more time (`replays`), into rows that are bound at the
+/// challenges of these rounds. These rows are `LAZY_SIZE` times shorter.
+pub(super) struct LazyRows {
+    /// A copy of the witness words of the grid.
+    witness: Vec<u64>,
+    /// `sums[(a << LAZY_SIZE) | v]`, see above.
+    sums: Vec<F>,
+    /// The column weight of each term of these rows.
+    scale: F,
+    replays: Vec<Replay>,
+}
+
+impl LazyRows {
+    fn new(witness: &Packed) -> Self {
+        Self {
+            witness: witness.words.clone(),
+            sums: vec![F::ZERO; LAZY_SIZE << LAZY_SIZE],
+            scale: F::ONE,
+            replays: Vec::new(),
+        }
+    }
+
+    /// Add `weight` to the weight of one bit of the grid.
+    #[inline]
+    pub(super) fn add(&mut self, bit: usize, weight: F) -> Option<()> {
+        let index = self.index(bit)?;
+        self.sums[index] += weight;
+        Some(())
+    }
+
+    /// The place of the sum of one bit of the grid, in a table of the
+    /// size of the sums (`table`).
+    #[inline]
+    pub(super) fn index(&self, bit: usize) -> Option<usize> {
+        // A row count is a multiple of 64, so the low bits of the row
+        // index are the low bits of the bit index.
+        let group = (bit % 64) & !(LAZY_SIZE - 1);
+        let value = (*self.witness.get(bit / 64)? >> group) as usize & ((1 << LAZY_SIZE) - 1);
+        Some(((bit & (LAZY_SIZE - 1)) << LAZY_SIZE) | value)
+    }
+
+    /// A zero table of the size of the sums. A projection can sum the
+    /// weights that share a factor here, and add them with `add_table`.
+    pub(super) fn table(&self) -> Vec<F> {
+        vec![F::ZERO; self.sums.len()]
+    }
+
+    /// Add `factor * table[i]` to each sum.
+    pub(super) fn add_table(&mut self, table: &[F], factor: F) {
+        for (sum, &value) in self.sums.iter_mut().zip(table) {
+            *sum += factor * value;
+        }
+    }
+
+    /// Keep the second run of a projection.
+    pub(super) fn record(&mut self, replay: Replay) {
+        self.replays.push(replay);
+    }
+
+    /// Run each projection one more time, into the folded rows.
+    fn replay(
+        &self,
+        relation: &super::BinaryCircuit,
+        start: usize,
+        rows: &mut LowRows,
+    ) -> Option<()> {
+        let trace = std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some();
+        for (index, replay) in self.replays.iter().enumerate() {
+            let begin = std::time::Instant::now();
+            replay(relation, start, rows)?;
+            if trace {
+                eprintln!(
+                    "    lazy_rows replay={index} ms={:.3}",
+                    begin.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        Some(())
+    }
+
+    /// `m[a][b]`: the sum of `weight(a, h) * witness(b, h)` over the high
+    /// parts `h` of the bit index, as a square of `LAZY_SIZE` entries.
+    fn products(&self) -> Vec<F> {
+        let mut products = vec![F::ZERO; LAZY_SIZE * LAZY_SIZE];
+        for (a, sums) in self.sums.chunks_exact(1 << LAZY_SIZE).enumerate() {
+            for (value, &sum) in sums.iter().enumerate() {
+                for b in (0..LAZY_SIZE).filter(|b| value >> b & 1 != 0) {
+                    products[a * LAZY_SIZE + b] += sum;
+                }
+            }
+        }
+        products
+    }
+}
+
+/// EXPERIMENT (prover memory): the messages of the first rounds from the
+/// sums of `LazyRows`.
+struct LazyRounds {
+    /// `m[a * size + b]` for the coordinates that are not bound.
+    products: Vec<F>,
+    size: usize,
+    scale: F,
+}
+
+impl LazyRounds {
+    fn new(rows: &LazyRows) -> Self {
+        Self {
+            products: rows.products(),
+            size: LAZY_SIZE,
+            scale: rows.scale,
+        }
+    }
+
+    /// The message of a round: the sum at zero, and the coefficient of
+    /// the square. The table form computes the same two sums.
+    fn round(&self) -> [F; 2] {
+        let at = |a: usize, b: usize| self.products[a * self.size + b];
+        let mut endpoint = F::ZERO;
+        let mut quadratic = F::ZERO;
+        for rest in (0..self.size).step_by(2) {
+            endpoint += at(rest, rest);
+            quadratic +=
+                at(rest, rest) + at(rest, rest | 1) + at(rest | 1, rest) + at(rest | 1, rest | 1);
+        }
+        [endpoint * self.scale, quadratic * self.scale]
+    }
+
+    /// Bind the lowest coordinate of the weights and of the witness.
+    fn bind(&mut self, x: F) {
+        let half = self.size / 2;
+        let at = |a: usize, b: usize| self.products[a * self.size + b];
+        let mut next = vec![F::ZERO; half * half];
+        for c in 0..half {
+            for d in 0..half {
+                let low = interpolate(at(2 * c, 2 * d), at(2 * c, 2 * d + 1), x);
+                let high = interpolate(at(2 * c + 1, 2 * d), at(2 * c + 1, 2 * d + 1), x);
+                next[c * half + d] = interpolate(low, high, x);
+            }
+        }
+        self.products = next;
+        self.size = half;
+    }
+}
+
+/// EXPERIMENT (prover memory): the rows of the lazy terms after the first
+/// `LAZY_ROUNDS` rounds. A second run of a projection writes here.
+///
+/// An entry of the rows holds the weights of one group of `LAZY_SIZE` bits:
+/// the bits `LAZY_SIZE * g + a` for the low parts `a`. The weight of a bit
+/// goes to its entry times `low[a]`. A row count is a multiple of
+/// `LAZY_SIZE`, so a group is in one column.
+pub(super) struct LowRows {
+    /// The rows of each column of the grid. A column with no lazy term
+    /// has no rows.
+    rows: Vec<Vec<F>>,
+    row_log: usize,
+    /// The weight of each low part of a row index at the challenges.
+    low: [F; LAZY_SIZE],
+    /// For a word (`add_word`) whose first bit has the low part `o`:
+    /// `head[o]` is the sum of `X^(a - o) * low[a]` for `a >= o`, the
+    /// factor of the first group of the word.
+    head: [F; LAZY_SIZE],
+    /// `whole[o]` is `X^(LAZY_SIZE - o)` times the sum of `X^a * low[a]`
+    /// for each `a`: the factor of the second group of the word.
+    whole: [F; LAZY_SIZE],
+    /// `tail[o]` is `X^(WORD_BITS - o)` times the sum of `X^a * low[a]`
+    /// for `a < o`: the factor of the last group, which exists for `o > 0`.
+    tail: [F; LAZY_SIZE],
+}
+
+/// Multiply by `X^LAZY_SIZE` (one byte) in the field of `binary_field.rs`.
+#[inline(always)]
+fn times_x_byte(value: F) -> F {
+    let bits = value.bits();
+    // `X^128 = X^7 + X^2 + X + 1`: the top byte comes back four times.
+    let top = bits >> (WORD_BITS - LAZY_SIZE);
+    F::from_bits((bits << LAZY_SIZE) ^ top ^ (top << 1) ^ (top << 2) ^ (top << 7))
+}
+
+impl LowRows {
+    /// Zero rows for the given columns, to bind at `point`.
+    fn new(
+        shape: Shape,
+        columns: impl Iterator<Item = Option<usize>>,
+        point: &[F],
+    ) -> Option<Self> {
+        if point.len() != LAZY_ROUNDS {
+            return None;
+        }
+        let mut rows = vec![Vec::new(); shape.columns()];
+        for column in columns {
+            *rows.get_mut(column?)? = vec![F::ZERO; shape.rows() >> LAZY_ROUNDS];
+        }
+        // `interpolate(low, high, x)` is `(1 + x) * low + x * high`.
+        let low: [F; LAZY_SIZE] = std::array::from_fn(|a| {
+            point.iter().enumerate().fold(F::ONE, |weight, (i, &x)| {
+                weight * if a >> i & 1 != 0 { x } else { x + F::ONE }
+            })
+        });
+        // The sum of `X^(a - from) * low[a]` for `a` in `from..to`.
+        let span = |from: usize, to: usize| {
+            (from..to).fold(F::ZERO, |sum, a| {
+                sum + F::from_bits(1 << (a - from)) * low[a]
+            })
+        };
+        let head = std::array::from_fn(|o| span(o, LAZY_SIZE));
+        let whole = std::array::from_fn(|o| F::from_bits(1 << (LAZY_SIZE - o)) * head[0]);
+        // For `o = 0` the word has no last group.
+        let tail = std::array::from_fn(|o| match o {
+            0 => F::ZERO,
+            _ => F::from_bits(1 << (WORD_BITS - o)) * span(0, o),
+        });
+        Some(Self {
+            rows,
+            row_log: shape.log_rows(),
+            low,
+            head,
+            whole,
+            tail,
+        })
+    }
+
+    /// The weight of each low part of a row index.
+    pub(super) fn low(&self) -> &[F; LAZY_SIZE] {
+        &self.low
+    }
+
+    /// Add `value` to the entry of the group `group` of the grid: the
+    /// bits `LAZY_SIZE * group + a`. The value holds the factor `low[a]`
+    /// of each of its bits already.
+    #[inline]
+    pub(super) fn add_group(&mut self, group: usize, value: F) -> Option<()> {
+        let group_log = self.row_log - LAZY_ROUNDS;
+        *self
+            .rows
+            .get_mut(group >> group_log)?
+            .get_mut(group & ((1 << group_log) - 1))? += value;
+        Some(())
+    }
+
+    /// Add `weight * X^i` to the weight of the bit `first + i`, for the
+    /// bits of one word. This is `add` for each bit, with three products
+    /// in place of `WORD_BITS` products: the bits of one group share the
+    /// factor `weight * X^(8 j - o)`.
+    pub(super) fn add_word(&mut self, first: usize, weight: F) -> Option<()> {
+        let o = first & (LAZY_SIZE - 1);
+        let group = first >> LAZY_ROUNDS;
+        // The bits `i < LAZY_SIZE - o`.
+        self.add_group(group, weight * self.head[o])?;
+        // The groups that the word covers whole: bit `i = 8 j - o + a`.
+        let mut value = weight * self.whole[o];
+        for j in 1..WORD_BITS / LAZY_SIZE {
+            self.add_group(group + j, value)?;
+            value = times_x_byte(value);
+        }
+        // The bits `i >= WORD_BITS - o`.
+        if o != 0 {
+            self.add_group(group + WORD_BITS / LAZY_SIZE, weight * self.tail[o])?;
+        }
+        Some(())
+    }
+
+    /// Add `scale * weights[i]` to the weight of the bit `first + i`, for
+    /// each run `(first, scale)`. This is `add` for each bit of each run.
+    /// The runs share the weights, so the sum of `weights[i] * low[a]`
+    /// over the bits of a group is made one time for each low part of a
+    /// first bit. A run then costs one product for each group.
+    pub(super) fn add_runs(
+        &mut self,
+        runs: impl Iterator<Item = (usize, F)>,
+        weights: &[F],
+    ) -> Option<()> {
+        let mut folded: [Option<Vec<F>>; LAZY_SIZE] = Default::default();
+        for (first, scale) in runs {
+            let o = first & (LAZY_SIZE - 1);
+            let groups = folded[o].get_or_insert_with(|| self.fold_run(o, weights));
+            let group = first >> LAZY_ROUNDS;
+            let group_log = self.row_log - LAZY_ROUNDS;
+            for (j, &value) in groups.iter().enumerate() {
+                let at = group + j;
+                *self
+                    .rows
+                    .get_mut(at >> group_log)?
+                    .get_mut(at & ((1 << group_log) - 1))? += scale * value;
+            }
+        }
+        Some(())
+    }
+
+    /// For a run whose first bit has the low part `o`: the sum of
+    /// `weights[i] * low[a]` over the bits of each group of the run.
+    fn fold_run(&self, o: usize, weights: &[F]) -> Vec<F> {
+        let (first, rest) = weights.split_at((LAZY_SIZE - o).min(weights.len()));
+        let dot = |weights: &[F], low: &[F]| {
+            let mut sum = ProductSum::default();
+            for (&weight, &low) in weights.iter().zip(low) {
+                sum.add(weight, low);
+            }
+            sum.sum()
+        };
+        std::iter::once(dot(first, &self.low[o..]))
+            .chain(rest.chunks(LAZY_SIZE).map(|group| dot(group, &self.low)))
+            .collect()
+    }
+
+    /// Take the rows of one column.
+    fn take(&mut self, column: usize) -> Option<Vec<F>> {
+        let rows = std::mem::take(self.rows.get_mut(column)?);
+        (!rows.is_empty()).then_some(rows)
+    }
+
+    /// Add `weight` to the weight of one bit of the grid.
+    #[inline]
+    pub(super) fn add(&mut self, bit: usize, weight: F) -> Option<()> {
+        let row = bit & ((1 << self.row_log) - 1);
+        *self
+            .rows
+            .get_mut(bit >> self.row_log)?
+            .get_mut(row >> LAZY_ROUNDS)? += weight * self.low[row & (LAZY_SIZE - 1)];
+        Some(())
+    }
 }
 
 impl SumClaimGf {
@@ -118,7 +470,68 @@ impl SumClaimGf {
             terms,
             target,
             mask_weights: Vec::new(),
+            lazy: None,
         })
+    }
+
+    /// EXPERIMENT (prover memory): a claim of the prover with one term for
+    /// each column of `columns`, and no rows. See `LazyRows`.
+    pub(super) fn lazy(
+        shape: Shape,
+        columns: std::ops::Range<usize>,
+        target: F,
+        witness: &Packed,
+    ) -> Option<Self> {
+        if !Self::lazy_fits(shape, &columns, witness) {
+            return None;
+        }
+        let terms = columns
+            .map(|column| {
+                let mut unit = vec![F::ZERO; shape.columns()];
+                unit[column] = F::ONE;
+                (Vec::new(), unit)
+            })
+            .collect();
+        Some(Self {
+            terms,
+            target,
+            mask_weights: Vec::new(),
+            lazy: Some(LazyRows::new(witness)),
+        })
+    }
+
+    /// EXPERIMENT (prover memory): whether `lazy` gives a claim for these
+    /// columns and this witness. A prover keeps the rows when it does not.
+    pub(super) fn lazy_fits(
+        shape: Shape,
+        columns: &std::ops::Range<usize>,
+        witness: &Packed,
+    ) -> bool {
+        !columns.is_empty()
+            && columns.end <= shape.columns()
+            && shape.log_rows() >= 6
+            && witness.words.len() >= (1usize << shape.log_bits()) / 64
+    }
+
+    /// EXPERIMENT (prover memory): the target, and the place of the row
+    /// weights: the lazy rows, or the rows of the unit columns.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn places(&mut self) -> (Result<&mut LazyRows, Vec<Option<&mut [F]>>>, &mut F) {
+        if self.lazy.is_some() {
+            let Self { lazy, target, .. } = self;
+            match lazy {
+                Some(lazy) => (Ok(lazy), target),
+                None => unreachable!("the claim has lazy rows"),
+            }
+        } else {
+            let (columns, target) = self.unit_columns();
+            (Err(columns), target)
+        }
+    }
+
+    /// EXPERIMENT (prover memory): the lazy rows of a claim of the prover.
+    pub(super) fn lazy_rows(&mut self) -> Option<&mut LazyRows> {
+        self.lazy.as_mut()
     }
 
     /// Whether these witness bits satisfy the claim. Mask terms are not included.
@@ -349,6 +762,14 @@ pub(super) struct Opening<'a> {
     pub(super) binary_circuit: Option<MaskedCircuit<'a>>,
     /// EXPERIMENT (sparse lift): the lift uses the compact vector when set.
     pub(super) sparse: Option<&'a SparseLift>,
+    /// EXPERIMENT (prover memory): the binary circuit and the place of
+    /// its first bit, for the second run of the projections of a claim
+    /// with lazy rows. Only the prover of a clear proof sets it.
+    pub(super) lazy_circuit: Option<(&'a super::BinaryCircuit, usize)>,
+    /// EXPERIMENT (prover memory): the witness of the opening grid, when
+    /// the claim of the masked bit gates takes lazy rows. Only a prover
+    /// sets it.
+    pub(super) lazy_witness: Option<&'a Packed>,
 }
 
 pub(super) struct MaskedCircuit<'a> {
@@ -388,8 +809,10 @@ impl Opening<'_> {
             .operands
             .zip(pads.map(|pads| &pads[..gates.words()]));
         let shape = self.opening_shape();
+        // EXPERIMENT (prover memory): only the prover takes lazy rows.
+        let lazy = self.lazy_witness.filter(|_| prover.is_some());
         let mut claim = super::proof::binary_sumcheck::masked_circuit(
-            exchange, circuit, &shape, gates, prover,
+            exchange, circuit, &shape, gates, prover, lazy,
         )?;
         let mut coefficients = vec![F::ZERO; layout.gkr_words()];
         coefficients.append(&mut claim.mask_weights);
@@ -586,6 +1009,7 @@ impl Opening<'_> {
                     padded.unwrap_or(witness),
                     committed.binary_masks.as_deref()?,
                 )),
+                self.lazy_circuit,
             )?,
             // EXPERIMENT (deferred claims): the prover also sends the weight.
             None => ring_switch::reduce_with(
@@ -594,6 +1018,7 @@ impl Opening<'_> {
                 claim,
                 Some(witness),
                 self.defers(),
+                self.lazy_circuit,
             )?,
         };
         exp_mark("ring switch");
@@ -692,9 +1117,14 @@ impl Opening<'_> {
             None => batch(&mut opening, arithmetic, binary),
         };
         let (weights, target) = match self.binary_masks {
-            Some(layout) => {
-                ring_switch::reduce_masked(&mut opening, self.opening_shape(), claim, layout, None)?
-            }
+            Some(layout) => ring_switch::reduce_masked(
+                &mut opening,
+                self.opening_shape(),
+                claim,
+                layout,
+                None,
+                None,
+            )?,
             None => ring_switch::reduce(&mut opening, self.shape, claim, None)?,
         };
         let claim = PackedClaim {
@@ -714,6 +1144,8 @@ fn stage_marker() -> impl FnMut(&str) {
     let on = std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some();
     let mut start = std::time::Instant::now();
     move |name: &str| {
+        // EXPERIMENT (prover memory): the memory of the part that ends here.
+        super::memprobe::mark(name);
         if on {
             eprintln!(
                 "  opening_part {name} ms={:.3}",
@@ -748,6 +1180,10 @@ fn batch(
         for (_, columns) in &mut binary.terms {
             columns.iter_mut().for_each(|col| *col *= beta);
         }
+        if let Some(lazy) = &mut binary.lazy {
+            lazy.scale *= beta;
+        }
+        arithmetic.lazy = binary.lazy.take();
         arithmetic.terms.extend(binary.terms);
     }
     arithmetic
@@ -918,6 +1354,91 @@ impl<'a> Exchange<'a> {
 }
 
 /// Lookup tables for a binary linear form in groups of eight coefficients.
+#[cfg(test)]
+mod low_rows_tests {
+    use super::*;
+
+    fn sample(index: u128) -> F {
+        F::from_bits((index + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))
+    }
+
+    fn rows(shape: Shape) -> LowRows {
+        let point = [sample(1), sample(2), sample(3)];
+        LowRows::new(shape, (0..shape.columns()).map(Some), &point).unwrap()
+    }
+
+    /// Multiply by X in the field.
+    fn times_x(value: F) -> F {
+        value * F::from_bits(2)
+    }
+
+    /// `add_word` gives the rows of `add` for each bit of the word, for
+    /// each low part of the first bit, and for a word that crosses the end
+    /// of a column. A word outside of the grid is refused.
+    #[test]
+    fn a_word_adds_the_weights_of_its_bits() {
+        let shape = Shape::new(7, 2).unwrap();
+        assert_eq!(times_x_byte(sample(9)), sample(9) * F::from_bits(1 << 8));
+        for first in (0..17).chain([120, 121, 127, 128, 255, 300, 383]) {
+            let weight = sample(100 + first as u128);
+            let mut by_bit = rows(shape);
+            let mut bit_weight = weight;
+            for bit in first..first + WORD_BITS {
+                by_bit.add(bit, bit_weight).unwrap();
+                bit_weight = times_x(bit_weight);
+            }
+            let mut by_word = rows(shape);
+            by_word.add_word(first, weight).unwrap();
+            assert_eq!(by_word.rows, by_bit.rows, "first bit {first}");
+        }
+        let mut outside = rows(shape);
+        assert!(outside.add_word(4 * 128 - 127, sample(5)).is_none());
+        assert!(outside.add_word(4 * 128 - 128, sample(5)).is_some());
+    }
+
+    /// `add_runs` gives the rows of `add` for each bit of each run.
+    #[test]
+    fn runs_add_the_weights_of_their_bits() {
+        let shape = Shape::new(7, 2).unwrap();
+        for length in [1, 7, 8, 9, 50, 64] {
+            let weights: Vec<_> = (0..length).map(|i| sample(1000 + i)).collect();
+            let runs: Vec<_> = (0..20usize)
+                .map(|i| (i * 23 % (4 * 128 - 64), sample(2000 + i as u128)))
+                .collect();
+            let mut by_bit = rows(shape);
+            for &(first, scale) in &runs {
+                for (i, &weight) in weights.iter().enumerate() {
+                    by_bit.add(first + i, scale * weight).unwrap();
+                }
+            }
+            let mut by_run = rows(shape);
+            by_run.add_runs(runs.iter().copied(), &weights).unwrap();
+            assert_eq!(by_run.rows, by_bit.rows, "length {length}");
+        }
+        let weights = [sample(1); 16];
+        assert!(rows(shape)
+            .add_runs(std::iter::once((4 * 128 - 8, sample(2))), &weights)
+            .is_none());
+    }
+
+    /// `add_group` takes a weight that holds the factor of its bit.
+    #[test]
+    fn a_weight_with_its_low_factor_goes_to_the_group_of_its_bit() {
+        let shape = Shape::new(7, 2).unwrap();
+        let mut by_bit = rows(shape);
+        let mut by_group = rows(shape);
+        let low = *by_group.low();
+        for bit in [0, 5, 127, 128, 131, 511] {
+            let weight = sample(bit as u128);
+            by_bit.add(bit, weight).unwrap();
+            by_group
+                .add_group(bit / LAZY_SIZE, weight * low[bit % LAZY_SIZE])
+                .unwrap();
+        }
+        assert_eq!(by_group.rows, by_bit.rows);
+    }
+}
+
 struct BitLinearMap(Vec<[F; 256]>);
 
 impl BitLinearMap {
@@ -1067,6 +1588,8 @@ mod opening_tests {
             binary_masks,
             binary_circuit: None,
             sparse: None,
+            lazy_circuit: None,
+            lazy_witness: None,
         };
         let weights: RowExponents = std::array::from_fn(|fold| {
             (0..shape.rows())
@@ -1247,6 +1770,8 @@ mod opening_tests {
                 binary_masks: None,
                 binary_circuit: None,
                 sparse: Some(&lift),
+                lazy_circuit: None,
+                lazy_witness: None,
             };
             let arithmetic = ArithmeticClaim {
                 rows: &weights,
@@ -1267,6 +1792,8 @@ mod opening_tests {
                 .unwrap();
             let verifier = Opening {
                 sparse: sparse.then_some(&lift),
+                lazy_circuit: None,
+                lazy_witness: None,
                 ..statement
             };
             verifier
@@ -1399,6 +1926,8 @@ mod opening_tests {
                 binary_masks: Some(binary_masks),
                 binary_circuit: None,
                 sparse: Some(&lift),
+                lazy_circuit: None,
+                lazy_witness: None,
             };
             let claim = |value| ArithmeticClaim {
                 rows: &weights,

@@ -619,6 +619,8 @@ impl Key {
             binary_masks: None,
             binary_circuit: None,
             sparse: self.sparse.as_ref(),
+            lazy_circuit: None,
+            lazy_witness: None,
         }
         .verify_core(
             &arithmetic,
@@ -940,6 +942,35 @@ mod tests {
                 key.verify_core(&[&instance], &proof).unwrap_err(),
                 DeferError::NoSplit
             );
+        }
+    }
+
+    /// EXPERIMENT (engineering pass): the fold proof and its claim do not
+    /// depend on the number of threads.
+    #[test]
+    fn a_fold_has_the_same_bytes_for_each_number_of_threads() {
+        let key = key("beep:6-8+gkrcoef+defer");
+        let proofs = [(true, true), (false, true)].map(|(a, b)| prove(&key, a, b));
+        let claims: Vec<_> = proofs
+            .iter()
+            .map(|(instance, proof)| key.verify_core(&[instance], proof).unwrap())
+            .collect();
+        let inputs: Vec<FoldInput<'_>> = claims.iter().map(FoldInput::from).collect();
+        let fold = |threads: usize| {
+            let pool = maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let (proof, folded) = key.fold(&inputs).unwrap();
+                (proof.as_bytes().to_vec(), folded.values())
+            })
+        };
+        let one = fold(1);
+        for threads in [2, 3, 8] {
+            let other = fold(threads);
+            assert!(other.0 == one.0, "{threads} threads");
+            assert!(other.1 == one.1, "{threads} threads");
         }
     }
 

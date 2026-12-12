@@ -1,9 +1,16 @@
 //! Binary circuits built from affine forms and quadratic gates over bits.
 
-use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::BuildHasher,
+    num::NonZeroU64,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use ff::PrimeField;
 use pasta_curves::Fp;
+use smallvec::{smallvec, SmallVec};
 
 use super::layout::CellAddress;
 
@@ -11,7 +18,7 @@ pub(crate) mod gf;
 pub(crate) mod keccak;
 mod span;
 pub(super) mod word_additions;
-use span::Span;
+use span::{Kind, Span};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Wire {
@@ -19,17 +26,23 @@ pub(crate) enum Wire {
     Derived(u32),
 }
 
+/// EXPERIMENT (engineering pass): the wires of a form are a `SmallVec`
+/// (feature `union`: 24 bytes, the size of a `Vec`). Most forms have one
+/// or two wires; they need no heap allocation. The
+/// list of wires and its order are the list and the order of the `Vec`
+/// before, and the hash of a `SmallVec` is the hash of its slice, as for a
+/// `Vec`.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 struct AffineBuilder {
     constant: bool,
-    wires: Vec<Wire>,
+    wires: SmallVec<[Wire; 2]>,
 }
 
 impl AffineBuilder {
     fn bit(wire: Wire) -> Self {
         Self {
             constant: false,
-            wires: vec![wire],
+            wires: smallvec![wire],
         }
     }
 
@@ -47,10 +60,16 @@ impl AffineBuilder {
 }
 
 /// An affine form over committed bits and earlier derived forms.
+///
+/// EXPERIMENT (prover memory): a form has one base (8 bytes for a form, 12
+/// before). The span tells the kind of the wires of the form (`Kind`). A
+/// form with wires of one kind holds the base of these wires. A form with
+/// both kinds holds the place of its two bases in
+/// `BinaryCircuit::mixed_bases`. A gate has 28 bytes (40 before).
 #[derive(Clone, Debug)]
 pub(crate) struct Affine {
     span: Span,
-    bases: [u32; 2],
+    base: u32,
 }
 
 impl Affine {
@@ -66,7 +85,7 @@ impl Affine {
 #[derive(Clone, Debug, Default)]
 pub struct BinaryWire {
     value: AffineBuilder,
-    owner: Option<Arc<()>>,
+    owner: Option<Owner>,
 }
 
 impl BinaryWire {
@@ -75,7 +94,7 @@ impl BinaryWire {
         Self {
             value: AffineBuilder {
                 constant: value,
-                wires: Vec::new(),
+                wires: SmallVec::new(),
             },
             owner: None,
         }
@@ -89,7 +108,7 @@ impl BinaryWire {
     /// XOR two affine expressions without allocating a gate.
     pub fn xor(self, rhs: &Self) -> Result<Self, &'static str> {
         if let (Some(left), Some(right)) = (&self.owner, &rhs.owner) {
-            if !Arc::ptr_eq(left, right) {
+            if left != right {
                 return Err("binary wire belongs to another builder");
             }
         }
@@ -99,6 +118,51 @@ impl BinaryWire {
         })
     }
 }
+
+/// EXPERIMENT (engineering pass): the identity of a builder. A wire and a
+/// GF word name their builder, so a builder refuses the wires of another
+/// one. Each new builder takes the next number of a global counter, so two
+/// builders never have the same number (the `Arc<()>` of the base gave the
+/// same check). A number is `Copy`: a clone of a wire does not touch an
+/// atomic count.
+///
+/// The number is not zero, so `Option<Owner>` has 8 bytes, as the
+/// `Option<Arc<()>>` before: a wire keeps its size of 40 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Owner(NonZeroU64);
+
+impl Default for Owner {
+    /// A new identity, never given before in this process.
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        // The counter starts at one and a process makes far fewer than
+        // 2^64 builders, so the number is never zero. The fallback is the
+        // number one, which only a wrapped counter could reach.
+        Self(NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed)).unwrap_or(NonZeroU64::MIN))
+    }
+}
+
+/// EXPERIMENT (engineering pass): the failure of
+/// [`BinaryCircuitBuilder::xor_assign`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum XorAssignError {
+    /// A wire belongs to another builder.
+    OtherBuilder,
+    /// A wire names a slot or a derived form that does not exist yet.
+    OutOfRange,
+}
+
+impl std::fmt::Display for XorAssignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OtherBuilder => write!(f, "binary wire belongs to another builder"),
+            Self::OutOfRange => write!(f, "binary wire index out of range"),
+        }
+    }
+}
+
+impl std::error::Error for XorAssignError {}
 
 /// In characteristic two the output equals linear + left * right.
 #[derive(Clone, Debug)]
@@ -134,6 +198,9 @@ pub struct BinaryCircuit {
     derivation_steps: Vec<(usize, usize)>,
     wire_offsets: Vec<Wire>,
     wide_spans: Vec<Range<usize>>,
+    /// EXPERIMENT (prover memory): the witness base and the derived base
+    /// of each form that has wires of both kinds.
+    mixed_bases: Vec<[u32; 2]>,
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
@@ -147,7 +214,7 @@ pub struct BinaryCircuit {
 }
 
 impl BinaryCircuit {
-    fn store_wires(&mut self, wires: Vec<Wire>) -> Range<usize> {
+    fn store_wires(&mut self, wires: impl IntoIterator<Item = Wire>) -> Range<usize> {
         let start = self.wire_offsets.len();
         self.wire_offsets.extend(wires);
         start..self.wire_offsets.len()
@@ -157,8 +224,34 @@ impl BinaryCircuit {
         self.wire_offsets[range].iter().copied()
     }
 
+    /// The base of the witness wires and the base of the derived wires of
+    /// a form. A form reads only the base of a kind that it has.
+    #[inline(always)]
+    fn bases(&self, affine: &Affine) -> [u32; 2] {
+        // Most forms have no derived wire: one test and no table.
+        if affine.span.kind() == Kind::Witness {
+            return [affine.base, 0];
+        }
+        self.other_bases(affine)
+    }
+
+    /// `bases` for a form with a derived wire.
+    #[cold]
+    #[inline(never)]
+    fn other_bases(&self, affine: &Affine) -> [u32; 2] {
+        match affine.span.kind() {
+            Kind::Mixed => self
+                .mixed_bases
+                .get(affine.base as usize)
+                .copied()
+                // `store_affine` made the entry of this form.
+                .unwrap_or_default(),
+            _ => [0, affine.base],
+        }
+    }
+
     pub(crate) fn wires(&self, affine: &Affine) -> impl ExactSizeIterator<Item = Wire> + '_ {
-        let [witness, derived] = affine.bases;
+        let [witness, derived] = self.bases(affine);
         self.offsets(affine.span.range(&self.wide_spans))
             .map(move |wire| match wire {
                 Wire::Witness(index) => Wire::Witness(witness + index),
@@ -167,7 +260,7 @@ impl BinaryCircuit {
     }
 
     fn evaluate_affine(&self, affine: &Affine, values: &[bool]) -> bool {
-        let [witness, derived] = affine.bases;
+        let [witness, derived] = self.bases(affine);
         let derived_start = self.bits;
         self.offsets(affine.span.range(&self.wide_spans))
             .fold(affine.constant(), |sum, wire| {
@@ -368,12 +461,7 @@ impl BinaryCircuit {
         bits: usize,
         context: &[u8],
     ) -> Result<(), &'static str> {
-        if bits == 0 || bits > Fp::NUM_BITS as usize {
-            return Err("binary binding width must be between 1 and Fp::NUM_BITS");
-        }
-        if start.checked_add(bits).is_none_or(|end| end > self.bits) {
-            return Err("binary binding range out of bounds");
-        }
+        self.check_range(start, bits)?;
         self.bindings.push(Binding {
             start,
             bits,
@@ -382,13 +470,107 @@ impl BinaryCircuit {
         });
         Ok(())
     }
+
+    /// Check the range of a binding.
+    fn check_range(&self, start: usize, bits: usize) -> Result<(), &'static str> {
+        if bits == 0 || bits > Fp::NUM_BITS as usize {
+            return Err("binary binding width must be between 1 and Fp::NUM_BITS");
+        }
+        if start.checked_add(bits).is_none_or(|end| end > self.bits) {
+            return Err("binary binding range out of bounds");
+        }
+        Ok(())
+    }
+}
+
+/// EXPERIMENT (prover memory): the sizes of a circuit, or of a circuit
+/// under construction (`BinaryCircuitBuilder::counts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CircuitCounts {
+    bits: usize,
+    inputs: usize,
+    gates: usize,
+    products: usize,
+    derived: usize,
+    additions: usize,
+    gf_rows: usize,
+    gf_exps: usize,
+    permutations: usize,
+}
+
+impl CircuitCounts {
+    /// The input bits and the gate output bits.
+    pub fn bits(&self) -> usize {
+        self.bits
+    }
+
+    /// The input bits.
+    pub fn inputs(&self) -> usize {
+        self.inputs
+    }
+
+    /// The bit gates.
+    pub fn gates(&self) -> usize {
+        self.gates
+    }
+
+    /// The bit gates with a product.
+    pub fn products(&self) -> usize {
+        self.products
+    }
+
+    /// The derived forms.
+    pub fn derived(&self) -> usize {
+        self.derived
+    }
+
+    /// The word additions.
+    pub fn additions(&self) -> usize {
+        self.additions
+    }
+
+    /// The product rows of words in GF(2^128).
+    pub fn gf_rows(&self) -> usize {
+        self.gf_rows
+    }
+
+    /// The exponent rows.
+    pub fn gf_exps(&self) -> usize {
+        self.gf_exps
+    }
+
+    /// The Keccak-f[1600] permutations.
+    pub fn permutations(&self) -> usize {
+        self.permutations
+    }
+}
+
+impl BinaryCircuit {
+    /// EXPERIMENT (prover memory): the sizes of this circuit.
+    pub fn counts(&self) -> CircuitCounts {
+        CircuitCounts {
+            bits: self.bits,
+            inputs: self.inputs.len(),
+            gates: self.gates.len(),
+            products: self.products.len(),
+            derived: self.derived.len(),
+            additions: self.additions.len(),
+            gf_rows: self.gf_rows.rows.len(),
+            gf_exps: self.gf_exps.rows.len(),
+            permutations: self.keccak.len(),
+        }
+    }
 }
 
 /// Constructs a binary circuit while checking every wire's origin and range.
 #[derive(Debug, Default)]
 pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
-    owner: Arc<()>,
+    /// EXPERIMENT (prover memory): `Some` for a builder that stores no
+    /// circuit (`slots_only`): the sizes of what a full builder stores.
+    /// The field `bits` is not in use: `circuit.bits` counts the slots.
+    slots_only: Option<CircuitCounts>,
+    owner: Owner,
     shared_forms: HashMap<u64, Range<usize>>,
     fold_constants: bool,
     word_addition_budgets: [usize; 2],
@@ -416,11 +598,64 @@ impl BinaryCircuitBuilder {
         self.fold_constants
     }
 
+    /// EXPERIMENT (prover memory): make room for a known number of gates.
+    /// Without this call the gate list grows by a factor of two each time
+    /// it is full. Its capacity is then up to two times its length, and a
+    /// growth holds the old list and the new list.
+    pub fn reserve_gates(&mut self, gates: usize) {
+        if self.slots_only.is_some() {
+            return;
+        }
+        let more = gates.saturating_sub(self.circuit.gates.len());
+        self.circuit.gates.reserve_exact(more);
+    }
+
+    /// EXPERIMENT (prover memory): a builder that stores no circuit.
+    ///
+    /// It gives each input, each gate output, each word and each
+    /// permutation output the slot that a full builder gives, and it
+    /// makes each check of a wire. It stores no gate, no form, no row and
+    /// no permutation: it counts them (`counts`). `build` then gives a
+    /// circuit that holds only the number of bits.
+    ///
+    /// Use: a prover that has the key of the circuit builds the circuit
+    /// again only to place its input values. The key holds the circuit.
+    /// The caller must compare `counts` with the counts of the circuit of
+    /// the key (`BinaryCircuit::counts`).
+    pub fn slots_only(mut self) -> Self {
+        self.slots_only = Some(CircuitCounts::default());
+        self
+    }
+
+    /// EXPERIMENT (prover memory): the sizes of the circuit so far. A
+    /// full builder and a builder with slots only give the same counts
+    /// for the same calls.
+    pub fn counts(&self) -> CircuitCounts {
+        match self.slots_only {
+            Some(counts) => CircuitCounts {
+                bits: self.circuit.bits,
+                ..counts
+            },
+            None => self.circuit.counts(),
+        }
+    }
+
+    /// The number of derived forms so far.
+    fn derived_len(&self) -> usize {
+        self.slots_only
+            .map_or(self.circuit.derived.len(), |counts| counts.derived)
+    }
+
     fn store_affine(&mut self, mut expression: AffineBuilder) -> Result<Affine, &'static str> {
         if expression.wires.is_empty() {
             return Ok(Affine {
-                span: Span::new(0..0, expression.constant, &mut self.circuit.wide_spans)?,
-                bases: [0; 2],
+                span: Span::new(
+                    0..0,
+                    expression.constant,
+                    Kind::Witness,
+                    &mut self.circuit.wide_spans,
+                )?,
+                base: 0,
             });
         }
 
@@ -457,9 +692,25 @@ impl BinaryCircuitBuilder {
                 .or_insert(range.clone());
             range
         });
+        // A base is `u32::MAX` when the form has no wire of its kind.
+        let (kind, base) = match bases {
+            [witness, u32::MAX] => (Kind::Witness, witness),
+            [u32::MAX, derived] => (Kind::Derived, derived),
+            both => {
+                let place = u32::try_from(self.circuit.mixed_bases.len())
+                    .map_err(|_| "too many affine forms with witness and derived wires")?;
+                self.circuit.mixed_bases.push(both);
+                (Kind::Mixed, place)
+            }
+        };
         Ok(Affine {
-            span: Span::new(range, expression.constant, &mut self.circuit.wide_spans)?,
-            bases,
+            span: Span::new(
+                range,
+                expression.constant,
+                kind,
+                &mut self.circuit.wide_spans,
+            )?,
+            base,
         })
     }
 
@@ -471,13 +722,13 @@ impl BinaryCircuitBuilder {
     /// Check that a wire belongs to this builder or is a shared constant.
     pub fn validate(&self, wire: &BinaryWire) -> Result<(), &'static str> {
         if let Some(owner) = &wire.owner {
-            if !Arc::ptr_eq(owner, &self.owner) {
+            if owner != &self.owner {
                 return Err("binary wire belongs to another builder");
             }
         }
         if wire.value.wires.iter().any(|&wire| match wire {
             Wire::Witness(slot) => slot as usize >= self.circuit.bits,
-            Wire::Derived(index) => index as usize >= self.circuit.derived.len(),
+            Wire::Derived(index) => index as usize >= self.derived_len(),
         }) {
             return Err("binary wire index out of range");
         }
@@ -505,10 +756,47 @@ impl BinaryCircuitBuilder {
         }
     }
 
+    /// EXPERIMENT (engineering pass): the checks of `validate`, with a
+    /// typed error.
+    fn check_wire(&self, wire: &BinaryWire) -> Result<(), XorAssignError> {
+        if let Some(owner) = &wire.owner {
+            if owner != &self.owner {
+                return Err(XorAssignError::OtherBuilder);
+            }
+        }
+        if wire.value.wires.iter().any(|&wire| match wire {
+            Wire::Witness(slot) => slot as usize >= self.circuit.bits,
+            Wire::Derived(index) => index as usize >= self.derived_len(),
+        }) {
+            return Err(XorAssignError::OutOfRange);
+        }
+        Ok(())
+    }
+
+    /// EXPERIMENT (engineering pass): `*sum = self.xor(sum, rhs)` without a
+    /// copy of `sum`. A loop that adds many wires to one sum with `xor`
+    /// copies the sum in each step, so its cost grows with the square of
+    /// the number of wires. The result is the result of `xor`: the same
+    /// wires in the same order, the same constant and the same owner. On a
+    /// failure `sum` does not change.
+    pub fn xor_assign(&self, sum: &mut BinaryWire, rhs: &BinaryWire) -> Result<(), XorAssignError> {
+        self.check_wire(sum)?;
+        self.check_wire(rhs)?;
+        let value = std::mem::take(&mut sum.value);
+        sum.value = value.xor(&rhs.value);
+        if sum.owner.is_none() {
+            sum.owner = rhs.owner.clone();
+        }
+        Ok(())
+    }
+
     /// Allocate an input bit, supplied in this method's call order.
     pub fn input(&mut self) -> Result<BinaryWire, &'static str> {
         let slot = self.slot()?;
-        self.circuit.inputs.push(slot);
+        match &mut self.slots_only {
+            Some(counts) => counts.inputs += 1,
+            None => self.circuit.inputs.push(slot),
+        }
         Ok(self.wire(slot))
     }
 
@@ -529,13 +817,16 @@ impl BinaryCircuitBuilder {
             return Ok(wire);
         }
         let index = self
-            .circuit
-            .derived
-            .len()
+            .derived_len()
             .try_into()
             .map_err(|_| "too many binary derivations")?;
-        let affine = self.store_affine(wire.value)?;
-        self.circuit.derived.push(affine);
+        match &mut self.slots_only {
+            Some(counts) => counts.derived += 1,
+            None => {
+                let affine = self.store_affine(wire.value)?;
+                self.circuit.derived.push(affine);
+            }
+        }
         Ok(BinaryWire {
             value: AffineBuilder::bit(Wire::Derived(index)),
             owner: Some(self.owner.clone()),
@@ -579,6 +870,14 @@ impl BinaryCircuitBuilder {
                 }
                 product = None;
             }
+        }
+        // EXPERIMENT (prover memory): a builder with slots only gives the
+        // output slot and counts the gate.
+        if let Some(counts) = &mut self.slots_only {
+            counts.gates += 1;
+            counts.products += usize::from(product.is_some());
+            let output = self.slot()?;
+            return Ok(self.wire(output));
         }
         let linear = self.store_affine(linear)?;
         let product = product
@@ -649,6 +948,11 @@ impl BinaryCircuitBuilder {
                 return Err("binary binding slots must be contiguous");
             }
         }
+        // EXPERIMENT (prover memory): a builder with slots only checks
+        // the range and stores no binding.
+        if self.slots_only.is_some() {
+            return self.circuit.check_range(start, wires.len());
+        }
         self.circuit.bind_range(cell, start, wires.len(), context)
     }
 
@@ -662,6 +966,7 @@ impl BinaryCircuitBuilder {
         circuit.derivation_steps.shrink_to_fit();
         circuit.wire_offsets.shrink_to_fit();
         circuit.wide_spans.shrink_to_fit();
+        circuit.mixed_bases.shrink_to_fit();
         circuit.gf_rows.shrink_to_fit();
         circuit.keccak.shrink_to_fit();
         circuit.gf_exps.shrink_to_fit();
@@ -672,6 +977,57 @@ impl BinaryCircuitBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EXPERIMENT (engineering pass): a wire keeps the size of the base
+    /// (a `Vec` of wires and an `Option<Arc<()>>`): 40 bytes.
+    #[test]
+    fn a_wire_has_forty_bytes() {
+        assert_eq!(std::mem::size_of::<Option<Owner>>(), 8);
+        assert_eq!(std::mem::size_of::<AffineBuilder>(), 32);
+        assert_eq!(std::mem::size_of::<BinaryWire>(), 40);
+    }
+
+    /// EXPERIMENT (engineering pass): `xor_assign` gives the result of
+    /// `xor`: the same wires in the same order, the same constant and the
+    /// same owner. A wire of another builder fails and leaves the sum.
+    #[test]
+    fn xor_assign_is_xor_in_place() {
+        let mut builder = BinaryCircuit::builder();
+        let inputs: Vec<_> = (0..6).map(|_| builder.input().unwrap()).collect();
+        let derived = builder
+            .derive(inputs[0].clone().xor(&inputs[1]).unwrap())
+            .unwrap();
+        // Terms with repeats (a wire leaves the sum), constants and a
+        // derived wire.
+        let terms = [
+            BinaryWire::constant(true),
+            inputs[2].clone(),
+            inputs[3].clone(),
+            derived.clone(),
+            inputs[2].clone(),
+            inputs[4].clone().xor(&inputs[5]).unwrap(),
+            BinaryWire::constant(true),
+            inputs[3].clone(),
+            inputs[5].clone(),
+            BinaryWire::constant(true),
+        ];
+        let mut by_xor = BinaryWire::default();
+        let mut in_place = BinaryWire::default();
+        for term in &terms {
+            by_xor = builder.xor(&by_xor, term).unwrap();
+            builder.xor_assign(&mut in_place, term).unwrap();
+            assert_eq!(in_place.value, by_xor.value);
+            assert_eq!(in_place.owner, by_xor.owner);
+        }
+        let mut other = BinaryCircuit::builder();
+        let foreign = other.input().unwrap();
+        let before = in_place.value.clone();
+        assert_eq!(
+            builder.xor_assign(&mut in_place, &foreign),
+            Err(XorAssignError::OtherBuilder)
+        );
+        assert_eq!(in_place.value, before);
+    }
 
     #[test]
     fn shares_translated_lists_with_committed_and_derived_wires() {
@@ -703,6 +1059,152 @@ mod tests {
             &circuit.evaluate(&inputs).unwrap()[inputs.len()..],
             &[true, true, false]
         );
+    }
+
+    /// EXPERIMENT (prover memory): a gate has 28 bytes and a form has 8.
+    /// A form with wires of both kinds keeps its two bases in the side
+    /// table, and each kind of form gives its wires back.
+    #[test]
+    fn a_gate_is_compact_and_each_kind_of_form_keeps_its_wires() {
+        assert_eq!(std::mem::size_of::<Affine>(), 8);
+        assert_eq!(std::mem::size_of::<Gate>(), 28);
+        let mut builder = BinaryCircuit::builder();
+        let inputs: [_; 8] = core::array::from_fn(|_| builder.input().unwrap());
+        let first = builder
+            .derive(inputs[0].clone().xor(&inputs[1]).unwrap())
+            .unwrap();
+        let second = builder
+            .derive(inputs[2].clone().xor(&inputs[3]).unwrap())
+            .unwrap();
+        // Wires of the witness only, of derived forms only, and of both.
+        let witness = inputs[5].clone().xor(&inputs[7]).unwrap();
+        let derived = first.clone().xor(&second).unwrap();
+        let mixed = inputs[6].clone().xor(&second).unwrap();
+        builder
+            .assign(witness, Some([derived, mixed.clone()]))
+            .unwrap();
+        builder.assign(mixed, None).unwrap();
+        let circuit = builder.build();
+        let [left, right] = circuit.gates[0].product.as_ref().unwrap();
+        assert_eq!(circuit.gates[0].linear.span.kind(), Kind::Witness);
+        assert_eq!(left.span.kind(), Kind::Derived);
+        assert_eq!(right.span.kind(), Kind::Mixed);
+        assert!(circuit
+            .wires(&circuit.gates[0].linear)
+            .eq([Wire::Witness(5), Wire::Witness(7)]));
+        assert!(circuit.wires(left).eq([Wire::Derived(0), Wire::Derived(1)]));
+        assert!(circuit
+            .wires(right)
+            .eq([Wire::Witness(6), Wire::Derived(1)]));
+        assert!(circuit
+            .wires(&circuit.gates[1].linear)
+            .eq([Wire::Witness(6), Wire::Derived(1)]));
+        // The two forms with both kinds have an entry each.
+        assert_eq!(circuit.mixed_bases, [[6, 1], [6, 1]]);
+        let values = [true, false, true, true, false, true, true, false];
+        let bits = circuit.evaluate(&values).unwrap();
+        // first = 1, second = 0: (1 ^ 0) ^ ((1 ^ 0) & (1 ^ 0)) = 0.
+        assert!(!bits[8]);
+        assert!(bits[9]);
+    }
+
+    /// EXPERIMENT (prover memory): a builder with slots only gives the
+    /// wires and the counts of a full builder for the same calls, and it
+    /// stores no circuit.
+    #[test]
+    fn a_builder_with_slots_only_gives_the_slots_of_a_full_builder() {
+        // Each kind of call. Return the form of each wire that a call gave.
+        fn script(builder: &mut BinaryCircuitBuilder) -> Vec<String> {
+            let mut seen = Vec::new();
+            let mut see = |wires: &[BinaryWire]| {
+                seen.extend(wires.iter().map(|wire| format!("{:?}", wire.value)));
+            };
+            let inputs: Vec<_> = (0..1700).map(|_| builder.input().unwrap()).collect();
+            let parity = builder.xor(&inputs[0], &inputs[1]).unwrap();
+            let derived = builder.derive(parity.clone()).unwrap();
+            see(&[parity.clone(), derived.clone()]);
+            // A gate, a gate with a constant factor, and an affine gate.
+            let gates = [
+                builder.and(&inputs[2], &derived).unwrap(),
+                builder
+                    .and(&inputs[3], &BinaryWire::constant(true))
+                    .unwrap(),
+                builder.assign(parity.clone(), None).unwrap(),
+            ];
+            see(&gates);
+            builder.bind((0, 0), &gates[..2]).unwrap();
+            assert!(builder.bind((0, 1), &[parity.clone()]).is_err());
+            assert!(builder.bind((0, 1), &[]).is_err());
+            // Words, a product row, a zero check and an exponent row.
+            let a = builder.gf_input().unwrap();
+            let b = builder.gf_word(&inputs[100..228]).unwrap();
+            let c = builder.gf_mul(&(&a).into(), &(&b).into()).unwrap();
+            builder
+                .gf_enforce_zero(&gf::GfLinear::word(&c).plus_word(1, &c).unwrap())
+                .unwrap();
+            let power = builder.gf_exp(3, &inputs[300..364]).unwrap();
+            see(&builder.gf_bits(&c).unwrap());
+            see(&builder.gf_bits(&power).unwrap());
+            assert!(builder.gf_exp(3, &[parity.clone()]).is_err());
+            // A permutation whose input has a derived wire: the builder
+            // gives that wire a slot first.
+            let mut state = inputs[..keccak::STATE_BITS].to_vec();
+            state[7] = state[7].clone().xor(&derived).unwrap();
+            let output = builder.keccak_f1600(&state).unwrap();
+            see(&output[..3]);
+            see(&output[keccak::STATE_BITS - 1..]);
+            assert!(builder.keccak_f1600(&state[1..]).is_err());
+            // A word addition with an operand that is not a slot, two
+            // times: the second addition reads the slot of the first.
+            let left: [BinaryWire; 32] = core::array::from_fn(|i| inputs[400 + i].clone());
+            let mut right: [BinaryWire; 32] = core::array::from_fn(|i| inputs[500 + i].clone());
+            right[5] = parity.clone();
+            see(&builder.add_words(&[&left, &right]).unwrap());
+            see(&builder.add_words(&[&right, &left]).unwrap());
+            // A wire of another builder and a wire that does not exist.
+            let foreign = BinaryCircuit::builder().input().unwrap();
+            assert!(builder.and(&inputs[0], &foreign).is_err());
+            let missing = BinaryWire {
+                value: AffineBuilder::bit(Wire::Derived(7)),
+                owner: Some(builder.owner.clone()),
+            };
+            assert!(builder.assign(missing, None).is_err());
+            see(&[builder.and(&inputs[9], &inputs[10]).unwrap()]);
+            seen
+        }
+        let new = || {
+            BinaryCircuit::builder()
+                .with_constant_folding()
+                .with_word_additions(usize::MAX, usize::MAX)
+        };
+        let mut full = new();
+        let mut light = new().slots_only();
+        light.reserve_gates(1 << 20);
+        assert_eq!(script(&mut light), script(&mut full));
+        let counts = full.counts();
+        assert_eq!(light.counts(), counts);
+        assert_eq!(light.bit_count(), full.bit_count());
+        assert_eq!(light.keccak_count(), 1);
+        assert_eq!(light.gf_row_count(), 2);
+        assert_eq!(light.gf_exp_count(), 1);
+        let (full, light) = (full.build(), light.build());
+        assert_eq!(full.counts(), counts);
+        assert_eq!(
+            (counts.inputs(), counts.derived(), counts.additions()),
+            (1700 + 128, 1, 2)
+        );
+        assert!(counts.gates() >= 5 && counts.products() == 2);
+        // The light circuit holds the number of bits and nothing else.
+        assert_eq!(light.bit_count(), full.bit_count());
+        assert_eq!(
+            light.counts(),
+            CircuitCounts {
+                bits: counts.bits(),
+                ..CircuitCounts::default()
+            }
+        );
+        assert_eq!(light.gates.capacity(), 0);
+        assert!(light.wire_offsets.is_empty() && light.bindings.is_empty());
     }
 
     #[test]

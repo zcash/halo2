@@ -8,7 +8,9 @@
 //! form: a public constant plus words times public constants. One sumcheck
 //! in `proof/gf_rows.rs` proves all rows.
 
-use std::{fmt, ops::Range, sync::Arc};
+use std::{fmt, ops::Range};
+
+use super::Owner;
 
 use super::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 use crate::plonk::bitz::binary_field::F128;
@@ -66,7 +68,7 @@ impl std::error::Error for GfRowError {}
 #[derive(Clone, Debug)]
 pub struct GfWord {
     start: u32,
-    owner: Arc<()>,
+    owner: Owner,
 }
 
 /// A linear form over words with public constant coefficients in GF(2^128).
@@ -77,7 +79,7 @@ pub struct GfWord {
 pub struct GfLinear {
     constant: u128,
     terms: Vec<(u32, u128)>,
-    owner: Option<Arc<()>>,
+    owner: Option<Owner>,
 }
 
 impl GfLinear {
@@ -111,7 +113,7 @@ impl GfLinear {
     /// Add another form. In characteristic two this is also the difference.
     pub fn plus(mut self, rhs: &Self) -> Result<Self, GfRowError> {
         if let (Some(left), Some(right)) = (&self.owner, &rhs.owner) {
-            if !Arc::ptr_eq(left, right) {
+            if left != right {
                 return Err(GfRowError::ForeignWire);
             }
         }
@@ -300,9 +302,9 @@ impl BinaryCircuit {
 }
 
 impl BinaryCircuitBuilder {
-    fn gf_owned(&self, owner: Option<&Arc<()>>) -> Result<(), GfRowError> {
+    fn gf_owned(&self, owner: Option<&Owner>) -> Result<(), GfRowError> {
         match owner {
-            Some(owner) if !Arc::ptr_eq(owner, &self.owner) => Err(GfRowError::ForeignWire),
+            Some(owner) if owner != &self.owner => Err(GfRowError::ForeignWire),
             _ => Ok(()),
         }
     }
@@ -352,6 +354,17 @@ impl BinaryCircuitBuilder {
         c: &GfLinear,
         output: Option<u32>,
     ) -> Result<(), GfRowError> {
+        // EXPERIMENT (prover memory): a builder with slots only checks
+        // the owner of each form and counts the row.
+        if self.slots_only.is_some() {
+            for form in [a, b, c] {
+                self.gf_owned(form.owner.as_ref())?;
+            }
+            if let Some(counts) = &mut self.slots_only {
+                counts.gf_rows += 1;
+            }
+            return Ok(());
+        }
         let forms = [
             self.gf_store(a, None)?,
             self.gf_store(b, None)?,
@@ -368,16 +381,22 @@ impl BinaryCircuitBuilder {
 
     /// Number of GF(2^128) product rows so far.
     pub fn gf_row_count(&self) -> usize {
-        self.circuit.gf_rows.rows.len()
+        self.counts().gf_rows()
     }
 
     /// Allocate a word of 128 input bits, supplied in slot order with the
     /// other inputs. Input bit `i` of the word is the coefficient of X^i.
     pub fn gf_input(&mut self) -> Result<GfWord, GfRowError> {
         let word = self.gf_allocate()?;
-        self.circuit
-            .inputs
-            .extend(word.start..word.start + WORD_BITS as u32);
+        // EXPERIMENT (prover memory): a builder with slots only counts
+        // the input bits.
+        match &mut self.slots_only {
+            Some(counts) => counts.inputs += WORD_BITS,
+            None => self
+                .circuit
+                .inputs
+                .extend(word.start..word.start + WORD_BITS as u32),
+        }
         Ok(word)
     }
 
@@ -608,7 +627,7 @@ mod tests {
 
     impl PartialEq for GfWord {
         fn eq(&self, other: &Self) -> bool {
-            self.start == other.start && Arc::ptr_eq(&self.owner, &other.owner)
+            self.start == other.start && self.owner == other.owner
         }
     }
 

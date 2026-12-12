@@ -115,6 +115,14 @@ pub struct KeyLayout {
 }
 
 impl Key {
+    /// EXPERIMENT (prover memory): the sizes of the binary circuit of
+    /// this key. A prover that builds the circuit again with a builder
+    /// that stores no circuit (`BinaryCircuitBuilder::slots_only`) compares
+    /// the counts of its build with these counts.
+    pub fn binary_counts(&self) -> crate::plonk::bitz::CircuitCounts {
+        self.relation.binary.counts()
+    }
+
     /// The numbers that a verifier circuit needs. `None` for a masked profile.
     pub fn recursion_layout(&self) -> Option<KeyLayout> {
         if self.binary_masks.is_some() {

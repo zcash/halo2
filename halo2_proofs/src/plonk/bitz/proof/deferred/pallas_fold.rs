@@ -31,8 +31,12 @@ use std::fmt;
 use ff::{Field, FromUniformBytes, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
+#[cfg(feature = "multicore")]
+use maybe_rayon::prelude::*;
+
 use super::{Claims, PallasClaim};
 use crate::plonk::bitz::{
+    parallel,
     proof::{
         sumcheck::{absorb, arity, dot_round, eq_table, eval_round, fold},
         Batch, Key,
@@ -406,58 +410,166 @@ impl Halves {
     }
 }
 
-/// A vector with few entries that are not zero: the indices in rising
-/// order, and the values.
+/// A vector with few entries that are not zero: the index and the value
+/// of each entry, in rising order of the index.
+///
+/// EXPERIMENT (prover memory): the vector has one buffer. `new` and `fold`
+/// write in that buffer, so a round does not hold two copies.
 struct Sparse {
-    index: Vec<usize>,
-    value: Vec<Fp>,
+    entries: Vec<(usize, Fp)>,
 }
 
 impl Sparse {
     fn new(mut entries: Vec<(usize, Fp)>) -> Self {
+        // EXPERIMENT (engineering pass): the sort runs on the threads of
+        // the pool. The entries of one index are next to each other after
+        // any sort by the index, and the loop below adds them. An addition
+        // in the field is exact, so the order of the terms does not change
+        // the sum.
+        #[cfg(feature = "multicore")]
+        entries.par_sort_unstable_by_key(|entry| entry.0);
+        #[cfg(not(feature = "multicore"))]
         entries.sort_unstable_by_key(|entry| entry.0);
-        let mut index = Vec::with_capacity(entries.len());
-        let mut value: Vec<Fp> = Vec::with_capacity(entries.len());
-        for (at, entry) in entries {
-            if index.last() == Some(&at) {
-                *value.last_mut().expect("an entry") += entry;
+        // Add the entries of one index. The write position is not after
+        // the read position.
+        let mut kept = 0;
+        for read in 0..entries.len() {
+            let (at, value) = entries[read];
+            if kept > 0 && entries[kept - 1].0 == at {
+                entries[kept - 1].1 += value;
             } else {
-                index.push(at);
-                value.push(entry);
+                entries[kept] = (at, value);
+                kept += 1;
             }
         }
-        Self { index, value }
+        entries.truncate(kept);
+        Self { entries }
     }
 
-    /// Call `visit` for each pair of entries `(2 m, 2 m + 1)` with an
-    /// entry that is not zero: the index `m` and the two values.
-    fn pairs(&self, mut visit: impl FnMut(usize, Fp, Fp)) {
-        let mut i = 0;
-        while i < self.index.len() {
-            let at = self.index[i];
-            let pair = at >> 1;
-            let (low, high) = if at & 1 == 1 {
-                (Fp::ZERO, self.value[i])
-            } else if self.index.get(i + 1) == Some(&(at | 1)) {
-                i += 1;
-                (self.value[i - 1], self.value[i])
-            } else {
-                (self.value[i], Fp::ZERO)
-            };
-            visit(pair, low, high);
-            i += 1;
+    /// EXPERIMENT (engineering pass): ranges of the entries for the threads
+    /// of the pool, in order. No range ends inside a pair: a pair holds an
+    /// even index `2 m` and the odd index `2 m + 1` after it, and a bound at
+    /// the odd entry of such a pair moves one entry up. An even entry is
+    /// always the first entry of its pair, so the pairs of a walk from the
+    /// start of each range are the pairs of the walk from entry zero.
+    fn ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let len = self.entries.len();
+        let parts = parallel::parts(len);
+        let mut bounds = Vec::with_capacity(parts + 1);
+        bounds.push(0);
+        for k in 1..parts {
+            let mut at = len * k / parts;
+            if at > 0
+                && at < len
+                && self.entries[at].0 & 1 == 1
+                && self.entries[at - 1].0 == self.entries[at].0 ^ 1
+            {
+                at += 1;
+            }
+            let last = *bounds.last().expect("the first bound");
+            bounds.push(at.clamp(last, len));
+        }
+        bounds.push(len);
+        bounds.windows(2).map(|pair| pair[0]..pair[1]).collect()
+    }
+
+    /// For each table of weights in `rest`, the sums of `weight * low` and
+    /// of `weight * (high - low)` over the pairs of entries `(2 m, 2 m + 1)`
+    /// with an entry that is not zero, where `weight` is the weight of `m`.
+    ///
+    /// EXPERIMENT (engineering pass): the ranges of entries run on the
+    /// threads of the pool. An addition in the field is exact, so the sums
+    /// are the sums of the serial walk.
+    fn pair_sums(&self, rest: &[Halves]) -> Vec<[Fp; 2]> {
+        let range_sums = |range: std::ops::Range<usize>| {
+            let mut sums = vec![[Fp::ZERO; 2]; rest.len()];
+            let mut i = range.start;
+            while i < range.end {
+                let (pair, low, high, read) = pair_at(&self.entries, i);
+                for (sum, rest) in sums.iter_mut().zip(rest) {
+                    let weight = rest.at(pair);
+                    sum[0] += weight * low;
+                    sum[1] += weight * (high - low);
+                }
+                i += read;
+            }
+            sums
+        };
+        let add = |mut left: Vec<[Fp; 2]>, right: Vec<[Fp; 2]>| {
+            for (left, right) in left.iter_mut().zip(right) {
+                left[0] += right[0];
+                left[1] += right[1];
+            }
+            left
+        };
+        let ranges = self.ranges();
+        #[cfg(feature = "multicore")]
+        let all = ranges.into_par_iter().map(range_sums).reduce_with(add);
+        #[cfg(not(feature = "multicore"))]
+        let all = ranges.into_iter().map(range_sums).reduce(add);
+        all.unwrap_or_else(|| vec![[Fp::ZERO; 2]; rest.len()])
+    }
+
+    /// Bind the lowest variable to `at`. Each pair reads one or two
+    /// entries and writes one, so the write position is not after the read
+    /// position.
+    ///
+    /// EXPERIMENT (engineering pass): each range of entries folds in place
+    /// on a thread of the pool and writes its pairs from its first entry.
+    /// Then the folded ranges move down, in order, so the vector holds the
+    /// entries of the serial fold.
+    fn fold(&mut self, at: Fp) {
+        let ranges = self.ranges();
+        let fold_range = |entries: &mut [(usize, Fp)]| {
+            let mut kept = 0;
+            let mut i = 0;
+            while i < entries.len() {
+                let (pair, low, high, read) = pair_at(entries, i);
+                entries[kept] = (pair, low + at * (high - low));
+                kept += 1;
+                i += read;
+            }
+            kept
+        };
+        let mut pieces = Vec::with_capacity(ranges.len());
+        let mut rest = self.entries.as_mut_slice();
+        for range in &ranges {
+            let (piece, later) = rest.split_at_mut(range.len());
+            pieces.push(piece);
+            rest = later;
+        }
+        #[cfg(feature = "multicore")]
+        let kept: Vec<usize> = pieces.into_par_iter().map(fold_range).collect();
+        #[cfg(not(feature = "multicore"))]
+        let kept: Vec<usize> = pieces.into_iter().map(fold_range).collect();
+        let mut write = 0;
+        for (range, kept) in ranges.iter().zip(kept) {
+            self.entries
+                .copy_within(range.start..range.start + kept, write);
+            write += kept;
+        }
+        self.entries.truncate(write);
+    }
+
+    /// The value of the entry with index zero.
+    fn first(&self) -> Fp {
+        match self.entries.first() {
+            Some(&(0, value)) => value,
+            _ => Fp::ZERO,
         }
     }
+}
 
-    /// Bind the lowest variable to `at`.
-    fn fold(&self, at: Fp) -> Self {
-        let mut index = Vec::with_capacity(self.index.len() / 2 + 1);
-        let mut value = Vec::with_capacity(self.index.len() / 2 + 1);
-        self.pairs(|pair, low, high| {
-            index.push(pair);
-            value.push(low + at * (high - low));
-        });
-        Self { index, value }
+/// The pair that starts at entry `i`: the index `m` of the pair
+/// `(2 m, 2 m + 1)`, its two values, and the number of entries read.
+fn pair_at(entries: &[(usize, Fp)], i: usize) -> (usize, Fp, Fp, usize) {
+    let (at, value) = entries[i];
+    if at & 1 == 1 {
+        return (at >> 1, Fp::ZERO, value, 1);
+    }
+    match entries.get(i + 1) {
+        Some(&(next, high)) if next == at | 1 => (at >> 1, value, high, 2),
+        _ => (at >> 1, value, Fp::ZERO, 1),
     }
 }
 
@@ -689,14 +801,7 @@ impl Key {
                         .iter()
                         .map(|(point, _)| Halves::new(&point[round + 1..]))
                         .collect();
-                    let mut sums = vec![[Fp::ZERO; 2]; rest.len()];
-                    vector.pairs(|pair, low, high| {
-                        for (sum, rest) in sums.iter_mut().zip(&rest) {
-                            let weight = rest.at(pair);
-                            sum[0] += weight * low;
-                            sum[1] += weight * (high - low);
-                        }
-                    });
+                    let sums = vector.pair_sums(&rest);
                     for ((point, _), sum) in view.entries.iter().zip(sums) {
                         let scale = *scales.next().expect("a scale for each claim");
                         let x = point[round];
@@ -716,14 +821,13 @@ impl Key {
                         Fp::ONE - x - at + (x * at).double();
                 }
             }
-            vectors = vectors.iter().map(|vector| vector.fold(at)).collect();
+            for vector in &mut vectors {
+                vector.fold(at);
+            }
             point.push(at);
         }
         // The value of each extended vector at the common point.
-        let mut values: Vec<Fp> = vectors
-            .iter()
-            .map(|vector| vector.value.first().copied().unwrap_or(Fp::ZERO))
-            .collect();
+        let mut values: Vec<Fp> = vectors.iter().map(Sparse::first).collect();
         if forced {
             // The weight of each input in the end check of the verifier.
             let mut scale = scales.iter();
@@ -1393,10 +1497,9 @@ mod tests {
         for (point, value) in &view.entries {
             let weights = Halves::new(point);
             let sum = vector
-                .index
+                .entries
                 .iter()
-                .zip(&vector.value)
-                .fold(Fp::ZERO, |sum, (&index, &entry)| {
+                .fold(Fp::ZERO, |sum, &(index, entry)| {
                     sum + weights.at(index) * entry
                 });
             assert_eq!(sum, *value);
@@ -1404,6 +1507,97 @@ mod tests {
                 key.pallas_extended_value(&view.tau, &view.products, view.eta, point),
                 Some(*value)
             );
+        }
+    }
+
+    /// EXPERIMENT (engineering pass): the proof of a fold of Pallas claims
+    /// and its claim do not depend on the number of threads.
+    #[test]
+    fn a_pallas_fold_has_the_same_bytes_for_each_number_of_threads() {
+        let key = key(
+            "beep:6-8+noweights+gkrcoef+cap5+hints+defer+deferp+sha3+lift7",
+            40,
+        );
+        let all = [(true, true), (false, true)].map(|(a, b)| claims(&key, a, b));
+        let inputs: Vec<PallasFoldInput<'_>> = all.iter().map(PallasFoldInput::from).collect();
+        let fold = |threads: usize| {
+            let pool = maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let (proof, folded) = key.fold_pallas(&inputs).unwrap();
+                (proof.as_bytes().to_vec(), folded.values())
+            })
+        };
+        let one = fold(1);
+        for threads in [2, 3, 8] {
+            let other = fold(threads);
+            assert!(other.0 == one.0, "{threads} threads");
+            assert!(other.1 == one.1, "{threads} threads");
+        }
+    }
+
+    /// EXPERIMENT (engineering pass): the parallel sums and fold of a
+    /// sparse vector give the values of a serial walk, for 1 to 7 threads.
+    #[test]
+    fn the_parallel_walk_of_a_sparse_vector_is_the_serial_walk() {
+        // Entries at even and odd places, single and in pairs, with
+        // repeated indices that `new` adds.
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let entries: Vec<(usize, Fp)> = (0..60_000)
+            .map(|_| ((next() % 90_000) as usize, Fp::from(next())))
+            .collect();
+        let point: Vec<Fp> = (0..17).map(|_| Fp::from(next())).collect();
+        let other: Vec<Fp> = (0..16).map(|_| Fp::from(next())).collect();
+        // The serial reference: a table of all entries.
+        let mut table = vec![Fp::ZERO; 1 << 17];
+        for &(at, value) in &entries {
+            table[at] += value;
+        }
+        let rest = [Halves::new(&point[1..]), Halves::new(&other)];
+        let expected_sums: Vec<[Fp; 2]> = rest
+            .iter()
+            .map(|rest| {
+                table
+                    .chunks(2)
+                    .enumerate()
+                    .fold([Fp::ZERO; 2], |sum, (m, pair)| {
+                        let weight = rest.at(m);
+                        [
+                            sum[0] + weight * pair[0],
+                            sum[1] + weight * (pair[1] - pair[0]),
+                        ]
+                    })
+            })
+            .collect();
+        let at = Fp::from(12345);
+        let folded: Vec<Fp> = table
+            .chunks(2)
+            .map(|pair| pair[0] + at * (pair[1] - pair[0]))
+            .collect();
+        for threads in [1, 2, 3, 7] {
+            let pool = maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut vector = Sparse::new(entries.clone());
+                assert_eq!(vector.pair_sums(&rest), expected_sums);
+                vector.fold(at);
+                let mut dense = vec![Fp::ZERO; 1 << 16];
+                for &(index, value) in &vector.entries {
+                    dense[index] = value;
+                }
+                assert_eq!(dense, folded);
+                assert!(vector.entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            });
         }
     }
 }

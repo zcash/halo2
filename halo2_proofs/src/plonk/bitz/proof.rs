@@ -894,12 +894,28 @@ impl Key {
             (evaluation, Fp::ONE, Vec::new(), Some(evaluation))
         };
         let mut binary_operands = Some(binary_operands);
+        // EXPERIMENT (prover memory): the claim of the bit gates has no
+        // rows of 16 bytes for each witness bit (`pcs::LazyRows`). The
+        // prover runs each projection two times. The second run is short
+        // (`pcs::LowRows`), and the whole path is not slower than the path
+        // with rows. The proof bytes are the same. A masked profile takes
+        // this path too: the lazy rows give the same clear part of each
+        // message of the ring switch, and each message adds the same mask
+        // one time. `HALO2_BITZ_LAZY_ROWS=0` selects the rows (for a
+        // comparison only).
+        let lazy_rows = std::env::var_os("HALO2_BITZ_LAZY_ROWS").is_none_or(|v| v != "0");
+        #[cfg(test)]
+        let lazy_rows = lazy_rows && !tests::KEEP_ROWS.get();
+        let lazy_rows = lazy_rows && self.relation.separated_binary.is_none();
+        // The ring switch reads the witness of the opening grid.
+        let lazy_witness = lazy_rows.then_some(opening_witness.unwrap_or(opened));
         let (binary, binary_claim) = if self.ordinary_binary_proof() {
             let (proof, claim) = BinaryProof::prove(
                 &self.relation.binary,
                 self.relation.binary_start,
                 binary_operands.take().expect("binary witness operands"),
                 &self.shape,
+                lazy_witness,
                 &mut transcript,
             )?;
             stage("binary sumcheck");
@@ -995,6 +1011,8 @@ impl Key {
             binary_masks: self.binary_masks,
             binary_circuit: self.masked_circuit(binary_operands.as_deref(), Some(&witness)),
             sparse: self.sparse.as_ref(),
+            lazy_circuit: Some((&self.relation.binary, self.relation.binary_start)),
+            lazy_witness,
         }
         .prove(
             &arithmetic,
@@ -1160,6 +1178,8 @@ impl Key {
             binary_masks: self.binary_masks,
             binary_circuit: self.masked_circuit(None, None),
             sparse: self.sparse.as_ref(),
+            lazy_circuit: None,
+            lazy_witness: None,
         }
         .verify(&arithmetic, binary_claim, &proof.opening)
     }
@@ -1454,6 +1474,8 @@ impl Batch {
 }
 
 pub(super) fn stage(name: &str) {
+    // EXPERIMENT (prover memory): the memory of the stage that ends here.
+    super::memprobe::mark(name);
     // EXPERIMENT: also print the time since the previous stage mark. The
     // field `ns` is the upstream field.
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -1808,6 +1830,13 @@ mod tests {
     }
 
     thread_local! {
+        /// EXPERIMENT (prover memory): the next proofs of this thread
+        /// keep the rows of the claim of the bit gates. Without it a
+        /// proof has lazy rows.
+        pub(super) static KEEP_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    thread_local! {
         /// The witness bit that the next proofs of this thread change.
         pub(super) static CHANGED_BIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
@@ -1827,6 +1856,12 @@ mod tests {
     fn sparse_lift_rejects_a_changed_pallas_word() {
         check_changed_pallas_word("beep:6-8", true);
         check_changed_pallas_word("beep-mask-gkr:6-8", true);
+        // EXPERIMENT (prover memory): the checks above have lazy rows.
+        // Blocks of the lift are in the columns of the lazy terms. The
+        // same check for a prover that keeps the rows.
+        KEEP_ROWS.set(true);
+        check_changed_pallas_word("beep:6-8", true);
+        KEEP_ROWS.set(false);
     }
 
     /// The same check with private integer folds. Here the prover must also
@@ -1842,6 +1877,13 @@ mod tests {
         ] {
             check_changed_pallas_word(ladder, false);
         }
+        // EXPERIMENT (prover memory): the checks above have lazy rows in
+        // the masked gate claim and in the masked ring switch. The same
+        // check for a prover that keeps the rows.
+        KEEP_ROWS.set(true);
+        check_changed_pallas_word("beep-mask-gkr:6-8", true);
+        check_changed_pallas_word("beep-mask-pallas-compact:6-8", false);
+        KEEP_ROWS.set(false);
     }
 
     /// With `verifier_rejects`, the prover must make a proof for the changed

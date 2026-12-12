@@ -411,3 +411,57 @@ fn fold_of_the_claims_of_proofs_with_keccak_permutations() {
         assert!(key.settle_folded(&both));
     }
 }
+
+/// EXPERIMENT (engineering pass): two proofs, the fold of their gate claims
+/// and the fold of their Pallas claims, on a circuit with permutations and
+/// the SHA3 profile. The digest of the bytes is the digest that the base
+/// `e2410bfb` gives (run there with the same test).
+#[test]
+fn the_proofs_and_folds_have_the_bytes_of_the_base() {
+    let ladder = LADDERS[1];
+    let first = mixed(21).key(ladder).unwrap();
+    let second = same_key(&first, mixed(51), ladder);
+    let key = &first.key;
+    let mut hasher = blake3::Hasher::new();
+    let mut claims = Vec::new();
+    for proven in [&first, &second] {
+        let proof = proven.prove().unwrap();
+        hasher.update(&proof.to_bytes());
+        claims.push(key.verify_core(&[&proven.instance], &proof).unwrap());
+    }
+    let inputs: Vec<FoldInput<'_>> = claims.iter().map(FoldInput::from).collect();
+    let (fold, _) = key.fold(&inputs).unwrap();
+    hasher.update(fold.as_bytes());
+    let pallas: Vec<crate::plonk::bitz::PallasFoldInput<'_>> = claims
+        .iter()
+        .map(crate::plonk::bitz::PallasFoldInput::from)
+        .collect();
+    let (pallas_fold, _) = key.fold_pallas(&pallas).unwrap();
+    hasher.update(pallas_fold.as_bytes());
+    let digest = hasher.finalize().to_hex().to_string();
+    eprintln!("PIN {digest}");
+    assert_eq!(
+        digest,
+        "4afc78c33c414f899ba4f38da06e3caa9b30c1d6b60ffeb7618367e6b756482f"
+    );
+}
+
+/// EXPERIMENT (engineering pass): a masked proof (the profile of the last
+/// proof of a note line) with fixed seeds has the bytes of the base
+/// `e2410bfb` (run there with the same test).
+#[test]
+fn a_masked_proof_has_the_bytes_of_the_base() {
+    let proven = mixed(21)
+        .key("beep-mask-pallas-compact:6-8+third=4/8")
+        .unwrap();
+    FIXED_SEED.set(Some(([5; 32], 0)));
+    let proof = proven.prove().unwrap();
+    FIXED_SEED.take();
+    assert!(proven.key.verify(&[&proven.instance], &proof));
+    let digest = blake3::hash(&proof.to_bytes()).to_hex().to_string();
+    eprintln!("PIN {digest}");
+    assert_eq!(
+        digest,
+        "68ea55ea935f555c488152e0bdfb9a4c2f87fef464e4f23bd183fc95a2280231"
+    );
+}

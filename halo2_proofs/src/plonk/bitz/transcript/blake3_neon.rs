@@ -273,15 +273,21 @@ pub(super) fn first_nonce(digest: &[u8; 32], bits: u32) -> u64 {
     debug_assert!(bits <= 32);
     let prefix = prefix(digest, bits);
     let ceiling = u32::MAX.checked_shr(bits).unwrap_or(0);
-    for high in 0..=u32::MAX {
-        let block = WorkBlock::new(&prefix, high);
-        for low in (0..=u32::MAX).step_by(4) {
-            if let Some(i) = block.words(low).iter().position(|&w| w <= ceiling) {
-                return (u64::from(high) << 32) | (u64::from(low) + i as u64);
-            }
-        }
-    }
-    panic!("proof of work exists in the nonce domain")
+    // EXPERIMENT (engineering pass): the ranges of nonces run on the
+    // threads of the pool. The result is the first nonce in rising order,
+    // as before. A range starts at a multiple of four and stays in one
+    // block of `2^32` nonces.
+    crate::plonk::bitz::parallel::first_hit(bits, |range| {
+        // The high word of each nonce of the range. The cast keeps the
+        // 32 high bits, so it loses nothing.
+        let block = WorkBlock::new(&prefix, (range.start >> 32) as u32);
+        range.step_by(4).find_map(|nonce| {
+            // The low word: the cast keeps the 32 low bits on purpose.
+            let words = block.words(nonce as u32);
+            let i = words.iter().position(|&w| w <= ceiling)?;
+            Some(nonce + i as u64)
+        })
+    })
 }
 
 /// EXPERIMENT (recursion transcript): the first nonce for the work of a
@@ -309,33 +315,36 @@ pub(super) fn first_keyed_nonce(
         ))
     });
     // Only the words that hold the nonce change between two tries.
-    let mut lanes = [*block; 4];
-    let mut words = [[0u32; 4]; 16];
     let load = |lanes: &[[u8; 64]; 4], words: &mut [[u32; 4]; 16], word: usize| {
         for (lane, bytes) in lanes.iter().enumerate() {
             words[word][lane] =
                 u32::from_le_bytes(bytes[4 * word..4 * word + 4].try_into().unwrap());
         }
     };
-    (0..16).for_each(|word| load(&lanes, &mut words, word));
-    for base in (0..=u64::MAX).step_by(4) {
-        for (lane, bytes) in lanes.iter_mut().enumerate() {
-            bytes[at..at + 8].copy_from_slice(&(base + lane as u64).to_le_bytes());
-        }
-        (at / 4..=(at + 7) / 4).for_each(|word| load(&lanes, &mut words, word));
-        // SAFETY: a vector holds four little-endian u32 lanes.
-        let message =
-            words.map(|word| unsafe { std::mem::transmute::<[u32; 4], uint32x4_t>(word) });
-        let output = compress(chaining, &message, len as u32, flags);
-        // The leading-zero count of a little-endian u64 begins with its
-        // upper word. That is the second output word.
-        // SAFETY: as above.
-        let upper: [u32; 4] = unsafe { std::mem::transmute(output[1]) };
-        if let Some(i) = upper.iter().position(|&word| word <= ceiling) {
-            return base + i as u64;
-        }
-    }
-    panic!("proof of work exists in the nonce domain")
+    // EXPERIMENT (engineering pass): the ranges of nonces run on the
+    // threads of the pool. The result is the first nonce in rising order,
+    // as before. A range starts at a multiple of four.
+    crate::plonk::bitz::parallel::first_hit(bits, |range| {
+        let mut lanes = [*block; 4];
+        let mut words = [[0u32; 4]; 16];
+        (0..16).for_each(|word| load(&lanes, &mut words, word));
+        range.step_by(4).find_map(|base| {
+            for (lane, bytes) in lanes.iter_mut().enumerate() {
+                bytes[at..at + 8].copy_from_slice(&(base + lane as u64).to_le_bytes());
+            }
+            (at / 4..=(at + 7) / 4).for_each(|word| load(&lanes, &mut words, word));
+            // SAFETY: a vector holds four little-endian u32 lanes.
+            let message =
+                words.map(|word| unsafe { std::mem::transmute::<[u32; 4], uint32x4_t>(word) });
+            let output = compress(chaining, &message, len as u32, flags);
+            // The leading-zero count of a little-endian u64 begins with its
+            // upper word. That is the second output word.
+            // SAFETY: as above.
+            let upper: [u32; 4] = unsafe { std::mem::transmute(output[1]) };
+            let i = upper.iter().position(|&word| word <= ceiling)?;
+            Some(base + i as u64)
+        })
+    })
 }
 
 #[cfg(test)]

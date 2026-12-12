@@ -389,9 +389,11 @@ impl Sponge {
         };
         // Two states together. Four states together were slower in a
         // proof (105 ns against 83 ns for each try).
-        let nonce = (0..)
-            .step_by(2)
-            .find_map(|nonce: u64| {
+        // EXPERIMENT (engineering pass): the ranges of nonces run on the
+        // threads of the pool. The result is the first nonce in rising
+        // order, as before. A range starts at an even nonce.
+        let nonce = super::parallel::first_hit(bits, |range| {
+            range.step_by(2).find_map(|nonce: u64| {
                 let (mut even, mut odd) = (with(nonce), with(nonce + 1));
                 permute_two(&mut even, &mut odd);
                 if even[0].leading_zeros() >= bits {
@@ -400,7 +402,7 @@ impl Sponge {
                     (odd[0].leading_zeros() >= bits).then_some(nonce + 1)
                 }
             })
-            .unwrap();
+        });
         let valid = self.check_work(nonce, bits);
         assert!(valid, "the nonce search and the work check agree");
         nonce

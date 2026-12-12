@@ -143,13 +143,18 @@ impl BinaryCircuitBuilder {
         for _ in 1..N + carry_width {
             self.slot()?;
         }
-        self.circuit.additions.push(Addition {
-            inputs: inputs.into_boxed_slice(),
-            width: N,
-            output,
-            carry_width,
-            before_gate: self.circuit.gates.len(),
-        });
+        // EXPERIMENT (prover memory): a builder with slots only made the
+        // slots above. It counts the addition.
+        match &mut self.slots_only {
+            Some(counts) => counts.additions += 1,
+            None => self.circuit.additions.push(Addition {
+                inputs: inputs.into_boxed_slice(),
+                width: N,
+                output,
+                carry_width,
+                before_gate: self.circuit.gates.len(),
+            }),
+        }
         Ok(core::array::from_fn(|i| self.wire(output + i as u32)))
     }
 

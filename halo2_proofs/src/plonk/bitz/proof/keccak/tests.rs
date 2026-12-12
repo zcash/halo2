@@ -10,8 +10,11 @@ use crate::{
         bitz::{
             circuit::binary_circuit::keccak::{chi_iota, linear},
             gf128_mul, keccak_f1600,
-            pcs::UNCHECKED_BIT_CLAIM,
-            proof::{tests::CHANGED_BIT, Key, OpeningProfile, Proof},
+            pcs::{FIXED_SEED, LAZY_CLAIMS, UNCHECKED_BIT_CLAIM},
+            proof::{
+                tests::{CHANGED_BIT, KEEP_ROWS},
+                Key, OpeningProfile, Proof,
+            },
             BinaryCircuitBuilder, BinaryWire, GfLinear,
         },
         Advice, Circuit, Column, ConstraintSystem, Error, Instance,
@@ -576,8 +579,16 @@ fn a_changed_committed_bit_fails_in_the_verifier() {
 }
 
 /// Permutations, AND gates and product rows read one another.
-#[test]
-fn keccak_and_gates_and_gf_rows_verify_together() {
+/// Two permutations, AND gates and two product rows that read each other.
+fn mixed() -> Statement {
+    mixed_with(true)
+}
+
+/// The statement of `mixed`. Without `derived` the circuit has no derived
+/// form: the gate projection of a claim with lazy rows then takes its
+/// short path (`gate_sums_shared`).
+fn mixed_with(derived: bool) -> Statement {
+    let has_derived = derived;
     let mut s = Statement::new();
     let state = sample_state(21);
     let wires = s.input_state(&state);
@@ -612,18 +623,22 @@ fn keccak_and_gates_and_gf_rows_verify_together() {
     for (bit, wire) in product_bits.iter().enumerate() {
         next[bit] = next[bit].clone().xor(wire).unwrap();
     }
-    let derived = s
-        .builder
-        .derive(gates[0].clone().xor(&gates[1]).unwrap())
-        .unwrap();
-    next[700] = next[700].clone().xor(&derived).unwrap();
+    if has_derived {
+        let derived = s
+            .builder
+            .derive(gates[0].clone().xor(&gates[1]).unwrap())
+            .unwrap();
+        next[700] = next[700].clone().xor(&derived).unwrap();
+    }
     for wire in &mut next[64 * 20..64 * 21] {
         *wire = BinaryWire::constant(true);
     }
     let second = s.builder.keccak_f1600(&next).unwrap();
     expected[0] ^= product_value as u64;
     expected[1] ^= (product_value >> 64) as u64;
-    expected[10] ^= u64::from((gate_word & 1 != 0) ^ (gate_word & 2 != 0)) << (700 - 640);
+    if has_derived {
+        expected[10] ^= u64::from((gate_word & 1 != 0) ^ (gate_word & 2 != 0)) << (700 - 640);
+    }
     expected[20] = u64::MAX;
     keccak_f1600(&mut expected);
 
@@ -648,15 +663,83 @@ fn keccak_and_gates_and_gf_rows_verify_together() {
 
     assert_eq!(s.builder.keccak_count(), 2);
     assert_eq!(s.builder.gf_row_count(), 2);
-    let proven = s.key("beep:6-8").unwrap();
+    s
+}
+
+#[test]
+fn keccak_and_gates_and_gf_rows_verify_together() {
+    let proven = mixed().key("beep:6-8").unwrap();
     assert!(proven.key.has_gf_rows() && proven.key.has_keccak());
     let proof = proven.prove().unwrap();
     assert!(proof.binary.is_some() && proof.gf_rows.is_some() && proof.keccak.is_some());
-    proven.round_trip();
+    let bytes = proven.round_trip();
     // The second public word is bound too.
     let mut wrong = proven.instance.clone();
     wrong[1] += Fp::one();
     assert!(!proven.key.verify(&[&wrong], &proof));
+    // EXPERIMENT (prover memory): the claim with lazy rows (the default)
+    // gives the proof bytes of the claim with rows.
+    let with_rows = |proven: &Proven| {
+        KEEP_ROWS.set(true);
+        let before = LAZY_CLAIMS.get();
+        let proof = proven.prove().map(|proof| proof.to_bytes());
+        KEEP_ROWS.set(false);
+        assert_eq!(LAZY_CLAIMS.get(), before, "the prover kept the rows");
+        proof.unwrap()
+    };
+    assert_eq!(with_rows(&proven), bytes);
+    // The same for the circuit with no derived form.
+    let proven = mixed_with(false).key("beep:6-8").unwrap();
+    assert!(proven.key.relation.binary.derived.is_empty());
+    let before = LAZY_CLAIMS.get();
+    let bytes = proven.round_trip();
+    assert_eq!(LAZY_CLAIMS.get(), before + 1, "the prover had lazy rows");
+    assert_eq!(with_rows(&proven), bytes);
+}
+
+/// EXPERIMENT (prover memory): a masked proof with lazy rows is the masked
+/// proof with rows. The test fixes the random seeds of the prover, so the
+/// two proofs draw the same pads, masks and salts. Then each byte is equal.
+/// So for each choice of the random values the prover sends the same
+/// proof, and the distribution of the proof does not change.
+#[test]
+fn a_masked_proof_with_lazy_rows_has_the_bytes_of_the_proof_with_rows() {
+    let ladders = ["beep-mask:6-8", "beep-mask-binary:6-8"]
+        .into_iter()
+        .chain(crate::plonk::bitz::proof::gf_rows::tests::masked::LADDERS);
+    // Each profile with a derived form in the circuit and without one.
+    let cases = ladders.flat_map(|ladder| [(ladder, true), (ladder, false)]);
+    for (index, (ladder, derived)) in cases.enumerate() {
+        let proven = mixed_with(derived).key(ladder).unwrap();
+        assert_eq!(proven.key.relation.binary.derived.is_empty(), !derived);
+        let prove = |seed: u8, lazy: bool| {
+            FIXED_SEED.set(Some(([seed; 32], 0)));
+            KEEP_ROWS.set(!lazy);
+            let proof = proven.prove();
+            KEEP_ROWS.set(false);
+            let drawn = FIXED_SEED.take().map(|(_, drawn)| drawn);
+            (proof.unwrap().to_bytes(), drawn)
+        };
+        let seed = 40 + index as u8;
+        let before = LAZY_CLAIMS.get();
+        let (rows, drawn_rows) = prove(seed, false);
+        // The first prover kept the rows.
+        assert_eq!(LAZY_CLAIMS.get(), before, "{ladder}");
+        let (lazy, drawn_lazy) = prove(seed, true);
+        // The second prover took the path with lazy rows.
+        assert_eq!(LAZY_CLAIMS.get(), before + 1, "{ladder}");
+        assert_eq!(rows, lazy, "{ladder}");
+        // The two provers draw the same number of seeds.
+        assert_eq!(drawn_rows, drawn_lazy, "{ladder}");
+        assert!(drawn_rows.is_some_and(|drawn| drawn > 0), "{ladder}");
+        let proof = Proof::from_bytes(&proven.key, &lazy).unwrap();
+        assert!(proven.verify(&proof), "{ladder}");
+        // The fixed seed has an effect: another seed gives another proof.
+        assert_ne!(prove(seed + 100, true).0, lazy, "{ladder}");
+        // Without a fixed seed, two proofs differ.
+        let free = proven.prove().unwrap().to_bytes();
+        assert_ne!(free, lazy, "{ladder}");
+    }
 }
 
 /// A circuit with no permutation has no Keccak proof. Its key and its proof
@@ -774,5 +857,40 @@ fn each_hash_role_gives_a_proof_that_only_its_profile_verifies() {
     ] {
         let proven = separate(3).key(ladder).unwrap();
         assert!(proven.verify(&proven.prove().unwrap()), "{ladder}");
+    }
+}
+
+/// EXPERIMENT (engineering pass): the proof bytes do not depend on the
+/// number of threads. The test fixes the random seeds of the prover (the
+/// masked profile draws pads, masks and salts), proves the same statement
+/// in pools of 1, 2, 4 and 7 threads and compares each byte. The profiles
+/// cover the BLAKE3 transcript and the SHA3 sponge transcript, so each nonce
+/// search runs on the threads too.
+#[test]
+fn the_proof_bytes_do_not_depend_on_the_number_of_threads() {
+    for ladder in [
+        "beep:6-8",
+        "beep:6-8+noweights+gkrcoef+cap5+hints+defer+deferp+sha3+lift7",
+        "beep-mask:6-8",
+        "beep-mask-pallas-compact:6-8",
+    ] {
+        let proven = mixed().key(ladder).unwrap();
+        let prove = |threads: usize| {
+            let pool = maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                FIXED_SEED.set(Some(([9; 32], 0)));
+                let proof = proven.prove().unwrap();
+                FIXED_SEED.take();
+                assert!(proven.key.verify(&[&proven.instance], &proof), "{ladder}");
+                proof.to_bytes()
+            })
+        };
+        let one = prove(1);
+        for threads in [2, 4, 7] {
+            assert!(prove(threads) == one, "{ladder}: {threads} threads");
+        }
     }
 }

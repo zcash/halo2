@@ -188,6 +188,12 @@ impl BinaryCircuitBuilder {
         output: bool,
     ) -> Result<(), GfRowError> {
         let slots = self.gf_exponent(exponent)?;
+        // EXPERIMENT (prover memory): a builder with slots only checked
+        // the exponent above. It counts the row.
+        if let Some(counts) = &mut self.slots_only {
+            counts.gf_exps += 1;
+            return Ok(());
+        }
         let index = |x: usize| u32::try_from(x).map_err(|_| GfRowError::TooManyRows);
         let exps = &mut self.circuit.gf_exps;
         let base = F128::from_bits(base);
@@ -226,7 +232,7 @@ impl BinaryCircuitBuilder {
 
     /// Number of exponent rows so far.
     pub fn gf_exp_count(&self) -> usize {
-        self.circuit.gf_exps.rows.len()
+        self.counts().gf_exps()
     }
 
     /// Allocate the word `base^exponent` in GF(2^128) and add its row.

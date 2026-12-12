@@ -48,12 +48,13 @@ use crate::plonk::bitz::{
         relation::Packed,
     },
     counters::{self, Phase},
-    pcs::{Shape, SumClaimGf},
+    pcs::{Shape, SumClaimGf, LAZY_SIZE},
     transcript::Blake3Transcript,
     BinaryCircuit,
 };
 
 use super::{
+    binary_sumcheck::{BitSums, ColumnSums},
     proof_encoding::take,
     sumcheck::{absorb, arity, check_work, grind, SumcheckField},
 };
@@ -113,6 +114,7 @@ pub(super) struct KeccakProof {
 }
 
 /// An evaluation claim: the table at `(tau, point)` has this value.
+#[derive(Clone)]
 struct Claim {
     tau: Vec<Gf>,
     point: Vec<Gf>,
@@ -242,6 +244,8 @@ impl KeccakProof {
         let trace = std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some();
         let mut clock = std::time::Instant::now();
         let mut mark = |name: &str| {
+            // EXPERIMENT (prover memory): the memory of the part that ends here.
+            crate::plonk::bitz::memprobe::mark(name);
             if trace {
                 let now = std::time::Instant::now();
                 let ms = now.duration_since(clock).as_secs_f64() * 1e3;
@@ -525,6 +529,29 @@ fn project(
     eta: Gf,
     claim: &mut SumClaimGf,
 ) -> Option<()> {
+    let (mut sums, target) = ColumnSums::new(claim, shape);
+    *target += project_into(relation, start, output, input, eta, &mut sums)?;
+    // EXPERIMENT (prover memory): a claim with lazy rows keeps the second
+    // run of the projection.
+    if let Some(lazy) = claim.lazy_rows() {
+        let (output, input) = (output.clone(), input.clone());
+        lazy.record(Box::new(move |relation, start, low| {
+            project_into(relation, start, &output, &input, eta, low).map(|_| ())
+        }));
+    }
+    Some(())
+}
+
+/// EXPERIMENT (prover memory): `project` into any place for the weights
+/// of the bits. Return the part of the target.
+fn project_into<S: BitSums + ?Sized>(
+    relation: &BinaryCircuit,
+    start: usize,
+    output: &Claim,
+    input: &Claim,
+    eta: Gf,
+    sums: &mut S,
+) -> Option<Gf> {
     let keccak = &relation.keccak;
     let count = keccak.len();
     let log = arity(count);
@@ -534,9 +561,6 @@ fn project(
     {
         return None;
     }
-    let (mut columns, target) = claim.unit_columns();
-    let row_log = shape.log_rows();
-    let row_mask = shape.rows() - 1;
 
     let instances = eq_table(&output.tau);
     let cells = state_eq(&output.point);
@@ -548,47 +572,54 @@ fn project(
         let zero = layers(&[0; LANES]).1;
         constant += eta * padding * state_dot(&cells, &zero);
     }
-    let mut scaled = vec![Gf::ZERO; STATE_BITS];
-    for (&first, &instance) in keccak.outputs.iter().zip(&instances) {
-        let weight = eta * instance;
-        for (scaled, &cell) in scaled.iter_mut().zip(&cells) {
-            *scaled = weight * cell;
-        }
-        let mut bit = start + first as usize;
-        let mut rest = &scaled[..];
-        // The output is contiguous. It can cross the end of a column.
-        while !rest.is_empty() {
-            let offset = bit & row_mask;
-            let run = rest.len().min(shape.rows() - offset);
-            let column = columns.get_mut(bit >> row_log)?.as_mut()?;
-            for (target, &weight) in column[offset..offset + run].iter_mut().zip(rest) {
-                *target += weight;
-            }
-            bit += run;
-            rest = &rest[run..];
-        }
-    }
+    // The output is contiguous. Each permutation has the same weights of
+    // the cells, times its own weight.
+    sums.add_runs(
+        &mut keccak
+            .outputs
+            .iter()
+            .zip(&instances)
+            .map(|(&first, &instance)| (start + first as usize, eta * instance)),
+        &cells,
+    )?;
 
     let instances = eq_table(&input.tau);
     let cells = pullback(&state_eq(&input.point));
     let eta_squared = eta * eta;
     constant += eta_squared * input.value;
+    // EXPERIMENT (prover memory): a place with folded rows has one more
+    // factor for each bit (`BitSums::low`). The weight of the permutation
+    // takes this factor one time, so a slot costs one product, not two.
+    let low = sums.low();
     for (index, &instance) in instances[..count].iter().enumerate() {
         let weight = eta_squared * instance;
         let constants = keccak.constants(index);
+        let with_low = low.map(|low| low.map(|low| weight * low));
         for (bit, &cell) in cells.iter().enumerate() {
-            let weight = weight * cell;
-            if (constants[bit / 64] >> (bit % 64)) & 1 != 0 {
-                constant += weight;
-            }
-            for &slot in keccak.terms(index, bit) {
-                let at = start + slot as usize;
-                columns.get_mut(at >> row_log)?.as_mut()?[at & row_mask] += weight;
+            let constant_bit = (constants[bit / 64] >> (bit % 64)) & 1 != 0;
+            match &with_low {
+                Some(with_low) => {
+                    if constant_bit {
+                        constant += weight * cell;
+                    }
+                    for &slot in keccak.terms(index, bit) {
+                        let at = start + slot as usize;
+                        sums.add_low(at, with_low[at % LAZY_SIZE] * cell)?;
+                    }
+                }
+                None => {
+                    let weight = weight * cell;
+                    if constant_bit {
+                        constant += weight;
+                    }
+                    for &slot in keccak.terms(index, bit) {
+                        sums.add_bit(start + slot as usize, weight)?;
+                    }
+                }
             }
         }
     }
-    *target += constant;
-    Some(())
+    Some(constant)
 }
 
 /// The sum of the weights at the one bits of a state.

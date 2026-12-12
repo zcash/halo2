@@ -192,37 +192,8 @@ impl SumClaimGf {
         }))
     }
 
-    /// The weights as one vector that starts at a bit index. The vector
-    /// has the columns from the first one with a weight to the last one.
-    pub(in crate::plonk::bitz) fn range(&self, shape: Shape) -> (usize, Vec<F>) {
-        // A term of the gate projection has one column with the weight one.
-        let columns: Option<Vec<_>> = self
-            .terms
-            .iter()
-            .map(|(_, column)| {
-                let mut nonzero = column.iter().enumerate().filter(|(_, w)| **w != F::ZERO);
-                match (nonzero.next(), nonzero.next()) {
-                    (Some((index, &weight)), None) if weight == F::ONE => Some(index),
-                    _ => None,
-                }
-            })
-            .collect();
-        let Some(columns) = columns.filter(|columns| !columns.is_empty()) else {
-            return (0, self.dense(shape));
-        };
-        let first = columns.iter().copied().min().unwrap_or(0);
-        let last = columns.iter().copied().max().unwrap_or(0);
-        let mut weights = vec![F::ZERO; (last - first + 1) * shape.rows()];
-        for ((rows, _), &column) in self.terms.iter().zip(&columns) {
-            let target = &mut weights[(column - first) * shape.rows()..];
-            for (weight, &row) in target.iter_mut().zip(rows) {
-                *weight += row;
-            }
-        }
-        (first * shape.rows(), weights)
-    }
-
     /// The weights as one vector on the grid `shape`.
+    #[cfg(test)]
     pub(in crate::plonk::bitz) fn dense(&self, shape: Shape) -> Vec<F> {
         let mut weights = vec![F::ZERO; 1 << shape.log_bits()];
         for (rows, columns) in &self.terms {

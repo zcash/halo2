@@ -26,6 +26,7 @@ use crate::plonk::bitz::{
 };
 
 use super::{
+    binary_sumcheck::{BitSums, ColumnSums},
     proof_encoding::{read_rounds, take, write_rounds},
     sumcheck::{
         absorb, arity, check_work, combine, grind, prove_dot, replay, Round, SumcheckField,
@@ -244,6 +245,34 @@ fn project(
     values: [Gf; 2],
     claim: &mut SumClaimGf,
 ) -> Option<()> {
+    let (mut sums, target) = ColumnSums::new(claim, shape);
+    *target += project_into(
+        relation, start, weights, point, eta, linear, values, &mut sums,
+    )?;
+    // EXPERIMENT (prover memory): a claim with lazy rows keeps the second
+    // run of the projection.
+    if let Some(lazy) = claim.lazy_rows() {
+        let (weights, point) = (weights.to_vec(), point.to_vec());
+        lazy.record(Box::new(move |relation, start, low| {
+            project_into(relation, start, &weights, &point, eta, linear, values, low).map(|_| ())
+        }));
+    }
+    Some(())
+}
+
+/// EXPERIMENT (prover memory): `project` into any place for the weights
+/// of the bits. Return the part of the target.
+#[allow(clippy::too_many_arguments)]
+fn project_into<S: BitSums + ?Sized>(
+    relation: &BinaryCircuit,
+    start: usize,
+    weights: &[Gf],
+    point: &[Gf],
+    eta: Gf,
+    linear: Gf,
+    values: [Gf; 2],
+    sums: &mut S,
+) -> Option<Gf> {
     let rows = &relation.gf_rows;
     let point_weights = eq_table(point);
     let eta_squared = eta * eta;
@@ -264,30 +293,10 @@ fn project(
             }
         }
     }
-    let (mut columns, claim_target) = claim.unit_columns();
-    *claim_target += target;
-    let row_log = shape.log_rows();
-    let row_mask = shape.rows() - 1;
     for (&slot, &weight) in rows.words.iter().zip(&word_weights) {
-        let first = start + slot as usize;
-        let offset = first & row_mask;
-        let mut weight = weight;
-        if offset + WORD_BITS <= shape.rows() {
-            let column = columns.get_mut(first >> row_log)?.as_mut()?;
-            for target in &mut column[offset..offset + WORD_BITS] {
-                *target += weight;
-                weight = times_x(weight);
-            }
-        } else {
-            // The word crosses the end of a column.
-            for bit in first..first + WORD_BITS {
-                let column = columns.get_mut(bit >> row_log)?.as_mut()?;
-                column[bit & row_mask] += weight;
-                weight = times_x(weight);
-            }
-        }
+        sums.add_word(start + slot as usize, weight)?;
     }
-    Some(())
+    Some(target)
 }
 
 /// EXPERIMENT (row claims): the verifier core and the claim of the rows.

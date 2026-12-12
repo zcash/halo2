@@ -293,6 +293,8 @@ impl Fp64Key {
             binary_masks: key.binary_masks,
             binary_circuit: key.masked_circuit(operands, None),
             sparse: None,
+            lazy_circuit: None,
+            lazy_witness: None,
         }
     }
 }

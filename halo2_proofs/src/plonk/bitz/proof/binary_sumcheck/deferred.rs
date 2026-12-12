@@ -58,13 +58,17 @@
 //! the state cube reduce them to one value of the matrix: first over the
 //! rows, then over the columns (`fold_layers`, `check_layers`).
 
+#[cfg(feature = "multicore")]
+use maybe_rayon::prelude::*;
+
 use super::{
-    absorb, arity, check_work, combine, eq_table, interpolate, project, replay, BinaryCircuit,
-    BinaryProof, GateWeights, Gf, ProductSum, Shape, SumcheckField,
+    absorb, arity, check_work, combine, eq_table, interpolate, project_slots, replay,
+    BinaryCircuit, BinaryProof, BitSums, GateWeights, Gf, ProductSum, Shape, SlotSums,
+    SumcheckField,
 };
 use crate::plonk::bitz::{
     binary_field::dot,
-    circuit::binary_circuit::{gf::WORD_BITS, Affine, Wire},
+    circuit::binary_circuit::{gf::WORD_BITS, keccak::STATE_BITS, Affine, Wire},
     counters::{self, Phase},
     proof::{
         gf_exp::{self, ExpPoint},
@@ -146,6 +150,7 @@ impl Matrix<'_> {
     /// circuit with product rows needs `rows`, a circuit with
     /// permutations needs `keccak`, and a circuit with exponent rows
     /// needs `exps`. The exponent rows add no constant.
+    #[cfg(test)]
     fn claim(
         &self,
         gates: &GatePoint,
@@ -163,7 +168,7 @@ impl Matrix<'_> {
         }
         let _scope = counters::enter(Phase::BinaryGates);
         let weights = GateWeights::Short(eq_prefix(&gates.z, self.relation.gates.len(), Gf::ONE));
-        let mut claim = project(
+        let mut claim = super::project(
             self.relation,
             self.start,
             &self.shape,
@@ -204,25 +209,62 @@ impl Matrix<'_> {
         exps: Option<&ExpPoint>,
         point: &[Gf],
     ) -> Option<(Gf, Gf)> {
-        let claim = self.claim(gates, rows, keccak, exps)?;
+        // EXPERIMENT (prover memory): no table of the weights. The value at
+        // the point is linear in the weights. A term of the bit `b` goes
+        // to the sum of its block with the equality weight of its low
+        // coordinates. The blocks then take the weights of the high
+        // coordinates. The sum is the value of `claim` at the point.
+        let bits = self.shape.log_bits();
+        if point.len() != bits {
+            return None;
+        }
+        let (low, high) = point.split_at(bits.div_ceil(2));
+        let bound = eq_table(low);
+        let mut sums = LowSink::new(self.start, low.len(), &bound, 1 << high.len());
+        let constant = self.project_into(gates, rows, keccak, exps, &mut sums)?;
         let _scope = counters::enter(Phase::RingSwitch);
-        Some((claim.evaluate(self.shape, point)?, claim.target()))
+        Some((dot(&sums.finish(), &eq_table(high)), constant))
     }
 
-    /// The extended weight vector of a gate point: the weight of each
-    /// bit of the opening grid, and the constant at the index `2^log_bits`.
-    fn table(
+    /// EXPERIMENT (prover memory): the weights of `claim` into any place
+    /// for the weights of the bits. Return the constant `K`. The terms
+    /// are the terms of `claim`. No table of the weights exists.
+    fn project_into<S: SlotSums + BitSums>(
         &self,
         gates: &GatePoint,
         rows: Option<&RowPoint>,
         keccak: Option<&KeccakPoint>,
         exps: Option<&ExpPoint>,
-    ) -> Option<Table> {
-        let claim = self.claim(gates, rows, keccak, exps)?;
-        let (offset, values) = claim.range(self.shape);
-        let mut table = Table::at(offset, values, self.shape.log_bits() + 1);
-        table.top = Some((1 << self.shape.log_bits(), claim.target()));
-        Some(table)
+        sums: &mut S,
+    ) -> Option<Gf> {
+        let relation = self.relation;
+        if gates.z.len() != arity(relation.gates.len())
+            || gates.rho.len() != arity(relation.products.len())
+            || rows.is_some() == relation.gf_rows.is_empty()
+            || keccak.is_some() == relation.keccak.is_empty()
+            || exps.is_some() == relation.gf_exps.is_empty()
+            || self.start.checked_add(relation.bits)? > 1 << self.shape.log_bits()
+        {
+            return None;
+        }
+        let mut constant = {
+            let _scope = counters::enter(Phase::BinaryGates);
+            let weights = GateWeights::Short(eq_prefix(&gates.z, relation.gates.len(), Gf::ONE));
+            project_slots(relation, &weights, &gates.rho, gates.eta, sums)
+        };
+        if let Some(rows) = rows {
+            let _scope = counters::enter(Phase::GfRows);
+            constant += rows.project_into(relation, self.start, sums)?;
+        }
+        if let Some(keccak) = keccak {
+            let _scope = counters::enter(Phase::Keccak);
+            constant += keccak.project_into(relation, self.start, sums)?;
+        }
+        if let Some(exps) = exps {
+            let _scope = counters::enter(Phase::GfExp);
+            exps.project_into(relation, self.start, sums)?;
+        }
+        Some(constant)
     }
 
     /// The number of variables of the row index. `None` without rows.
@@ -249,19 +291,12 @@ impl Matrix<'_> {
     /// is the value of the constant one. Return the value of the forms
     /// `C`, `A` and `B` of each row. A word has the value
     /// `sum_i X^i * bits[first bit + i]`.
-    fn row_forms(&self, bits: &[Gf], constant: Gf) -> [Vec<Gf>; 3] {
+    fn row_forms(&self, bits: &SplitEq, constant: Gf) -> [Vec<Gf>; 3] {
         let rows = &self.relation.gf_rows;
         let words: Vec<_> = rows
             .words
             .iter()
-            .map(|&slot| {
-                let first = self.start + slot as usize;
-                // The rule of Horner. A product by X is a shift.
-                bits[first..first + WORD_BITS]
-                    .iter()
-                    .rev()
-                    .fold(Gf::ZERO, |value, &bit| times_x(value) + bit)
-            })
+            .map(|&slot| bits.word(self.start + slot as usize))
             .collect();
         let value = |form: usize| -> Vec<Gf> {
             rows.rows
@@ -281,38 +316,155 @@ impl Matrix<'_> {
     /// The transposed map. `bits` gives a value to each bit of the opening
     /// grid, and `constant` is the value of the constant one. Return the
     /// value of each row of `A`, and of each row of `B` and `C`.
-    fn forms(&self, bits: &[Gf], constant: Gf) -> (Vec<Gf>, Vec<Gf>, Vec<Gf>) {
+    fn forms(&self, bits: &SplitEq, constant: Gf) -> (Vec<Gf>, Vec<Gf>, Vec<Gf>) {
         let relation = self.relation;
-        let value = |affine: &Affine, derived: &[Gf]| {
-            let start = if affine.constant() {
+        // The sum of the wires of a form, after the terms that `sum` holds.
+        let value = |affine: &Affine, derived: &[Gf], mut sum: ProductSum| {
+            let mut plain = if affine.constant() {
                 constant
             } else {
                 Gf::ZERO
             };
-            relation.wires(affine).fold(start, |sum, wire| {
-                sum + match wire {
-                    Wire::Witness(slot) => bits[self.start + slot as usize],
-                    Wire::Derived(index) => derived[index as usize],
+            for wire in relation.wires(affine) {
+                match wire {
+                    Wire::Witness(slot) => bits.add(&mut sum, self.start + slot as usize),
+                    Wire::Derived(index) => plain += derived[index as usize],
                 }
-            })
+            }
+            plain + sum.sum()
         };
         // A derived wire reads only the derived wires before it.
         let mut derived = Vec::with_capacity(relation.derived.len());
         for affine in &relation.derived {
-            let next = value(affine, &derived);
+            let next = value(affine, &derived, ProductSum::default());
             derived.push(next);
         }
-        let mut outputs = Vec::with_capacity(relation.gates.len());
-        let mut left = Vec::with_capacity(relation.products.len());
-        let mut right = Vec::with_capacity(relation.products.len());
-        for gate in &relation.gates {
-            outputs.push(bits[self.start + gate.output as usize] + value(&gate.linear, &derived));
-            if let Some([a, b]) = &gate.product {
-                left.push(value(a, &derived));
-                right.push(value(b, &derived));
+        // EXPERIMENT (engineering pass): the gates run in pieces on the
+        // threads of the pool. A gate reads only the derived values, so
+        // the value of each gate is the serial value. A piece writes its
+        // outputs and the operands of its product gates at their places,
+        // which the count of the product gates before the piece gives.
+        let gates = &relation.gates;
+        let parts = crate::plonk::bitz::parallel::parts(gates.len());
+        let size = gates.len().div_ceil(parts).max(1);
+        let products_before: Vec<usize> = gates
+            .chunks(size)
+            .scan(0, |count, piece| {
+                let before = *count;
+                *count += piece.iter().filter(|gate| gate.product.is_some()).count();
+                Some(before)
+            })
+            .collect();
+        let mut outputs = vec![Gf::ZERO; gates.len()];
+        let mut left = vec![Gf::ZERO; relation.products.len()];
+        let mut right = vec![Gf::ZERO; relation.products.len()];
+        let mut jobs = Vec::with_capacity(products_before.len());
+        {
+            let (mut left_rest, mut right_rest) = (&mut left[..], &mut right[..]);
+            for ((piece, outputs), (index, &before)) in gates
+                .chunks(size)
+                .zip(outputs.chunks_mut(size))
+                .zip(products_before.iter().enumerate())
+            {
+                let count = products_before
+                    .get(index + 1)
+                    .map_or(left_rest.len(), |&next| next - before);
+                let (piece_left, later_left) = left_rest.split_at_mut(count);
+                let (piece_right, later_right) = right_rest.split_at_mut(count);
+                left_rest = later_left;
+                right_rest = later_right;
+                jobs.push((piece, outputs, piece_left, piece_right));
             }
         }
+        let run = |(piece, outputs, left, right): (&[_], &mut [Gf], &mut [Gf], &mut [Gf])| {
+            let mut product = 0;
+            for (gate, output) in piece.iter().zip(outputs) {
+                let gate: &crate::plonk::bitz::circuit::binary_circuit::Gate = gate;
+                let mut sum = ProductSum::default();
+                bits.add(&mut sum, self.start + gate.output as usize);
+                *output = value(&gate.linear, &derived, sum);
+                if let Some([a, b]) = &gate.product {
+                    left[product] = value(a, &derived, ProductSum::default());
+                    right[product] = value(b, &derived, ProductSum::default());
+                    product += 1;
+                }
+            }
+        };
+        #[cfg(feature = "multicore")]
+        jobs.into_par_iter().for_each(run);
+        #[cfg(not(feature = "multicore"))]
+        jobs.into_iter().for_each(run);
         (outputs, left, right)
+    }
+}
+
+/// EXPERIMENT (prover memory): the values `scale * eq(point, i)` of the
+/// indices `i` of a cube, as two short tables. The value of an index is
+/// the product of one entry of each table. The table of all values has
+/// 16 bytes for each witness bit. The two tables have `2 * sqrt` entries.
+pub(in crate::plonk::bitz::proof) struct SplitEq {
+    /// eq of the low coordinates.
+    lo: Vec<Gf>,
+    /// `scale` times eq of the high coordinates.
+    hi: Vec<Gf>,
+    split: usize,
+}
+
+impl SplitEq {
+    pub(in crate::plonk::bitz::proof) fn new(point: &[Gf], scale: Gf) -> Self {
+        let split = point.len().div_ceil(2);
+        let (lo, hi) = point.split_at(split);
+        Self {
+            lo: eq_table(lo),
+            hi: scaled_eq_table(hi, scale),
+            split,
+        }
+    }
+
+    /// Add the value of `index` to a sum of products.
+    #[inline(always)]
+    pub(in crate::plonk::bitz::proof) fn add(&self, sum: &mut ProductSum, index: usize) {
+        sum.add(
+            self.lo[index & (self.lo.len() - 1)],
+            self.hi[index >> self.split],
+        );
+    }
+
+    /// The value of `index`.
+    #[inline]
+    pub(in crate::plonk::bitz::proof) fn at(&self, index: usize) -> Gf {
+        self.lo[index & (self.lo.len() - 1)] * self.hi[index >> self.split]
+    }
+
+    /// The value of a word: `sum_i X^i * value(first + i)`.
+    pub(in crate::plonk::bitz::proof) fn word(&self, first: usize) -> Gf {
+        let mut bit = first + WORD_BITS;
+        // The rule of Horner, from the last run of the word to the first.
+        // A run has one entry of the high table.
+        let mut value = Gf::ZERO;
+        while bit > first {
+            let block = (bit - 1) >> self.split;
+            let start = first.max(block << self.split);
+            let mask = self.lo.len() - 1;
+            let mut run = Gf::ZERO;
+            for index in (start..bit).rev() {
+                run = times_x(run) + self.lo[index & mask];
+                value = times_x(value);
+            }
+            // `value` holds the later runs times X^(length of this run).
+            value += run * self.hi[block];
+            bit = start;
+        }
+        value
+    }
+
+    /// The values of the indices from `first` on.
+    pub(in crate::plonk::bitz::proof) fn fill(&self, first: usize, values: &mut [Gf]) {
+        let mask = self.lo.len() - 1;
+        for (i, value) in values.iter_mut().enumerate() {
+            let index = first + i;
+            *value = self.lo[index & mask] * self.hi[index >> self.split];
+        }
     }
 }
 
@@ -728,71 +880,462 @@ pub(in crate::plonk::bitz::proof) fn eq_prefix(point: &[Gf], len: usize, scale: 
 /// The number of rounds that the prover runs on sums over the high bits.
 const SMALL_ROUNDS: usize = 8;
 
-/// A multilinear table on `variables` bits. The entries from `offset` on
-/// are in `values`. One more entry can be at an index above them. Each
-/// other entry is zero. `offset` is a multiple of `2^SMALL_ROUNDS`.
+/// EXPERIMENT (prover memory): the two passes that the prover of a
+/// sumcheck makes over one multilinear table. A table can be a vector in
+/// memory. It can also be a rule that gives each term of each entry: the
+/// two passes are linear in the table, so a term goes to its sum at once
+/// and no vector of the entries exists.
+///
+/// EXPERIMENT (engineering pass): a table is `Send` and `Sync`, so the
+/// passes over the tables of several groups run on the threads of the pool.
+trait Passes: Send + Sync {
+    /// For each vector of `high`, the sums over the high bits: entry `u`
+    /// is the sum of `table[u + 2^low * h] * high[h]`.
+    fn high_sums(&self, low: usize, high: &[Vec<Gf>]) -> Option<Vec<Vec<Gf>>>;
+
+    /// The table with its `low` low bits bound: entry `h` is the sum of
+    /// `table[u + 2^low * h] * weights[u]`. The result has `len` entries.
+    fn fold_low(&self, low: usize, weights: &[Gf], len: usize) -> Option<Vec<Gf>>;
+}
+
+/// A multilinear table in memory. Each entry after `values` is zero.
 struct Table {
-    offset: usize,
     values: Vec<Gf>,
-    top: Option<(usize, Gf)>,
 }
 
 impl Table {
     fn plain(values: Vec<Gf>) -> Self {
-        Self {
-            offset: 0,
-            values,
-            top: None,
-        }
+        Self { values }
+    }
+}
+
+impl Passes for Table {
+    fn high_sums(&self, low: usize, high: &[Vec<Gf>]) -> Option<Vec<Vec<Gf>>> {
+        high.iter()
+            .map(|high| {
+                let empty = || -> Vec<ProductSum> {
+                    (0..1 << low).map(|_| ProductSum::default()).collect()
+                };
+                let add = |mut sums: Vec<ProductSum>, (values, &weight): (&[Gf], &Gf)| {
+                    if weight != Gf::ZERO {
+                        for (sum, &value) in sums.iter_mut().zip(values) {
+                            sum.add(value, weight);
+                        }
+                    }
+                    sums
+                };
+                // EXPERIMENT (engineering pass): the blocks of the table
+                // run on the threads of the pool, each into its own sums.
+                // The sums are XOR sums, so the merge gives the serial sums.
+                #[cfg(feature = "multicore")]
+                let sums = self
+                    .values
+                    .par_chunks(1 << low)
+                    .zip(high.par_iter())
+                    .with_min_len(1 << 10)
+                    .fold(empty, add)
+                    .reduce(empty, merge_sums);
+                #[cfg(not(feature = "multicore"))]
+                let sums = self.values.chunks(1 << low).zip(high).fold(empty(), add);
+                (self.values.len().div_ceil(1 << low) <= high.len())
+                    .then(|| sums.into_iter().map(ProductSum::sum).collect())
+            })
+            .collect()
     }
 
-    /// A table whose entries start at any index.
-    fn at(offset: usize, mut values: Vec<Gf>, variables: usize) -> Self {
-        let chunk = 1 << variables.min(SMALL_ROUNDS);
-        let pad = offset % chunk;
-        if pad != 0 {
-            values.splice(0..0, std::iter::repeat_n(Gf::ZERO, pad));
-        }
-        Self {
-            offset: offset - pad,
-            values,
-            top: None,
-        }
-    }
-
-    /// The sum over the high bits: entry `u` is the sum of
-    /// `table[u + 2^low * h] * high[h]`.
-    fn high_sums(&self, low: usize, high: &[Gf]) -> Vec<Gf> {
-        let mut sums: Vec<_> = (0..1 << low).map(|_| ProductSum::default()).collect();
-        for (i, values) in self.values.chunks(1 << low).enumerate() {
-            let weight = high[(self.offset >> low) + i];
-            if weight != Gf::ZERO {
-                for (sum, &value) in sums.iter_mut().zip(values) {
-                    sum.add(value, weight);
-                }
-            }
-        }
-        if let Some((index, value)) = self.top {
-            sums[index & ((1 << low) - 1)].add(value, high[index >> low]);
-        }
-        sums.into_iter().map(ProductSum::sum).collect()
-    }
-
-    /// The table with its `low` low bits bound: entry `h` is the sum of
-    /// `table[u + 2^low * h] * weights[u]`. The result has `len` entries.
-    fn fold_low(&self, low: usize, weights: &[Gf], len: usize) -> Vec<Gf> {
+    fn fold_low(&self, low: usize, weights: &[Gf], len: usize) -> Option<Vec<Gf>> {
         let mut folded = vec![Gf::ZERO; len];
-        for (i, values) in self.values.chunks(1 << low).enumerate() {
+        let fold = |(values, target): (&[Gf], &mut Gf)| {
             let mut sum = ProductSum::default();
             for (&value, &weight) in values.iter().zip(weights) {
                 sum.add(value, weight);
             }
-            folded[(self.offset >> low) + i] = sum.sum();
+            *target = sum.sum();
+        };
+        // EXPERIMENT (engineering pass): each entry of the result is its
+        // own sum, so the entries run on the threads of the pool.
+        #[cfg(feature = "multicore")]
+        self.values
+            .par_chunks(1 << low)
+            .zip(folded.par_iter_mut())
+            .with_min_len(1 << 10)
+            .for_each(fold);
+        #[cfg(not(feature = "multicore"))]
+        self.values.chunks(1 << low).zip(&mut folded).for_each(fold);
+        (self.values.len().div_ceil(1 << low) <= len).then_some(folded)
+    }
+}
+
+/// EXPERIMENT (engineering pass): the merge of two vectors of partial XOR
+/// sums.
+#[cfg(feature = "multicore")]
+fn merge_sums(mut left: Vec<ProductSum>, right: Vec<ProductSum>) -> Vec<ProductSum> {
+    for (left, right) in left.iter_mut().zip(&right) {
+        left.merge(right);
+    }
+    left
+}
+
+/// EXPERIMENT (prover memory): two tables of the Keccak side on the cube
+/// of the permutation index (high bits) and of the state (low bits). A
+/// state cube has 2^12 cells and 1600 of them hold a bit. This table holds
+/// the 1600 values of each permutation, in the order of the state bits.
+/// The cell of the state bit `64 * (x + 5 * y) + z` is `z + 64 * x + 512 * y`.
+pub(in crate::plonk::bitz::proof) struct StateTable {
+    /// The values of the permutations of the circuit.
+    pub(in crate::plonk::bitz::proof) states: Vec<Gf>,
+    /// The values of each permutation above the count. Empty: all zero.
+    pub(in crate::plonk::bitz::proof) tail: Vec<Gf>,
+    /// The number of state cubes of the table.
+    pub(in crate::plonk::bitz::proof) cubes: usize,
+}
+
+impl StateTable {
+    /// The pieces of the table that hold values: the index of the piece
+    /// of 2^8 entries, and its first values. The other values are zero.
+    /// The 256 cells with `y` and `x < 4` are four lanes of the state in
+    /// order. The 256 cells with `y` and `x >= 4` start with one lane.
+    fn pieces(&self) -> impl Iterator<Item = (usize, &[Gf])> + '_ {
+        const PIECE: usize = 1 << SMALL_ROUNDS;
+        (0..self.cubes).flat_map(move |index| {
+            let state = self
+                .states
+                .get(STATE_BITS * index..STATE_BITS * (index + 1))
+                .unwrap_or(&self.tail);
+            let pieces = (keccak::CUBE / PIECE) * index;
+            (0..if state.is_empty() { 0 } else { 5 }).flat_map(move |y| {
+                [
+                    (pieces + 2 * y, &state[320 * y..320 * y + 256]),
+                    (pieces + 2 * y + 1, &state[320 * y + 256..320 * y + 320]),
+                ]
+            })
+        })
+    }
+}
+
+impl Passes for StateTable {
+    fn high_sums(&self, low: usize, high: &[Vec<Gf>]) -> Option<Vec<Vec<Gf>>> {
+        if low != SMALL_ROUNDS {
+            return None;
         }
-        if let Some((index, value)) = self.top {
-            folded[index >> low] += value * weights[index & ((1 << low) - 1)];
+        high.iter()
+            .map(|high| {
+                let mut sums: Vec<_> = (0..1 << low).map(|_| ProductSum::default()).collect();
+                for (piece, values) in self.pieces() {
+                    let weight = *high.get(piece)?;
+                    if weight != Gf::ZERO {
+                        for (sum, &value) in sums.iter_mut().zip(values) {
+                            sum.add(value, weight);
+                        }
+                    }
+                }
+                Some(sums.into_iter().map(ProductSum::sum).collect())
+            })
+            .collect()
+    }
+
+    fn fold_low(&self, low: usize, weights: &[Gf], len: usize) -> Option<Vec<Gf>> {
+        if low != SMALL_ROUNDS {
+            return None;
         }
-        folded
+        let mut folded = vec![Gf::ZERO; len];
+        for (piece, values) in self.pieces() {
+            let mut sum = ProductSum::default();
+            for (&value, &weight) in values.iter().zip(weights) {
+                sum.add(value, weight);
+            }
+            *folded.get_mut(piece)? = sum.sum();
+        }
+        Some(folded)
+    }
+}
+
+/// EXPERIMENT (engineering pass): a table of the Keccak side that each
+/// pass makes and drops after. The values are the values of
+/// `keccak::state_form`, so each pass gives the sums of the table in memory.
+/// A note step has two such tables of 97 MiB each; in memory they lived
+/// through the whole sumcheck of the gates.
+struct LazyState<'a> {
+    relation: &'a BinaryCircuit,
+    start: usize,
+    bits: &'a SplitEq,
+    constant: Gf,
+    form: keccak::StateForm,
+}
+
+impl LazyState<'_> {
+    fn table(&self) -> StateTable {
+        keccak::state_form(
+            self.relation,
+            self.start,
+            self.bits,
+            self.constant,
+            self.form,
+        )
+    }
+}
+
+impl Passes for LazyState<'_> {
+    fn high_sums(&self, low: usize, high: &[Vec<Gf>]) -> Option<Vec<Vec<Gf>>> {
+        self.table().high_sums(low, high)
+    }
+
+    fn fold_low(&self, low: usize, weights: &[Gf], len: usize) -> Option<Vec<Gf>> {
+        self.table().fold_low(low, weights, len)
+    }
+}
+
+/// EXPERIMENT (prover memory): the first pass over a weight vector of the
+/// bits with no table. A term `weight` of the bit `b` adds
+/// `weight * high[b >> low]` to the sum `b mod 2^low`.
+struct HighSink<'a> {
+    /// The first bit of the circuit slots.
+    start: usize,
+    low: usize,
+    high: &'a [Vec<Gf>],
+    /// The vectors of `high` that are not zero on the bits of the grid.
+    active: Vec<usize>,
+    sums: Vec<Vec<ProductSum>>,
+    /// Sums of terms that need no product.
+    plain: Vec<Vec<Gf>>,
+}
+
+impl<'a> HighSink<'a> {
+    fn new(start: usize, low: usize, log_bits: usize, high: &'a [Vec<Gf>]) -> Self {
+        let grid = (1usize << log_bits) >> low;
+        Self {
+            start,
+            low,
+            high,
+            active: (0..high.len())
+                .filter(|&k| high[k].iter().take(grid).any(|&x| x != Gf::ZERO))
+                .collect(),
+            sums: high
+                .iter()
+                .map(|_| (0..1 << low).map(|_| ProductSum::default()).collect())
+                .collect(),
+            plain: high.iter().map(|_| vec![Gf::ZERO; 1 << low]).collect(),
+        }
+    }
+
+    /// A term at any index of the extended cube.
+    fn add_any(&mut self, index: usize, weight: Gf) -> Option<()> {
+        let mask = (1 << self.low) - 1;
+        for (sums, high) in self.sums.iter_mut().zip(self.high) {
+            sums[index & mask].add(weight, *high.get(index >> self.low)?);
+        }
+        Some(())
+    }
+
+    fn finish(self) -> Vec<Vec<Gf>> {
+        self.sums
+            .into_iter()
+            .zip(self.plain)
+            .map(|(sums, plain)| {
+                sums.into_iter()
+                    .zip(plain)
+                    .map(|(sum, plain)| sum.sum() + plain)
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+impl BitSums for HighSink<'_> {
+    #[inline(always)]
+    fn add_bit(&mut self, bit: usize, weight: Gf) -> Option<()> {
+        let mask = (1 << self.low) - 1;
+        for &k in &self.active {
+            self.sums[k][bit & mask].add(weight, *self.high[k].get(bit >> self.low)?);
+        }
+        Some(())
+    }
+
+    fn add_scaled(&mut self, first: usize, scale: Gf, weights: &[Gf]) -> Option<()> {
+        let size = 1usize << self.low;
+        let mut bit = first;
+        let mut rest = weights;
+        // A run has one entry of each vector of `high`.
+        while !rest.is_empty() {
+            let offset = bit & (size - 1);
+            let (run, next) = rest.split_at(rest.len().min(size - offset));
+            for &k in &self.active {
+                let scale = scale * *self.high[k].get(bit >> self.low)?;
+                for (sum, &weight) in self.sums[k][offset..].iter_mut().zip(run) {
+                    sum.add(scale, weight);
+                }
+            }
+            bit += run.len();
+            rest = next;
+        }
+        Some(())
+    }
+
+    fn add_word(&mut self, first: usize, mut weight: Gf) -> Option<()> {
+        let size = 1usize << self.low;
+        let end = first + WORD_BITS;
+        let mut bit = first;
+        while bit < end {
+            let offset = bit & (size - 1);
+            let run = (end - bit).min(size - offset);
+            for &k in &self.active {
+                let mut term = weight * *self.high[k].get(bit >> self.low)?;
+                for target in &mut self.plain[k][offset..offset + run] {
+                    *target += term;
+                    term = times_x(term);
+                }
+            }
+            for _ in 0..run {
+                weight = times_x(weight);
+            }
+            bit += run;
+        }
+        Some(())
+    }
+}
+
+impl SlotSums for HighSink<'_> {
+    #[inline(always)]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        // `Matrix::project_into` checks that each slot is on the grid, and
+        // each vector of `high` covers the grid.
+        let bit = self.start + slot as usize;
+        let mask = (1 << self.low) - 1;
+        for &k in &self.active {
+            self.sums[k][bit & mask].add(coefficient, self.high[k][bit >> self.low]);
+        }
+    }
+}
+
+/// EXPERIMENT (prover memory): the second pass over a weight vector of
+/// the bits with no table. A term `weight` of the bit `b` adds
+/// `weight * bound[b mod 2^low]` to the entry `b >> low`.
+struct LowSink<'a> {
+    start: usize,
+    low: usize,
+    bound: &'a [Gf],
+    folded: Vec<ProductSum>,
+}
+
+impl<'a> LowSink<'a> {
+    fn new(start: usize, low: usize, bound: &'a [Gf], len: usize) -> Self {
+        Self {
+            start,
+            low,
+            bound,
+            folded: (0..len).map(|_| ProductSum::default()).collect(),
+        }
+    }
+
+    fn finish(self) -> Vec<Gf> {
+        self.folded.into_iter().map(ProductSum::sum).collect()
+    }
+}
+
+impl BitSums for LowSink<'_> {
+    #[inline(always)]
+    fn add_bit(&mut self, bit: usize, weight: Gf) -> Option<()> {
+        let mask = (1 << self.low) - 1;
+        self.folded
+            .get_mut(bit >> self.low)?
+            .add(weight, self.bound[bit & mask]);
+        Some(())
+    }
+
+    fn add_scaled(&mut self, first: usize, scale: Gf, weights: &[Gf]) -> Option<()> {
+        let size = 1usize << self.low;
+        let mut bit = first;
+        let mut rest = weights;
+        while !rest.is_empty() {
+            let offset = bit & (size - 1);
+            let (run, next) = rest.split_at(rest.len().min(size - offset));
+            let mut sum = ProductSum::default();
+            for (&weight, &bound) in run.iter().zip(&self.bound[offset..]) {
+                sum.add(weight, bound);
+            }
+            self.folded.get_mut(bit >> self.low)?.add(scale, sum.sum());
+            bit += run.len();
+            rest = next;
+        }
+        Some(())
+    }
+
+    fn add_word(&mut self, first: usize, mut weight: Gf) -> Option<()> {
+        let size = 1usize << self.low;
+        let end = first + WORD_BITS;
+        let mut bit = first;
+        while bit < end {
+            let offset = bit & (size - 1);
+            let run = (end - bit).min(size - offset);
+            // The rule of Horner: the sum of `X^i * bound[offset + i]`.
+            let bound = self.bound[offset..offset + run]
+                .iter()
+                .rev()
+                .fold(Gf::ZERO, |value, &bound| times_x(value) + bound);
+            self.folded.get_mut(bit >> self.low)?.add(weight, bound);
+            for _ in 0..run {
+                weight = times_x(weight);
+            }
+            bit += run;
+        }
+        Some(())
+    }
+}
+
+impl SlotSums for LowSink<'_> {
+    #[inline(always)]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        // `Matrix::project_into` checks that each slot is on the grid, and
+        // `fold_low` checks that the entries cover the grid.
+        let bit = self.start + slot as usize;
+        let mask = (1 << self.low) - 1;
+        self.folded[bit >> self.low].add(coefficient, self.bound[bit & mask]);
+    }
+}
+
+/// EXPERIMENT (prover memory): the extended weight vector of one input of
+/// a fold, with no table: the weight of each bit of the opening grid, and
+/// the constant at the index `2^log_bits`. Each pass runs the projection
+/// of the gates, of the product rows, of the permutations and of the
+/// exponent rows, and each term goes to its sum.
+struct Projected<'a> {
+    matrix: &'a Matrix<'a>,
+    input: FoldInput<'a>,
+}
+
+impl Projected<'_> {
+    fn project<S: SlotSums + BitSums>(&self, sums: &mut S) -> Option<Gf> {
+        self.matrix.project_into(
+            self.input.gates(),
+            self.input.rows(),
+            self.input.keccak(),
+            self.input.exps(),
+            sums,
+        )
+    }
+}
+
+impl Passes for Projected<'_> {
+    fn high_sums(&self, low: usize, high: &[Vec<Gf>]) -> Option<Vec<Vec<Gf>>> {
+        let bits = self.matrix.shape.log_bits();
+        if high.iter().any(|high| high.len() << low <= 1 << bits) {
+            return None;
+        }
+        let mut sums = HighSink::new(self.matrix.start, low, bits, high);
+        let constant = self.project(&mut sums)?;
+        sums.add_any(1 << bits, constant)?;
+        Some(sums.finish())
+    }
+
+    fn fold_low(&self, low: usize, weights: &[Gf], len: usize) -> Option<Vec<Gf>> {
+        let bits = self.matrix.shape.log_bits();
+        if len << low <= 1 << bits || weights.len() != 1 << low {
+            return None;
+        }
+        let mut sums = LowSink::new(self.matrix.start, low, weights, len);
+        let constant = self.project(&mut sums)?;
+        sums.add_bit(1 << bits, constant)?;
+        Some(sums.finish())
     }
 }
 
@@ -833,7 +1376,7 @@ struct Weight {
 /// Where the prover gets a table from.
 enum Source<'a> {
     /// A table that several weights or several steps use.
-    Shared(&'a Table),
+    Shared(&'a dyn Passes),
     /// Table `j` of the function that the sumcheck gets. The prover can
     /// compute it again.
     Made(usize),
@@ -850,16 +1393,16 @@ struct Group<'a> {
 /// sums over the high bits and the weights of the low bits.
 struct Prepared<'a> {
     group: Group<'a>,
-    kept: Option<Table>,
+    kept: Option<Box<dyn Passes + 'a>>,
     small: Vec<Pair>,
 }
 
-type Make<'a> = &'a dyn Fn(usize) -> Option<Table>;
+type Make<'a, 'b> = &'a (dyn Fn(usize) -> Option<Box<dyn Passes + 'b>> + Sync);
 
 impl<'a> Prepared<'a> {
     /// The first pass. With `keep`, a made table stays in memory for the
     /// second pass. Without it, the second pass computes the table again.
-    fn new(variables: usize, group: Group<'a>, make: Make<'_>, keep: bool) -> Option<Self> {
+    fn new(variables: usize, group: Group<'a>, make: Make<'_, 'a>, keep: bool) -> Option<Self> {
         let low = variables.min(SMALL_ROUNDS);
         let made = match group.source {
             Source::Made(j) => Some(make(j)?),
@@ -867,19 +1410,28 @@ impl<'a> Prepared<'a> {
         };
         let table = match &group.source {
             Source::Shared(table) => *table,
-            Source::Made(_) => made.as_ref()?,
+            Source::Made(_) => made.as_deref()?,
         };
-        let small = group
+        let points = group
             .weights
             .iter()
             .map(|weight| {
-                let (first, rest) = weight.point.split_at_checked(low)?;
-                (weight.point.len() == variables).then(|| Pair {
-                    table: table.high_sums(low, &eq_table(rest)),
-                    weights: scaled_eq_table(first, weight.coefficient),
-                })
+                (weight.point.len() == variables)
+                    .then(|| weight.point.split_at_checked(low))
+                    .flatten()
             })
-            .collect::<Option<_>>()?;
+            .collect::<Option<Vec<_>>>()?;
+        let high: Vec<_> = points.iter().map(|(_, rest)| eq_table(rest)).collect();
+        let small = table
+            .high_sums(low, &high)?
+            .into_iter()
+            .zip(&points)
+            .zip(&group.weights)
+            .map(|((table, (first, _)), weight)| Pair {
+                table,
+                weights: scaled_eq_table(first, weight.coefficient),
+            })
+            .collect();
         Some(Self {
             group,
             kept: if keep { made } else { None },
@@ -893,6 +1445,20 @@ impl<'a> Prepared<'a> {
             .iter()
             .fold(Gf::ZERO, |sum, pair| sum + dot(&pair.table, &pair.weights))
     }
+}
+
+/// EXPERIMENT (engineering pass): the first pass of several groups, each
+/// on a thread of the pool. The result keeps the order of the jobs, and
+/// each group is the group of `Prepared::new` on one thread.
+fn prepare_all<'a>(jobs: Vec<(usize, Group<'a>, Make<'_, 'a>, bool)>) -> Option<Vec<Prepared<'a>>> {
+    let prepare = |(variables, group, make, keep): (usize, Group<'a>, Make<'_, 'a>, bool)| {
+        Prepared::new(variables, group, make, keep)
+    };
+    #[cfg(feature = "multicore")]
+    let prepared = jobs.into_par_iter().map(prepare).collect();
+    #[cfg(not(feature = "multicore"))]
+    let prepared = jobs.into_iter().map(prepare).collect();
+    prepared
 }
 
 /// Send the messages of `count` rounds and bind each pair.
@@ -918,11 +1484,11 @@ fn rounds(io: &mut Io<'_>, pairs: &mut [Pair], count: usize) -> Option<Vec<Gf>> 
 /// other rounds run on the short tables.
 ///
 /// Return the point and the value of each table at the point.
-fn prove_sum(
+fn prove_sum<'a>(
     io: &mut Io<'_>,
     variables: usize,
-    groups: Vec<Prepared<'_>>,
-    make: Make<'_>,
+    groups: Vec<Prepared<'a>>,
+    make: Make<'_, 'a>,
 ) -> Option<(Vec<Gf>, Vec<Gf>)> {
     let low = variables.min(SMALL_ROUNDS);
     let mut spans = Vec::with_capacity(groups.len());
@@ -943,8 +1509,10 @@ fn prove_sum(
     }
     let bound = eq_table(&point);
     let len = 1 << (variables - low);
-    let mut pairs = Vec::with_capacity(sources.len());
-    for ((group, kept), span) in sources.into_iter().zip(spans) {
+    let second_pass = |((group, kept), span): (
+        (Group<'a>, Option<Box<dyn Passes + 'a>>),
+        std::ops::Range<usize>,
+    )| {
         let made = match (&group.source, kept) {
             (Source::Made(_), Some(table)) => Some(table),
             (Source::Made(j), None) => Some(make(*j)?),
@@ -952,7 +1520,7 @@ fn prove_sum(
         };
         let table = match &group.source {
             Source::Shared(table) => *table,
-            Source::Made(_) => made.as_ref()?,
+            Source::Made(_) => made.as_deref()?,
         };
         let mut weights = vec![Gf::ZERO; len];
         for (weight, pair) in group.weights.iter().zip(&small[span]) {
@@ -962,11 +1530,24 @@ fn prove_sum(
                 *sum += value;
             }
         }
-        pairs.push(Pair {
-            table: table.fold_low(low, &bound, len),
+        Some(Pair {
+            table: table.fold_low(low, &bound, len)?,
             weights,
-        });
-    }
+        })
+    };
+    // EXPERIMENT (engineering pass): the second pass of each group runs on
+    // a thread of the pool. The pairs keep the order of the groups.
+    let sources: Vec<_> = sources.into_iter().zip(spans).collect();
+    #[cfg(feature = "multicore")]
+    let mut pairs: Vec<Pair> = sources
+        .into_par_iter()
+        .map(second_pass)
+        .collect::<Option<_>>()?;
+    #[cfg(not(feature = "multicore"))]
+    let mut pairs: Vec<Pair> = sources
+        .into_iter()
+        .map(second_pass)
+        .collect::<Option<_>>()?;
     point.extend(rounds(io, &mut pairs, variables - low)?);
     Some((point, pairs.iter().map(|pair| pair.table[0]).collect()))
 }
@@ -1054,9 +1635,11 @@ struct Side<'a> {
     /// The number of variables of the first and of the second index.
     variables: [usize; 2],
     /// The values of the matrix of the second index.
-    outputs: Table,
+    outputs: Box<dyn Passes + 'a>,
+    /// The number of entries of the second index that hold a value.
+    rows: usize,
     /// The values of the two matrices of the first index.
-    left: Table,
+    left: Box<dyn Passes + 'a>,
     right: Vec<Gf>,
     /// The entry of the second index that an entry of the first index
     /// belongs to: the gate of a product. `None` is the same index.
@@ -1074,31 +1657,33 @@ impl Side<'_> {
     /// Table `j` of the first sumcheck. The right operand of input `j`
     /// has its own table, because the weight of an entry of the first
     /// index holds the weight of its entry of the second index.
-    fn made(&self, j: usize) -> Option<Table> {
+    fn made(&self, j: usize) -> Option<Box<dyn Passes + '_>> {
         // EXPERIMENT (Keccak claims): a side with no third matrix.
         if self.right.is_empty() {
             self.points.get(j)?;
-            return Some(Table::plain(Vec::new()));
+            return Some(Box::new(Table::plain(Vec::new())));
         }
-        let weights = eq_prefix(
-            self.points.get(j)?.second,
-            self.outputs.values.len(),
-            Gf::ONE,
-        );
-        Some(Table::plain(
-            self.right
-                .iter()
-                .enumerate()
-                .map(|(index, &value)| value * weights[self.owner(index)])
+        // EXPERIMENT (prover memory): the weight of an owner is a product
+        // of two entries of short tables. No table of all owners exists.
+        let weights = SplitEq::new(self.points.get(j)?.second, Gf::ONE);
+        // EXPERIMENT (engineering pass): each entry is its own product, so
+        // the entries run on the threads of the pool, in order.
+        #[cfg(feature = "multicore")]
+        let right = self.right.par_iter().enumerate();
+        #[cfg(not(feature = "multicore"))]
+        let right = self.right.iter().enumerate();
+        Some(Box::new(Table::plain(
+            right
+                .map(|(index, &value)| value * weights.at(self.owner(index)))
                 .collect(),
-        ))
+        )))
     }
 
     /// The first pass over each table of the two sumchecks.
     fn prepare(&self) -> Option<PreparedSide<'_>> {
         let [first, second] = self.variables;
         let outputs = Group {
-            source: Source::Shared(&self.outputs),
+            source: Source::Shared(&*self.outputs),
             weights: self
                 .points
                 .iter()
@@ -1108,10 +1693,9 @@ impl Side<'_> {
                 })
                 .collect(),
         };
-        let outputs = Prepared::new(second, outputs, &no_table, false)?;
         let make = |j: usize| self.made(j);
         let left = Group {
-            source: Source::Shared(&self.left),
+            source: Source::Shared(&*self.left),
             weights: self
                 .points
                 .iter()
@@ -1121,7 +1705,13 @@ impl Side<'_> {
                 })
                 .collect(),
         };
-        let mut groups = vec![Prepared::new(first, left, &no_table, false)?];
+        // EXPERIMENT (engineering pass): the first pass of each group runs
+        // on a thread of the pool, in the order of the serial code: the
+        // outputs, the left operands, then the table of each input.
+        let mut jobs: Vec<(usize, Group<'_>, Make<'_, '_>, bool)> = vec![
+            (second, outputs, &no_table, false),
+            (first, left, &no_table, false),
+        ];
         for (j, point) in self.points.iter().enumerate() {
             let group = Group {
                 source: Source::Made(j),
@@ -1130,8 +1720,10 @@ impl Side<'_> {
                     point: point.first.to_vec(),
                 }],
             };
-            groups.push(Prepared::new(first, group, &make, self.keep)?);
+            jobs.push((first, group, &make, self.keep));
         }
+        let mut groups = prepare_all(jobs)?;
+        let outputs = groups.remove(0);
         Some(PreparedSide {
             side: self,
             outputs,
@@ -1181,14 +1773,16 @@ impl PreparedSide<'_> {
         let left_value = values[0];
         io.field(|| left_value)?;
         let omega = io.challenge()?;
-        let mut right_rows = vec![Gf::ZERO; side.outputs.values.len()];
-        for (index, (&value, weight)) in side
-            .right
-            .iter()
-            .zip(eq_prefix(&first_point, side.right.len(), Gf::ONE))
-            .enumerate()
-        {
-            right_rows[side.owner(index)] = value * weight;
+        // EXPERIMENT (prover memory): a side with no third matrix has an
+        // empty table here, not a table of zeros. The weight of an entry
+        // of the first index is a product of two entries of short tables.
+        let mut right_rows = Vec::new();
+        if !side.right.is_empty() {
+            right_rows.resize(side.rows, Gf::ZERO);
+            let weights = SplitEq::new(&first_point, Gf::ONE);
+            for (index, &value) in side.right.iter().enumerate() {
+                right_rows[side.owner(index)] = value * weights.at(index);
+            }
         }
         let right_rows = Table::plain(right_rows);
         let right_group = Group {
@@ -1427,7 +2021,7 @@ fn check_layers(io: &mut Io<'_>, claims: &[&LayerClaim]) -> Option<LayerClaim> {
     Some(LayerClaim::at(rows, &columns, value))
 }
 
-fn no_table(_: usize) -> Option<Table> {
+fn no_table<'a>(_: usize) -> Option<Box<dyn Passes + 'a>> {
     None
 }
 
@@ -1462,6 +2056,8 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
     let trace = std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some();
     let mut last = std::time::Instant::now();
     let mut mark = |name: &str| {
+        // EXPERIMENT (prover memory): the memory of the part that ends here.
+        crate::plonk::bitz::memprobe::mark(name);
         if trace {
             eprintln!(
                 "  fold_part {name} ms={:.1}",
@@ -1482,15 +2078,15 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
     let unit: Vec<_> = (0..=bits)
         .map(|i| if i == bits { Gf::ONE } else { Gf::ZERO })
         .collect();
-    let make = |j: usize| {
-        matrix.table(
-            inputs[j].gates(),
-            inputs[j].rows(),
-            inputs[j].keccak(),
-            inputs[j].exps(),
-        )
+    // EXPERIMENT (prover memory): the weight vector of an input is not a
+    // table. Each pass runs the projection and sums each term at once.
+    let make = |j: usize| -> Option<Box<dyn Passes + '_>> {
+        Some(Box::new(Projected {
+            matrix,
+            input: *inputs.get(j)?,
+        }))
     };
-    let groups: Vec<Prepared<'_>> = entries
+    let groups: Vec<Group<'_>> = entries
         .iter()
         .enumerate()
         .map(|(j, entries)| {
@@ -1503,13 +2099,20 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
                     })
                 })
                 .collect::<Option<_>>()?;
-            let group = Group {
+            Some(Group {
                 source: Source::Made(j),
                 weights,
-            };
-            Prepared::new(bits + 1, group, &make, keep(relation.bits))
+            })
         })
         .collect::<Option<_>>()?;
+    // EXPERIMENT (engineering pass): the first pass of each input runs on
+    // a thread of the pool. The groups keep their order.
+    let groups = prepare_all(
+        groups
+            .into_iter()
+            .map(|group| (bits + 1, group, &make as Make<'_, '_>, true))
+            .collect(),
+    )?;
     mark("bits: weight vectors and first pass");
     // For a forced prover: the claimed sum of the inputs minus the true sum.
     let error = if forced {
@@ -1553,8 +2156,54 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
 
     // The rows of the three matrices at the point of the bits.
     let (&y, low) = point.split_last()?;
-    let assignment = eq_prefix(low, matrix.start + relation.bits, Gf::ONE + y);
+    // EXPERIMENT (prover memory): the value of each bit at the point is a
+    // product of two entries of short tables. The table of all values had
+    // 16 bytes for each witness bit.
+    if matrix.start + relation.bits > 1 << bits {
+        return None;
+    }
+    let assignment = SplitEq::new(low, Gf::ONE + y);
     let constant = constant_weight(low, y);
+    // EXPERIMENT (Keccak claims): the forms of the permutations at the point.
+    // EXPERIMENT (engineering pass): the first passes of the Keccak side
+    // run here, before the forms of the gates exist. They read the point
+    // and the challenges drawn before, and no message, so their sums are
+    // the sums of the order before. The sum goes to the transcript at its
+    // place below. The two tables of the side are made at each pass and
+    // dropped after it (`LazyState`).
+    let cubes = match matrix.keccak_arity() {
+        Some(_) => keccak_cubes(inputs)?,
+        None => Vec::new(),
+    };
+    let keccak_side = match matrix.keccak_arity() {
+        Some(variables) => {
+            let lazy = |form| LazyState {
+                relation,
+                start: matrix.start,
+                bits: &assignment,
+                constant,
+                form,
+            };
+            Some(Side {
+                variables: [variables, variables],
+                rows: 0,
+                outputs: Box::new(lazy(keccak::StateForm::Outputs)),
+                left: Box::new(lazy(keccak::StateForm::Inputs)),
+                right: Vec::new(),
+                owner: None,
+                points: keccak_points(inputs, &cubes, &nu)?,
+                keep: true,
+            })
+        }
+        None => None,
+    };
+    let keccak_prepared = match &keccak_side {
+        Some(side) => {
+            let _scope = counters::enter(Phase::Keccak);
+            Some(side.prepare()?)
+        }
+        None => None,
+    };
     let (outputs, left, right) = matrix.forms(&assignment, constant);
     // EXPERIMENT (row claims): the forms of the product rows at the point.
     let row_side = match matrix.row_arity() {
@@ -1563,33 +2212,13 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
             let [outputs, left, right] = matrix.row_forms(&assignment, constant);
             Some(Side {
                 variables: [rows, rows],
-                outputs: Table::plain(outputs),
-                left: Table::plain(left),
+                rows: outputs.len(),
+                outputs: Box::new(Table::plain(outputs)),
+                left: Box::new(Table::plain(left)),
                 right,
                 owner: None,
                 points: row_points(inputs, &nu)?,
                 keep: keep(relation.gf_rows.rows.len()),
-            })
-        }
-        None => None,
-    };
-    // EXPERIMENT (Keccak claims): the forms of the permutations at the point.
-    let cubes = match matrix.keccak_arity() {
-        Some(_) => keccak_cubes(inputs)?,
-        None => Vec::new(),
-    };
-    let keccak_side = match matrix.keccak_arity() {
-        Some(variables) => {
-            let _scope = counters::enter(Phase::Keccak);
-            let [outputs, left] = keccak::forms(relation, matrix.start, &assignment, constant);
-            Some(Side {
-                variables: [variables, variables],
-                outputs: Table::plain(outputs),
-                left: Table::plain(left),
-                right: Vec::new(),
-                owner: None,
-                points: keccak_points(inputs, &cubes, &nu)?,
-                keep: true,
             })
         }
         None => None,
@@ -1601,8 +2230,9 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
             let [outputs, left] = gf_exp::forms(relation, matrix.start, &assignment);
             Some(Side {
                 variables: [rows + gf_exp::TREE, rows],
-                outputs: Table::plain(outputs),
-                left: Table::plain(left),
+                rows: outputs.len(),
+                outputs: Box::new(Table::plain(outputs)),
+                left: Box::new(Table::plain(left)),
                 right: Vec::new(),
                 owner: None,
                 points: exp_points(inputs, &nu)?,
@@ -1611,11 +2241,11 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
         }
         None => None,
     };
-    drop(assignment);
     let gate_side = Side {
         variables: [products, gates],
-        outputs: Table::plain(outputs),
-        left: Table::plain(left),
+        rows: outputs.len(),
+        outputs: Box::new(Table::plain(outputs)),
+        left: Box::new(Table::plain(left)),
         right,
         owner: Some(&relation.products),
         points: gate_points(inputs, &nu),
@@ -1623,12 +2253,12 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
     };
     // The first pass of the sumcheck over the gates gives the sum that
     // the prover sends before the sumcheck over the products.
-    let gate_side = gate_side.prepare()?;
-    let output_sum = gate_side.output_sum();
+    let gate_prepared = gate_side.prepare()?;
+    let output_sum = gate_prepared.output_sum();
     io.field(|| output_sum)?;
     mark("rows of the matrices and first passes");
     // The sum of the row parts of the inputs.
-    let row_side = match &row_side {
+    let row_prepared = match &row_side {
         Some(side) => {
             let _scope = counters::enter(Phase::GfRows);
             let side = side.prepare()?;
@@ -1639,11 +2269,10 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
         }
         None => None,
     };
-    // The sum of the Keccak parts of the inputs.
-    let keccak_side = match &keccak_side {
+    // The sum of the Keccak parts of the inputs (first passes above).
+    let keccak_prepared = match { keccak_prepared } {
         Some(side) => {
             let _scope = counters::enter(Phase::Keccak);
-            let side = side.prepare()?;
             let sum = side.output_sum() + side.first_sum();
             io.field(|| sum)?;
             mark("keccak: first passes");
@@ -1652,7 +2281,7 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
         None => None,
     };
     // The sum of the parts of the exponent rows of the inputs.
-    let exp_side = match &exp_side {
+    let exp_prepared = match &exp_side {
         Some(side) => {
             let _scope = counters::enter(Phase::GfExp);
             let side = side.prepare()?;
@@ -1666,12 +2295,17 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
 
     // The products, then the gates.
     let (product_point, gate_point, [output_value, left_value, right_value]) =
-        gate_side.prove(&mut io, &mut mark, side_error)?;
+        gate_prepared.prove(&mut io, &mut mark, side_error)?;
+    // EXPERIMENT (engineering pass): the forms of the gates (180 MiB on a
+    // note step) are not read after this point. Before, they lived to the
+    // end of the fold.
+    drop(gate_side);
     let eta = io.challenge()?;
     let mut value = combine(output_value, [left_value, right_value], eta);
 
     // The product rows: the index at `r`, then the index at `tau`.
-    let rows = match row_side {
+    // The block moves the whole option, so its side can be dropped below.
+    let rows = match { row_prepared } {
         Some(side) => {
             let _scope = counters::enter(Phase::GfRows);
             let output_sum = side.output_sum();
@@ -1685,7 +2319,8 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
     };
     // The permutations: the cube at the input point, then at the output
     // point. Then the open equations on the linear layer.
-    let keccak = match keccak_side {
+    // The block moves the whole option, so its side can be dropped below.
+    let keccak = match { keccak_prepared } {
         Some(side) => {
             let _scope = counters::enter(Phase::Keccak);
             let output_sum = side.output_sum();
@@ -1701,7 +2336,9 @@ pub(in crate::plonk::bitz::proof) fn fold_with(
         None => None,
     };
     // The exponent rows: the leaf index, then the row index.
-    let exps = match exp_side {
+    drop(row_side);
+    drop(keccak_side);
+    let exps = match exp_prepared {
         Some(side) => {
             let _scope = counters::enter(Phase::GfExp);
             let output_sum = side.output_sum();
@@ -2263,6 +2900,84 @@ mod tests {
         claim.rows = row_claim(&rows, 3).rows;
         assert!(!claim.settle(&plain));
         assert!(fold(&plain, tx(), &[FoldInput::Proof(&claim)]).is_none());
+    }
+
+    /// EXPERIMENT (prover memory): the two passes over the weight vector
+    /// of an input with no table give the sums of the passes over the
+    /// table of the weights. The split equality table gives the values of
+    /// the whole table.
+    #[test]
+    fn passes_without_a_table_match_the_table() {
+        let relation = circuit_with_rows(21, true);
+        let key = [7; 32];
+        // The words cross the pieces of the first rounds and the columns.
+        for (start, shape) in [
+            (1300, Shape::new(9, 9).unwrap()),
+            (37, Shape::new(7, 5).unwrap()),
+        ] {
+            let matrix = Matrix {
+                relation: &relation,
+                start,
+                shape,
+                key: &key,
+            };
+            let claim = row_claim(&matrix, 4);
+            let bits = shape.log_bits();
+            let dense = matrix
+                .claim(&claim.gates, claim.rows.as_ref(), None, None)
+                .unwrap();
+            // The value at a point with no table is the value of the table.
+            let at: Vec<_> = (0..bits as u128).map(|i| field(500 + i)).collect();
+            assert_eq!(
+                matrix
+                    .values(&claim.gates, claim.rows.as_ref(), None, None, &at)
+                    .unwrap(),
+                (dense.evaluate(shape, &at).unwrap(), dense.target())
+            );
+            let mut values = dense.dense(shape);
+            values.push(dense.target());
+            let table = Table::plain(values);
+            let projected = Projected {
+                matrix: &matrix,
+                input: FoldInput::Proof(&claim),
+            };
+            let low = SMALL_ROUNDS;
+            let random = |count: usize, tag: u128| -> Vec<Gf> {
+                (0..count as u128).map(|i| field(tag * 1000 + i)).collect()
+            };
+            // One vector that is zero on the grid, as the unit point gives.
+            let mut unit = vec![Gf::ZERO; 1 << (bits + 1 - low)];
+            unit[1 << (bits - low)] = field(77);
+            let high = vec![random(1 << (bits + 1 - low), 1), unit];
+            assert_eq!(
+                projected.high_sums(low, &high).unwrap(),
+                table.high_sums(low, &high).unwrap()
+            );
+            let bound = random(1 << low, 2);
+            let len = 1 << (bits + 1 - low);
+            assert_eq!(
+                projected.fold_low(low, &bound, len).unwrap(),
+                table.fold_low(low, &bound, len).unwrap()
+            );
+            // A vector that does not cover the constant is a failure.
+            assert!(projected.fold_low(low, &bound, len / 2).is_none());
+            assert!(projected.high_sums(low, &[random(len / 2, 3)]).is_none());
+        }
+        let point: Vec<_> = (0..11).map(|i| field(i + 300)).collect();
+        let scale = field(9);
+        let split = SplitEq::new(&point, scale);
+        let full = equality_table(&point);
+        assert!((0..full.len()).all(|i| split.at(i) == scale * full[i]));
+        let mut run = vec![Gf::ZERO; 300];
+        split.fill(60, &mut run);
+        assert!(run.iter().zip(&full[60..]).all(|(&a, &b)| a == scale * b));
+        for first in [0, 1, 37, 63, 64, 1000, 1920] {
+            let word = full[first..first + WORD_BITS]
+                .iter()
+                .rev()
+                .fold(Gf::ZERO, |value, &bit| times_x(value) + scale * bit);
+            assert_eq!(split.word(first), word, "{first}");
+        }
     }
 
     /// A fold takes the claim of an earlier fold. A chain of folds of two

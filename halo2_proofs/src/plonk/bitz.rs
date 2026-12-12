@@ -14,6 +14,10 @@ mod circuit;
 mod counters;
 mod fp64_field;
 mod instance;
+/// EXPERIMENT (prover memory): the heap probe.
+pub mod memprobe;
+/// EXPERIMENT (engineering pass): parallel helpers with serial results.
+mod parallel;
 mod pcs;
 mod proof;
 /// EXPERIMENT (recursion): native verifier parts for the gadget tests.
@@ -24,7 +28,9 @@ mod transcript;
 
 pub use circuit::binary_circuit::gf::{gf128_mul, GfLinear, GfRowError, GfWord};
 pub use circuit::binary_circuit::keccak::{keccak_f1600, KeccakError};
-pub use circuit::binary_circuit::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
+pub use circuit::binary_circuit::{
+    BinaryCircuit, BinaryCircuitBuilder, BinaryWire, CircuitCounts, XorAssignError,
+};
 pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};

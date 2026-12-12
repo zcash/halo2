@@ -231,6 +231,44 @@ impl Code {
         Oracle::new(self, RowSource::Encoded(codeword), leaves)
     }
 
+    /// EXPERIMENT (prover memory): `commit` without the codeword. Encode one
+    /// coset at a time in one block of the size of the message, hash its
+    /// rows, and keep the message. `Oracle::rows` then computes each opened
+    /// row from the message. The leaves, the root and the rows are the
+    /// leaves, the root and the rows of `commit`.
+    pub(super) fn commit_streamed(self, message: &[F]) -> Oracle {
+        assert_eq!(message.len(), 1 << self.message_log);
+        let log = self.message_log - self.lanes_log;
+        let rows_per_coset = 1 << log;
+        let basis = NovelBasis::new(log);
+        let twiddles = basis.twiddles(log);
+        let mut leaves = vec![[0; 32]; self.positions()];
+        let scratch = || vec![F::ZERO; message.len()];
+        let hash_coset = |block: &mut Vec<F>, (coset, leaves): (usize, &mut [Hash])| {
+            block.copy_from_slice(message);
+            basis.evaluate_coset(
+                block,
+                self.lanes(),
+                F::from_bits((coset * rows_per_coset) as u128),
+                &twiddles,
+            );
+            leaves.copy_from_slice(&self.hashes.leaves(block, self.lanes()));
+        };
+        #[cfg(feature = "multicore")]
+        leaves
+            .par_chunks_mut(rows_per_coset)
+            .enumerate()
+            .for_each_init(scratch, hash_coset);
+        #[cfg(not(feature = "multicore"))]
+        {
+            let mut scratch = scratch();
+            for coset in leaves.chunks_mut(rows_per_coset).enumerate() {
+                hash_coset(&mut scratch, coset);
+            }
+        }
+        Oracle::new(self, RowSource::Streamed(message.to_vec()), leaves)
+    }
+
     /// Hash each coset as it is encoded. Keep the message and salt seed so
     /// sampled rows can be regenerated after the root is bound.
     pub(super) fn commit_salted(self, message: &[F], seed: Hash) -> Oracle {
@@ -626,7 +664,12 @@ fn hash_row(mut hash: blake3::Hasher, row: &[F]) -> Hash {
 
 enum RowSource {
     Encoded(Vec<F>),
-    Salted { message: Vec<F>, seed: Hash },
+    /// EXPERIMENT (prover memory): the message of `commit_streamed`.
+    Streamed(Vec<F>),
+    Salted {
+        message: Vec<F>,
+        seed: Hash,
+    },
 }
 
 pub(super) struct Oracle {
@@ -661,7 +704,9 @@ impl Oracle {
                     })
                     .collect()
             }
-            RowSource::Salted { message, .. } => self.code.evaluate_rows(message, positions),
+            RowSource::Streamed(message) | RowSource::Salted { message, .. } => {
+                self.code.evaluate_rows(message, positions)
+            }
         }
     }
 
@@ -884,6 +929,19 @@ mod tests {
                 );
             }
         }
+        // EXPERIMENT (prover memory): the commitment without the codeword
+        // has the same root, the same rows and the same Merkle paths.
+        let streamed = code.commit_streamed(&message);
+        assert_eq!(streamed.root(), oracle.root());
+        assert_eq!(streamed.rows(&all_positions), codeword);
+        let some = [0, 1, 3, 5, 17, 18, 19, 63];
+        assert_eq!(streamed.rows(&some), oracle.rows(&some));
+        assert_eq!(streamed.open(&some), oracle.open(&some));
+        assert_eq!(
+            streamed.open_paths(&[63, 5, 17, 5, 0], 2),
+            oracle.open_paths(&[63, 5, 17, 5, 0], 2)
+        );
+
         let positions = [0, 1, 3, 5, 17, 18, 19, 63];
         let opened: Vec<_> = positions
             .iter()

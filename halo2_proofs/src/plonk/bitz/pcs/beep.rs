@@ -17,6 +17,8 @@ mod prep;
 /// EXPERIMENT (first recursion): the shape of an opening, for a circuit.
 pub(in crate::plonk::bitz) mod recursion_api;
 mod witness_masking;
+#[cfg(test)]
+pub(in crate::plonk::bitz) use self::witness_masking::FIXED_SEED;
 
 use prep::{Prep, PrepError};
 
@@ -521,6 +523,8 @@ impl Policy {
     pub(super) fn commit(&self, params: Code, message: &[F]) -> Option<Oracle> {
         if self.active_words.is_some() {
             Some(params.commit_salted(message, witness_masking::random_seed()?))
+        } else if stream_commit() {
+            Some(params.commit_streamed(message))
         } else {
             Some(params.commit(message))
         }
@@ -1280,6 +1284,18 @@ pub(super) fn prove(
         unreachable!()
     };
     Some(proof)
+}
+
+/// EXPERIMENT (prover memory): the clear commitment does not keep the
+/// codeword (`Code::commit_streamed`). The proof bytes do not change. The
+/// opening computes each queried row from the message again.
+/// `HALO2_BITZ_STREAM_COMMIT=0` selects the commitment that keeps the
+/// codeword, for measurements.
+fn stream_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("HALO2_BITZ_STREAM_COMMIT").is_none_or(|value| value != "0")
+    })
 }
 
 pub(super) fn verify(policy: &Policy, claim: PackedClaim<'_>, proof: &[u8]) -> bool {

@@ -26,15 +26,24 @@
 //! The last layer of the GKR (round 23) has the weights `eq(p, .)` with no
 //! matrix. The core evaluates them with a closed form.
 
+#[cfg(feature = "multicore")]
+use maybe_rayon::prelude::*;
+
+// The projection into the rows of a claim has only tests as users.
+#[cfg_attr(not(test), allow(unused_imports))]
 use super::{
     arity, constant_weight, eq_table, fold_weights, layer_end, layers, next_claim, project,
-    proof_bytes, pullback, state_eq, BinaryCircuit, Blake3Transcript, Claim, Gf, KeccakProof,
-    ProductSum, Shape, Source, SumClaimGf, DENSE_ROUNDS, DOMAIN, LANES, ROTATIONS, ROUNDS,
-    ROUND_CONSTANTS, SLICES, STATE_BITS, STATE_VARIABLES,
+    project_into, proof_bytes, pullback, state_eq, BinaryCircuit, Blake3Transcript, Claim, Gf,
+    KeccakProof, ProductSum, Shape, Source, SumClaimGf, DENSE_ROUNDS, DOMAIN, LANES, ROTATIONS,
+    ROUNDS, ROUND_CONSTANTS, SLICES, STATE_BITS, STATE_VARIABLES,
 };
 use crate::plonk::bitz::{
     circuit::binary_circuit::keccak::linear,
     counters::{self, Phase},
+    proof::binary_sumcheck::{
+        deferred::{SplitEq, StateTable},
+        BitSums,
+    },
 };
 
 /// The number of cells of the state cube: 2^12. A cell with `x >= 5` or
@@ -169,6 +178,7 @@ impl KeccakPoint {
     /// Add the weights of the two claims at this point to a claim on the
     /// witness bits, and their public constant to its target. This is the
     /// public work that the core does not do.
+    #[cfg(test)]
     pub(in crate::plonk::bitz::proof) fn project(
         &self,
         relation: &BinaryCircuit,
@@ -189,6 +199,31 @@ impl KeccakPoint {
             &at(&self.input),
             self.eta,
             claim,
+        )
+    }
+}
+
+impl KeccakPoint {
+    /// EXPERIMENT (prover memory): `project` into any place for the
+    /// weights of the bits. Return the public constant.
+    pub(in crate::plonk::bitz::proof) fn project_into<S: BitSums + ?Sized>(
+        &self,
+        relation: &BinaryCircuit,
+        start: usize,
+        sums: &mut S,
+    ) -> Option<Gf> {
+        let at = |[tau, point]: &[Vec<Gf>; 2]| Claim {
+            tau: tau.clone(),
+            point: point.clone(),
+            value: Gf::ZERO,
+        };
+        project_into(
+            relation,
+            start,
+            &at(&self.output),
+            &at(&self.input),
+            self.eta,
+            sums,
         )
     }
 }
@@ -403,51 +438,87 @@ impl LayerClaim {
     }
 }
 
-/// The transposed map of the projection, for a fold. `bits` gives a value
-/// to each bit of the opening grid, and `constant` is the value of the
-/// constant one. Return two tables on the cube of the permutation index
-/// (high bits) and of the state (low bits): the value of each output bit,
-/// and the value of each bit of `L(input)`.
-pub(in crate::plonk::bitz::proof) fn forms(
+/// The forms of the permutations at a point of the bits. `bits` gives a
+/// value to each bit of the opening grid, and `constant` is the value of
+/// the constant one. There are two tables on the cube of the permutation
+/// index (high bits) and of the state (low bits): the value of each output
+/// bit, and the value of each bit of `L(input)`.
+///
+/// EXPERIMENT (prover memory): a table holds the 1600 values of each
+/// permutation of the circuit. The cube of 2^12 cells for each of the
+/// 2^log permutations had about three times that size.
+///
+/// EXPERIMENT (engineering pass): this names one of the two tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::plonk::bitz::proof) enum StateForm {
+    /// The value of each output bit.
+    Outputs,
+    /// The value of each bit of `L(input)`.
+    Inputs,
+}
+
+/// EXPERIMENT (engineering pass): one table of the forms, with the values
+/// of the base (its `state_forms` made both tables at once). The fold
+/// prover makes a table at each pass and drops it after, so the two tables (2 x 97 MiB on a note step) do not live through the
+/// sumchecks of the other sides. Each permutation is its own work, so the
+/// permutations run on the threads of the pool and write their own rows.
+pub(in crate::plonk::bitz::proof) fn state_form(
     relation: &BinaryCircuit,
     start: usize,
-    bits: &[Gf],
+    bits: &SplitEq,
     constant: Gf,
-) -> [Vec<Gf>; 2] {
+    form: StateForm,
+) -> StateTable {
     let keccak = &relation.keccak;
-    let size = CUBE << arity(keccak.len());
-    let mut outputs = vec![Gf::ZERO; size];
-    let mut inputs = vec![Gf::ZERO; size];
-    let mut state = vec![Gf::ZERO; STATE_BITS];
-    for (index, &first) in keccak.outputs.iter().enumerate() {
-        let first = start + first as usize;
-        to_cube(
-            &bits[first..first + STATE_BITS],
-            &mut outputs[CUBE * index..][..CUBE],
-        );
-        let constants = keccak.constants(index);
-        for (bit, value) in state.iter_mut().enumerate() {
-            let fixed = (constants[bit / 64] >> (bit % 64)) & 1 != 0;
-            *value = keccak
-                .terms(index, bit)
-                .iter()
-                .fold(if fixed { constant } else { Gf::ZERO }, |sum, &slot| {
-                    sum + bits[start + slot as usize]
-                });
-        }
-        to_cube(&push_forward(&state), &mut inputs[CUBE * index..][..CUBE]);
-    }
-    // A permutation above the count has the input zero and a fixed output.
-    let zero = layers(&[0; LANES]).1;
-    for index in keccak.len()..size / CUBE {
-        let cube = &mut outputs[CUBE * index..][..CUBE];
-        for cell in 0..STATE_BITS {
-            if (zero[cell / 64] >> (cell % 64)) & 1 != 0 {
-                cube[cube_index(cell)] = constant;
+    let cubes = 1 << arity(keccak.len());
+    let mut states = vec![Gf::ZERO; STATE_BITS * keccak.len()];
+    let fill = |(index, row): (usize, &mut [Gf])| match form {
+        StateForm::Outputs => bits.fill(start + keccak.outputs[index] as usize, row),
+        StateForm::Inputs => {
+            let constants = keccak.constants(index);
+            let mut state = vec![Gf::ZERO; STATE_BITS];
+            for (bit, value) in state.iter_mut().enumerate() {
+                let fixed = (constants[bit / 64] >> (bit % 64)) & 1 != 0;
+                let mut sum = ProductSum::default();
+                for &slot in keccak.terms(index, bit) {
+                    bits.add(&mut sum, start + slot as usize);
+                }
+                *value = sum.sum() + if fixed { constant } else { Gf::ZERO };
             }
+            row.copy_from_slice(&push_forward(&state));
         }
+    };
+    #[cfg(feature = "multicore")]
+    states
+        .par_chunks_exact_mut(STATE_BITS)
+        .enumerate()
+        .for_each(fill);
+    #[cfg(not(feature = "multicore"))]
+    states
+        .chunks_exact_mut(STATE_BITS)
+        .enumerate()
+        .for_each(fill);
+    // A permutation above the count has the input zero and a fixed output.
+    let tail = match form {
+        StateForm::Outputs => {
+            let zero = layers(&[0; LANES]).1;
+            (0..STATE_BITS)
+                .map(|cell| {
+                    if (zero[cell / 64] >> (cell % 64)) & 1 != 0 {
+                        constant
+                    } else {
+                        Gf::ZERO
+                    }
+                })
+                .collect()
+        }
+        StateForm::Inputs => Vec::new(),
+    };
+    StateTable {
+        states,
+        tail,
+        cubes,
     }
-    [outputs, inputs]
 }
 
 impl KeccakPoint {

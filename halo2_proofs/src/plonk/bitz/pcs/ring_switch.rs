@@ -7,8 +7,13 @@ use crate::multicore::TheBestReduce;
 
 use super::{
     super::binary_field::{dot, equality_table, interpolate, ProductSum},
-    trace_packing, BinaryMasks, BitLinearMap, Exchange, Packed, Shape, SumClaimGf, F, PACKING_LOG,
+    trace_packing, BinaryMasks, BitLinearMap, Exchange, LazyRounds, LowRows, Packed, Shape,
+    SumClaimGf, F, LAZY_ROUNDS, PACKING_LOG,
 };
+
+/// EXPERIMENT (prover memory): the binary circuit and the place of its
+/// first bit, for the second run of the projections of lazy rows.
+type LazyCircuit<'a> = Option<(&'a super::super::BinaryCircuit, usize)>;
 
 const LANES: usize = 1 << PACKING_LOG;
 
@@ -17,6 +22,10 @@ thread_local! {
     /// The next clear proofs of this thread do not check the bit claim.
     pub(in crate::plonk::bitz) static UNCHECKED_PROVER: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// EXPERIMENT (prover memory): the number of ring switches of this
+    /// thread that took a claim with lazy rows.
+    pub(in crate::plonk::bitz) static LAZY_CLAIMS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn reduce(
@@ -25,7 +34,7 @@ pub(super) fn reduce(
     claim: SumClaimGf,
     witness: Option<&Packed>,
 ) -> Option<(Vec<F>, F)> {
-    reduce_with(exchange, shape, claim, witness, false)
+    reduce_with(exchange, shape, claim, witness, false, None)
 }
 
 /// EXPERIMENT (deferred claims): with `send_weight`, the prover sends the
@@ -37,8 +46,9 @@ pub(super) fn reduce_with(
     claim: SumClaimGf,
     witness: Option<&Packed>,
     send_weight: bool,
+    circuit: LazyCircuit<'_>,
 ) -> Option<(Vec<F>, F)> {
-    let mut terminal = bit_sumcheck(exchange, shape, claim, witness, None)?;
+    let mut terminal = bit_sumcheck(exchange, shape, claim, witness, None, circuit)?;
     if send_weight {
         let weight = terminal.weight;
         terminal.weight = exchange.field(|| weight)?;
@@ -82,12 +92,17 @@ pub(super) fn reduce_with(
     Some((weights, dot(&slices, &batch)))
 }
 
+/// EXPERIMENT (prover memory): `circuit` is for a claim with lazy rows, as
+/// in `reduce_with`. The lazy rows change no message: the clear part of a
+/// round message is the same field element, and `message_round` adds the
+/// mask of the round to it one time, as it does for a claim with rows.
 pub(super) fn reduce_masked(
     exchange: &mut Exchange<'_>,
     shape: Shape,
     mut claim: SumClaimGf,
     layout: BinaryMasks,
     prover: Option<(&Packed, &[F])>,
+    circuit: LazyCircuit<'_>,
 ) -> Option<(Vec<F>, F)> {
     let mut mask_weights = std::mem::take(&mut claim.mask_weights);
     let affine_words = layout.affine_words();
@@ -100,6 +115,7 @@ pub(super) fn reduce_masked(
         claim,
         prover.map(|(witness, _)| witness),
         prover.map(|(_, masks)| &masks[affine_words..affine_words + 2 * layout.rounds]),
+        circuit,
     )?;
     let (lane_point, packed_point) = terminal.point.split_at(PACKING_LOG);
     let packed_eq = equality_table(packed_point);
@@ -155,11 +171,31 @@ fn bit_sumcheck(
     claim: SumClaimGf,
     witness: Option<&Packed>,
     masks: Option<&[F]>,
+    circuit: LazyCircuit<'_>,
 ) -> Option<Terminal> {
     let SumClaimGf {
-        terms, mut target, ..
+        terms,
+        mut target,
+        lazy,
+        ..
     } = claim;
     let (mut rows, columns): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
+    // EXPERIMENT (prover memory): a term with no rows is a lazy term. The
+    // first rounds read its part of the message from the sums. Then the
+    // second run of the projections gives its rows, bound at the
+    // challenges of these rounds.
+    let waits: Vec<bool> = rows.iter().map(Vec::is_empty).collect();
+    let mut lazy = match lazy {
+        Some(lazy) => {
+            witness?;
+            #[cfg(test)]
+            LAZY_CLAIMS.set(LAZY_CLAIMS.get() + 1);
+            let rounds = LazyRounds::new(&lazy);
+            Some((lazy, rounds))
+        }
+        None if waits.contains(&true) => return None,
+        None => None,
+    };
     let mut combined = witness.map(|witness| {
         columns
             .iter()
@@ -168,21 +204,68 @@ fn bit_sumcheck(
     });
     let mut point = Vec::with_capacity(shape.log_bits());
     let mut packed = None;
-    while rows[0].len() > 1 {
+    // EXPERIMENT (prover memory): the time of each part, for the trace.
+    let trace = witness.is_some() && std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some();
+    let mut clock = std::time::Instant::now();
+    let mut part = |name: &str| {
+        if trace {
+            eprintln!(
+                "    ring_part {name} ms={:.3}",
+                clock.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        clock = std::time::Instant::now();
+    };
+    part("start");
+    let rounds = match &lazy {
+        Some(_) => shape.log_rows(),
+        None => rows[0].len().trailing_zeros() as usize,
+    };
+    for _ in 0..rounds {
+        let waiting = lazy.is_some() && point.len() < LAZY_ROUNDS;
         let coefficients = combined.as_ref().map(|tables| {
-            tables
+            let sums = tables
                 .iter()
                 .zip(&rows)
-                .map(|(table, weights)| match &packed {
+                .zip(&waits)
+                .filter(|&(_, &waits)| !(waits && waiting))
+                .map(|((table, weights), _)| match &packed {
                     Some(lookup) => table.packed_round(weights, point.len(), lookup),
                     None => table.round(weights),
                 })
-                .fold([F::ZERO; 2], sum_pair)
+                .fold([F::ZERO; 2], sum_pair);
+            match &lazy {
+                Some((_, rounds)) if waiting => sum_pair(sums, rounds.round()),
+                _ => sums,
+            }
         });
         let challenge = message_round(exchange, coefficients, masks, point.len(), &mut target)?;
         point.push(challenge);
-        for weights in &mut rows {
-            bind(weights, challenge);
+        for (weights, &waits) in rows.iter_mut().zip(&waits) {
+            if !(waits && waiting) {
+                bind(weights, challenge);
+            }
+        }
+        if point.len() == LAZY_ROUNDS {
+            part("first row rounds");
+        }
+        if waiting {
+            if let Some((_, rounds)) = &mut lazy {
+                rounds.bind(challenge);
+            }
+            if point.len() == LAZY_ROUNDS {
+                let (lazy, _) = lazy.take()?;
+                let (relation, start) = circuit?;
+                // A lazy term has one column.
+                let column = |term: usize| columns[term].iter().position(|&w| w != F::ZERO);
+                let lazy_terms = (0..rows.len()).filter(|&term| waits[term]);
+                let mut low = LowRows::new(shape, lazy_terms.clone().map(column), &point)?;
+                lazy.replay(relation, start, &mut low)?;
+                for term in lazy_terms {
+                    rows[term] = low.take(column(term)?)?;
+                }
+                part("second run of the projections");
+            }
         }
         if let Some(tables) = &mut combined {
             packed = (point.len() <= PACKED_ROW_ROUNDS)
@@ -199,6 +282,7 @@ fn bit_sumcheck(
         }
     }
 
+    part("other row rounds");
     let mut weights = vec![F::ZERO; shape.columns()];
     for (bound, columns) in rows.iter().zip(&columns) {
         for (weight, &column) in weights.iter_mut().zip(columns) {
@@ -215,6 +299,7 @@ fn bit_sumcheck(
             bind(table, challenge);
         }
     }
+    part("column rounds");
     Some(Terminal {
         point,
         target,

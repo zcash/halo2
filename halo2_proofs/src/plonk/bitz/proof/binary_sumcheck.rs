@@ -5,16 +5,21 @@ use maybe_rayon::prelude::*;
 use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
     binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
+    circuit::relation::Packed,
     circuit::{
-        binary_circuit::{Affine, Wire},
+        binary_circuit::{gf::WORD_BITS, Affine, Wire},
         relation::{BoundBits, SeparatedBinary},
     },
-    pcs::{CircuitMasks, Exchange, MaskState, MaskedCircuit, Shape, SumClaimGf},
+    pcs::{
+        CircuitMasks, Exchange, LazyRows, LowRows, MaskState, MaskedCircuit, Shape, SumClaimGf,
+        LAZY_SIZE,
+    },
     transcript::Blake3Transcript,
     BinaryCircuit,
 };
 
 use super::{
+    gf_rows::times_x,
     proof_encoding::{read_rounds, take, write_rounds},
     sumcheck::{
         absorb, arity, check_work, combine, dot_round, fold_dot_round, grind, prove_dot, replay,
@@ -42,10 +47,21 @@ impl BinaryProof {
         start: usize,
         operands: Vec<[bool; 2]>,
         shape: &Shape,
+        lazy: Option<&Packed>,
         transcript: &mut Blake3Transcript,
     ) -> Result<(Self, SumClaimGf), &'static str> {
         let batch_nonce = grind(transcript);
-        let weights = batch_weights(relation, transcript);
+        // EXPERIMENT (prover memory): the prover has no table of the gate
+        // weights (16 bytes for each gate) and no table of the product
+        // weights. A weight is the product of two entries of short tables.
+        // `HALO2_BITZ_GATE_TABLES=1` selects the tables.
+        let point = batch_point(relation, transcript);
+        let weights = if std::env::var_os("HALO2_BITZ_GATE_TABLES").is_some_and(|v| v == "1") {
+            GateWeights::Short(deferred::eq_prefix(&point, relation.gates.len(), Gf::ONE))
+        } else {
+            GateWeights::factored(&point)
+        };
+        drop(point);
         let end = start
             .checked_add(relation.bits)
             .ok_or("binary witness overflow")?;
@@ -75,9 +91,15 @@ impl BinaryProof {
         let combine_nonce = grind(transcript);
         let eta = Gf::challenge(transcript);
         let target = combine(linear, product_values, eta);
-        let weights = GateWeights::Dense(weights);
-        let claim = project(relation, start, shape, &weights, &point, eta, target, None)
-            .ok_or("binary opening shape mismatch")?;
+        // EXPERIMENT (prover memory): with `lazy` (the witness of the
+        // opening), the claim has no rows of 16 bytes for each witness bit.
+        let claim = match lazy.filter(|witness| lazy_fits(relation, start, shape, witness)) {
+            Some(witness) => {
+                project_lazy(relation, start, shape, weights, point, eta, target, witness)
+            }
+            None => project(relation, start, shape, &weights, &point, eta, target, None),
+        }
+        .ok_or("binary opening shape mismatch")?;
 
         Ok((
             Self {
@@ -120,7 +142,7 @@ impl BinaryProof {
         check_work(transcript, self.combine_nonce)?;
         let eta = Gf::challenge(transcript);
         let target = combine(self.linear, self.product_values, eta);
-        let weights = GateWeights::Dense(weights);
+        let weights = GateWeights::Short(weights);
         project(relation, start, shape, &weights, &point, eta, target, None)
     }
 
@@ -154,7 +176,7 @@ impl BinaryProof {
 fn product_tables(
     relation: &BinaryCircuit,
     operands: &[[bool; 2]],
-    weights: &[Gf],
+    weights: &GateWeights,
 ) -> (Vec<Gf>, Vec<Gf>) {
     operands
         .into_par_iter()
@@ -162,7 +184,7 @@ fn product_tables(
         .map(|(&[a, b], &i)| {
             (
                 if a { Gf::ONE } else { Gf::ZERO },
-                if b { weights[i as usize] } else { Gf::ZERO },
+                if b { weights.at(i as usize) } else { Gf::ZERO },
             )
         })
         .unzip()
@@ -182,6 +204,7 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     shape: &Shape,
     layout: CircuitMasks,
     prover: Option<(&[[bool; 2]], &[Gf])>,
+    lazy: Option<&Packed>,
 ) -> Option<SumClaimGf> {
     let relation = circuit.relation;
     exchange
@@ -241,24 +264,46 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     linear.add_scaled(&left, eta);
     linear.add_scaled(&right, eta * eta);
     let (target, mask_weights) = masks.finish(exchange, linear)?;
-    let mut claim = project(
-        relation,
-        circuit.start,
-        shape,
-        &weights,
-        &point,
-        eta,
-        target,
-        circuit
-            .separated
-            .map(|placement| (placement, &mut exchange.transcript)),
-    )?;
+    // EXPERIMENT (prover memory): with `lazy` (the witness of the opening
+    // grid), the claim of the prover has no rows of 16 bytes for each
+    // witness bit. The projection reads no mask, and the masks are in
+    // `target` and in `mask_weights` already.
+    let lazy = lazy.filter(|witness| {
+        circuit.separated.is_none() && lazy_fits(relation, circuit.start, shape, witness)
+    });
+    let mut claim = match lazy {
+        Some(witness) => project_lazy(
+            relation,
+            circuit.start,
+            shape,
+            weights,
+            point,
+            eta,
+            target,
+            witness,
+        )?,
+        None => project(
+            relation,
+            circuit.start,
+            shape,
+            &weights,
+            &point,
+            eta,
+            target,
+            circuit
+                .separated
+                .map(|placement| (placement, &mut exchange.transcript)),
+        )?,
+    };
     claim.mask_weights = mask_weights;
     Some(claim)
 }
 
 /// Split an equality table into its low and high address coordinates.
 enum GateWeights {
+    // EXPERIMENT (prover memory): the prover and the verifier now use
+    // `Short`. The tests still build the whole table.
+    #[cfg_attr(not(test), allow(dead_code))]
     Dense(Vec<Gf>),
     /// EXPERIMENT (deferred claims): the table of a list that is shorter
     /// than the cube. The settle step and the fold use it.
@@ -287,6 +332,16 @@ impl GateWeights {
             Self::Dense(table) | Self::Short(table) => table[i],
             Self::Factored { lo, hi, split } => lo[i & (lo.len() - 1)] * hi[i >> split],
         }
+    }
+
+    /// Multiply each weight by `by`. A factored table takes the factor in
+    /// one of its two short tables.
+    fn scale(&mut self, by: Gf) {
+        let scaled = match self {
+            Self::Dense(table) | Self::Short(table) => table,
+            Self::Factored { hi, .. } => hi,
+        };
+        scaled.iter_mut().for_each(|value| *value *= by);
     }
 }
 
@@ -434,11 +489,20 @@ impl ProductTables {
     }
 }
 
+/// The equality weight of each gate at a point from the transcript.
+///
+/// EXPERIMENT (prover memory): the table stops at the last gate. No caller
+/// reads an entry after it, and the entries before it do not change.
 fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) -> Vec<Gf> {
-    let point: Vec<_> = (0..arity(relation.gates.len()))
+    let point = batch_point(relation, transcript);
+    deferred::eq_prefix(&point, relation.gates.len(), Gf::ONE)
+}
+
+/// The batch point of the gates from the transcript.
+fn batch_point(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) -> Vec<Gf> {
+    (0..arity(relation.gates.len()))
         .map(|_| Gf::challenge(transcript))
-        .collect();
-    eq_table(&point)
+        .collect()
 }
 
 struct Projection<'a> {
@@ -468,16 +532,466 @@ impl Projection<'_> {
     }
 }
 
-fn accumulate(
+/// A place for the coefficient of each circuit slot.
+trait SlotSums {
+    fn add_slot(&mut self, slot: u32, coefficient: Gf);
+}
+
+/// One coefficient for each slot, in slot order.
+impl SlotSums for [Gf] {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        self[slot as usize] += coefficient;
+    }
+}
+
+/// EXPERIMENT (prover memory): the rows of the claim themselves, for a
+/// circuit whose slots are consecutive bits of the grid. Slot `s` is the
+/// bit `offset + s` of the rows.
+struct GridSums<'a> {
+    rows: &'a mut [Vec<Gf>],
+    row_log: usize,
+    offset: usize,
+}
+
+impl SlotSums for GridSums<'_> {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        let i = self.offset + slot as usize;
+        self.rows[i >> self.row_log][i & ((1 << self.row_log) - 1)] += coefficient;
+    }
+}
+
+/// EXPERIMENT (prover memory): a place for the weight of each bit of the
+/// opening grid. The projections of the product rows, of the Keccak
+/// permutations and of the exponent rows write to it. A place can be the
+/// rows of a claim, or a sum that needs no table of the weights.
+///
+/// Each function returns `None` when the place does not hold the bit.
+pub(in crate::plonk::bitz::proof) trait BitSums {
+    /// Add `weight` to the weight of one bit.
+    fn add_bit(&mut self, bit: usize, weight: Gf) -> Option<()>;
+
+    /// Add `scale * weights[i]` to the weight of the bit `first + i`.
+    fn add_scaled(&mut self, first: usize, scale: Gf, weights: &[Gf]) -> Option<()> {
+        for (i, &weight) in weights.iter().enumerate() {
+            self.add_bit(first + i, scale * weight)?;
+        }
+        Some(())
+    }
+
+    /// Add `weight * X^i` to the weight of the bit `first + i`, for the
+    /// bits of one word.
+    fn add_word(&mut self, first: usize, mut weight: Gf) -> Option<()> {
+        for bit in first..first + WORD_BITS {
+            self.add_bit(bit, weight)?;
+            weight = times_x(weight);
+        }
+        Some(())
+    }
+
+    /// Add `scale * weights[i]` to the weight of the bit `first + i`, for
+    /// each run `(first, scale)`. The runs share the weights.
+    fn add_runs(
+        &mut self,
+        runs: &mut dyn Iterator<Item = (usize, Gf)>,
+        weights: &[Gf],
+    ) -> Option<()> {
+        for (first, scale) in runs {
+            self.add_scaled(first, scale, weights)?;
+        }
+        Some(())
+    }
+
+    /// EXPERIMENT (prover memory): a place that keeps folded rows
+    /// multiplies the weight of the bit `b` by the entry `b % LAZY_SIZE`
+    /// of this table. A projection whose weights share a factor can
+    /// multiply the factor by the table one time, and then give each
+    /// weight with `add_low`. `None`: the place has no such table.
+    fn low(&self) -> Option<[Gf; LAZY_SIZE]> {
+        None
+    }
+
+    /// Add a weight that holds the factor of `low` for its bit already.
+    /// A place without that table takes the weight as it is.
+    fn add_low(&mut self, bit: usize, weight: Gf) -> Option<()> {
+        self.add_bit(bit, weight)
+    }
+}
+
+/// EXPERIMENT (prover memory): the rows of a claim as a place for the
+/// weights. Each column of the grid has the rows of one term. A claim of
+/// the prover can have lazy rows in place of the rows (`LazyRows`).
+pub(in crate::plonk::bitz::proof) struct ColumnSums<'a> {
+    place: Place<'a>,
+    row_log: usize,
+}
+
+enum Place<'a> {
+    Columns(Vec<Option<&'a mut [Gf]>>),
+    Lazy(&'a mut LazyRows),
+}
+
+impl<'a> ColumnSums<'a> {
+    /// The place and the target of the claim.
+    pub(in crate::plonk::bitz::proof) fn new(
+        claim: &'a mut SumClaimGf,
+        shape: &Shape,
+    ) -> (Self, &'a mut Gf) {
+        let (place, target) = claim.places();
+        let place = match place {
+            Ok(lazy) => Place::Lazy(lazy),
+            Err(columns) => Place::Columns(columns),
+        };
+        (
+            Self {
+                place,
+                row_log: shape.log_rows(),
+            },
+            target,
+        )
+    }
+}
+
+impl BitSums for ColumnSums<'_> {
+    #[inline]
+    fn add_bit(&mut self, bit: usize, weight: Gf) -> Option<()> {
+        match &mut self.place {
+            Place::Lazy(lazy) => lazy.add(bit, weight),
+            Place::Columns(columns) => {
+                let row = bit & ((1 << self.row_log) - 1);
+                *columns
+                    .get_mut(bit >> self.row_log)?
+                    .as_mut()?
+                    .get_mut(row)? += weight;
+                Some(())
+            }
+        }
+    }
+
+    fn add_scaled(&mut self, first: usize, scale: Gf, weights: &[Gf]) -> Option<()> {
+        let columns = match &mut self.place {
+            Place::Lazy(lazy) => {
+                for (i, &weight) in weights.iter().enumerate() {
+                    lazy.add(first + i, scale * weight)?;
+                }
+                return Some(());
+            }
+            Place::Columns(columns) => columns,
+        };
+        let rows = 1usize << self.row_log;
+        let mut bit = first;
+        let mut rest = weights;
+        // The run can cross the end of a column.
+        while !rest.is_empty() {
+            let offset = bit & (rows - 1);
+            let run = rest.len().min(rows - offset);
+            let column = columns.get_mut(bit >> self.row_log)?.as_mut()?;
+            for (target, &weight) in column[offset..offset + run].iter_mut().zip(rest) {
+                *target += scale * weight;
+            }
+            bit += run;
+            rest = &rest[run..];
+        }
+        Some(())
+    }
+
+    fn add_word(&mut self, first: usize, mut weight: Gf) -> Option<()> {
+        let rows = 1usize << self.row_log;
+        let offset = first & (rows - 1);
+        match &mut self.place {
+            Place::Columns(columns) if offset + WORD_BITS <= rows => {
+                let column = columns.get_mut(first >> self.row_log)?.as_mut()?;
+                for target in &mut column[offset..offset + WORD_BITS] {
+                    *target += weight;
+                    weight = times_x(weight);
+                }
+            }
+            _ => {
+                // A lazy place, or a word that crosses the end of a column.
+                for bit in first..first + WORD_BITS {
+                    self.add_bit(bit, weight)?;
+                    weight = times_x(weight);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// EXPERIMENT (prover memory): the second run of a projection writes the
+/// weight of a bit to the folded rows.
+impl BitSums for LowRows {
+    #[inline]
+    fn add_bit(&mut self, bit: usize, weight: Gf) -> Option<()> {
+        self.add(bit, weight)
+    }
+
+    fn add_scaled(&mut self, first: usize, scale: Gf, weights: &[Gf]) -> Option<()> {
+        LowRows::add_runs(self, std::iter::once((first, scale)), weights)
+    }
+
+    fn add_word(&mut self, first: usize, weight: Gf) -> Option<()> {
+        LowRows::add_word(self, first, weight)
+    }
+
+    fn add_runs(
+        &mut self,
+        runs: &mut dyn Iterator<Item = (usize, Gf)>,
+        weights: &[Gf],
+    ) -> Option<()> {
+        LowRows::add_runs(self, runs, weights)
+    }
+
+    fn low(&self) -> Option<[Gf; LAZY_SIZE]> {
+        Some(*LowRows::low(self))
+    }
+
+    #[inline]
+    fn add_low(&mut self, bit: usize, weight: Gf) -> Option<()> {
+        self.add_group(bit / LAZY_SIZE, weight)
+    }
+}
+
+/// EXPERIMENT (prover memory): the gate projection into a place for the
+/// weights of the bits. Slot `s` is the bit `start + s` of the grid. `ok`
+/// is false after a slot outside of the place.
+struct BitSlots<'a, S: ?Sized> {
+    sums: &'a mut S,
+    start: usize,
+    ok: bool,
+}
+
+impl SlotSums for BitSlots<'_, LazyRows> {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        self.ok &= self
+            .sums
+            .add(self.start + slot as usize, coefficient)
+            .is_some();
+    }
+}
+
+impl SlotSums for BitSlots<'_, LowRows> {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        self.ok &= self
+            .sums
+            .add(self.start + slot as usize, coefficient)
+            .is_some();
+    }
+}
+
+/// EXPERIMENT (prover memory): whether the claim of a circuit without a
+/// placement can take lazy rows on this grid (`project_lazy`). When it can
+/// not, the prover keeps the rows.
+fn lazy_fits(relation: &BinaryCircuit, start: usize, shape: &Shape, witness: &Packed) -> bool {
+    let rows = shape.rows();
+    start.checked_add(relation.bits).is_some_and(|end| {
+        SumClaimGf::lazy_fits(*shape, &(start / rows..end.div_ceil(rows)), witness)
+    })
+}
+
+/// EXPERIMENT (prover memory): `project` of the prover for a circuit
+/// without a placement, with lazy rows. The first run of the gate
+/// projection adds each weight to the sums of the first rounds of the ring
+/// switch. The claim keeps the second run.
+fn project_lazy(
     relation: &BinaryCircuit,
-    coefficients: &mut [Gf],
+    start: usize,
+    shape: &Shape,
+    weights: GateWeights,
+    point: Vec<Gf>,
+    eta: Gf,
+    target: Gf,
+    witness: &Packed,
+) -> Option<SumClaimGf> {
+    let rows = shape.rows();
+    let end = start.checked_add(relation.bits)?;
+    if end > (1usize << shape.log_bits()) {
+        return None;
+    }
+    let mut claim = SumClaimGf::lazy(*shape, start / rows..end.div_ceil(rows), target, witness)?;
+    let (place, target) = claim.places();
+    let lazy = place.ok()?;
+    // A circuit with no derived form takes the projection that saves one
+    // product for each product gate (`gate_sums_shared`).
+    if relation.derived.is_empty() && eta != Gf::ZERO {
+        let inverse = eta.inverse();
+        let product_weights = scaled_product_weights(relation, &weights, &point, eta);
+        let mut weights = weights;
+        weights.scale(eta);
+        let mut sums = SharedLazy {
+            table: lazy.table(),
+            sums: &mut *lazy,
+            start,
+            ok: true,
+        };
+        let (constant, shared) = gate_sums_shared(relation, &weights, &product_weights, &mut sums);
+        let SharedLazy { table, ok, .. } = sums;
+        if !ok {
+            return None;
+        }
+        lazy.add_table(&table, inverse);
+        *target += constant + shared * inverse;
+        lazy.record(Box::new(move |relation, start, low| {
+            let low_weights = *low.low();
+            let mut sums = SharedLow {
+                shared: low_weights.map(|low| low * inverse),
+                low,
+                start,
+                ok: true,
+            };
+            gate_sums_shared(relation, &weights, &product_weights, &mut sums);
+            sums.ok.then_some(())
+        }));
+        return Some(claim);
+    }
+    let mut sums = BitSlots {
+        sums: &mut *lazy,
+        start,
+        ok: true,
+    };
+    *target += project_slots(relation, &weights, &point, eta, &mut sums);
+    if !sums.ok {
+        return None;
+    }
+    lazy.record(Box::new(move |relation, start, low| {
+        let mut sums = BitSlots {
+            sums: low,
+            start,
+            ok: true,
+        };
+        project_slots(relation, &weights, &point, eta, &mut sums);
+        sums.ok.then_some(())
+    }));
+    Some(claim)
+}
+
+/// EXPERIMENT (prover memory): a place for the gate projection that takes
+/// two kinds of coefficients. A shared coefficient holds one more factor
+/// (the challenge `eta` of the projection), and the place removes it:
+/// a table of sums does this one time at the end, and folded rows do it
+/// in the factor that they have for each bit.
+trait SharedSlotSums: SlotSums {
+    /// Add `coefficient / eta` to the coefficient of a slot.
+    fn add_shared(&mut self, slot: u32, coefficient: Gf);
+}
+
+/// The first run of the gate projection of a claim with lazy rows. The
+/// shared coefficients go to `table`, which has the places of the sums.
+struct SharedLazy<'a> {
+    sums: &'a mut LazyRows,
+    table: Vec<Gf>,
+    start: usize,
+    ok: bool,
+}
+
+impl SlotSums for SharedLazy<'_> {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        self.ok &= self
+            .sums
+            .add(self.start + slot as usize, coefficient)
+            .is_some();
+    }
+}
+
+impl SharedSlotSums for SharedLazy<'_> {
+    #[inline]
+    fn add_shared(&mut self, slot: u32, coefficient: Gf) {
+        match self.sums.index(self.start + slot as usize) {
+            Some(index) => self.table[index] += coefficient,
+            None => self.ok = false,
+        }
+    }
+}
+
+/// The second run of the gate projection, into the folded rows. `shared`
+/// is the factor of each low part of a bit, divided by `eta`.
+struct SharedLow<'a> {
+    low: &'a mut LowRows,
+    shared: [Gf; LAZY_SIZE],
+    start: usize,
+    ok: bool,
+}
+
+impl SlotSums for SharedLow<'_> {
+    #[inline]
+    fn add_slot(&mut self, slot: u32, coefficient: Gf) {
+        self.ok &= self
+            .low
+            .add(self.start + slot as usize, coefficient)
+            .is_some();
+    }
+}
+
+impl SharedSlotSums for SharedLow<'_> {
+    #[inline]
+    fn add_shared(&mut self, slot: u32, coefficient: Gf) {
+        let bit = self.start + slot as usize;
+        self.ok &= self
+            .low
+            .add_group(bit / LAZY_SIZE, coefficient * self.shared[bit % LAZY_SIZE])
+            .is_some();
+    }
+}
+
+/// EXPERIMENT (prover memory): the gate projection of `gate_sums` for a
+/// circuit with no derived form, with one product less for each product
+/// gate.
+///
+/// `gate_sums` makes four products for a product gate: the weight `w` of
+/// the gate, the weight `p` of the product (it holds `eta`), `eta * w`,
+/// and `p * (eta * w)` for the right form. Here `weights` holds `eta`
+/// already, so `weights.at(i)` is `u = eta * w`, and the right form takes
+/// `p * u`. The output and the linear form need `w = u / eta`: they are
+/// shared coefficients, and the place removes `eta`.
+///
+/// Return the sum of the constant terms, and the sum of the shared
+/// constant terms (the caller divides it by `eta`).
+fn gate_sums_shared<S: SharedSlotSums>(
+    relation: &BinaryCircuit,
+    weights: &GateWeights,
+    product_weights: &GateWeights,
+    sums: &mut S,
+) -> (Gf, Gf) {
+    let mut constant = Gf::ZERO;
+    let mut shared = Gf::ZERO;
+    let mut product = 0;
+    for (i, gate) in relation.gates.iter().enumerate() {
+        let weight = weights.at(i);
+        sums.add_shared(gate.output, weight);
+        for wire in relation.wires(&gate.linear) {
+            // The circuit has no derived form, so each wire is a slot.
+            if let Wire::Witness(slot) = wire {
+                sums.add_shared(slot, weight);
+            }
+        }
+        if gate.linear.constant() {
+            shared += weight;
+        }
+        if let Some([left, right]) = &gate.product {
+            debug_assert_eq!(relation.products[product] as usize, i);
+            let product_weight = product_weights.at(product);
+            constant += accumulate(relation, sums, &mut [], left, product_weight);
+            constant += accumulate(relation, sums, &mut [], right, product_weight * weight);
+            product += 1;
+        }
+    }
+    (constant, shared)
+}
+
+fn accumulate<S: SlotSums + ?Sized>(
+    relation: &BinaryCircuit,
+    coefficients: &mut S,
     derived: &mut [Gf],
     affine: &Affine,
     weight: Gf,
 ) -> Gf {
     for wire in relation.wires(affine) {
         match wire {
-            Wire::Witness(slot) => coefficients[slot as usize] += weight,
+            Wire::Witness(slot) => coefficients.add_slot(slot, weight),
             Wire::Derived(index) => derived[index as usize] += weight,
         }
     }
@@ -486,6 +1000,82 @@ fn accumulate(
     } else {
         Gf::ZERO
     }
+}
+
+/// Add the weight of each gate, of its linear form and of its two product
+/// forms to the coefficients of the slots. Return the sum of the constant
+/// terms.
+fn gate_sums<S: SlotSums + ?Sized>(
+    relation: &BinaryCircuit,
+    weights: &GateWeights,
+    product_weights: &GateWeights,
+    eta: Gf,
+    coefficients: &mut S,
+    derived: &mut [Gf],
+) -> Gf {
+    let mut constant = Gf::ZERO;
+    let mut product = 0;
+    for (i, gate) in relation.gates.iter().enumerate() {
+        let weight = weights.at(i);
+        coefficients.add_slot(gate.output, weight);
+        constant += accumulate(relation, coefficients, derived, &gate.linear, weight);
+        if let Some([left, right]) = &gate.product {
+            debug_assert_eq!(relation.products[product] as usize, i);
+            let product_weight = product_weights.at(product);
+            constant += accumulate(relation, coefficients, derived, left, product_weight);
+            constant += accumulate(
+                relation,
+                coefficients,
+                derived,
+                right,
+                product_weight * (eta * weight),
+            );
+            product += 1;
+        }
+    }
+    // Substitute each derived definition once in reverse construction order.
+    for (i, affine) in relation.derived.iter().enumerate().rev() {
+        let weight = derived[i];
+        constant += accumulate(relation, coefficients, derived, affine, weight);
+    }
+    constant
+}
+
+/// The equality weights of the products at `point`, times `eta`. The
+/// table has the kind of the table of the gates.
+fn scaled_product_weights(
+    relation: &BinaryCircuit,
+    weights: &GateWeights,
+    point: &[Gf],
+    eta: Gf,
+) -> GateWeights {
+    let mut product_weights = match weights {
+        // EXPERIMENT (deferred claims): only the entries of the products.
+        GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
+        GateWeights::Short(_) => {
+            GateWeights::Short(deferred::eq_prefix(point, relation.products.len(), Gf::ONE))
+        }
+        GateWeights::Factored { .. } => GateWeights::factored(point),
+    };
+    // Both product projections use eta times the product equality weight.
+    // Apply eta once to one factor of the short table when it is factored.
+    product_weights.scale(eta);
+    product_weights
+}
+
+/// EXPERIMENT (prover memory): the gate projection of `project` into any
+/// place for the sums of the slots. Return the sum of the constant terms.
+/// The terms are the terms of `project` for a circuit without a placement.
+fn project_slots<S: SlotSums + ?Sized>(
+    relation: &BinaryCircuit,
+    weights: &GateWeights,
+    point: &[Gf],
+    eta: Gf,
+    sums: &mut S,
+) -> Gf {
+    let mut derived = vec![Gf::ZERO; relation.derived.len()];
+    let product_weights = scaled_product_weights(relation, weights, point, eta);
+    gate_sums(relation, weights, &product_weights, eta, sums, &mut derived)
 }
 
 fn project(
@@ -507,69 +1097,8 @@ fn project(
         return None;
     }
     let columns = first / rows..end.div_ceil(rows);
-    // Sum contributions to each circuit slot before projecting the slots
-    // to packed addresses. Multiple forms often reference the same slot.
-    let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
     let mut derived = vec![Gf::ZERO; relation.derived.len()];
-    let mut product_weights = match weights {
-        // EXPERIMENT (deferred claims): only the entries of the products.
-        GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
-        GateWeights::Short(_) => {
-            GateWeights::Short(deferred::eq_prefix(point, relation.products.len(), Gf::ONE))
-        }
-        GateWeights::Factored { .. } => GateWeights::factored(point),
-    };
-    // Both product projections use eta times the product equality weight.
-    // Apply eta once to one factor of the short table when it is factored.
-    let scaled = match &mut product_weights {
-        GateWeights::Dense(table) | GateWeights::Short(table) => table,
-        GateWeights::Factored { hi, .. } => hi,
-    };
-    scaled.iter_mut().for_each(|value| *value *= eta);
-    let mut product = 0;
-    for (i, gate) in relation.gates.iter().enumerate() {
-        let weight = weights.at(i);
-        binary_coefficients[gate.output as usize] += weight;
-        target += accumulate(
-            relation,
-            &mut binary_coefficients,
-            &mut derived,
-            &gate.linear,
-            weight,
-        );
-        if let Some([left, right]) = &gate.product {
-            debug_assert_eq!(relation.products[product] as usize, i);
-            let product_weight = product_weights.at(product);
-            target += accumulate(
-                relation,
-                &mut binary_coefficients,
-                &mut derived,
-                left,
-                product_weight,
-            );
-            target += accumulate(
-                relation,
-                &mut binary_coefficients,
-                &mut derived,
-                right,
-                product_weight * (eta * weight),
-            );
-            product += 1;
-        }
-    }
-    // Substitute each derived definition once in reverse construction order.
-    for (i, affine) in relation.derived.iter().enumerate().rev() {
-        let weight = derived[i];
-        target += accumulate(
-            relation,
-            &mut binary_coefficients,
-            &mut derived,
-            affine,
-            weight,
-        );
-    }
-    drop(derived);
-
+    let product_weights = scaled_product_weights(relation, weights, point, eta);
     let mut coefficients = Projection {
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
         row_log: shape.log_rows(),
@@ -577,9 +1106,44 @@ fn project(
         binary_start: start,
         placement,
     };
-    for (slot, weight) in binary_coefficients.into_iter().enumerate() {
-        coefficients.add(slot as u32, weight);
+    if placement.is_some() {
+        // Sum contributions to each circuit slot before projecting the slots
+        // to packed addresses. Multiple forms often reference the same slot.
+        let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
+        target += gate_sums(
+            relation,
+            weights,
+            &product_weights,
+            eta,
+            &mut binary_coefficients[..],
+            &mut derived,
+        );
+        for (slot, weight) in binary_coefficients.into_iter().enumerate() {
+            coefficients.add(slot as u32, weight);
+        }
+    } else {
+        // EXPERIMENT (prover memory): without a placement, slot `s` is the
+        // bit `start + s` of the grid. Sum each contribution in its row
+        // at once. The sums are the sums of the path above: an addition
+        // in GF(2^128) is an XOR, so the order of the terms does not
+        // change a sum. This path has no buffer of one element for each
+        // slot (16 bytes for each witness bit).
+        let mut sums = GridSums {
+            rows: &mut coefficients.rows,
+            row_log: shape.log_rows(),
+            offset: start - columns.start * rows,
+        };
+        target += gate_sums(
+            relation,
+            weights,
+            &product_weights,
+            eta,
+            &mut sums,
+            &mut derived,
+        );
     }
+    drop(product_weights);
+    drop(derived);
     if let Some((placement, transcript)) = separated {
         // Draw independent coefficients after the witness commitment. The
         // bitwise equalities have a public zero target, so no additional
@@ -693,7 +1257,7 @@ mod tests {
             let shape = Shape::new(7, 0).unwrap();
             let mut prover = Blake3Transcript::new();
             let (mut proof, _) =
-                BinaryProof::prove(&circuit, start, Vec::new(), &shape, &mut prover).unwrap();
+                BinaryProof::prove(&circuit, start, Vec::new(), &shape, None, &mut prover).unwrap();
             assert!(proof.products.is_empty());
             assert_eq!(proof.product_values, [Gf::ZERO; 2]);
             assert!(proof
@@ -708,6 +1272,7 @@ mod tests {
                 128,
                 Vec::new(),
                 &shape,
+                None,
                 &mut Blake3Transcript::new(),
             )
             .is_err());

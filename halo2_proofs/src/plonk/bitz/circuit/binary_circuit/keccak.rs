@@ -271,7 +271,7 @@ impl BinaryCircuit {
 impl BinaryCircuitBuilder {
     /// Number of Keccak-f[1600] permutations so far.
     pub fn keccak_count(&self) -> usize {
-        self.circuit.keccak.len()
+        self.counts().permutations()
     }
 
     /// Store a permutation. A wire with a derived form gets a committed slot
@@ -285,7 +285,7 @@ impl BinaryCircuitBuilder {
         if input.len() != STATE_BITS {
             return Err(KeccakError::StateWidth);
         }
-        if u32::try_from(self.circuit.keccak.len() + 1).is_err() {
+        if u32::try_from(self.keccak_count() + 1).is_err() {
             return Err(KeccakError::TooManyPermutations);
         }
         for wire in input {
@@ -322,6 +322,12 @@ impl BinaryCircuitBuilder {
                 first
             }
         };
+        // EXPERIMENT (prover memory): a builder with slots only made the
+        // slots above. It counts the permutation and stores no index.
+        if let Some(counts) = &mut self.slots_only {
+            counts.permutations += 1;
+            return Ok(output);
+        }
         let keccak = &mut self.circuit.keccak;
         if keccak.starts.is_empty() {
             keccak.starts.push(0);

@@ -32,17 +32,15 @@ use std::fmt;
 
 use crate::plonk::bitz::{
     binary_field::{equality_table as eq_table, ProductSum, F128 as Gf},
-    circuit::{
-        binary_circuit::gf::{exp::TREE_LOG, WORD_BITS},
-        relation::Packed,
-    },
-    pcs::{Shape, SumClaimGf},
+    circuit::{binary_circuit::gf::exp::TREE_LOG, relation::Packed},
+    pcs::{Shape, SumClaimGf, LAZY_SIZE},
     transcript::Blake3Transcript,
     BinaryCircuit,
 };
 
 use super::{
-    gf_rows::{read_word, times_x},
+    binary_sumcheck::{deferred::SplitEq, BitSums, ColumnSums},
+    gf_rows::read_word,
     proof_encoding::{read_rounds, take, write_rounds},
     sumcheck::{absorb, arity, check_work, fold, grind, prove_round, Round, SumcheckField},
 };
@@ -106,22 +104,18 @@ pub(in crate::plonk::bitz::proof) const TREE: usize = TREE_LOG;
 pub(in crate::plonk::bitz::proof) fn forms(
     relation: &BinaryCircuit,
     start: usize,
-    bits: &[Gf],
+    bits: &SplitEq,
 ) -> [Vec<Gf>; 2] {
     let exps = &relation.gf_exps;
     let log = arity(exps.rows.len());
     let mut words = vec![Gf::ZERO; 1 << log];
     let mut leaves = vec![Gf::ZERO; 1 << (log + TREE_LOG)];
     for (j, row) in exps.rows.iter().enumerate() {
-        let first = start + row.word as usize;
         // Bit `k` of the word has the weight `X^k`.
-        words[j] = bits[first..first + WORD_BITS]
-            .iter()
-            .rev()
-            .fold(Gf::ZERO, |value, &bit| times_x(value) + bit);
+        words[j] = bits.word(start + row.word as usize);
         let squares = &exps.squares[row.base as usize];
         for (i, (&slot, &square)) in exps.exponent(row).iter().zip(squares).enumerate() {
-            leaves[j + (i << log)] = (square + Gf::ONE) * bits[start + slot as usize];
+            leaves[j + (i << log)] = (square + Gf::ONE) * bits.at(start + slot as usize);
         }
     }
     [words, leaves]
@@ -408,6 +402,27 @@ impl ExpPoint {
         shape: &Shape,
         claim: &mut SumClaimGf,
     ) -> Option<()> {
+        let (mut sums, _) = ColumnSums::new(claim, shape);
+        self.project_into(relation, start, &mut sums)?;
+        // EXPERIMENT (prover memory): a claim with lazy rows keeps the
+        // second run of the projection.
+        if let Some(lazy) = claim.lazy_rows() {
+            let point = self.clone();
+            lazy.record(Box::new(move |relation, start, low| {
+                point.project_into(relation, start, low)
+            }));
+        }
+        Some(())
+    }
+
+    /// EXPERIMENT (prover memory): `project` into any place for the
+    /// weights of the bits. The exponent rows add no constant.
+    pub(in crate::plonk::bitz::proof) fn project_into<S: BitSums + ?Sized>(
+        &self,
+        relation: &BinaryCircuit,
+        start: usize,
+        sums: &mut S,
+    ) -> Option<()> {
         let exps = &relation.gf_exps;
         let log = arity(exps.rows.len());
         if self.tau.len() != log || self.leaf.len() != log + TREE_LOG {
@@ -430,26 +445,26 @@ impl ExpPoint {
                     .collect()
             })
             .collect();
-        let (mut columns, _) = claim.unit_columns();
-        let row_log = shape.log_rows();
-        let row_mask = shape.rows() - 1;
-        let mut add = |bit: usize, weight: Gf| {
-            *columns
-                .get_mut(bit >> row_log)?
-                .as_mut()?
-                .get_mut(bit & row_mask)? += weight;
-            Some(())
-        };
+        // EXPERIMENT (prover memory): a place with folded rows has one
+        // more factor for each bit (`BitSums::low`). The weight of the row
+        // takes this factor one time.
+        let low = sums.low();
         for ((row, &batch), &at_row) in exps.rows.iter().zip(&batch).zip(&rows) {
-            let mut weight = self.eta * batch;
-            let first = start + row.word as usize;
-            for bit in first..first + WORD_BITS {
-                add(bit, weight)?;
-                weight = times_x(weight);
-            }
+            sums.add_word(start + row.word as usize, self.eta * batch)?;
             let table = &tables[row.base as usize];
-            for (&slot, &weight) in exps.exponent(row).iter().zip(table) {
-                add(start + slot as usize, at_row * weight)?;
+            let slots = exps.exponent(row).iter().zip(table);
+            match low.map(|low| low.map(|low| at_row * low)) {
+                Some(with_low) => {
+                    for (&slot, &weight) in slots {
+                        let at = start + slot as usize;
+                        sums.add_low(at, with_low[at % LAZY_SIZE] * weight)?;
+                    }
+                }
+                None => {
+                    for (&slot, &weight) in slots {
+                        sums.add_bit(start + slot as usize, at_row * weight)?;
+                    }
+                }
             }
         }
         Some(())

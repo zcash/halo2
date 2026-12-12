@@ -199,6 +199,16 @@ impl ProductSum {
         }
     }
 
+    /// EXPERIMENT (engineering pass): add the terms of another sum. The
+    /// limbs are XOR sums and the reduction is linear, so the merge of two
+    /// partial sums reduces to the sum of all terms.
+    #[inline]
+    pub(super) fn merge(&mut self, other: &Self) {
+        for (sum, part) in self.0.iter_mut().zip(other.0) {
+            *sum ^= part;
+        }
+    }
+
     #[inline]
     pub(super) fn sum(self) -> F128 {
         F128(reduce_product(self.0))

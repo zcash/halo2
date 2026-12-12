@@ -11,7 +11,24 @@ use rand::{rngs::SysRng, TryRng};
 
 use super::{NovelBasis, F};
 
+#[cfg(test)]
+thread_local! {
+    /// EXPERIMENT (prover memory), tests only: a test fixes the random
+    /// seeds of the next proofs of this thread. The value is a seed and
+    /// the number of seeds drawn from it. Two proofs with the same fixed
+    /// seed draw the same pads, masks and salts, so a test can compare
+    /// the bytes of two masked proofs. No build without `cfg(test)` has
+    /// this value.
+    pub(in crate::plonk::bitz) static FIXED_SEED: std::cell::Cell<Option<([u8; 32], u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn random_seed() -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if let Some((seed, drawn)) = FIXED_SEED.get() {
+        FIXED_SEED.set(Some((seed, drawn + 1)));
+        return Some(*blake3::keyed_hash(&seed, &drawn.to_le_bytes()).as_bytes());
+    }
     let mut seed = [0; 32];
     SysRng.try_fill_bytes(&mut seed).ok()?;
     Some(seed)
