@@ -35,6 +35,10 @@ pub(crate) struct ExpRow {
     before_addition: usize,
     /// The row is evaluated before the product row with this index.
     before_row: usize,
+    /// EXPERIMENT (SHA3 line): the row is evaluated after this number of
+    /// Keccak permutations. A permutation names the product row that
+    /// follows it too, so the two need an order between them.
+    after_keccak: usize,
 }
 
 /// All exponent rows of a circuit.
@@ -67,9 +71,13 @@ impl ExpRows {
         gate: usize,
         addition: usize,
         row: usize,
+        keccak: usize,
     ) -> bool {
         self.rows.get(index).is_some_and(|exp| {
-            exp.before_gate <= gate && exp.before_addition <= addition && exp.before_row <= row
+            exp.before_gate <= gate
+                && exp.before_addition <= addition
+                && exp.before_row <= row
+                && exp.after_keccak <= keccak
         })
     }
 
@@ -119,6 +127,11 @@ impl ExpRows {
             hash.update(&[u8::from(row.output)]);
             for order in [row.before_gate, row.before_addition, row.before_row] {
                 hash.update(&(order as u64).to_le_bytes());
+            }
+            // A circuit with no permutation keeps its digest.
+            if row.after_keccak != 0 {
+                hash.update(b"after keccak");
+                hash.update(&(row.after_keccak as u64).to_le_bytes());
             }
         }
     }
@@ -206,6 +219,7 @@ impl BinaryCircuitBuilder {
             before_gate: self.circuit.gates.len(),
             before_addition: self.circuit.additions.len(),
             before_row: self.circuit.gf_rows.rows.len(),
+            after_keccak: self.circuit.keccak.len(),
         });
         Ok(())
     }

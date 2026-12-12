@@ -292,6 +292,8 @@ fn project(
 
 /// EXPERIMENT (row claims): the verifier core and the claim of the rows.
 pub(super) mod deferred;
+/// EXPERIMENT (masked last proof): the product rows of a masked profile.
+pub(in crate::plonk::bitz) mod masked;
 
 #[cfg(test)]
 pub(super) mod tests;

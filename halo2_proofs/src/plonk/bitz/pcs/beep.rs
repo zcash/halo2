@@ -194,13 +194,13 @@ impl Policy {
 
     /// EXPERIMENT (recursion transcript): a transcript in the mode of this policy.
     pub(in crate::plonk::bitz) fn transcript(&self, domain: &str) -> Blake3Transcript {
-        Blake3Transcript::with_mode(domain, self.prep.chained_transcript)
+        Blake3Transcript::with_kind(domain, self.prep.transcript_kind())
     }
 
     /// EXPERIMENT (recursion transcript): the circuit transcript in the
     /// mode of this policy.
     pub(in crate::plonk::bitz) fn circuit_transcript(&self) -> Blake3Transcript {
-        Blake3Transcript::circuit(self.prep.chained_transcript)
+        Blake3Transcript::circuit_kind(self.prep.transcript_kind())
     }
 
     fn build(request: Request, prep: Prep) -> Option<Self> {
@@ -595,6 +595,7 @@ impl Policy {
             message_log: log,
             lanes_log: self.levels[level].lanes_log,
             log_inv_rate: self.levels[level].inverse_rate_log,
+            hashes: self.prep.tree_hashes(),
         }
     }
 
@@ -1177,16 +1178,16 @@ fn prove_or_verify(
             opened
                 .chunks_exact(width)
                 .zip(&salts)
-                .map(|(row, salt)| commitment::hash_salted_leaf(row, salt))
+                .map(|(row, salt)| policy.prep.tree_hashes().salted_leaf(row, salt))
                 .collect()
         } else {
             opened
                 .chunks_exact(width)
-                .map(commitment::hash_leaf)
+                .map(|row| policy.prep.tree_hashes().leaf(row))
                 .collect()
         };
         let authentic = match &cap {
-            Some(cap) => commitment::verify_paths(
+            Some(cap) => policy.prep.tree_hashes().verify_paths(
                 root,
                 security.positions,
                 cap,
@@ -1194,7 +1195,13 @@ fn prove_or_verify(
                 &leaf_hashes,
                 &siblings,
             ),
-            None => commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings),
+            None => policy.prep.tree_hashes().verify(
+                root,
+                security.positions,
+                &indices,
+                &leaf_hashes,
+                &siblings,
+            ),
         };
         if !authentic {
             return None;

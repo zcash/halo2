@@ -40,6 +40,15 @@ pub(in crate::plonk::bitz) struct Prep {
     /// EXPERIMENT (deferred claims, `lift<b>`): the lift uses blocks of
     /// `2^b` bits. Its grid is then independent of the opening grid.
     pub(super) lift_rows: Option<u8>,
+    /// EXPERIMENT (hash roles, `sha3l`): a Merkle leaf is SHA3-256 of a tag
+    /// byte and the row. BLAKE3 is the default of each role.
+    pub(super) sha3_leaves: bool,
+    /// EXPERIMENT (hash roles, `sha3n`): a Merkle node is SHA3-256.
+    pub(super) sha3_nodes: bool,
+    /// EXPERIMENT (hash roles, `sha3t`): each transcript is one Keccak
+    /// sponge. It has the step format of `rtx`. The switch `sha3` selects
+    /// SHA3 for the three roles.
+    pub(super) sha3_transcript: bool,
 }
 
 /// A failure to read the switches of a profile.
@@ -101,6 +110,12 @@ impl Prep {
                 "hints" => prep.hint_openings = true,
                 "defer" => prep.defer = true,
                 "deferp" => prep.defer_pallas = true,
+                "sha3l" => prep.sha3_leaves = true,
+                "sha3n" => prep.sha3_nodes = true,
+                "sha3t" => prep.sha3_transcript = true,
+                "sha3" => {
+                    (prep.sha3_leaves, prep.sha3_nodes, prep.sha3_transcript) = (true, true, true);
+                }
                 _ => {
                     if let Some(level) = switch.strip_prefix("third=") {
                         let (fold, rate) = level.split_once('/').ok_or_else(invalid)?;
@@ -126,6 +141,28 @@ impl Prep {
             }
         }
         Ok(prep)
+    }
+
+    /// EXPERIMENT (hash roles): the format of each transcript.
+    pub(in crate::plonk::bitz) fn transcript_kind(self) -> crate::plonk::bitz::transcript::Kind {
+        use crate::plonk::bitz::transcript::Kind;
+        if self.sha3_transcript {
+            Kind::Sponge
+        } else if self.chained_transcript {
+            Kind::Chained
+        } else {
+            Kind::Running
+        }
+    }
+
+    /// EXPERIMENT (hash roles): the hashes of the Merkle trees.
+    pub(in crate::plonk::bitz) fn tree_hashes(
+        self,
+    ) -> crate::plonk::bitz::pcs::commitment::TreeHashes {
+        crate::plonk::bitz::pcs::commitment::TreeHashes {
+            sha3_leaves: self.sha3_leaves,
+            sha3_nodes: self.sha3_nodes,
+        }
     }
 
     /// The ladder form `~p-q` counts the queries with the bound for
@@ -165,6 +202,14 @@ impl Prep {
             // The frame of the other switches does not change.
             if let Some(rows) = self.lift_rows {
                 frame.extend([b'l', rows]);
+            }
+            // EXPERIMENT (hash roles): the hash of each role, in the same
+            // way: the frame of the other switches does not change.
+            let hashes = u8::from(self.sha3_leaves)
+                | (u8::from(self.sha3_nodes) << 1)
+                | (u8::from(self.sha3_transcript) << 2);
+            if hashes != 0 {
+                frame.extend([b'h', hashes]);
             }
         }
     }
@@ -217,6 +262,33 @@ mod tests {
         for (i, frame) in frames.iter().enumerate() {
             assert_eq!(frame.len(), frames[0].len());
             assert!(frames[..i].iter().all(|other| other != frame));
+        }
+        // EXPERIMENT (hash roles): each role has its switch and its frame.
+        use crate::plonk::bitz::transcript::Kind;
+        let roles: Vec<_> = ["sha3l", "sha3n", "sha3t", "sha3", "rtx+sha3t"]
+            .map(|text| Prep::parse(text).unwrap())
+            .to_vec();
+        assert!(roles[0].sha3_leaves && !roles[0].sha3_nodes && !roles[0].sha3_transcript);
+        assert!(roles[1].tree_hashes().sha3_nodes && !roles[1].tree_hashes().sha3_leaves);
+        assert_eq!(roles[2].transcript_kind(), Kind::Sponge);
+        assert!(roles[3].sha3_leaves && roles[3].sha3_nodes && roles[3].sha3_transcript);
+        assert_eq!(roles[4].transcript_kind(), Kind::Sponge);
+        assert_eq!(chained.transcript_kind(), Kind::Chained);
+        assert_eq!(Prep::default().transcript_kind(), Kind::Running);
+        assert_eq!(Prep::default().tree_hashes(), Default::default());
+        let role_frames: Vec<_> = roles
+            .iter()
+            .map(|prep| {
+                let mut frame = Vec::new();
+                prep.extend_frame(&mut frame);
+                frame
+            })
+            .collect();
+        for (i, frame) in role_frames.iter().enumerate() {
+            // A hash choice adds two bytes to the frame.
+            assert_eq!(frame.len(), frames[0].len() + 2);
+            assert!(role_frames[..i].iter().all(|other| other != frame));
+            assert!(frames.iter().all(|other| other != frame));
         }
         let mut frame = Vec::new();
         Prep::default().extend_frame(&mut frame);

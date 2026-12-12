@@ -111,6 +111,7 @@ impl Key {
                     eta: F128::from_bits(claim.eta),
                 },
                 rows: None,
+                keccak: None,
                 exps: None,
                 point: fields(&claim.point),
                 scale: F128::from_bits(claim.scale),
@@ -151,6 +152,32 @@ pub struct FoldedClaimValues {
     pub value: u128,
     /// The point of the product rows: tau, r and eta.
     pub rows: Option<(Vec<u128>, Vec<u128>, u128)>,
+    /// EXPERIMENT (SHA3 line): the point of the Keccak permutations and
+    /// the one open equation on the linear layer.
+    pub keccak: Option<FoldedKeccakValues>,
+    /// EXPERIMENT (SHA3 line): the point of the exponent rows.
+    pub exps: Option<super::exp_values::ExpClaimValues>,
+}
+
+/// EXPERIMENT (SHA3 line): the Keccak point of the claim of a fold. It
+/// has one open equation with no round constant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldedKeccakValues {
+    /// The point of the claim on the output bits: the permutation index,
+    /// then the state cube.
+    pub output: [Vec<u128>; 2],
+    /// The point of the claim on the input bits.
+    pub input: [Vec<u128>; 2],
+    /// The challenge that joins the values of the Keccak side.
+    pub eta: u128,
+    /// The point of the equation on the rows of the matrix `L`.
+    pub point: Vec<u128>,
+    /// The point of the equation on the columns: z, then y.
+    pub dense: Vec<u128>,
+    /// The coefficient of each x.
+    pub lanes: [u128; 5],
+    /// The value of the equation.
+    pub value: u128,
 }
 
 impl super::FoldedClaim {
@@ -168,6 +195,28 @@ impl super::FoldedClaim {
                 .rows
                 .as_ref()
                 .map(|rows| (bits(&rows.tau), bits(&rows.r), rows.eta.bits())),
+            exps: claim
+                .exps
+                .as_ref()
+                .map(|exps| super::exp_values::ExpClaimValues {
+                    tau: bits(&exps.tau),
+                    leaf: bits(&exps.leaf),
+                    eta: exps.eta.bits(),
+                }),
+            keccak: claim.keccak.as_ref().and_then(|keccak| {
+                let [layer] = &keccak.layers[..] else {
+                    return None;
+                };
+                Some(FoldedKeccakValues {
+                    output: keccak.output.each_ref().map(|point| bits(point)),
+                    input: keccak.input.each_ref().map(|point| bits(point)),
+                    eta: keccak.eta.bits(),
+                    point: bits(&layer.point),
+                    dense: bits(&layer.dense),
+                    lanes: layer.lanes.map(|lane| lane.bits()),
+                    value: layer.value.bits(),
+                })
+            }),
         }
     }
 }
@@ -189,6 +238,27 @@ impl Key {
                         tau: fields(tau),
                         r: fields(r),
                         eta: F128::from_bits(*eta),
+                    }
+                }),
+                exps: values.exps.as_ref().map(|exps| {
+                    crate::plonk::bitz::proof::gf_exp::ExpPoint {
+                        tau: fields(&exps.tau),
+                        leaf: fields(&exps.leaf),
+                        eta: F128::from_bits(exps.eta),
+                    }
+                }),
+                keccak: values.keccak.as_ref().map(|keccak| {
+                    crate::plonk::bitz::proof::keccak::deferred::KeccakPoint {
+                        output: keccak.output.each_ref().map(|point| fields(point)),
+                        input: keccak.input.each_ref().map(|point| fields(point)),
+                        eta: F128::from_bits(keccak.eta),
+                        layers: vec![crate::plonk::bitz::proof::keccak::deferred::LayerClaim {
+                            round: None,
+                            point: fields(&keccak.point),
+                            dense: fields(&keccak.dense),
+                            lanes: keccak.lanes.map(F128::from_bits),
+                            value: F128::from_bits(keccak.value),
+                        }],
                     }
                 }),
                 point: fields(&values.point),

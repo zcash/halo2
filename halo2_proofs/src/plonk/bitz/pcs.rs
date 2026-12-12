@@ -17,7 +17,9 @@ mod trace_packing;
 use pasta_curves::pallas::Base as Fp;
 
 pub(super) use self::beep::{Binding, Policy};
-pub(super) use self::gkr::transcript_masks::{Layout as CircuitMasks, State as MaskState};
+pub(super) use self::gkr::transcript_masks::{
+    Affine as MaskedValue, Layout as CircuitMasks, State as MaskState,
+};
 #[cfg(test)]
 pub(super) use self::ring_switch::UNCHECKED_PROVER as UNCHECKED_BIT_CLAIM;
 pub(super) use self::sparse_lift::SparseLift;
@@ -164,6 +166,12 @@ pub(super) struct BinaryMasks {
     rounds: usize,
     gkr: Option<gkr::MaskLayout>,
     circuit: Option<CircuitMasks>,
+    /// EXPERIMENT (masked last proof): the masks of the product rows.
+    rows: Option<CircuitMasks>,
+    /// EXPERIMENT (masked last proof): the masks of the exponent rows.
+    exps: Option<CircuitMasks>,
+    /// EXPERIMENT (masked last proof): the masks of the Keccak GKR.
+    keccak: Option<super::proof::keccak::masked::Layout>,
     private_folds: Option<masked_pallas_folds::Layout>,
 }
 
@@ -179,8 +187,26 @@ impl BinaryMasks {
             rounds: shape.log_bits(),
             gkr: mask_gkr.then(|| gkr::MaskLayout::new(shape)),
             circuit: binary_arity.map(CircuitMasks::for_circuit),
+            rows: None,
+            exps: None,
+            keccak: None,
             private_folds: None,
         }
+    }
+
+    /// EXPERIMENT (masked last proof): add the masks of the blocks that
+    /// follow the bit gates. Only a layout that masks the gates takes them.
+    pub(super) fn with_blocks(mut self, relation: &super::BinaryCircuit) -> Self {
+        if self.circuit.is_some() && !relation.gf_rows.is_empty() {
+            self.rows = Some(super::proof::gf_rows::masked::layout(relation));
+        }
+        if self.circuit.is_some() && !relation.gf_exps.is_empty() {
+            self.exps = Some(super::proof::gf_exp::masked::layout(relation));
+        }
+        if self.circuit.is_some() && !relation.keccak.is_empty() {
+            self.keccak = Some(super::proof::keccak::masked::Layout::new(relation));
+        }
+        self
     }
 
     /// EXPERIMENT (sparse lift): the masked GKR runs on the grid of the lift.
@@ -220,7 +246,15 @@ impl BinaryMasks {
     }
 
     fn affine_words(self) -> usize {
-        self.gkr_words() + self.circuit.map_or(0, CircuitMasks::words)
+        self.gkr_words() + self.circuit.map_or(0, CircuitMasks::words) + self.block_words()
+    }
+
+    /// EXPERIMENT (masked last proof): the mask words of the blocks that
+    /// follow the bit gates.
+    fn block_words(self) -> usize {
+        self.rows.map_or(0, CircuitMasks::words)
+            + self.exps.map_or(0, CircuitMasks::words)
+            + self.keccak.map_or(0, |layout| layout.words())
     }
 
     pub(super) fn masks_circuit(self) -> bool {
@@ -232,8 +266,19 @@ impl BinaryMasks {
         if let Some(layout) = self.gkr {
             layout.prepare(&mut masks);
         }
+        let mut start = self.gkr_words();
         if let Some(layout) = self.circuit {
-            layout.prepare(&mut masks[self.gkr_words()..]);
+            layout.prepare(&mut masks[start..]);
+            start += layout.words();
+        }
+        // EXPERIMENT (masked last proof): the triples of the product rows
+        // and of the exponent rows.
+        for layout in [self.rows, self.exps].into_iter().flatten() {
+            layout.prepare(&mut masks[start..]);
+            start += layout.words();
+        }
+        if let Some(layout) = self.keccak {
+            layout.prepare(&mut masks[start..]);
         }
         let &blind = masks.last()?;
         masks.push(blind * blind);
@@ -311,6 +356,9 @@ pub(super) struct MaskedCircuit<'a> {
     pub(super) start: usize,
     pub(super) separated: Option<&'a super::circuit::relation::SeparatedBinary>,
     pub(super) operands: Option<&'a [[bool; 2]]>,
+    /// EXPERIMENT (masked last proof): the witness, for the blocks that
+    /// follow the bit gates. Only the prover has it.
+    pub(super) witness: Option<&'a Packed>,
 }
 
 impl Opening<'_> {
@@ -334,18 +382,54 @@ impl Opening<'_> {
             return Some(None);
         };
         let layout = self.binary_masks?;
+        let gates = layout.circuit?;
+        let pads = masks.map(|masks| &masks[layout.gkr_words()..layout.affine_words()]);
         let prover = circuit
             .operands
-            .zip(masks.map(|masks| &masks[layout.gkr_words()..layout.affine_words()]));
+            .zip(pads.map(|pads| &pads[..gates.words()]));
+        let shape = self.opening_shape();
         let mut claim = super::proof::binary_sumcheck::masked_circuit(
-            exchange,
-            circuit,
-            &self.opening_shape(),
-            layout.circuit?,
-            prover,
+            exchange, circuit, &shape, gates, prover,
         )?;
         let mut coefficients = vec![F::ZERO; layout.gkr_words()];
         coefficients.append(&mut claim.mask_weights);
+        // EXPERIMENT (masked last proof): each block that follows the bit
+        // gates adds its claim on the bits and the weights of its masks.
+        // A circuit with a block and a layout without its masks fails here.
+        let relation = circuit.relation;
+        let mut start = gates.words();
+        if relation.gf_rows.is_empty() == layout.rows.is_some()
+            || relation.gf_exps.is_empty() == layout.exps.is_some()
+            || relation.keccak.is_empty() == layout.keccak.is_some()
+        {
+            return None;
+        }
+        if let Some(rows) = layout.rows {
+            let prover = circuit
+                .witness
+                .zip(pads.map(|pads| &pads[start..start + rows.words()]));
+            coefficients.extend(super::proof::gf_rows::masked::reduce(
+                exchange, circuit, &shape, rows, prover, &mut claim,
+            )?);
+            start += rows.words();
+        }
+        if let Some(exps) = layout.exps {
+            let prover = circuit
+                .witness
+                .zip(pads.map(|pads| &pads[start..start + exps.words()]));
+            coefficients.extend(super::proof::gf_exp::masked::reduce(
+                exchange, circuit, &shape, exps, prover, &mut claim,
+            )?);
+            start += exps.words();
+        }
+        if let Some(keccak) = layout.keccak {
+            let prover = circuit
+                .witness
+                .zip(pads.map(|pads| &pads[start..start + keccak.words()]));
+            coefficients.extend(super::proof::keccak::masked::reduce(
+                exchange, circuit, &shape, keccak, prover, &mut claim,
+            )?);
+        }
         claim.mask_weights = coefficients;
         Some(Some(claim))
     }
@@ -806,6 +890,30 @@ impl Exchange<'_> {
             Some(digest) => self.transcript.absorb_slice(digest),
             None => self.transcript.absorb_slice(reduction),
         }
+    }
+}
+
+/// EXPERIMENT (masked last proof): an exchange for the test of one block.
+#[cfg(test)]
+impl<'a> Exchange<'a> {
+    /// The side of the prover, or the side of the verifier with the bytes.
+    pub(super) fn for_test(domain: &str, proof: Option<&'a [u8]>) -> Self {
+        Self {
+            transcript: Blake3Transcript::with_domain(domain),
+            wire: proof.map_or_else(Wire::new, Wire::Verify),
+            compact_work: false,
+            gkr_coefficients: false,
+        }
+    }
+
+    /// The bytes that the prover sent.
+    pub(super) fn sent(self) -> Vec<u8> {
+        self.into_bytes()
+    }
+
+    /// The verifier read all bytes.
+    pub(super) fn is_at_end(&self) -> bool {
+        self.remaining().is_empty()
     }
 }
 

@@ -46,11 +46,15 @@ pub fn replay_quadratic(
 
 /// EXPERIMENT (exponent rows): the point of the exponent rows of a claim.
 pub use super::deferred::exp_values::ExpClaimValues;
+/// EXPERIMENT (Keccak claims): the Keccak point of a claim.
+pub use super::deferred::keccak_values::{KeccakClaimValues, KeccakLayerValues};
 pub use super::deferred::recursion_api::{
-    ClaimValues, FoldedClaimValues, GateClaimValues, PallasClaimValues,
+    ClaimValues, FoldedClaimValues, FoldedKeccakValues, GateClaimValues, PallasClaimValues,
 };
 /// EXPERIMENT (row claims): the row point of a claim.
 pub use super::deferred::row_values::RowClaimValues;
+/// EXPERIMENT (Keccak claims): the Keccak GKR alone, for a circuit test.
+pub use super::keccak::recursion_api::{keccak_gkr_core, keccak_gkr_prove, KeccakCore};
 use super::Key;
 pub use crate::plonk::bitz::pcs::recursion_api::{BeepLayout, SparseLiftLayout};
 
@@ -101,6 +105,9 @@ pub struct KeyLayout {
     /// EXPERIMENT (second level): number of product rows over GF(2^128).
     /// The product-row sumcheck has `arity` of it rounds.
     pub gf_row_count: usize,
+    /// EXPERIMENT (SHA3 line): number of Keccak permutations. A key with
+    /// permutations has a Keccak proof after the product-row sumcheck.
+    pub keccak_count: usize,
     /// EXPERIMENT (exponent rows): number of exponent rows over
     /// GF(2^128). When it is not zero, the proof holds their GKR after the
     /// product-row sumcheck.
@@ -143,6 +150,7 @@ impl Key {
             gate_products: relation.binary.products.len(),
             gf_rows: self.has_gf_rows(),
             gf_row_count: relation.binary.gf_rows.rows.len(),
+            keccak_count: relation.binary.keccak.len(),
             gf_exp_count: relation.binary.gf_exps.rows.len(),
         })
     }

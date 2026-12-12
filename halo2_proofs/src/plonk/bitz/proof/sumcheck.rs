@@ -64,9 +64,17 @@ pub(super) fn grind(transcript: &mut Blake3Transcript) -> u64 {
     if transcript.is_chained() {
         return transcript.grind(WORK_BITS);
     }
+    let start = std::time::Instant::now();
     let work = work(transcript);
     let nonce = (0..).find(|&n| valid_work(&work, n)).unwrap();
     transcript.absorb_slice(&nonce.to_le_bytes());
+    // EXPERIMENT (hash roles): count the tries and the time for the trace.
+    crate::plonk::bitz::sha3::meter::add(
+        crate::plonk::bitz::sha3::meter::Work::Grinds,
+        1,
+        nonce + 1,
+        start,
+    );
     nonce
 }
 

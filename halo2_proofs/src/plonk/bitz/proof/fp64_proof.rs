@@ -291,7 +291,7 @@ impl Fp64Key {
             context,
             compact_work: key.relation.compact_opening_work(),
             binary_masks: key.binary_masks,
-            binary_circuit: key.masked_circuit(operands),
+            binary_circuit: key.masked_circuit(operands, None),
             sparse: None,
         }
     }

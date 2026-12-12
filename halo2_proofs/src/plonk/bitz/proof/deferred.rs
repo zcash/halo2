@@ -30,6 +30,7 @@ use super::{
     gf_exp::ExpPoint,
     gf_rows::deferred::RowPoint,
     indexed_lookup::deferred::{self as lookups, LookupPoint},
+    keccak::deferred::KeccakPoint,
     sumcheck::{absorb, arity, check_work, combine, eq_table, replay, sample},
     Batch, ClearPallasProof, Key, PallasProof, ProductProof, Proof,
 };
@@ -42,10 +43,16 @@ use crate::plonk::bitz::{
 
 /// EXPERIMENT (exponent rows): the point of the exponent rows as plain values.
 pub(in crate::plonk::bitz) mod exp_values;
+/// EXPERIMENT (Keccak claims): the Keccak point of a claim as plain values.
+pub(in crate::plonk::bitz) mod keccak_values;
+/// EXPERIMENT (Pallas fold): the fold of the claims on the Pallas matrix work.
+pub(in crate::plonk::bitz) mod pallas_fold;
 /// EXPERIMENT (first recursion): the claims as plain values.
 pub(in crate::plonk::bitz) mod recursion_api;
 /// EXPERIMENT (row claims): the row point of a claim as plain values.
 pub(in crate::plonk::bitz) mod row_values;
+/// EXPERIMENT (random start claim): a true claim of a fold at a random point.
+pub(in crate::plonk::bitz) mod start_claim;
 
 /// The values of the Pallas matrix work that the proof claims, with the
 /// switch `deferp`.
@@ -165,6 +172,7 @@ impl Claims {
                 + claim.point.len()
                 + 4
                 + claim.rows.as_ref().map_or(0, row_fields)
+                + claim.keccak.as_ref().map_or(0, KeccakPoint::field_elements)
                 + claim.exps.as_ref().map_or(0, exp_fields)
         })
     }
@@ -223,6 +231,11 @@ impl FoldedClaim {
             + self.0.point.len()
             + 2
             + self.0.rows.as_ref().map_or(0, row_fields)
+            + self
+                .0
+                .keccak
+                .as_ref()
+                .map_or(0, KeccakPoint::field_elements)
     }
 }
 
@@ -262,8 +275,13 @@ pub enum DeferError {
     /// EXPERIMENT (row claims): the circuit has product rows and a claim
     /// has no row point, or the claim has one and the circuit has no rows.
     RowPoint,
-    /// EXPERIMENT (exponent rows): the circuit has exponent rows. The fold
-    /// has no part for their claim.
+    /// EXPERIMENT (Keccak claims): the circuit has Keccak permutations and
+    /// a claim has no Keccak point, or the claim has one and the circuit
+    /// has no permutation.
+    KeccakPoint,
+    /// EXPERIMENT (exponent rows): the circuit has exponent rows and a
+    /// claim has no point for them, or the claim has one and the circuit
+    /// has no exponent row.
     ExponentRows,
     /// The prover cannot fold the claims. One of them has a wrong shape.
     FoldFailed,
@@ -279,7 +297,8 @@ impl fmt::Display for DeferError {
             Self::NoClaims => "a fold needs one claim or more on a gate matrix",
             Self::OtherKey => "a claim comes from a key with another relation",
             Self::RowPoint => "a claim and the circuit do not agree on the product rows",
-            Self::ExponentRows => "the fold has no part for the claim of exponent rows",
+            Self::KeccakPoint => "a claim and the circuit do not agree on the Keccak permutations",
+            Self::ExponentRows => "a claim and the circuit do not agree on the exponent rows",
             Self::FoldFailed => "the claims have a wrong shape for a fold",
             Self::FoldRejected => "the fold proof does not fit the claims",
         })
@@ -290,6 +309,10 @@ impl std::error::Error for DeferError {}
 
 impl Key {
     /// The verifier of this key has a core and a settle step.
+    ///
+    /// EXPERIMENT (Keccak claims): a key with Keccak permutations has a
+    /// split too. The core runs the rounds of the Keccak GKR
+    /// (`keccak/deferred.rs`).
     pub fn defers(&self) -> bool {
         self.beep.defers() && self.binary_masks.is_none()
     }
@@ -499,6 +522,7 @@ impl Key {
             || !self.accepts_instance(instance)
             || self.ordinary_binary_proof() != proof.binary.is_some()
             || self.has_gf_rows() != proof.gf_rows.is_some()
+            || self.has_keccak() != proof.keccak.is_some()
             || self.has_gf_exps() != proof.gf_exps.is_some()
         {
             return None;
@@ -561,6 +585,22 @@ impl Key {
                 (Some((gates, target + exp_target)), Some(point))
             }
         };
+        // EXPERIMENT (Keccak claims): the rounds of the Keccak GKR. The two
+        // claimed values and the constant join the same target. The proof
+        // holds the constant in the same sum.
+        let (binary, keccak) = match (&proof.keccak, binary) {
+            (None, binary) => (binary, None),
+            (Some(_), None) => return None,
+            (Some(keccak), Some((gates, target))) => {
+                counters::phase(Phase::Keccak);
+                let (point, keccak_target) =
+                    keccak.verify_core(&self.relation.binary, &mut transcript)?;
+                (
+                    Some((gates, target + keccak_target + keccak.constant())),
+                    Some((point, keccak.constant())),
+                )
+            }
+        };
         counters::phase(Phase::Lift);
         let (weights, columns, context) = self.opening(&point, Fp::ONE, &mut transcript);
         let arithmetic = ArithmeticClaim {
@@ -588,14 +628,18 @@ impl Key {
         let gates = match (binary, core.claim, &proof.binary) {
             (Some((gates, _)), Some(claim), Some(binary)) => {
                 let (rows, constant) = rows.unzip();
+                let (keccak, keccak_constant) = keccak.unzip();
                 Some(GateClaim {
                     gates,
                     rows,
+                    keccak,
                     exps,
                     point: claim.point,
                     scale: claim.scale,
                     value: claim.value,
-                    constant: binary.constant() + constant.unwrap_or(F128::ZERO),
+                    constant: binary.constant()
+                        + constant.unwrap_or(F128::ZERO)
+                        + keccak_constant.unwrap_or(F128::ZERO),
                     key: self.digest,
                 })
             }
@@ -642,10 +686,6 @@ impl Key {
         if inputs.is_empty() {
             return Err(DeferError::NoClaims);
         }
-        // EXPERIMENT (exponent rows): the fold does not reduce their claim.
-        if self.has_gf_exps() {
-            return Err(DeferError::ExponentRows);
-        }
         inputs
             .iter()
             .map(|input| {
@@ -660,6 +700,10 @@ impl Key {
                     Err(DeferError::OtherKey)
                 } else if input.has_rows() != self.has_gf_rows() {
                     Err(DeferError::RowPoint)
+                } else if input.has_keccak() != self.has_keccak() {
+                    Err(DeferError::KeccakPoint)
+                } else if input.has_exps() != self.has_gf_exps() {
+                    Err(DeferError::ExponentRows)
                 } else {
                     Ok(input)
                 }

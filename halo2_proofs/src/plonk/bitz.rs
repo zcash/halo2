@@ -18,13 +18,22 @@ mod pcs;
 mod proof;
 /// EXPERIMENT (recursion): native verifier parts for the gadget tests.
 pub mod recursion_api;
+/// EXPERIMENT (hash roles): native SHA3 for the tree and the transcript.
+mod sha3;
 mod transcript;
 
 pub use circuit::binary_circuit::gf::{gf128_mul, GfLinear, GfRowError, GfWord};
+pub use circuit::binary_circuit::keccak::{keccak_f1600, KeccakError};
 pub use circuit::binary_circuit::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
+/// EXPERIMENT (Pallas fold): the fold of the claims on the Pallas matrix work.
+pub use proof::deferred::pallas_fold::{
+    FoldedPallasClaim, FoldedPallasValues, PallasFoldError, PallasFoldInput, PallasFoldProof,
+};
+/// EXPERIMENT (random start claim): the failure of a start claim.
+pub use proof::deferred::start_claim::StartClaimError;
 pub use proof::deferred::{Claims, DeferError, FoldInput, FoldProof, FoldedClaim};
 pub use proof::fp64_proof::{Fp64Key, Fp64Proof};
 #[doc(hidden)]

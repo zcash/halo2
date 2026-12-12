@@ -46,6 +46,13 @@ pub struct BeepLayout {
     pub chained_transcript: bool,
     /// The switch `gkrcoef`.
     pub gkr_coefficients: bool,
+    /// EXPERIMENT (first recursion, SHA3): the switch `sha3l`. A Merkle
+    /// leaf is SHA3-256 of a tag byte and the row.
+    pub sha3_leaves: bool,
+    /// The switch `sha3n`. A Merkle node is SHA3-256.
+    pub sha3_nodes: bool,
+    /// The switch `sha3t`. Each transcript is one Keccak sponge.
+    pub sha3_transcript: bool,
     /// The levels, in order.
     pub levels: Vec<BeepLevelLayout>,
     /// Logarithm of the length of the last message.
@@ -93,6 +100,9 @@ impl Policy {
             hint_openings: self.prep.hint_openings,
             chained_transcript: self.prep.chained_transcript,
             gkr_coefficients: self.prep.gkr_coefficients,
+            sha3_leaves: self.prep.sha3_leaves,
+            sha3_nodes: self.prep.sha3_nodes,
+            sha3_transcript: self.prep.sha3_transcript,
             levels,
             final_log: log,
         })

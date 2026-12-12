@@ -25,6 +25,8 @@ use crate::{
 mod deferred;
 /// EXPERIMENT (exponent rows): tests of the exponent rows.
 mod exp;
+/// EXPERIMENT (masked last proof): tests of the masked blocks.
+pub(in crate::plonk::bitz::proof) mod masked;
 
 thread_local! {
     /// The next proofs of this thread do not check the product rows.
@@ -454,24 +456,10 @@ fn products_verify_with_the_profiles_that_keep_the_gates_clear() {
     }
 }
 
+/// EXPERIMENT (masked last proof): a profile that masks the gates has
+/// masked product rows. The tests are in `tests/masked.rs`.
 #[test]
-fn a_profile_that_masks_the_gates_refuses_product_rows() {
-    for ladder in [
-        "beep-mask-gkr:6-8",
-        "beep-mask-folds:6-8",
-        "beep-mask-pallas-compact:6-8",
-    ] {
-        let (statement, _) = chain(20, 10);
-        let error = statement.key(ladder).err().expect("no masked product rows");
-        assert_eq!(error, GfRowsError::MaskedProfile.to_string());
-    }
-    let (statement, _) = chain(20, 10);
-    let mut proven = statement.key("beep:6-8").unwrap();
-    let error = proven
-        .key
-        .select_opening_profile(profile("beep-mask-gkr:6-8"));
-    assert_eq!(error, Err(GfRowsError::MaskedProfile.to_string()));
-
+fn a_row_on_constants_alone_has_no_key() {
     // A row on constants alone has no committed bit to join.
     let mut builder = BinaryCircuitBuilder::new();
     builder.gf_enforce_zero(&GfLinear::default()).unwrap();

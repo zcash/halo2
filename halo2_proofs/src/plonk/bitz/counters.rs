@@ -87,9 +87,15 @@ pub(super) enum Phase {
     Beep,
     /// Tables that do not depend on the proof or on the relation.
     Constants,
-    /// EXPERIMENT (row claims): the sumcheck of the product rows over
-    /// GF(2^128) and its projection on the witness.
+    /// EXPERIMENT (first recursion, SHA3): the sumcheck of the product
+    /// rows over GF(2^128) and its projection on the witness.
     GfRows,
+    /// EXPERIMENT (first recursion, SHA3): the Keccak GKR and the weights
+    /// of its two claims on the bits.
+    Keccak,
+    /// EXPERIMENT (Keccak claims): the weights of the linear layer of
+    /// Keccak at the end of each layer of the GKR.
+    KeccakLayers,
     /// EXPERIMENT (exponent rows): the GKR of the exponent rows over
     /// GF(2^128) and its projection on the witness.
     GfExp,
@@ -139,7 +145,7 @@ mod enabled {
 
     use super::{Event, Hash, Phase};
 
-    const PHASES: [(Phase, &str); 13] = [
+    const PHASES: [(Phase, &str); 15] = [
         (Phase::PallasBatch, "pallas_batch"),
         (Phase::PallasGates, "pallas_gates"),
         (Phase::PallasBits, "pallas_bits"),
@@ -151,6 +157,8 @@ mod enabled {
         (Phase::Beep, "beep"),
         (Phase::Constants, "constants"),
         (Phase::GfRows, "gf_rows"),
+        (Phase::Keccak, "keccak"),
+        (Phase::KeccakLayers, "keccak_layers"),
         (Phase::GfExp, "gf_exp"),
         (Phase::AkitaBits, "akita_bits"),
     ];
@@ -192,6 +200,16 @@ mod enabled {
     static PHASE: AtomicUsize = AtomicUsize::new(Phase::Constants as usize);
     static INVERSION: AtomicBool = AtomicBool::new(false);
     static GRINDING: AtomicBool = AtomicBool::new(false);
+    /// EXPERIMENT (Keccak GKR): with `HALO2_BITZ_IO`, print each absorb and
+    /// each output of a transcript, for `experiments/sponge_counts.py`.
+    static IO: AtomicBool = AtomicBool::new(false);
+    static ONE_HASH: AtomicBool = AtomicBool::new(false);
+
+    fn io(event: std::fmt::Arguments<'_>) {
+        if IO.load(Relaxed) && !ONE_HASH.load(Relaxed) {
+            println!("bitz_io {event}");
+        }
+    }
     static PALLAS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     #[inline(always)]
@@ -332,9 +350,11 @@ mod enabled {
 
     /// The compressions of one hash of `len` bytes with a short output.
     pub(in crate::plonk::bitz) fn one_hash(purpose: Hash, len: usize) {
+        ONE_HASH.store(true, Relaxed);
         let mut stream = Stream::new();
         stream.absorb(purpose, len);
         stream.output(purpose, 32);
+        ONE_HASH.store(false, Relaxed);
     }
 
     fn blocks(len: u64) -> u64 {
@@ -361,12 +381,18 @@ mod enabled {
         }
 
         pub(in crate::plonk::bitz) fn absorb(&mut self, purpose: Hash, len: usize) {
+            io(format_args!("a {len}"));
             let next = self.0 + len as u64;
             compressions(purpose, settled(next) - settled(self.0));
             self.0 = next;
         }
 
         pub(in crate::plonk::bitz) fn output(&self, purpose: Hash, len: usize) {
+            let work = purpose == Hash::Grinding || GRINDING.load(Relaxed);
+            io(format_args!(
+                "o {} {len}",
+                if work { "work" } else { "challenge" }
+            ));
             let merges = u64::from((chunks(self.0) - 1).count_ones());
             let more = (len as u64).div_ceil(64).max(1) - 1;
             compressions(purpose, 1 + merges + more);
@@ -383,6 +409,8 @@ mod enabled {
             kind.store(0, Relaxed);
         }
         PHASE.store(Phase::PallasBatch as usize, Relaxed);
+        IO.store(std::env::var_os("HALO2_BITZ_IO").is_some(), Relaxed);
+        io(format_args!("start"));
     }
 
     /// Print the counters at the end of a verification.

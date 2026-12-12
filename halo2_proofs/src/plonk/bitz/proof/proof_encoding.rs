@@ -8,6 +8,7 @@ use super::{
     gf_exp::GfExpProof,
     gf_rows::GfRowsProof,
     indexed_lookup,
+    keccak::KeccakProof,
     sumcheck::{arity, Round, SumcheckField},
     ClearPallasProof, Key, PallasProof, ProductProof, Proof,
 };
@@ -54,10 +55,14 @@ impl Proof {
         if let Some(binary) = &self.binary {
             binary.write(&mut bytes);
             // EXPERIMENT (deferred claims): the constant of the projection.
-            // With product rows it is the sum of the two constants.
+            // With product rows it is the sum of the two constants. With
+            // Keccak permutations (EXPERIMENT, Keccak claims) the constant
+            // of their projection is in the sum too.
             if self.deferred {
                 let rows = self.gf_rows.as_ref().map(GfRowsProof::constant);
                 let constant = rows.map_or(binary.constant(), |rows| binary.constant() + rows);
+                let keccak = self.keccak.as_ref().map(KeccakProof::constant);
+                let constant = keccak.map_or(constant, |keccak| constant + keccak);
                 bytes.extend_from_slice(&constant.to_bytes());
             }
         }
@@ -66,6 +71,9 @@ impl Proof {
         }
         if let Some(gf_exps) = &self.gf_exps {
             gf_exps.write(&mut bytes);
+        }
+        if let Some(keccak) = &self.keccak {
+            keccak.write(&mut bytes);
         }
         let checks = bytes.len();
         let stream_bytes = |stream: &[u8]| size_of::<u32>() + stream.len();
@@ -159,6 +167,11 @@ impl Proof {
         } else {
             None
         };
+        let keccak = if key.has_keccak() {
+            Some(KeccakProof::read(&mut bytes, &key.relation.binary)?)
+        } else {
+            None
+        };
         let opening = PairedProof {
             reduction: read_stream(&mut bytes)?,
             opening: read_stream(&mut bytes)?,
@@ -173,6 +186,7 @@ impl Proof {
             binary,
             gf_rows,
             gf_exps,
+            keccak,
             opening,
             deferred: key.defers(),
             pallas_values,

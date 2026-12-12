@@ -339,12 +339,15 @@ fn run(policy: &Policy, statement: ClosedClaim<'_>, transcript: &mut Transcript<
                 transcript.opening_hashes(hash_count, || unreachable!())?,
             )
         };
+        // EXPERIMENT (first recursion, SHA3): the hashes of the profile, as
+        // in `prove_or_verify`.
+        let hashes = policy.prep.tree_hashes();
         let leaf_hashes: Vec<_> = opened
             .chunks_exact(width)
-            .map(commitment::hash_leaf)
+            .map(|row| hashes.leaf(row))
             .collect();
         let authentic = match &cap {
-            Some(cap) => commitment::verify_paths(
+            Some(cap) => hashes.verify_paths(
                 root,
                 security.positions,
                 cap,
@@ -352,7 +355,7 @@ fn run(policy: &Policy, statement: ClosedClaim<'_>, transcript: &mut Transcript<
                 &leaf_hashes,
                 &siblings,
             ),
-            None => commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings),
+            None => hashes.verify(root, security.positions, &indices, &leaf_hashes, &siblings),
         };
         if !authentic {
             return None;

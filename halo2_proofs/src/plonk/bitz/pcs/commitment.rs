@@ -8,6 +8,10 @@ use maybe_rayon::prelude::*;
 use crate::plonk::bitz::{
     binary_field::{ProductSum, F128 as F},
     counters::{self, Phase},
+    sha3::{
+        self,
+        meter::{self, Work},
+    },
 };
 
 pub(in crate::plonk::bitz) type Hash = [u8; 32];
@@ -17,6 +21,179 @@ pub(super) struct Code {
     pub(super) message_log: usize,
     pub(super) lanes_log: usize,
     pub(super) log_inv_rate: usize,
+    /// EXPERIMENT (hash roles): the hashes of the tree of this code.
+    pub(super) hashes: TreeHashes,
+}
+
+/// EXPERIMENT (hash roles): the hash of the leaves and the hash of the
+/// nodes of a Merkle tree. Each is BLAKE3 (the default) or SHA3-256 with a
+/// tag byte (`sha3.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::plonk::bitz) struct TreeHashes {
+    pub(in crate::plonk::bitz) sha3_leaves: bool,
+    pub(in crate::plonk::bitz) sha3_nodes: bool,
+}
+
+/// The bytes of a row after `prefix`: 16 bytes for each element.
+fn row_bytes(prefix: &[u8], row: &[F]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(prefix.len() + 16 * row.len());
+    bytes.extend_from_slice(prefix);
+    for value in row {
+        bytes.extend_from_slice(&value.to_bytes());
+    }
+    bytes
+}
+
+impl TreeHashes {
+    pub(super) fn leaf(self, row: &[F]) -> Hash {
+        if !self.sha3_leaves {
+            return hash_leaf(row);
+        }
+        let message = row_bytes(&[sha3::LEAF_TAG], row);
+        counters::compressions(
+            counters::Hash::MerkleLeaf,
+            sha3::permutations(message.len()),
+        );
+        sha3::sha3_256(&message)
+    }
+
+    pub(super) fn salted_leaf(self, row: &[F], salt: &Hash) -> Hash {
+        if !self.sha3_leaves {
+            return hash_salted_leaf(row, salt);
+        }
+        let mut prefix = vec![sha3::SALTED_LEAF_TAG];
+        prefix.extend_from_slice(salt);
+        let message = row_bytes(&prefix, row);
+        counters::compressions(
+            counters::Hash::MerkleLeaf,
+            sha3::permutations(message.len()),
+        );
+        sha3::sha3_256(&message)
+    }
+
+    pub(super) fn node(self, left: &Hash, right: &Hash) -> Hash {
+        if !self.sha3_nodes {
+            return hash_node(left, right);
+        }
+        counters::compressions(counters::Hash::MerkleNode, 1);
+        let mut message = [sha3::NODE_TAG; 65];
+        message[1..33].copy_from_slice(left);
+        message[33..].copy_from_slice(right);
+        sha3::sha3_256(&message)
+    }
+
+    /// Hash two rows at a time, so that two Keccak states run together.
+    fn sha3_pairs(count: usize, message: impl Fn(usize) -> Vec<u8> + Sync) -> Vec<Hash> {
+        let mut hashes = vec![[0; 32]; count];
+        let pair = |(index, hashes): (usize, &mut [Hash])| {
+            let first = message(2 * index);
+            if hashes.len() == 2 {
+                hashes.copy_from_slice(&sha3::sha3_256_two([&first, &message(2 * index + 1)]));
+            } else {
+                hashes[0] = sha3::sha3_256(&first);
+            }
+        };
+        #[cfg(feature = "multicore")]
+        hashes.par_chunks_mut(2).enumerate().for_each(pair);
+        #[cfg(not(feature = "multicore"))]
+        hashes.chunks_mut(2).enumerate().for_each(pair);
+        hashes
+    }
+
+    fn leaves(self, codeword: &[F], lanes: usize) -> Vec<Hash> {
+        let start = std::time::Instant::now();
+        let count = codeword.len() / lanes;
+        let hashes = if self.sha3_leaves {
+            Self::sha3_pairs(count, |row| {
+                row_bytes(&[sha3::LEAF_TAG], &codeword[row * lanes..][..lanes])
+            })
+        } else {
+            hash_leaves(codeword, lanes)
+        };
+        meter::add(
+            Work::Leaves,
+            count as u64,
+            (16 * codeword.len()) as u64,
+            start,
+        );
+        hashes
+    }
+
+    /// Write the hash of each salted row into `leaves`.
+    fn salted_leaves(self, codeword: &[F], salts: &[Hash], lanes: usize, leaves: &mut [Hash]) {
+        let start = std::time::Instant::now();
+        if self.sha3_leaves {
+            leaves.copy_from_slice(&Self::sha3_pairs(salts.len(), |row| {
+                let mut prefix = vec![sha3::SALTED_LEAF_TAG];
+                prefix.extend_from_slice(&salts[row]);
+                row_bytes(&prefix, &codeword[row * lanes..][..lanes])
+            }));
+        } else {
+            hash_salted_leaves(codeword, salts, lanes, leaves);
+        }
+        let bytes = 16 * codeword.len() + 32 * salts.len();
+        meter::add(Work::Leaves, salts.len() as u64, bytes as u64, start);
+    }
+
+    fn parents(self, children: &[Hash]) -> Vec<Hash> {
+        let start = std::time::Instant::now();
+        let hashes = if self.sha3_nodes {
+            Self::sha3_pairs(children.len() / 2, |node| {
+                let mut message = vec![sha3::NODE_TAG];
+                message.extend_from_slice(children[2 * node..][..2].as_flattened());
+                message
+            })
+        } else {
+            hash_parents(children)
+        };
+        meter::add(
+            Work::Nodes,
+            hashes.len() as u64,
+            64 * hashes.len() as u64,
+            start,
+        );
+        hashes
+    }
+
+    /// The Merkle multiproof check with the node hash of this tree.
+    pub(super) fn verify(
+        self,
+        root: Hash,
+        leaves: usize,
+        positions: &[usize],
+        hashes: &[Hash],
+        siblings: &[Hash],
+    ) -> bool {
+        verify_with(
+            |left, right| self.node(left, right),
+            root,
+            leaves,
+            positions,
+            hashes,
+            siblings,
+        )
+    }
+
+    /// The check of full paths below a cap with the node hash of this tree.
+    pub(super) fn verify_paths(
+        self,
+        root: Hash,
+        leaves: usize,
+        cap: &[Hash],
+        positions: &[usize],
+        hashes: &[Hash],
+        siblings: &[Hash],
+    ) -> bool {
+        verify_paths_with(
+            |left, right| self.node(left, right),
+            root,
+            leaves,
+            cap,
+            positions,
+            hashes,
+            siblings,
+        )
+    }
 }
 
 impl Code {
@@ -50,7 +227,7 @@ impl Code {
             .enumerate()
             .for_each(|(i, block)| transform(i, block));
 
-        let leaves = hash_leaves(&codeword, self.lanes());
+        let leaves = self.hashes.leaves(&codeword, self.lanes());
         Oracle::new(self, RowSource::Encoded(codeword), leaves)
     }
 
@@ -78,7 +255,8 @@ impl Code {
             let mut stream = blake3::Hasher::new_keyed(&seed).finalize_xof();
             stream.set_position((first_row * size_of::<Hash>()) as u64);
             stream.fill(salts.as_flattened_mut());
-            hash_salted_leaves(block, salts, self.lanes(), leaves);
+            self.hashes
+                .salted_leaves(block, salts, self.lanes(), leaves);
         };
         #[cfg(feature = "multicore")]
         leaves
@@ -461,7 +639,7 @@ impl Oracle {
     fn new(code: Code, source: RowSource, leaves: Vec<Hash>) -> Self {
         let mut levels = vec![leaves];
         while levels.last().unwrap().len() > 1 {
-            levels.push(hash_parents(levels.last().unwrap()));
+            levels.push(code.hashes.parents(levels.last().unwrap()));
         }
         Self {
             code,
@@ -553,6 +731,19 @@ pub(super) fn verify_paths(
     hashes: &[Hash],
     siblings: &[Hash],
 ) -> bool {
+    verify_paths_with(hash_node, root, leaves, cap, positions, hashes, siblings)
+}
+
+/// EXPERIMENT (hash roles): `verify_paths` with the given node hash.
+fn verify_paths_with(
+    hash_node: impl Fn(&Hash, &Hash) -> Hash,
+    root: Hash,
+    leaves: usize,
+    cap: &[Hash],
+    positions: &[usize],
+    hashes: &[Hash],
+    siblings: &[Hash],
+) -> bool {
     let height = leaves.ilog2() as usize;
     if !cap.len().is_power_of_two() || cap.len() > leaves {
         return false;
@@ -621,6 +812,18 @@ pub(super) fn verify(
     hashes: &[Hash],
     siblings: &[Hash],
 ) -> bool {
+    verify_with(hash_node, root, leaves, positions, hashes, siblings)
+}
+
+/// EXPERIMENT (hash roles): `verify` with the given node hash.
+fn verify_with(
+    hash_node: impl Fn(&Hash, &Hash) -> Hash,
+    root: Hash,
+    leaves: usize,
+    positions: &[usize],
+    hashes: &[Hash],
+    siblings: &[Hash],
+) -> bool {
     if positions.is_empty()
         || positions.len() != hashes.len()
         || positions.last().is_some_and(|&pos| pos >= leaves)
@@ -659,6 +862,7 @@ mod tests {
             message_log: 6,
             lanes_log: 2,
             log_inv_rate: 2,
+            hashes: TreeHashes::default(),
         };
         let message: Vec<_> = (0..64).map(|i| F::from_bits(i * 193 + 71)).collect();
         let oracle = code.commit(&message);
@@ -749,6 +953,7 @@ mod tests {
                     message_log: rows_log + lanes_log,
                     lanes_log,
                     log_inv_rate: 2,
+                    hashes: TreeHashes::default(),
                 };
                 let positions: Vec<_> = (0..code.positions()).collect();
                 let message: Vec<_> = (0..1 << code.message_log)

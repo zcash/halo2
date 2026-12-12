@@ -95,6 +95,38 @@ pub(in crate::plonk::bitz::proof) struct ExpPoint {
 
 const DOMAIN: &[u8] = b"GF exponent rows v1";
 
+/// The depth of a product tree: the number of variables of the bit index.
+pub(in crate::plonk::bitz::proof) const TREE: usize = TREE_LOG;
+
+/// EXPERIMENT (SHA3 line): the transposed map of the projection, for a
+/// fold. `bits` gives a value to each bit of the opening grid. Return
+/// the value of the word of each row, and the value of each leaf
+/// `(g_j^(2^i) + 1) * e_(j,i)` at the index `j + i * 2^n`. The rows add
+/// no constant.
+pub(in crate::plonk::bitz::proof) fn forms(
+    relation: &BinaryCircuit,
+    start: usize,
+    bits: &[Gf],
+) -> [Vec<Gf>; 2] {
+    let exps = &relation.gf_exps;
+    let log = arity(exps.rows.len());
+    let mut words = vec![Gf::ZERO; 1 << log];
+    let mut leaves = vec![Gf::ZERO; 1 << (log + TREE_LOG)];
+    for (j, row) in exps.rows.iter().enumerate() {
+        let first = start + row.word as usize;
+        // Bit `k` of the word has the weight `X^k`.
+        words[j] = bits[first..first + WORD_BITS]
+            .iter()
+            .rev()
+            .fold(Gf::ZERO, |value, &bit| times_x(value) + bit);
+        let squares = &exps.squares[row.base as usize];
+        for (i, (&slot, &square)) in exps.exponent(row).iter().zip(squares).enumerate() {
+            leaves[j + (i << log)] = (square + Gf::ONE) * bits[start + slot as usize];
+        }
+    }
+    [words, leaves]
+}
+
 /// The sum of `eq(point, j)` over `j < count`, with `count <= 2^len`.
 /// It costs one product for each coordinate.
 fn below(point: &[Gf], count: usize) -> Gf {
@@ -423,6 +455,9 @@ impl ExpPoint {
         Some(())
     }
 }
+
+/// EXPERIMENT (masked last proof): the exponent rows of a masked profile.
+pub(in crate::plonk::bitz) mod masked;
 
 #[cfg(test)]
 thread_local! {

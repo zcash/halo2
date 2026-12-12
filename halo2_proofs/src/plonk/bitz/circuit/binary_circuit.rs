@@ -8,6 +8,7 @@ use pasta_curves::Fp;
 use super::layout::CellAddress;
 
 pub(crate) mod gf;
+pub(crate) mod keccak;
 mod span;
 pub(super) mod word_additions;
 use span::Span;
@@ -139,6 +140,8 @@ pub struct BinaryCircuit {
     pub(crate) additions: Vec<word_additions::Addition>,
     /// EXPERIMENT (GF rows): the products of words in GF(2^128).
     pub(crate) gf_rows: gf::Rows,
+    /// EXPERIMENT (Keccak GKR): the Keccak-f[1600] permutations.
+    pub(crate) keccak: keccak::Permutations,
     /// EXPERIMENT (exponent rows): the powers of public bases.
     pub(crate) gf_exps: gf::exp::ExpRows,
 }
@@ -220,23 +223,34 @@ impl BinaryCircuit {
         // EXPERIMENT (GF rows): set the output word of each product row that
         // was made before the given gate and the given word addition.
         let mut next_row = 0;
-        let has_rows = !self.gf_rows.is_empty();
-        // EXPERIMENT (exponent rows): the two kinds of rows run in
-        // construction order. An exponent row names the product row that
-        // follows it.
-        let has_exps = !self.gf_exps.is_empty();
+        // EXPERIMENT (Keccak GKR): the permutations run in the same order.
+        // A permutation runs before each row that was made after it.
+        // EXPERIMENT (exponent rows): the exponent rows run in the same
+        // order too. An exponent row names the product row and the
+        // permutation that follow it.
+        let mut next_keccak = 0;
         let mut next_exp = 0;
+        let has_rows =
+            !self.gf_rows.is_empty() || !self.keccak.is_empty() || !self.gf_exps.is_empty();
         let mut gf_rows = |bits: &mut [bool], gate: usize, addition: usize| {
-            while has_exps && self.gf_exps.ready(next_exp, gate, addition, next_row) {
-                self.gf_exps.assign(next_exp, bits);
-                next_exp += 1;
+            if !has_rows {
+                return;
             }
-            while has_rows && self.gf_rows.ready(next_row, gate, addition) {
-                self.gf_rows.assign(next_row, bits);
-                next_row += 1;
-                while has_exps && self.gf_exps.ready(next_exp, gate, addition, next_row) {
+            loop {
+                if self
+                    .gf_exps
+                    .ready(next_exp, gate, addition, next_row, next_keccak)
+                {
                     self.gf_exps.assign(next_exp, bits);
                     next_exp += 1;
+                } else if self.keccak.ready(next_keccak, gate, addition, next_row) {
+                    self.keccak.assign(next_keccak, bits);
+                    next_keccak += 1;
+                } else if self.gf_rows.ready(next_row, gate, addition) {
+                    self.gf_rows.assign(next_row, bits);
+                    next_row += 1;
+                } else {
+                    break;
                 }
             }
         };
@@ -335,6 +349,9 @@ impl BinaryCircuit {
         }
         if !self.gf_exps.is_empty() {
             self.gf_exps.absorb(hash);
+        }
+        if !self.keccak.is_empty() {
+            self.keccak.absorb(hash);
         }
         hash.update(&(self.bindings.len() as u64).to_le_bytes());
         for binding in &self.bindings {
@@ -646,6 +663,7 @@ impl BinaryCircuitBuilder {
         circuit.wire_offsets.shrink_to_fit();
         circuit.wide_spans.shrink_to_fit();
         circuit.gf_rows.shrink_to_fit();
+        circuit.keccak.shrink_to_fit();
         circuit.gf_exps.shrink_to_fit();
         circuit
     }

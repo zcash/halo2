@@ -4,8 +4,11 @@
 use super::*;
 use crate::plonk::bitz::{
     proof::gf_exp::{GfExpError, GfExpProof, UNCHECKED_PROVER as UNCHECKED_EXP_PROVER},
-    BinaryWire, DeferError, GfRowError,
+    BinaryWire, DeferError, FoldInput, FoldProof, GfRowError,
 };
+
+/// EXPERIMENT (masked last proof): tests of the masked exponent rows.
+mod masked;
 
 /// The generator of the lift: the element X.
 const G: u128 = 2;
@@ -250,7 +253,7 @@ fn a_circuit_with_no_exponent_row_has_no_exponent_proof() {
 }
 
 #[test]
-fn masked_profiles_refuse_exponent_rows() {
+fn masked_profiles_prove_exponent_rows() {
     // Exponent rows alone: no product row.
     let powers = |rows: u64, base: u128| {
         let mut s = Statement::new();
@@ -265,17 +268,12 @@ fn masked_profiles_refuse_exponent_rows() {
     for ladder in ["beep-mask:6-8", "beep-mask-binary:6-8"] {
         powers(3, G).key(ladder).unwrap().round_trip();
     }
-    for ladder in [
-        "beep-mask-gkr:6-8",
-        "beep-mask-folds:6-8",
-        "beep-mask-pallas-bits:6-8",
-        "beep-mask-pallas:6-8",
-    ] {
-        assert_eq!(
-            powers(3, G).key(ladder).err(),
-            Some(GfExpError::MaskedProfile.to_string()),
-            "{ladder}"
-        );
+    // EXPERIMENT (masked last proof): a profile that masks the gates has
+    // a masked GKR of the exponent rows. More tests are in `exp/masked.rs`.
+    for ladder in super::masked::LADDERS {
+        let proven = powers(3, G).key(ladder).unwrap();
+        assert!(!proven.key.has_gf_exps(), "{ladder}");
+        proven.round_trip();
     }
 }
 
@@ -410,9 +408,48 @@ fn core_and_settle_for_exponent_rows() {
                 key.verify_core(&instance, &changed).err(),
                 Some(DeferError::Rejected)
             );
-            // The fold has no part for the exponent rows.
+            // EXPERIMENT (SHA3 line): the fold takes the claim of the
+            // exponent rows. The claim of the fold settles, and the check
+            // of the fold gives the same claim.
+            let inputs = [(&claims).into(), (&claims).into()];
+            let (fold_proof, folded) = key.fold(&inputs).unwrap();
+            assert!(key.settle_folded(&folded));
+            let checked = key.check_fold(&inputs, &fold_proof).unwrap();
+            assert_eq!(checked.values(), folded.values());
+            assert!(checked.values().exps.is_some());
+            // A changed point of the exponent rows does not settle.
+            let mut wrong = folded.values();
+            wrong.exps.as_mut().unwrap().leaf[0] ^= 1;
+            assert!(!key.settle_folded(&key.folded_claim_from_values(&wrong)));
+            let mut wrong = folded.values();
+            wrong.exps.as_mut().unwrap().eta ^= 1;
+            assert!(!key.settle_folded(&key.folded_claim_from_values(&wrong)));
+            // A fold of a folded claim and a claim of a proof.
+            let chain = [FoldInput::Folded(&folded), (&claims).into()];
+            let (chain_proof, chained) = key.fold(&chain).unwrap();
+            assert!(key.settle_folded(&chained));
             assert_eq!(
-                key.fold(&[(&claims).into(), (&claims).into()]).err(),
+                key.check_fold(&chain, &chain_proof).unwrap().values(),
+                chained.values()
+            );
+            // Each seventh byte of the fold proof changed: the check
+            // rejects it or gives a claim that does not settle. The last
+            // two bytes are a work nonce.
+            let bytes_of_fold = fold_proof.as_bytes().to_vec();
+            for at in (0..bytes_of_fold.len() - 2).step_by(7) {
+                let mut changed = bytes_of_fold.clone();
+                changed[at] ^= 1;
+                let accepted = key
+                    .check_fold(&inputs, &FoldProof::from_bytes(changed))
+                    .is_ok_and(|claim| key.settle_folded(&claim));
+                assert!(!accepted, "byte {at} of the fold proof");
+            }
+            // EXPERIMENT (random start claim): a true claim at a random point.
+            crate::plonk::bitz::proof::deferred::start_claim::check_start_claim(key, &claims);
+            // A claim without the point of the exponent rows is refused.
+            let without = plain();
+            assert_eq!(
+                key.fold(&[(&without).into()]).err(),
                 Some(DeferError::ExponentRows)
             );
         }

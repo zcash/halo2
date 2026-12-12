@@ -43,6 +43,20 @@
 //! time, over the row index: first at `r`, then at `tau`. The prover sends
 //! the sum of the row parts before the sumcheck over the products. The
 //! one claim of the fold holds a gate point and a row point.
+//!
+//! # The Keccak permutations (EXPERIMENT, Keccak claims)
+//!
+//! For a circuit with Keccak permutations, the weight vector of an input
+//! also has the part of the permutations (`keccak/deferred.rs`): the
+//! output bits at one point of the cube of the permutation index and of
+//! the state, and the bits of `L(input)` at a second point. This is the
+//! form of a side with the third matrix zero. So the fold runs the two
+//! sumchecks of a side a third time, over that cube.
+//!
+//! An input also holds open equations on the fixed matrix `L` of the
+//! linear layer: 23 for a proof, one for a fold. Two more sumchecks over
+//! the state cube reduce them to one value of the matrix: first over the
+//! rows, then over the columns (`fold_layers`, `check_layers`).
 
 use super::{
     absorb, arity, check_work, combine, eq_table, interpolate, project, replay, BinaryCircuit,
@@ -52,8 +66,11 @@ use crate::plonk::bitz::{
     binary_field::dot,
     circuit::binary_circuit::{gf::WORD_BITS, Affine, Wire},
     counters::{self, Phase},
-    proof::gf_exp::ExpPoint,
-    proof::gf_rows::{deferred::RowPoint, times_x},
+    proof::{
+        gf_exp::{self, ExpPoint},
+        gf_rows::{deferred::RowPoint, times_x},
+        keccak::deferred::{self as keccak, KeccakPoint, LayerClaim},
+    },
     transcript::Blake3Transcript,
 };
 
@@ -124,15 +141,23 @@ pub(in crate::plonk::bitz::proof) struct Matrix<'a> {
 
 impl Matrix<'_> {
     /// The weights of the bit gates at `gates`, plus the weights of the
-    /// product rows at `rows`. A circuit with product rows needs `rows`.
+    /// product rows at `rows`, plus the weights of the Keccak permutations
+    /// at `keccak`, plus the weights of the exponent rows at `exps`. A
+    /// circuit with product rows needs `rows`, a circuit with
+    /// permutations needs `keccak`, and a circuit with exponent rows
+    /// needs `exps`. The exponent rows add no constant.
     fn claim(
         &self,
         gates: &GatePoint,
         rows: Option<&RowPoint>,
+        keccak: Option<&KeccakPoint>,
+        exps: Option<&ExpPoint>,
     ) -> Option<crate::plonk::bitz::pcs::SumClaimGf> {
         if gates.z.len() != arity(self.relation.gates.len())
             || gates.rho.len() != arity(self.relation.products.len())
             || rows.is_some() == self.relation.gf_rows.is_empty()
+            || keccak.is_some() == self.relation.keccak.is_empty()
+            || exps.is_some() == self.relation.gf_exps.is_empty()
         {
             return None;
         }
@@ -154,48 +179,46 @@ impl Matrix<'_> {
             let _scope = counters::enter(Phase::GfRows);
             rows.project(self.relation, self.start, &self.shape, &mut claim)?;
         }
+        // EXPERIMENT (Keccak claims): the permutations add their weights.
+        if let Some(keccak) = keccak {
+            let _scope = counters::enter(Phase::Keccak);
+            keccak.project(self.relation, self.start, &self.shape, &mut claim)?;
+        }
+        // EXPERIMENT (exponent rows): the exponent rows add their weights.
+        if let Some(exps) = exps {
+            let _scope = counters::enter(Phase::GfExp);
+            exps.project(self.relation, self.start, &self.shape, &mut claim)?;
+        }
         Some(claim)
     }
 
     /// The values `G(z, rho, eta, point)` and `K(z, rho, eta)`. This is
     /// the public work that the core does not do. With product rows,
-    /// each value is the sum of the gate part and of the row part.
+    /// each value is the sum of the gate part and of the row part. With
+    /// Keccak permutations, the part of the permutations is in the sum too.
     pub(in crate::plonk::bitz::proof) fn values(
         &self,
         gates: &GatePoint,
         rows: Option<&RowPoint>,
-        point: &[Gf],
-    ) -> Option<(Gf, Gf)> {
-        self.values_with_exps(gates, rows, None, point)
-    }
-
-    /// EXPERIMENT (exponent rows): `values` for a circuit with exponent
-    /// rows. Their weights at `exps` join the weights of the gates and of
-    /// the product rows. They add no constant. A circuit with exponent
-    /// rows needs `exps`.
-    pub(in crate::plonk::bitz::proof) fn values_with_exps(
-        &self,
-        gates: &GatePoint,
-        rows: Option<&RowPoint>,
+        keccak: Option<&KeccakPoint>,
         exps: Option<&ExpPoint>,
         point: &[Gf],
     ) -> Option<(Gf, Gf)> {
-        if exps.is_some() == self.relation.gf_exps.is_empty() {
-            return None;
-        }
-        let mut claim = self.claim(gates, rows)?;
-        if let Some(exps) = exps {
-            let _scope = counters::enter(Phase::GfExp);
-            exps.project(self.relation, self.start, &self.shape, &mut claim)?;
-        }
+        let claim = self.claim(gates, rows, keccak, exps)?;
         let _scope = counters::enter(Phase::RingSwitch);
         Some((claim.evaluate(self.shape, point)?, claim.target()))
     }
 
     /// The extended weight vector of a gate point: the weight of each
     /// bit of the opening grid, and the constant at the index `2^log_bits`.
-    fn table(&self, gates: &GatePoint, rows: Option<&RowPoint>) -> Option<Table> {
-        let claim = self.claim(gates, rows)?;
+    fn table(
+        &self,
+        gates: &GatePoint,
+        rows: Option<&RowPoint>,
+        keccak: Option<&KeccakPoint>,
+        exps: Option<&ExpPoint>,
+    ) -> Option<Table> {
+        let claim = self.claim(gates, rows, keccak, exps)?;
         let (offset, values) = claim.range(self.shape);
         let mut table = Table::at(offset, values, self.shape.log_bits() + 1);
         table.top = Some((1 << self.shape.log_bits(), claim.target()));
@@ -206,6 +229,19 @@ impl Matrix<'_> {
     fn row_arity(&self) -> Option<usize> {
         let rows = &self.relation.gf_rows;
         (!rows.is_empty()).then(|| arity(rows.rows.len()))
+    }
+
+    /// EXPERIMENT (Keccak claims): the number of variables of the cube of
+    /// the permutation index and of the state. `None` without permutations.
+    fn keccak_arity(&self) -> Option<usize> {
+        KeccakPoint::variables(self.relation)
+    }
+
+    /// EXPERIMENT (SHA3 line): the number of variables of the index of
+    /// the exponent rows. `None` without exponent rows.
+    fn exp_arity(&self) -> Option<usize> {
+        let exps = &self.relation.gf_exps;
+        (!exps.is_empty()).then(|| arity(exps.rows.len()))
     }
 
     /// EXPERIMENT (row claims): the transposed map of the product rows.
@@ -288,6 +324,9 @@ pub(in crate::plonk::bitz::proof) struct GateClaim {
     pub(in crate::plonk::bitz::proof) gates: GatePoint,
     /// EXPERIMENT (row claims): the challenges of the product-row proof.
     pub(in crate::plonk::bitz::proof) rows: Option<RowPoint>,
+    /// EXPERIMENT (Keccak claims): the challenges of the Keccak proof and
+    /// its open equations on the linear layer.
+    pub(in crate::plonk::bitz::proof) keccak: Option<KeccakPoint>,
     /// EXPERIMENT (exponent rows): the challenges of the exponent-row proof.
     pub(in crate::plonk::bitz::proof) exps: Option<ExpPoint>,
     pub(in crate::plonk::bitz::proof) point: Vec<Gf>,
@@ -302,10 +341,15 @@ impl GateClaim {
     /// Evaluate the matrix and compare.
     pub(in crate::plonk::bitz::proof) fn settle(&self, matrix: &Matrix<'_>) -> bool {
         self.key == *matrix.key
+            && self
+                .keccak
+                .as_ref()
+                .is_none_or(|point| point.layers_hold(false))
             && matrix
-                .values_with_exps(
+                .values(
                     &self.gates,
                     self.rows.as_ref(),
+                    self.keccak.as_ref(),
                     self.exps.as_ref(),
                     &self.point,
                 )
@@ -324,6 +368,11 @@ pub(in crate::plonk::bitz::proof) struct FoldedClaim {
     pub(in crate::plonk::bitz::proof) gates: GatePoint,
     /// EXPERIMENT (row claims): the point of the product rows.
     pub(in crate::plonk::bitz::proof) rows: Option<RowPoint>,
+    /// EXPERIMENT (Keccak claims): the point of the Keccak permutations
+    /// and the one open equation on the linear layer.
+    pub(in crate::plonk::bitz::proof) keccak: Option<KeccakPoint>,
+    /// EXPERIMENT (SHA3 line): the point of the exponent rows.
+    pub(in crate::plonk::bitz::proof) exps: Option<ExpPoint>,
     pub(in crate::plonk::bitz::proof) point: Vec<Gf>,
     pub(in crate::plonk::bitz::proof) value: Gf,
     /// The digest of the relation of the key that checked the fold.
@@ -337,8 +386,18 @@ impl FoldedClaim {
             return false;
         };
         self.key == *matrix.key
+            && self
+                .keccak
+                .as_ref()
+                .is_none_or(|point| point.layers_hold(true))
             && matrix
-                .values(&self.gates, self.rows.as_ref(), bits)
+                .values(
+                    &self.gates,
+                    self.rows.as_ref(),
+                    self.keccak.as_ref(),
+                    self.exps.as_ref(),
+                    bits,
+                )
                 .is_some_and(|(weight, constant)| {
                     (Gf::ONE + y) * weight + constant_weight(bits, y) * constant == self.value
                 })
@@ -384,6 +443,30 @@ impl FoldInput<'_> {
     /// The input holds a point of the product rows.
     pub(in crate::plonk::bitz::proof) fn has_rows(&self) -> bool {
         self.rows().is_some()
+    }
+
+    fn keccak(&self) -> Option<&KeccakPoint> {
+        match self {
+            Self::Proof(claim) => claim.keccak.as_ref(),
+            Self::Folded(claim) => claim.keccak.as_ref(),
+        }
+    }
+
+    /// The input holds a point of the Keccak permutations.
+    pub(in crate::plonk::bitz::proof) fn has_keccak(&self) -> bool {
+        self.keccak().is_some()
+    }
+
+    fn exps(&self) -> Option<&ExpPoint> {
+        match self {
+            Self::Proof(claim) => claim.exps.as_ref(),
+            Self::Folded(claim) => claim.exps.as_ref(),
+        }
+    }
+
+    /// The input holds a point of the exponent rows.
+    pub(in crate::plonk::bitz::proof) fn has_exps(&self) -> bool {
+        self.exps().is_some()
     }
 
     fn key(&self) -> &[u8; 32] {
@@ -457,6 +540,19 @@ impl FoldInput<'_> {
                 bytes.extend_from_slice(&field.to_bytes());
             }
         }
+        // EXPERIMENT (Keccak claims): the point of the permutations and
+        // each open equation on the linear layer.
+        if let Some(keccak) = self.keccak() {
+            for field in keccak.fields() {
+                bytes.extend_from_slice(&field.to_bytes());
+            }
+        }
+        // EXPERIMENT (SHA3 line): the point of the exponent rows.
+        if let Some(exps) = self.exps() {
+            for field in exps.tau.iter().chain(&exps.leaf).chain([&exps.eta]) {
+                bytes.extend_from_slice(&field.to_bytes());
+            }
+        }
         bytes
     }
 }
@@ -490,6 +586,10 @@ impl<'a> Io<'a> {
         // EXPERIMENT (row claims): each input of a circuit with product
         // rows holds a row point, and no other input holds one.
         let rows = matrix.row_arity();
+        // EXPERIMENT (Keccak claims): the same rule for the Keccak point.
+        let permutations = matrix.keccak_arity();
+        // EXPERIMENT (SHA3 line): the same rule for the exponent rows.
+        let exps = matrix.exp_arity();
         if inputs.is_empty()
             || inputs.iter().any(|input| {
                 input.key() != matrix.key
@@ -497,6 +597,15 @@ impl<'a> Io<'a> {
                     || input.gates().rho.len() != products
                     || input.rows().map(|point| (point.tau.len(), point.r.len()))
                         != rows.map(|rows| (rows, rows))
+                    || input
+                        .exps()
+                        .map(|point| (point.tau.len(), point.leaf.len()))
+                        != exps.map(|rows| (rows, rows + gf_exp::TREE))
+                    || input.keccak().is_some() != permutations.is_some()
+                    || input.keccak().is_some_and(|point| {
+                        !point.fits(relation)
+                            || !point.has_shape(matches!(input, FoldInput::Folded(_)))
+                    })
             })
         {
             return None;
@@ -505,6 +614,14 @@ impl<'a> Io<'a> {
         transcript.absorb_slice(&[matrix.shape.log_bits() as u8, gates as u8, products as u8]);
         if let Some(rows) = rows {
             transcript.absorb_slice(&[rows as u8]);
+        }
+        if let Some(permutations) = permutations {
+            transcript.absorb_slice(b"keccak");
+            transcript.absorb_slice(&[permutations as u8]);
+        }
+        if let Some(exps) = exps {
+            transcript.absorb_slice(b"exps");
+            transcript.absorb_slice(&[exps as u8]);
         }
         transcript.absorb_slice(&(inputs.len() as u64).to_le_bytes());
         for input in inputs {
@@ -958,6 +1075,11 @@ impl Side<'_> {
     /// has its own table, because the weight of an entry of the first
     /// index holds the weight of its entry of the second index.
     fn made(&self, j: usize) -> Option<Table> {
+        // EXPERIMENT (Keccak claims): a side with no third matrix.
+        if self.right.is_empty() {
+            self.points.get(j)?;
+            return Some(Table::plain(Vec::new()));
+        }
         let weights = eq_prefix(
             self.points.get(j)?.second,
             self.outputs.values.len(),
@@ -1041,10 +1163,15 @@ impl PreparedSide<'_> {
 
     /// The two sumchecks of the side: over the first index, then over the
     /// second index. Return what `check_side` returns.
+    /// `error` is zero for an honest prover. A forced prover gives the
+    /// difference of the claim of the verifier and of the true sum. Then
+    /// the value of the outputs takes the difference, so that the end
+    /// check of the verifier passes.
     fn prove(
         self,
         io: &mut Io<'_>,
         mark: &mut dyn FnMut(&str),
+        error: Gf,
     ) -> Option<(Vec<Gf>, Vec<Gf>, [Gf; 3])> {
         let side = self.side;
         let [first, second] = side.variables;
@@ -1083,7 +1210,20 @@ impl PreparedSide<'_> {
         let (second_point, values) =
             prove_sum(io, second, vec![self.outputs, right_group], &no_table)?;
         mark("second index");
-        let (output_value, right_value) = (values[0], values[1]);
+        let (mut output_value, right_value) = (values[0], values[1]);
+        if error != Gf::ZERO {
+            // A round multiplies the difference by its challenge.
+            let shift = first_point
+                .iter()
+                .chain(&second_point)
+                .fold(omega * error, |all, &x| all * x);
+            let weight = side.points.iter().fold(Gf::ZERO, |sum, point| {
+                sum + point.scale * eq_at(point.second, &second_point)
+            });
+            if weight != Gf::ZERO {
+                output_value += shift * weight.inverse();
+            }
+        }
         io.field(|| output_value)?;
         io.field(|| right_value)?;
         Some((
@@ -1127,6 +1267,166 @@ fn row_points<'a>(inputs: &'a [FoldInput<'a>], nu: &[Gf]) -> Option<Vec<SidePoin
         .collect()
 }
 
+/// EXPERIMENT (Keccak claims): the claims of the inputs on the Keccak
+/// permutations. `cubes` holds the two points of each input on the cube
+/// of the permutation index and of the state. The weights of the sums of
+/// a Keccak point are `eta` for the output bits and `eta^2` for the bits
+/// of `L(input)`. The third matrix of this side is zero.
+fn keccak_points<'a>(
+    inputs: &[FoldInput<'_>],
+    cubes: &'a [[Vec<Gf>; 2]],
+    nu: &[Gf],
+) -> Option<Vec<SidePoint<'a>>> {
+    inputs
+        .iter()
+        .zip(cubes)
+        .zip(nu)
+        .map(|((input, [first, second]), &nu)| {
+            let eta = input.keccak()?.eta;
+            Some(SidePoint {
+                scale: nu * eta,
+                eta,
+                first,
+                second,
+            })
+        })
+        .collect()
+}
+
+/// The two points of each input on the cube of the Keccak side.
+fn keccak_cubes(inputs: &[FoldInput<'_>]) -> Option<Vec<[Vec<Gf>; 2]>> {
+    inputs
+        .iter()
+        .map(|input| Some(input.keccak()?.cube_points()))
+        .collect()
+}
+
+/// EXPERIMENT (SHA3 line): the claims of the inputs on the exponent rows.
+/// The first index is the leaf index (the row, then the bit) and the
+/// second index is the row. The weights of the two sums of a point are
+/// `eta` for the words and `eta^2` for the exponent bits. The third
+/// matrix of this side is zero, as for the Keccak side.
+fn exp_points<'a>(inputs: &'a [FoldInput<'a>], nu: &[Gf]) -> Option<Vec<SidePoint<'a>>> {
+    inputs
+        .iter()
+        .zip(nu)
+        .map(|(input, &nu)| {
+            let exps = input.exps()?;
+            Some(SidePoint {
+                scale: nu * exps.eta,
+                eta: exps.eta,
+                first: &exps.leaf,
+                second: &exps.tau,
+            })
+        })
+        .collect()
+}
+
+/// The open equations of all inputs on the linear layer of Keccak.
+fn layer_claims<'a>(inputs: &[FoldInput<'a>]) -> Vec<&'a LayerClaim> {
+    inputs
+        .iter()
+        .filter_map(|input| match input {
+            FoldInput::Proof(claim) => claim.keccak.as_ref(),
+            FoldInput::Folded(claim) => claim.keccak.as_ref(),
+        })
+        .flat_map(|point| &point.layers)
+        .collect()
+}
+
+/// The number of variables of the state cube of Keccak.
+const STATE: usize = keccak::CUBE.ilog2() as usize;
+
+/// EXPERIMENT (Keccak claims): reduce the open equations on the matrix `L`
+/// to one. Equation `m` is `value_m = sum_s eq(point_m, s) T_m(s)`, with
+/// the row table `T_m = L w_m + scale_m L(rc)`.
+///
+/// 1. A sumcheck over the rows binds `s` in the sum of all equations.
+///    The prover sends the value of each row table at the point.
+/// 2. Without the part of the round constant, that value is
+///    `sum_c L~(rows, c) w_m(c)`. A sumcheck over the columns binds `c`
+///    in the sum of these values. The prover sends the value of the
+///    matrix at the two points. That value is the one open equation.
+fn fold_layers(io: &mut Io<'_>, claims: &[&LayerClaim]) -> Option<LayerClaim> {
+    let _scope = counters::enter(Phase::KeccakLayers);
+    let lambda = powers(io.challenge()?, claims.len());
+    let mut pairs: Vec<_> = claims
+        .iter()
+        .zip(&lambda)
+        .map(|(claim, &lambda)| Pair {
+            table: claim.row_table(),
+            weights: scaled_eq_table(&claim.point, lambda),
+        })
+        .collect();
+    let rows = rounds(io, &mut pairs, STATE)?;
+    for pair in &pairs {
+        io.field(|| pair.table[0])?;
+    }
+    let nu = powers(io.challenge()?, claims.len());
+    let mut weights = vec![Gf::ZERO; keccak::CUBE];
+    for (claim, &nu) in claims.iter().zip(&nu) {
+        for (sum, weight) in weights.iter_mut().zip(claim.column_table()) {
+            *sum += nu * weight;
+        }
+    }
+    let mut pair = [Pair {
+        table: keccak::matrix_row(&rows),
+        weights,
+    }];
+    let columns = rounds(io, &mut pair, STATE)?;
+    let value = pair[0].table[0];
+    io.field(|| value)?;
+    Some(LayerClaim::at(rows, &columns, value))
+}
+
+/// The checks of `fold_layers`. This reads no entry of the matrix `L`
+/// but the cells of the round constants.
+fn check_layers(io: &mut Io<'_>, claims: &[&LayerClaim]) -> Option<LayerClaim> {
+    let _scope = counters::enter(Phase::KeccakLayers);
+    let sent = || -> Gf { unreachable!("the verifier reads each message") };
+    let lambda = powers(io.challenge()?, claims.len());
+    let sum = claims
+        .iter()
+        .zip(&lambda)
+        .fold(Gf::ZERO, |sum, (claim, &lambda)| sum + lambda * claim.value);
+    let (rows, last) = check_sum(io, STATE, sum)?;
+    let values: Vec<_> = claims
+        .iter()
+        .map(|_| io.field(sent))
+        .collect::<Option<_>>()?;
+    let expected = claims
+        .iter()
+        .zip(&lambda)
+        .zip(&values)
+        .fold(Gf::ZERO, |sum, ((claim, &lambda), &value)| {
+            sum + lambda * eq_at(&claim.point, &rows) * value
+        });
+    if last != expected {
+        return None;
+    }
+    let constants = keccak::constant_weights(&rows);
+    let nu = powers(io.challenge()?, claims.len());
+    let sum = claims
+        .iter()
+        .zip(&nu)
+        .zip(&values)
+        .fold(Gf::ZERO, |sum, ((claim, &nu), &value)| {
+            let constant = claim
+                .round
+                .map_or(Gf::ZERO, |round| claim.scale() * constants[round]);
+            sum + nu * (value + constant)
+        });
+    let (columns, last) = check_sum(io, STATE, sum)?;
+    let value = io.field(sent)?;
+    let weight = claims.iter().zip(&nu).fold(Gf::ZERO, |sum, (claim, &nu)| {
+        sum + nu * claim.column_value(&columns)
+    });
+    if last != value * weight {
+        return None;
+    }
+    Some(LayerClaim::at(rows, &columns, value))
+}
+
 fn no_table(_: usize) -> Option<Table> {
     None
 }
@@ -1136,6 +1436,22 @@ pub(in crate::plonk::bitz::proof) fn fold(
     matrix: &Matrix<'_>,
     transcript: Blake3Transcript,
     inputs: &[FoldInput<'_>],
+) -> Option<(Vec<u8>, FoldedClaim)> {
+    fold_with(matrix, transcript, inputs, false)
+}
+
+/// EXPERIMENT (random start claim): the prover of a fold. With `forced`,
+/// for negative tests, the prover makes the end check of the bits and the
+/// end check of the gate side pass also when an input claim has a false
+/// value: it moves the difference into the value that it sends for the
+/// first input and into the value of the outputs of the gates. The claim
+/// of such a fold is false. For true inputs the difference is zero and
+/// the proof is the honest proof.
+pub(in crate::plonk::bitz::proof) fn fold_with(
+    matrix: &Matrix<'_>,
+    transcript: Blake3Transcript,
+    inputs: &[FoldInput<'_>],
+    forced: bool,
 ) -> Option<(Vec<u8>, FoldedClaim)> {
     let relation = matrix.relation;
     let bits = matrix.shape.log_bits();
@@ -1161,12 +1477,20 @@ pub(in crate::plonk::bitz::proof) fn fold(
     let keep = |entries: usize| inputs.len() * entries * size_of::<Gf>() <= KEEP_BYTES;
 
     // The bits. Each input has its own extended weight vector.
-    let mut lambda = powers(io.challenge()?, entries.iter().map(Vec::len).sum()).into_iter();
+    let lambdas = powers(io.challenge()?, entries.iter().map(Vec::len).sum());
+    let mut lambda = lambdas.iter().copied();
     let unit: Vec<_> = (0..=bits)
         .map(|i| if i == bits { Gf::ONE } else { Gf::ZERO })
         .collect();
-    let make = |j: usize| matrix.table(inputs[j].gates(), inputs[j].rows());
-    let groups = entries
+    let make = |j: usize| {
+        matrix.table(
+            inputs[j].gates(),
+            inputs[j].rows(),
+            inputs[j].keccak(),
+            inputs[j].exps(),
+        )
+    };
+    let groups: Vec<Prepared<'_>> = entries
         .iter()
         .enumerate()
         .map(|(j, entries)| {
@@ -1187,12 +1511,45 @@ pub(in crate::plonk::bitz::proof) fn fold(
         })
         .collect::<Option<_>>()?;
     mark("bits: weight vectors and first pass");
-    let (point, weights) = prove_sum(&mut io, bits + 1, groups, &make)?;
+    // For a forced prover: the claimed sum of the inputs minus the true sum.
+    let error = if forced {
+        let claimed = entries
+            .iter()
+            .flatten()
+            .zip(&lambdas)
+            .fold(Gf::ZERO, |sum, (entry, &lambda)| sum + lambda * entry.value);
+        groups.iter().fold(claimed, |sum, group| sum + group.sum())
+    } else {
+        Gf::ZERO
+    };
+    let (point, mut weights) = prove_sum(&mut io, bits + 1, groups, &make)?;
     mark("bits: rounds and second pass");
+    let mut shift = Gf::ZERO;
+    if error != Gf::ZERO {
+        // A round multiplies the difference by its challenge. The first
+        // input takes it, with its weight in the end check of the verifier.
+        let (&y, low) = point.split_last()?;
+        let at = entries[0]
+            .iter()
+            .zip(&lambdas)
+            .fold(Gf::ZERO, |sum, (entry, &lambda)| {
+                let eq = match &entry.point {
+                    Some(point_of_entry) => eq_at(point_of_entry, &point),
+                    None => constant_weight(low, y),
+                };
+                sum + lambda * entry.scale * eq
+            });
+        if at != Gf::ZERO {
+            shift = point.iter().fold(error, |all, &x| all * x) * at.inverse();
+            weights[0] += shift;
+        }
+    }
     for &weight in &weights {
         io.field(|| weight)?;
     }
     let nu = powers(io.challenge()?, inputs.len());
+    // The difference of the claim of the gate side for a forced prover.
+    let side_error = nu[0] * shift;
 
     // The rows of the three matrices at the point of the bits.
     let (&y, low) = point.split_last()?;
@@ -1212,6 +1569,44 @@ pub(in crate::plonk::bitz::proof) fn fold(
                 owner: None,
                 points: row_points(inputs, &nu)?,
                 keep: keep(relation.gf_rows.rows.len()),
+            })
+        }
+        None => None,
+    };
+    // EXPERIMENT (Keccak claims): the forms of the permutations at the point.
+    let cubes = match matrix.keccak_arity() {
+        Some(_) => keccak_cubes(inputs)?,
+        None => Vec::new(),
+    };
+    let keccak_side = match matrix.keccak_arity() {
+        Some(variables) => {
+            let _scope = counters::enter(Phase::Keccak);
+            let [outputs, left] = keccak::forms(relation, matrix.start, &assignment, constant);
+            Some(Side {
+                variables: [variables, variables],
+                outputs: Table::plain(outputs),
+                left: Table::plain(left),
+                right: Vec::new(),
+                owner: None,
+                points: keccak_points(inputs, &cubes, &nu)?,
+                keep: true,
+            })
+        }
+        None => None,
+    };
+    // EXPERIMENT (SHA3 line): the forms of the exponent rows at the point.
+    let exp_side = match matrix.exp_arity() {
+        Some(rows) => {
+            let _scope = counters::enter(Phase::GfExp);
+            let [outputs, left] = gf_exp::forms(relation, matrix.start, &assignment);
+            Some(Side {
+                variables: [rows + gf_exp::TREE, rows],
+                outputs: Table::plain(outputs),
+                left: Table::plain(left),
+                right: Vec::new(),
+                owner: None,
+                points: exp_points(inputs, &nu)?,
+                keep: true,
             })
         }
         None => None,
@@ -1244,10 +1639,34 @@ pub(in crate::plonk::bitz::proof) fn fold(
         }
         None => None,
     };
+    // The sum of the Keccak parts of the inputs.
+    let keccak_side = match &keccak_side {
+        Some(side) => {
+            let _scope = counters::enter(Phase::Keccak);
+            let side = side.prepare()?;
+            let sum = side.output_sum() + side.first_sum();
+            io.field(|| sum)?;
+            mark("keccak: first passes");
+            Some(side)
+        }
+        None => None,
+    };
+    // The sum of the parts of the exponent rows of the inputs.
+    let exp_side = match &exp_side {
+        Some(side) => {
+            let _scope = counters::enter(Phase::GfExp);
+            let side = side.prepare()?;
+            let sum = side.output_sum() + side.first_sum();
+            io.field(|| sum)?;
+            mark("exponent rows: first passes");
+            Some(side)
+        }
+        None => None,
+    };
 
     // The products, then the gates.
     let (product_point, gate_point, [output_value, left_value, right_value]) =
-        gate_side.prove(&mut io, &mut mark)?;
+        gate_side.prove(&mut io, &mut mark, side_error)?;
     let eta = io.challenge()?;
     let mut value = combine(output_value, [left_value, right_value], eta);
 
@@ -1257,10 +1676,40 @@ pub(in crate::plonk::bitz::proof) fn fold(
             let _scope = counters::enter(Phase::GfRows);
             let output_sum = side.output_sum();
             io.field(|| output_sum)?;
-            let (r, tau, [linear, left, right]) = side.prove(&mut io, &mut mark)?;
+            let (r, tau, [linear, left, right]) = side.prove(&mut io, &mut mark, Gf::ZERO)?;
             let eta = io.challenge()?;
             value += eta * combine(linear, [left, right], eta);
             Some(RowPoint { tau, r, eta })
+        }
+        None => None,
+    };
+    // The permutations: the cube at the input point, then at the output
+    // point. Then the open equations on the linear layer.
+    let keccak = match keccak_side {
+        Some(side) => {
+            let _scope = counters::enter(Phase::Keccak);
+            let output_sum = side.output_sum();
+            io.field(|| output_sum)?;
+            let (input, output, [outputs, inputs_value, none]) =
+                side.prove(&mut io, &mut mark, Gf::ZERO)?;
+            let eta = io.challenge()?;
+            value += eta * combine(outputs, [inputs_value, none], eta);
+            let layer = fold_layers(&mut io, &layer_claims(inputs))?;
+            mark("keccak: linear layer");
+            Some(KeccakPoint::folded(&input, &output, eta, layer))
+        }
+        None => None,
+    };
+    // The exponent rows: the leaf index, then the row index.
+    let exps = match exp_side {
+        Some(side) => {
+            let _scope = counters::enter(Phase::GfExp);
+            let output_sum = side.output_sum();
+            io.field(|| output_sum)?;
+            let (leaf, tau, [words, leaves, none]) = side.prove(&mut io, &mut mark, Gf::ZERO)?;
+            let eta = io.challenge()?;
+            value += eta * combine(words, [leaves, none], eta);
+            Some(ExpPoint { tau, leaf, eta })
         }
         None => None,
     };
@@ -1276,6 +1725,8 @@ pub(in crate::plonk::bitz::proof) fn fold(
                 eta,
             },
             rows,
+            keccak,
+            exps,
             point,
             value,
             key: *matrix.key,
@@ -1342,9 +1793,23 @@ pub(in crate::plonk::bitz::proof) fn check_fold(
         Some(_) => Some(io.field(sent)?),
         None => None,
     };
+    // EXPERIMENT (Keccak claims): the sum of the Keccak parts of the inputs.
+    let keccak_sum = match matrix.keccak_arity() {
+        Some(_) => Some(io.field(sent)?),
+        None => None,
+    };
+    // EXPERIMENT (SHA3 line): the sum of the parts of the exponent rows.
+    let exp_sum = match matrix.exp_arity() {
+        Some(_) => Some(io.field(sent)?),
+        None => None,
+    };
 
     // The products, then the gates.
-    let claim = sum + output_sum + row_sum.unwrap_or(Gf::ZERO);
+    let claim = sum
+        + output_sum
+        + row_sum.unwrap_or(Gf::ZERO)
+        + keccak_sum.unwrap_or(Gf::ZERO)
+        + exp_sum.unwrap_or(Gf::ZERO);
     let (product_point, gate_point, [output_value, left_value, right_value]) = check_side(
         &mut io,
         [products, gates],
@@ -1373,6 +1838,44 @@ pub(in crate::plonk::bitz::proof) fn check_fold(
         }
         _ => None,
     };
+    // The permutations, then the open equations on the linear layer.
+    let keccak = match (matrix.keccak_arity(), keccak_sum) {
+        (Some(variables), Some(keccak_sum)) => {
+            let _scope = counters::enter(Phase::Keccak);
+            let cubes = keccak_cubes(inputs)?;
+            let output_sum = io.field(sent)?;
+            let (input, output, [outputs, inputs_value, none]) = check_side(
+                &mut io,
+                [variables, variables],
+                &keccak_points(inputs, &cubes, &nu)?,
+                keccak_sum + output_sum,
+                output_sum,
+            )?;
+            let eta = io.challenge()?;
+            value += eta * combine(outputs, [inputs_value, none], eta);
+            let layer = check_layers(&mut io, &layer_claims(inputs))?;
+            Some(KeccakPoint::folded(&input, &output, eta, layer))
+        }
+        _ => None,
+    };
+    // The exponent rows: the leaf index, then the row index.
+    let exps = match (matrix.exp_arity(), exp_sum) {
+        (Some(rows), Some(exp_sum)) => {
+            let _scope = counters::enter(Phase::GfExp);
+            let output_sum = io.field(sent)?;
+            let (leaf, tau, [words, leaves, none]) = check_side(
+                &mut io,
+                [rows + gf_exp::TREE, rows],
+                &exp_points(inputs, &nu)?,
+                exp_sum + output_sum,
+                output_sum,
+            )?;
+            let eta = io.challenge()?;
+            value += eta * combine(words, [leaves, none], eta);
+            Some(ExpPoint { tau, leaf, eta })
+        }
+        _ => None,
+    };
     if !matches!(io.bytes, Bytes::Verify([])) {
         return None;
     }
@@ -1383,6 +1886,8 @@ pub(in crate::plonk::bitz::proof) fn check_fold(
             eta,
         },
         rows,
+        keccak,
+        exps,
         point,
         value,
         key: *matrix.key,
@@ -1437,10 +1942,11 @@ mod tests {
         };
         let point = random(matrix.shape.log_bits(), 3);
         let scale = field(seed + 9);
-        let (weight, constant) = matrix.values(&gates, None, &point).unwrap();
+        let (weight, constant) = matrix.values(&gates, None, None, None, &point).unwrap();
         GateClaim {
             gates,
             rows: None,
+            keccak: None,
             exps: None,
             point,
             scale,
@@ -1614,10 +2120,13 @@ mod tests {
         };
         let point = random(matrix.shape.log_bits(), 3);
         let scale = field(seed + 9);
-        let (weight, constant) = matrix.values(&gates, Some(&rows), &point).unwrap();
+        let (weight, constant) = matrix
+            .values(&gates, Some(&rows), None, None, &point)
+            .unwrap();
         GateClaim {
             gates,
             rows: Some(rows),
+            keccak: None,
             exps: None,
             point,
             scale,

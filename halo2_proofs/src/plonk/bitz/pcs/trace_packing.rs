@@ -112,10 +112,16 @@ pub(super) fn reduce(
         }
         (values, seeds, blind[0])
     });
+    // EXPERIMENT (masked last proof): a test can make the prover go on
+    // with a false claim. The verifier must then reject the proof here.
+    #[cfg(test)]
+    let unchecked = prover.is_some() && super::ring_switch::UNCHECKED_PROVER.get();
+    #[cfg(not(test))]
+    let unchecked = false;
     let mut values = [F::ZERO; LANES];
     for (i, value) in values.iter_mut().enumerate() {
         *value = exchange.field(|| prover.as_ref().unwrap().0[i])?;
-        if !basis.trace_zero(*value) {
+        if !unchecked && !basis.trace_zero(*value) {
             return None;
         }
     }

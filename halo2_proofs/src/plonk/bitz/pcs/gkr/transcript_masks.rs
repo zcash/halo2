@@ -11,6 +11,11 @@ const PRODUCT_CHECKS: usize = 4;
 pub(in crate::plonk::bitz) struct Layout {
     round_words: usize,
     layers: usize,
+    /// EXPERIMENT (masked last proof): the words and the checks of the
+    /// products that a block makes with `State::multiply`, and of its
+    /// checks with `State::require_zero`. They follow the triples.
+    extra_words: usize,
+    extra_checks: usize,
 }
 
 impl Layout {
@@ -21,6 +26,8 @@ impl Layout {
         Self {
             round_words,
             layers,
+            extra_words: 0,
+            extra_checks: 0,
         }
     }
 
@@ -39,19 +46,49 @@ impl Layout {
         self
     }
 
-    pub(in crate::plonk::bitz::pcs) fn words(self) -> usize {
-        self.round_words + TRIPLE_WORDS * self.layers
+    pub(in crate::plonk::bitz) fn words(self) -> usize {
+        self.round_words + TRIPLE_WORDS * self.layers + self.extra_words
+    }
+
+    /// EXPERIMENT (masked last proof): a layout with round words and extra
+    /// words only. The block gives the number of its checks.
+    pub(in crate::plonk::bitz) fn with_parts(
+        round_words: usize,
+        extra_words: usize,
+        extra_checks: usize,
+    ) -> Self {
+        Self {
+            round_words,
+            layers: 0,
+            extra_words,
+            extra_checks,
+        }
+    }
+
+    /// EXPERIMENT (masked last proof): the masks of a forest of product
+    /// trees of `depth` layers. Layer `d` has `log + d` rounds. The first
+    /// word masks the claim on the roots.
+    pub(in crate::plonk::bitz) fn for_forest(log: usize, depth: usize) -> Self {
+        Self {
+            round_words: 1 + (0..depth).map(|d| 2 * (log + d)).sum::<usize>(),
+            layers: depth,
+            extra_words: 0,
+            extra_checks: 0,
+        }
     }
 
     pub(in crate::plonk::bitz) fn for_circuit(arity: usize) -> Self {
         Self {
             round_words: 1 + 2 * arity,
             layers: 1,
+            extra_words: 0,
+            extra_checks: 0,
         }
     }
 
-    pub(in crate::plonk::bitz::pcs) fn prepare(self, words: &mut [F]) {
-        for triple in words[self.round_words..self.words()].chunks_exact_mut(TRIPLE_WORDS) {
+    pub(in crate::plonk::bitz) fn prepare(self, words: &mut [F]) {
+        let end = self.round_words + TRIPLE_WORDS * self.layers;
+        for triple in words[self.round_words..end].chunks_exact_mut(TRIPLE_WORDS) {
             triple[2] = triple[0] * triple[1];
             triple[5] = triple[3] * triple[4];
         }
@@ -76,6 +113,11 @@ impl Affine {
             announced: value,
             coefficients: Vec::new(),
         }
+    }
+
+    /// EXPERIMENT (masked last proof): add a public constant.
+    pub(in crate::plonk::bitz) fn add_public(&mut self, value: F) {
+        self.announced += value;
     }
 
     pub(in crate::plonk::bitz) fn scale(&mut self, weight: F) {
@@ -206,6 +248,60 @@ impl<'a> State<'a> {
         Some(())
     }
 
+    /// EXPERIMENT (masked last proof): the product of two values that
+    /// `round_field` read. `words` holds the mask word of the left value,
+    /// the mask word of the right value, the word with the product of these
+    /// two words, and a second triple. Return the product as a form in the
+    /// mask words. The check of the first triple by the second one is the
+    /// check of `product`.
+    pub(in crate::plonk::bitz) fn multiply(
+        &mut self,
+        exchange: &mut Exchange<'_>,
+        left: &Affine,
+        right: &Affine,
+        words: [usize; TRIPLE_WORDS],
+    ) -> Option<Affine> {
+        let [a, b, c, a_alt, b_alt, c_alt] = words;
+        if self.layout.is_none() {
+            return Some(Affine::public(left.announced * right.announced));
+        }
+        // Each value must be a sent element plus its one mask word.
+        if left.coefficients != [(a, F::ONE)] || right.coefficients != [(b, F::ONE)] {
+            return None;
+        }
+        let product = Affine::check(
+            left.announced * right.announced,
+            [(a, right.announced), (b, left.announced), (c, F::ONE)],
+        );
+        let tau = exchange.scalar()?;
+        if tau == F::ZERO {
+            return None;
+        }
+        let d = exchange.field(|| {
+            let pads = self.pads.unwrap();
+            pads[a] + tau * pads[a_alt]
+        })?;
+        let e = exchange.field(|| {
+            let pads = self.pads.unwrap();
+            pads[b] + pads[b_alt]
+        })?;
+        self.checks.extend([
+            Affine::check(d, [(a, F::ONE), (a_alt, tau)]),
+            Affine::check(e, [(b, F::ONE), (b_alt, F::ONE)]),
+            Affine::check(
+                d * e,
+                [(c, F::ONE), (c_alt, tau), (a_alt, tau * e), (b_alt, d)],
+            ),
+        ]);
+        Some(product)
+    }
+
+    /// EXPERIMENT (masked last proof): add the check that a form in the
+    /// mask words has the value zero.
+    pub(in crate::plonk::bitz) fn require_zero(&mut self, check: Affine) {
+        self.checks.push(check);
+    }
+
     pub(in crate::plonk::bitz) fn finish(
         self,
         exchange: &mut Exchange<'_>,
@@ -215,7 +311,7 @@ impl<'a> State<'a> {
             return Some((claim.announced, Vec::new()));
         };
         if self.next_word != layout.round_words
-            || self.checks.len() != PRODUCT_CHECKS * layout.layers
+            || self.checks.len() != PRODUCT_CHECKS * layout.layers + layout.extra_checks
         {
             return None;
         }
@@ -240,6 +336,8 @@ mod tests {
         let layout = Layout {
             round_words: 0,
             layers: 1,
+            extra_words: 0,
+            extra_checks: 0,
         };
         let left = F::from_bits(19);
         let right = F::from_bits(37);
@@ -275,6 +373,8 @@ mod tests {
         let layout = Layout {
             round_words: 0,
             layers: 1,
+            extra_words: 0,
+            extra_checks: 0,
         };
         let mut pads = [7, 13, 0, 23, 31, 0].map(F::from_bits);
         layout.prepare(&mut pads);

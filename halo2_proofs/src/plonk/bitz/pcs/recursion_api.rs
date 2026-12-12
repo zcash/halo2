@@ -106,6 +106,35 @@ pub fn merkle_verify_paths(
     commitment::verify_paths(root, leaves, cap, positions, hashes, siblings)
 }
 
+/// EXPERIMENT (first recursion, SHA3): the Merkle leaf hash of an opened
+/// row without salt. With `sha3` it is the leaf hash of the switch `sha3l`.
+pub fn merkle_leaf_with(sha3: bool, row: &[u128]) -> [u8; 32] {
+    let row: Vec<_> = row.iter().copied().map(F::from_bits).collect();
+    commitment::TreeHashes {
+        sha3_leaves: sha3,
+        sha3_nodes: false,
+    }
+    .leaf(&row)
+}
+
+/// EXPERIMENT (first recursion, SHA3): `merkle_verify_paths` with the node
+/// hash of the switch `sha3n` when `sha3` is set.
+pub fn merkle_verify_paths_with(
+    sha3: bool,
+    root: [u8; 32],
+    leaves: usize,
+    cap: &[[u8; 32]],
+    positions: &[usize],
+    hashes: &[[u8; 32]],
+    siblings: &[[u8; 32]],
+) -> bool {
+    commitment::TreeHashes {
+        sha3_leaves: false,
+        sha3_nodes: sha3,
+    }
+    .verify_paths(root, leaves, cap, positions, hashes, siblings)
+}
+
 /// The values of the `1 << log` basis polynomials of the code at a point.
 pub fn novel_basis_at(log: usize, point: u128) -> Vec<u128> {
     NovelBasis::new(log)

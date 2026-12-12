@@ -9,11 +9,12 @@ pub(super) mod deferred;
 mod factored_sumcheck;
 mod fp64_bit_sumcheck;
 pub(super) mod fp64_proof;
-mod gf_exp;
-mod gf_rows;
+pub(super) mod gf_exp;
+pub(super) mod gf_rows;
 mod indexed_lookup;
 #[cfg(test)]
 mod indexed_lookup_tests;
+pub(super) mod keccak;
 pub(super) mod masked_pallas;
 mod proof_encoding;
 pub(super) mod recursion_api;
@@ -38,6 +39,7 @@ use self::{
     bit_sumcheck::BitChunks,
     gf_exp::{GfExpError, GfExpProof},
     gf_rows::{GfRowsError, GfRowsProof},
+    keccak::{KeccakGkrError, KeccakProof},
     sumcheck::{
         absorb, arity, check_work, combine, eq_table, grind, prove_dot, replay, sample, sample_eq,
         Round,
@@ -111,6 +113,8 @@ pub struct Proof {
     binary: Option<BinaryProof>,
     /// EXPERIMENT (GF rows): present when the circuit has product rows.
     gf_rows: Option<GfRowsProof>,
+    /// EXPERIMENT (Keccak GKR): present when the circuit has permutations.
+    keccak: Option<KeccakProof>,
     /// EXPERIMENT (exponent rows): present when the circuit has exponent rows.
     gf_exps: Option<GfExpProof>,
     opening: PairedProof,
@@ -304,22 +308,39 @@ impl Key {
     ) -> Result<Self, String> {
         let (shape, beep, binary_masks, sparse) = Self::opening_profile(&relation, profile, fp64)?;
         Self::check_final_log(profile.final_log, &beep)?;
-        // EXPERIMENT (GF rows): the product rows have no masked form. A
-        // profile that masks the bit gates must not drop them.
+        // EXPERIMENT (GF rows): the key digest and the gate claim need a
+        // binary witness. EXPERIMENT (masked last proof): a profile that
+        // masks the bit gates has masked product rows (`gf_rows/masked.rs`).
+        // They do not read a relation with separated binary columns.
         if !relation.binary.gf_rows.is_empty() {
-            if binary_masks.is_some_and(BinaryMasks::masks_circuit) {
-                return Err(GfRowsError::MaskedProfile.to_string());
-            }
-            // The key digest and the gate claim need a binary witness.
             if relation.binary.bits == 0 {
                 return Err(GfRowsError::NoWords.to_string());
             }
+            if relation.separated_binary.is_some()
+                && binary_masks.is_some_and(BinaryMasks::masks_circuit)
+            {
+                return Err(GfRowsError::MaskedProfile.to_string());
+            }
         }
-        // EXPERIMENT (exponent rows): the same rule for the exponent rows.
+        // EXPERIMENT (exponent rows), EXPERIMENT (masked last proof): the
+        // same rule for the masked exponent rows (`gf_exp/masked.rs`).
         if !relation.binary.gf_exps.is_empty()
+            && relation.separated_binary.is_some()
             && binary_masks.is_some_and(BinaryMasks::masks_circuit)
         {
             return Err(GfExpError::MaskedProfile.to_string());
+        }
+        // EXPERIMENT (Keccak GKR), EXPERIMENT (masked last proof): the
+        // same two rules for the permutations (`keccak/masked.rs`).
+        if !relation.binary.keccak.is_empty() {
+            if relation.separated_binary.is_some()
+                && binary_masks.is_some_and(BinaryMasks::masks_circuit)
+            {
+                return Err(KeccakGkrError::MaskedProfile.to_string());
+            }
+            if relation.binary.bits == 0 {
+                return Err(KeccakGkrError::NoSlots.to_string());
+            }
         }
         let digest = relation_digest(&relation);
         let factored = relation
@@ -444,12 +465,6 @@ impl Key {
         let (shape, beep, binary_masks, sparse) =
             Self::opening_profile(&self.relation, profile, None)?;
         Self::check_final_log(profile.final_log, &beep)?;
-        if self.has_gf_rows() && binary_masks.is_some_and(BinaryMasks::masks_circuit) {
-            return Err(GfRowsError::MaskedProfile.to_string());
-        }
-        if self.has_gf_exps() && binary_masks.is_some_and(BinaryMasks::masks_circuit) {
-            return Err(GfExpError::MaskedProfile.to_string());
-        }
         self.chunks = Some(Self::bit_layout(&self.relation, shape, sparse.as_ref()));
         self.sparse = sparse;
         self.shape = shape;
@@ -571,6 +586,14 @@ impl Key {
             } else if sparse.is_some() {
                 layout = layout.with_lift_shape(lift);
             }
+            // EXPERIMENT (masked last proof): the masks of our blocks.
+            // An fp64 key takes no block: its mask layout is the one of the
+            // bridge, as `Fp64Key::from_hinoki` builds it.
+            let layout = if fp64.is_some() {
+                layout
+            } else {
+                layout.with_blocks(&relation.binary)
+            };
             (rates, Some(layout.committed_words()), Some(layout))
         } else if let Some(rates) = profile.ladder.strip_prefix("beep-mask-binary:") {
             let layout = BinaryMasks::new(witness_bits, shape, false, None);
@@ -666,19 +689,32 @@ impl Key {
         self.relation.binary.bits != 0 && !self.binary_masks.is_some_and(BinaryMasks::masks_circuit)
     }
 
+    /// EXPERIMENT (masked last proof): the profile masks the bit gates.
+    /// Then the opening holds the masked form of each block that follows
+    /// the gates, and the proof holds no clear form.
+    fn masks_gates(&self) -> bool {
+        self.binary_masks.is_some_and(BinaryMasks::masks_circuit)
+    }
+
     /// EXPERIMENT (GF rows): the proof holds a product-row sumcheck.
     fn has_gf_rows(&self) -> bool {
-        !self.relation.binary.gf_rows.is_empty()
+        !self.relation.binary.gf_rows.is_empty() && !self.masks_gates()
     }
 
     /// EXPERIMENT (exponent rows): the proof holds a GKR of exponent rows.
     fn has_gf_exps(&self) -> bool {
-        !self.relation.binary.gf_exps.is_empty()
+        !self.relation.binary.gf_exps.is_empty() && !self.masks_gates()
+    }
+
+    /// EXPERIMENT (Keccak GKR): the proof holds a GKR for the permutations.
+    fn has_keccak(&self) -> bool {
+        !self.relation.binary.keccak.is_empty() && !self.masks_gates()
     }
 
     fn masked_circuit<'a>(
         &'a self,
         operands: Option<&'a [[bool; 2]]>,
+        witness: Option<&'a Packed>,
     ) -> Option<MaskedCircuit<'a>> {
         self.binary_masks
             .is_some_and(BinaryMasks::masks_circuit)
@@ -687,6 +723,7 @@ impl Key {
                 start: self.relation.binary_start,
                 separated: self.relation.separated_binary.as_ref(),
                 operands,
+                witness,
             })
     }
 
@@ -870,6 +907,20 @@ impl Key {
         } else {
             (None, None)
         };
+        // EXPERIMENT (masked last proof): the opening holds the masked
+        // blocks. It has no typed error, so check the witness here.
+        if self.masks_gates() && !self.relation.binary.gf_rows.is_empty() {
+            gf_rows::masked::check(&self.relation.binary, self.relation.binary_start, &witness)
+                .map_err(|error| error.to_string())?;
+        }
+        if self.masks_gates() && !self.relation.binary.gf_exps.is_empty() {
+            gf_exp::masked::check(&self.relation.binary, self.relation.binary_start, &witness)
+                .map_err(|error| error.to_string())?;
+        }
+        if self.masks_gates() && !self.relation.binary.keccak.is_empty() {
+            keccak::masked::check(&self.relation.binary, self.relation.binary_start, &witness)
+                .map_err(|error| error.to_string())?;
+        }
         // EXPERIMENT (GF rows): the product rows add their linear claim to
         // the claim of the bit gates. The prover reads the correct witness.
         let (gf_rows, binary_claim) = match (self.has_gf_rows(), binary_claim) {
@@ -908,6 +959,25 @@ impl Key {
                 (Some(proof), Some(claim))
             }
         };
+        // EXPERIMENT (Keccak GKR): the permutations add two linear claims,
+        // on their output bits and on their input bits, to the same claim.
+        let (keccak, binary_claim) = match (self.has_keccak(), binary_claim) {
+            (false, claim) => (None, claim),
+            (true, None) => return Err(KeccakGkrError::MaskedProfile.to_string()),
+            (true, Some(mut claim)) => {
+                let proof = KeccakProof::prove(
+                    &self.relation.binary,
+                    self.relation.binary_start,
+                    &witness,
+                    &self.shape,
+                    &mut claim,
+                    &mut transcript,
+                )
+                .map_err(|error| error.to_string())?;
+                stage("keccak gkr");
+                (Some(proof), Some(claim))
+            }
+        };
         let (weights, columns, context) = self.opening(&point, scale, &mut transcript);
         let arithmetic = ArithmeticClaim {
             rows: &weights,
@@ -923,7 +993,7 @@ impl Key {
             context,
             compact_work: self.relation.compact_opening_work(),
             binary_masks: self.binary_masks,
-            binary_circuit: self.masked_circuit(binary_operands.as_deref()),
+            binary_circuit: self.masked_circuit(binary_operands.as_deref(), Some(&witness)),
             sparse: self.sparse.as_ref(),
         }
         .prove(
@@ -936,6 +1006,8 @@ impl Key {
         )
         .ok_or("BitZ witness opening failed")?;
         stage("opening");
+        // EXPERIMENT (hash roles): the native hash work of this proof.
+        crate::plonk::bitz::sha3::meter::report();
         Ok(Proof {
             root,
             witness_binding,
@@ -946,6 +1018,7 @@ impl Key {
             binary,
             gf_rows,
             gf_exps,
+            keccak,
             opening,
             deferred: self.defers(),
             pallas_values,
@@ -970,6 +1043,7 @@ impl Key {
         if !self.accepts_instance(instance)
             || self.ordinary_binary_proof() != proof.binary.is_some()
             || self.has_gf_rows() != proof.gf_rows.is_some()
+            || self.has_keccak() != proof.keccak.is_some()
             || self.has_gf_exps() != proof.gf_exps.is_some()
         {
             return None;
@@ -1052,6 +1126,22 @@ impl Key {
                 Some(claim)
             }
         };
+        // EXPERIMENT (Keccak GKR): the counters have a phase for this.
+        let binary_claim = match (&proof.keccak, binary_claim) {
+            (None, claim) => claim,
+            (Some(_), None) => return None,
+            (Some(keccak), Some(mut claim)) => {
+                counters::phase(Phase::Keccak);
+                keccak.verify(
+                    &self.relation.binary,
+                    self.relation.binary_start,
+                    &self.shape,
+                    &mut claim,
+                    &mut transcript,
+                )?;
+                Some(claim)
+            }
+        };
         counters::phase(Phase::Lift);
         let (weights, columns, context) = self.opening(&point, scale, &mut transcript);
         let arithmetic = ArithmeticClaim {
@@ -1068,7 +1158,7 @@ impl Key {
             context,
             compact_work: self.relation.compact_opening_work(),
             binary_masks: self.binary_masks,
-            binary_circuit: self.masked_circuit(None),
+            binary_circuit: self.masked_circuit(None, None),
             sparse: self.sparse.as_ref(),
         }
         .verify(&arithmetic, binary_claim, &proof.opening)

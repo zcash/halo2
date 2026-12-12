@@ -94,6 +94,15 @@ impl BitChunks {
         }
     }
 
+    /// EXPERIMENT (Pallas fold): the bit interval, the slot and the basis
+    /// of each word. Empty for a table of intervals with no Pallas slots.
+    pub(super) fn words(&self) -> impl Iterator<Item = (WordShape, usize, Fp)> + '_ {
+        self.words
+            .iter()
+            .zip(&self.pallas_bases)
+            .map(|(&word, &(slot, basis))| (word, slot, basis))
+    }
+
     pub(super) fn word_weights(&self, slots: &[Fp]) -> Vec<Fp> {
         debug_assert_eq!(self.pallas_bases.len(), self.words.len());
         (&self.pallas_bases)

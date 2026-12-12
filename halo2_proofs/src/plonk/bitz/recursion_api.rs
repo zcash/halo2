@@ -35,6 +35,15 @@ impl NativeTranscript {
         Self(Blake3Transcript::with_mode(domain, true))
     }
 
+    /// EXPERIMENT (hash roles): a transcript as one Keccak sponge (switch
+    /// `sha3t`) with the given domain string.
+    pub fn sponge(domain: &str) -> Self {
+        Self(Blake3Transcript::with_kind(
+            domain,
+            crate::plonk::bitz::transcript::Kind::Sponge,
+        ))
+    }
+
     /// Draw the bits of a query position.
     pub fn position(&mut self) -> usize {
         self.0.position()

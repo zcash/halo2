@@ -3,6 +3,10 @@
 use super::{
     binary_field::F128,
     counters::{self, Event, Hash, Stream},
+    sha3::{
+        meter::{self, Work},
+        Sponge,
+    },
 };
 
 #[cfg(all(
@@ -25,6 +29,17 @@ enum Mode {
     Running(blake3::Hasher),
     /// EXPERIMENT (recursion transcript): a chained state of 32 bytes.
     Chained(Box<Chain>),
+    /// EXPERIMENT (hash roles): one Keccak sponge, with the step format of
+    /// the chained state.
+    Sponge(Box<Sponge>),
+}
+
+/// EXPERIMENT (hash roles): the format of a transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Running,
+    Chained,
+    Sponge,
 }
 
 /// EXPERIMENT (recursion transcript, switch `rtx`): a transcript with a
@@ -251,8 +266,27 @@ impl Blake3Transcript {
         }
     }
 
+    /// EXPERIMENT (hash roles): a transcript of the given format.
+    pub(super) fn with_kind(domain: &str, kind: Kind) -> Self {
+        match kind {
+            Kind::Running => Self::with_domain(domain),
+            Kind::Chained => Self::with_mode(domain, true),
+            Kind::Sponge => Self(Mode::Sponge(Box::new(Sponge::new(domain))), Stream::new()),
+        }
+    }
+
+    /// EXPERIMENT (hash roles): the circuit transcript of the given format.
+    pub(super) fn circuit_kind(kind: Kind) -> Self {
+        match kind {
+            Kind::Sponge => Self::with_kind(CIRCUIT_DOMAIN, kind),
+            Kind::Running | Kind::Chained => Self::circuit(kind == Kind::Chained),
+        }
+    }
+
+    /// The transcript has the step format: a work check is a part of the
+    /// step that absorbs the nonce. The sponge has this format too.
     pub(super) fn is_chained(&self) -> bool {
-        matches!(self.0, Mode::Chained(_))
+        matches!(self.0, Mode::Chained(_) | Mode::Sponge(_))
     }
 
     pub(super) fn absorb_slice(&mut self, message: &[u8]) {
@@ -267,6 +301,7 @@ impl Blake3Transcript {
                     .update(message);
             }
             Mode::Chained(chain) => chain.absorb(message),
+            Mode::Sponge(sponge) => sponge.absorb(message),
         }
     }
 
@@ -285,6 +320,7 @@ impl Blake3Transcript {
                 self.1.absorb(Hash::Transcript, bytes.len());
             }
             Mode::Chained(chain) => chain.squeeze(bytes),
+            Mode::Sponge(sponge) => sponge.squeeze(bytes),
         }
     }
 
@@ -322,9 +358,18 @@ impl Blake3Transcript {
     }
 
     pub(super) fn grind(&mut self, bits: u32) -> u64 {
+        // EXPERIMENT (hash roles): count the tries and the time for the trace.
+        let start = std::time::Instant::now();
+        let nonce = self.search(bits);
+        meter::add(Work::Grinds, 1, nonce + 1, start);
+        nonce
+    }
+
+    fn search(&mut self, bits: u32) -> u64 {
         let hasher = match &mut self.0 {
             Mode::Running(hasher) => hasher,
             Mode::Chained(chain) => return chain.grind(bits),
+            Mode::Sponge(sponge) => return sponge.grind(bits),
         };
         let digest = hasher.finalize();
         let seed = Self::work_seed(digest.as_bytes(), bits);
@@ -357,6 +402,7 @@ impl Blake3Transcript {
         let hasher = match &mut self.0 {
             Mode::Running(hasher) => hasher,
             Mode::Chained(chain) => return chain.check_work(nonce, bits).then_some(()),
+            Mode::Sponge(sponge) => return sponge.check_work(nonce, bits).then_some(()),
         };
         // The digest of the transcript, then one hash of the digest, the
         // bit count and the nonce.
