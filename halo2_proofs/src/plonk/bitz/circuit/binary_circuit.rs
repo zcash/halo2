@@ -1,9 +1,16 @@
 //! Binary circuits built from affine forms and quadratic gates over bits.
 
-use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::BuildHasher,
+    num::NonZeroU64,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use ff::PrimeField;
 use pasta_curves::Fp;
+use smallvec::{smallvec, SmallVec};
 
 use super::layout::CellAddress;
 
@@ -17,17 +24,19 @@ pub(crate) enum Wire {
     Derived(u32),
 }
 
+/// Most forms have one or two wires, so they need no heap allocation. A
+/// `SmallVec` hashes and compares as its slice, as a `Vec` does.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 struct AffineBuilder {
     constant: bool,
-    wires: Vec<Wire>,
+    wires: SmallVec<[Wire; 2]>,
 }
 
 impl AffineBuilder {
     fn bit(wire: Wire) -> Self {
         Self {
             constant: false,
-            wires: vec![wire],
+            wires: smallvec![wire],
         }
     }
 
@@ -64,7 +73,23 @@ impl Affine {
 #[derive(Clone, Debug, Default)]
 pub struct BinaryWire {
     value: AffineBuilder,
-    owner: Option<Arc<()>>,
+    owner: Option<Owner>,
+}
+
+/// The identity of one builder. Each builder takes a new number from a
+/// process-wide counter, so two builders never share one. A clone of a wire
+/// copies the number and touches no shared count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Owner(NonZeroU64);
+
+impl Default for Owner {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        // The counter starts at one, and a process makes far fewer than
+        // 2^64 builders, so the number is not zero.
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(NonZeroU64::new(number).expect("builder numbers do not wrap"))
+    }
 }
 
 impl BinaryWire {
@@ -73,7 +98,7 @@ impl BinaryWire {
         Self {
             value: AffineBuilder {
                 constant: value,
-                wires: Vec::new(),
+                wires: SmallVec::new(),
             },
             owner: None,
         }
@@ -86,14 +111,14 @@ impl BinaryWire {
 
     /// XOR two affine expressions without allocating a gate.
     pub fn xor(self, rhs: &Self) -> Result<Self, &'static str> {
-        if let (Some(left), Some(right)) = (&self.owner, &rhs.owner) {
-            if !Arc::ptr_eq(left, right) {
+        if let (Some(left), Some(right)) = (self.owner, rhs.owner) {
+            if left != right {
                 return Err("binary wire belongs to another builder");
             }
         }
         Ok(Self {
             value: self.value.xor(&rhs.value),
-            owner: self.owner.or_else(|| rhs.owner.clone()),
+            owner: self.owner.or(rhs.owner),
         })
     }
 }
@@ -136,7 +161,7 @@ pub struct BinaryCircuit {
 }
 
 impl BinaryCircuit {
-    fn store_wires(&mut self, wires: Vec<Wire>) -> Range<usize> {
+    fn store_wires(&mut self, wires: impl IntoIterator<Item = Wire>) -> Range<usize> {
         let start = self.wire_offsets.len();
         self.wire_offsets.extend(wires);
         start..self.wire_offsets.len()
@@ -322,7 +347,7 @@ impl BinaryCircuit {
 #[derive(Debug, Default)]
 pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
-    owner: Arc<()>,
+    owner: Owner,
     shared_forms: HashMap<u64, Range<usize>>,
     fold_constants: bool,
     word_addition_budgets: [usize; 2],
@@ -402,10 +427,8 @@ impl BinaryCircuitBuilder {
 
     /// Check that a wire belongs to this builder or is a shared constant.
     pub fn validate(&self, wire: &BinaryWire) -> Result<(), &'static str> {
-        if let Some(owner) = &wire.owner {
-            if !Arc::ptr_eq(owner, &self.owner) {
-                return Err("binary wire belongs to another builder");
-            }
+        if wire.owner.is_some_and(|owner| owner != self.owner) {
+            return Err("binary wire belongs to another builder");
         }
         if wire.value.wires.iter().any(|&wire| match wire {
             Wire::Witness(slot) => slot as usize >= self.circuit.bits,
@@ -433,7 +456,7 @@ impl BinaryCircuitBuilder {
     fn wire(&self, slot: u32) -> BinaryWire {
         BinaryWire {
             value: AffineBuilder::bit(Wire::Witness(slot)),
-            owner: Some(self.owner.clone()),
+            owner: Some(self.owner),
         }
     }
 
@@ -470,7 +493,7 @@ impl BinaryCircuitBuilder {
         self.circuit.derived.push(affine);
         Ok(BinaryWire {
             value: AffineBuilder::bit(Wire::Derived(index)),
-            owner: Some(self.owner.clone()),
+            owner: Some(self.owner),
         })
     }
 
@@ -585,6 +608,27 @@ impl BinaryCircuitBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wire keeps the size it had with a `Vec` of wires and an
+    /// `Option<Arc<()>>`: the builders hold many wires.
+    #[test]
+    fn a_wire_has_forty_bytes() {
+        assert_eq!(size_of::<Option<Owner>>(), 8);
+        assert_eq!(size_of::<AffineBuilder>(), 32);
+        assert_eq!(size_of::<BinaryWire>(), 40);
+    }
+
+    #[test]
+    fn wires_of_two_builders_do_not_mix() {
+        let mut first = BinaryCircuitBuilder::new();
+        let mut second = BinaryCircuitBuilder::new();
+        let a = first.input().unwrap();
+        let b = second.input().unwrap();
+        assert!(first.xor(&a, &b).is_err());
+        assert!(a.clone().xor(&b).is_err());
+        assert!(second.and(&a, &b).is_err());
+        assert!(first.xor(&a, &BinaryWire::constant(true)).is_ok());
+    }
 
     #[test]
     fn shares_translated_lists_with_committed_and_derived_wires() {
