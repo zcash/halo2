@@ -202,7 +202,9 @@ integer-fold witness trees use the original grid.
 
 The `beep-mask-pallas-compact:` profile uses the same transcript masks and
 a compact BEEP embedding. It adds a scaled pad to each occupied word and
-stores each of the 2,048 pads at an anchor in the same message. The verifier
+stores each of the 2,048 pads at an anchor in the same message. The mixer
+covers every word of each final-fold block that holds data, so the final
+message never leaves a data word under a single pad. The verifier
 extends the opening weights to cancel the pad contributions. The proof
 carries the public mixer seed, which is bound into the transcript before
 the circuit reductions. Salted commitments encode one coset at a time and
