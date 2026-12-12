@@ -24,10 +24,13 @@ rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
 [dependencies]
 arrayvec.workspace = true
 bitvec.workspace = true
+blake2b_simd = { workspace = true, optional = true }
+blake3.workspace = true
 ff.workspace = true
 group.workspace = true
 halo2_poseidon.workspace = true
 halo2_proofs.workspace = true
+num-bigint.workspace = true
 pasta_curves.workspace = true
 proptest = { workspace = true, optional = true }
 rand.workspace = true
@@ -39,6 +42,7 @@ uint.workspace = true
 plotters = { workspace = true, optional = true }
 
 [dev-dependencies]
+blake2b_simd.workspace = true
 criterion.workspace = true
 halo2_poseidon = { workspace = true, features = ["test-dependencies"] }
 halo2_proofs = { workspace = true, features = ["unstable-circuit-fixtures"] }
@@ -74,6 +78,7 @@ nightly = [
     "beta",
     "halo2_proofs/nightly",
 ]
+unstable-plonk-bitz = ["dep:blake2b_simd", "halo2_proofs/unstable-plonk-bitz"]
 # Add flags for in-development features above this line.
 
 [[bench]]
