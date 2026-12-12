@@ -25,7 +25,20 @@ pub trait CondSwapInstructions<F: Field>: UtilitiesInstructions<F> {
         layouter: impl Layouter<F>,
         pair: (Self::Var, Value<F>),
         swap: Value<bool>,
-    ) -> Result<(Self::Var, Self::Var), Error>;
+    ) -> Result<(Self::Var, Self::Var), Error> {
+        self.swap_with_witnesses(layouter, pair, swap)
+            .map(|(swapped, _)| swapped)
+    }
+
+    #[allow(clippy::type_complexity)]
+    /// As [`CondSwapInstructions::swap`], and also returns the two values it
+    /// witnesses: the second element of the pair, and the `swap` flag.
+    fn swap_with_witnesses(
+        &self,
+        layouter: impl Layouter<F>,
+        pair: (Self::Var, Value<F>),
+        swap: Value<bool>,
+    ) -> Result<((Self::Var, Self::Var), (Self::Var, Self::Var)), Error>;
 
     /// Given an input `(choice, left, right)` where `choice` is a boolean flag,
     /// returns `left` if `choice` is not set and `right` if `choice` is set.
@@ -82,12 +95,12 @@ impl<F: Field> UtilitiesInstructions<F> for CondSwapChip<F> {
 
 impl<F: PrimeField> CondSwapInstructions<F> for CondSwapChip<F> {
     #[allow(clippy::type_complexity)]
-    fn swap(
+    fn swap_with_witnesses(
         &self,
         mut layouter: impl Layouter<F>,
         pair: (Self::Var, Value<F>),
         swap: Value<bool>,
-    ) -> Result<(Self::Var, Self::Var), Error> {
+    ) -> Result<((Self::Var, Self::Var), (Self::Var, Self::Var)), Error> {
         let config = self.config();
 
         layouter.assign_region(
@@ -104,7 +117,7 @@ impl<F: PrimeField> CondSwapInstructions<F> for CondSwapChip<F> {
 
                 // Witness `swap` value
                 let swap_val = swap.map(|swap| F::from(swap as u64));
-                region.assign_advice(|| "swap", config.swap, 0, || swap_val)?;
+                let swap_flag = region.assign_advice(|| "swap", config.swap, 0, || swap_val)?;
 
                 // Conditionally swap a
                 let a_swapped = {
@@ -128,8 +141,8 @@ impl<F: PrimeField> CondSwapInstructions<F> for CondSwapChip<F> {
                     region.assign_advice(|| "b_swapped", config.b_swapped, 0, || b_swapped)?
                 };
 
-                // Return swapped pair
-                Ok((a_swapped, b_swapped))
+                // Return swapped pair, and the witnessed element and flag.
+                Ok(((a_swapped, b_swapped), (b, swap_flag)))
             },
         )
     }
