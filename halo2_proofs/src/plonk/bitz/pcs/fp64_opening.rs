@@ -632,6 +632,7 @@ mod tests {
             wire: Wire::new(),
             compact_work: false,
             gkr_coefficients: false,
+            silent_work: false,
         };
         let factors = congruence(
             &mut exchange,

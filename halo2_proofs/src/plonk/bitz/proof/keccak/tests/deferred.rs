@@ -449,6 +449,12 @@ fn the_proofs_and_folds_have_the_bytes_of_the_base() {
 /// EXPERIMENT (engineering pass): a masked proof (the profile of the last
 /// proof of a note line) with fixed seeds has the bytes of the base
 /// `e2410bfb` (run there with the same test).
+///
+/// EXPERIMENT (published proof size): the digest is the digest of
+/// `933353fa`. Upstream commit `3e6f717d` changed the compact mask, so the
+/// digest of `e2410bfb` (`68ea55ea...`) no longer applies. The switches
+/// `shortwork` and `padbatch` are off here: the bytes of a profile without
+/// them did not change.
 #[test]
 fn a_masked_proof_has_the_bytes_of_the_base() {
     let proven = mixed(21)
@@ -462,6 +468,39 @@ fn a_masked_proof_has_the_bytes_of_the_base() {
     eprintln!("PIN {digest}");
     assert_eq!(
         digest,
-        "68ea55ea935f555c488152e0bdfb9a4c2f87fef464e4f23bd183fc95a2280231"
+        "9eaeae54ab64b44c9d81c61caeb0b8a6b7b41274b1a625355ebd2cc073e43f94"
     );
+}
+
+/// EXPERIMENT (review of the published proof size): the statement of the
+/// pinned proof with each of the three switches, and with the three
+/// together. Each key proves and verifies (`round_trip` also refuses a
+/// wrong public word). The frame of a key holds its switches, so no key
+/// accepts the proof of another key.
+#[test]
+fn review_each_switch_has_its_own_proofs() {
+    let base = "beep-mask-pallas-compact:6-8+third=4/8";
+    let ladders = [
+        String::from(base),
+        format!("{base}+shortwork"),
+        format!("{base}+padbatch"),
+        format!("{base}+livesums"),
+        format!("{base}+shortwork+padbatch+livesums"),
+    ];
+    let keys: Vec<_> = ladders
+        .iter()
+        .map(|ladder| mixed(21).key(ladder).unwrap())
+        .collect();
+    let proofs: Vec<_> = keys.iter().map(Proven::round_trip).collect();
+    for (ladder, bytes) in ladders.iter().zip(&proofs) {
+        eprintln!("REVIEW {ladder}: {} bytes", bytes.len());
+    }
+    for (i, proven) in keys.iter().enumerate() {
+        for (j, bytes) in proofs.iter().enumerate() {
+            let accepted = Proof::from_bytes(&proven.key, bytes)
+                .map(|proof| proven.verify(&proof))
+                .unwrap_or(false);
+            assert_eq!(accepted, i == j, "key {i}, proof {j}");
+        }
+    }
 }

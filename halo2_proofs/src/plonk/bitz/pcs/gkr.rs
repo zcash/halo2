@@ -1440,6 +1440,7 @@ mod tests {
                     wire,
                     compact_work: false,
                     gkr_coefficients,
+                    silent_work: false,
                 };
                 let claim = q0 + y * (q1 + q2);
                 // The prover has q(1) when y is zero, q(0) otherwise.
@@ -1506,6 +1507,7 @@ mod tests {
             wire: super::super::Wire::new(),
             compact_work: true,
             gkr_coefficients,
+            silent_work: false,
         };
         let lane_log = shape.columns_log + FOLD_LOG;
         let challenge = exchange.challenge(lane_log).unwrap();

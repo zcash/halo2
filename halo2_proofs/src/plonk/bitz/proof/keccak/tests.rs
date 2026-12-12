@@ -25,6 +25,8 @@ use crate::{
 mod deferred;
 /// EXPERIMENT (masked last proof): tests of the masked Keccak GKR.
 mod masked;
+/// EXPERIMENT (review of the masked prover): proofs with fixed seeds.
+mod review;
 
 thread_local! {
     /// What the next proofs of this thread do with a broken permutation.

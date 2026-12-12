@@ -32,6 +32,14 @@ pub(in crate::plonk::bitz) struct Layout {
     carry_bits: usize,
     pallas_rounds: usize,
     pallas_arithmetic: Option<masked_pallas::Layout>,
+    /// EXPERIMENT (published proof size): the masked GKR of the product
+    /// trees checks the products of its pads in one batch.
+    batched_pads: bool,
+    /// EXPERIMENT (published proof size, `livesums`): the number of
+    /// columns of the lift that hold a live block. The sums of the other
+    /// columns are zero for each witness. The proof does not hold them,
+    /// and their pad words are zero.
+    live_columns: Option<usize>,
 }
 
 impl Layout {
@@ -66,6 +74,8 @@ impl Layout {
             carry_bits,
             pallas_rounds,
             pallas_arithmetic,
+            batched_pads: false,
+            live_columns: None,
         };
         // The Pallas sumchecks and witness product trees use the original
         // witness grid. Only the binary opening needs room for the extra pads.
@@ -73,6 +83,31 @@ impl Layout {
         let opening_log = shape.log_bits().max(word_log + PACKING_LOG);
         layout.opening_shape = Shape::new(shape.log_rows(), opening_log - shape.log_rows())?;
         (layout.aux_bits() <= WORD_BITS).then_some(layout)
+    }
+
+    /// EXPERIMENT (published proof size): the same layout with the batched
+    /// form of the masked GKR.
+    pub(in crate::plonk::bitz) fn with_batched_pads(self) -> Self {
+        Self {
+            batched_pads: true,
+            ..self
+        }
+    }
+
+    /// EXPERIMENT (published proof size): the same layout for a lift whose
+    /// first `live` columns hold the live blocks.
+    pub(in crate::plonk::bitz) fn with_live_columns(self, live: usize) -> Self {
+        Self {
+            live_columns: Some(live),
+            ..self
+        }
+    }
+
+    /// Tell if the proof holds the masked sum `index`. Sum `index` is the
+    /// sum of digit `index / columns` of column `index % columns`.
+    fn sends(self, index: usize) -> bool {
+        let columns = self.folds / ARITHMETIC_FOLDS;
+        self.live_columns.is_none_or(|live| index % columns < live)
     }
 
     pub(in crate::plonk::bitz) fn opening_shape(self) -> Shape {
@@ -125,6 +160,15 @@ impl Layout {
     }
 
     pub(super) fn gkr_layout(self, shape: Shape) -> gkr::MaskLayout {
+        let layout = self.plain_gkr_layout(shape);
+        if self.batched_pads {
+            layout.batched()
+        } else {
+            layout
+        }
+    }
+
+    fn plain_gkr_layout(self, shape: Shape) -> gkr::MaskLayout {
         if self.joins_trees(shape) {
             // One new top layer over the column and limb coordinates, plus
             // one branch coordinate in each of the original witness layers.
@@ -154,8 +198,18 @@ impl Layout {
         let pads = beep::random_fields(field_count + self.pallas_words() * 4)?;
         let (folds, pallas) = pads.split_at(field_count);
         let (fold_output, pallas_output) = output.split_at_mut(2 * field_count);
-        for (&pad, word) in folds.iter().zip(fold_output.chunks_exact_mut(2)) {
-            let bits = pad.bits();
+        for (index, (&pad, word)) in folds
+            .iter()
+            .zip(fold_output.chunks_exact_mut(2))
+            .enumerate()
+        {
+            // A sum that the proof does not hold has the pad zero. The
+            // last word is the pad of the carries.
+            let bits = if index < self.folds && !self.sends(index) {
+                0
+            } else {
+                pad.bits()
+            };
             word.copy_from_slice(&[bits as u64, (bits >> 64) as u64]);
         }
         let mut fields: Vec<_> = pallas
@@ -291,6 +345,14 @@ pub(super) fn reduce(
     let sum_mask = (1u128 << layout.fold_bits) - 1;
     let mut announced = Vec::with_capacity(layout.folds);
     for i in 0..layout.folds {
+        // EXPERIMENT (published proof size): a column without a live block
+        // has no bit, so its sums are zero. The verifier takes the masked
+        // sum zero. The product tree of this lane then has the root one
+        // only if each pad bit of the lane is zero.
+        if !layout.sends(i) {
+            announced.push(0);
+            continue;
+        }
         let encoded = exchange.integer(wire_bytes(layout.fold_bits), || {
             let column = i % shape.columns();
             let fold = i / shape.columns();
@@ -301,6 +363,18 @@ pub(super) fn reduce(
             return None;
         }
         announced.push(encoded);
+    }
+    // EXPERIMENT (published proof size): the bytes of each part.
+    let mut marked = 0;
+    super::size_mark(exchange, &mut marked, "lift_masked_folds");
+    if super::size_census() && prover.is_some() {
+        eprintln!(
+            "lift_census columns={} rows_log={} folds={} fold_bits={} joined={join}",
+            shape.columns(),
+            shape.log_rows(),
+            layout.folds,
+            layout.fold_bits
+        );
     }
     let coefficients = recomposition_coefficients(
         layout,
@@ -357,6 +431,7 @@ pub(super) fn reduce(
             &mut padding_weights,
         )?
     };
+    super::size_mark(exchange, &mut marked, "lift_carries_and_product_trees");
     let mut claim = row_claim(shape, &images, &product.data_point, product.target)?;
     // The data tree sees zeros at the mask addresses. Cancel the data
     // weights there before opening against the version that holds the pads.

@@ -27,6 +27,7 @@ impl<'a> NativeExchange<'a> {
             compact_work,
             // The gadgets follow the round format of the default profile.
             gkr_coefficients: false,
+            silent_work: false,
         })
     }
 
@@ -38,6 +39,7 @@ impl<'a> NativeExchange<'a> {
             compact_work,
             // The gadgets follow the round format of the default profile.
             gkr_coefficients: false,
+            silent_work: false,
         })
     }
 

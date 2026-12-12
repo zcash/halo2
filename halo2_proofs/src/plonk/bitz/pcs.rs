@@ -622,6 +622,20 @@ impl BinaryMasks {
         self
     }
 
+    /// EXPERIMENT (published proof size, `padbatch`): each block checks the
+    /// products of its pads in one batch. Call this after `with_blocks`.
+    pub(super) fn with_batched_pads(mut self) -> Self {
+        self.private_folds = self
+            .private_folds
+            .map(masked_pallas_folds::Layout::with_batched_pads);
+        self.gkr = self.gkr.map(gkr::MaskLayout::batched);
+        self.circuit = self.circuit.map(CircuitMasks::batched);
+        self.rows = self.rows.map(CircuitMasks::batched);
+        self.exps = self.exps.map(CircuitMasks::batched);
+        self.keccak = self.keccak.map(|layout| layout.batched());
+        self
+    }
+
     /// EXPERIMENT (sparse lift): the masked GKR runs on the grid of the lift.
     pub(super) fn with_lift_shape(mut self, lift: Shape) -> Self {
         self.gkr = self.gkr.map(|_| gkr::MaskLayout::new(lift));
@@ -814,6 +828,8 @@ impl Opening<'_> {
         let mut claim = super::proof::binary_sumcheck::masked_circuit(
             exchange, circuit, &shape, gates, prover, lazy,
         )?;
+        let mut marked = 0;
+        size_mark(exchange, &mut marked, "masked_gates");
         let mut coefficients = vec![F::ZERO; layout.gkr_words()];
         coefficients.append(&mut claim.mask_weights);
         // EXPERIMENT (masked last proof): each block that follows the bit
@@ -835,6 +851,7 @@ impl Opening<'_> {
                 exchange, circuit, &shape, rows, prover, &mut claim,
             )?);
             start += rows.words();
+            size_mark(exchange, &mut marked, "masked_product_rows");
         }
         if let Some(exps) = layout.exps {
             let prover = circuit
@@ -844,6 +861,7 @@ impl Opening<'_> {
                 exchange, circuit, &shape, exps, prover, &mut claim,
             )?);
             start += exps.words();
+            size_mark(exchange, &mut marked, "masked_exponent_rows");
         }
         if let Some(keccak) = layout.keccak {
             let prover = circuit
@@ -852,6 +870,7 @@ impl Opening<'_> {
             coefficients.extend(super::proof::keccak::masked::reduce(
                 exchange, circuit, &shape, keccak, prover, &mut claim,
             )?);
+            size_mark(exchange, &mut marked, "masked_keccak");
         }
         claim.mask_weights = coefficients;
         Some(Some(claim))
@@ -889,6 +908,7 @@ impl Opening<'_> {
             wire,
             compact_work: self.compact_work,
             gkr_coefficients: self.policy.gkr_coefficients(),
+            silent_work: self.policy.short_work(),
         }
     }
 
@@ -991,10 +1011,19 @@ impl Opening<'_> {
         let mut exp_mark = stage_marker();
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::new());
         opening.absorb_reduction(&reduction, link);
+        // EXPERIMENT (query bounds): the bytes of each part, for a measurement.
+        let mut marked = 0;
+        if size_census() {
+            eprintln!(
+                "opening_census part=lift_reduction bytes={}",
+                reduction.len()
+            );
+        }
         let binary = self
             .masked_binary_claim(&mut opening, committed.binary_masks.as_deref())?
             .or(binary);
         exp_mark("binary gates (masked)");
+        size_mark(&opening, &mut marked, "masked_gates_and_blocks_total");
         let claim = match self.sparse {
             Some(lift) => lift.batch(&mut opening, self.opening_shape(), arithmetic, binary)?,
             None => batch(&mut opening, arithmetic, binary),
@@ -1022,6 +1051,7 @@ impl Opening<'_> {
             )?,
         };
         exp_mark("ring switch");
+        size_mark(&opening, &mut marked, "batch_and_ring_switch");
         let claim = PackedClaim {
             root: self.root.0,
             binding: self.binding,
@@ -1138,6 +1168,21 @@ impl Opening<'_> {
     }
 }
 
+/// EXPERIMENT (query bounds): the prover prints the bytes of each part of
+/// a proof when the variable `HALO2_BITZ_SIZE_CENSUS` is set.
+fn size_census() -> bool {
+    std::env::var_os("HALO2_BITZ_SIZE_CENSUS").is_some()
+}
+
+/// EXPERIMENT (query bounds): print the bytes that the prover wrote since
+/// the last mark, as the size of the part `name`.
+fn size_mark(exchange: &Exchange<'_>, marked: &mut usize, name: &str) {
+    if let (true, Wire::Prove(bytes)) = (size_census(), &exchange.wire) {
+        eprintln!("opening_census part={name} bytes={}", bytes.len() - *marked);
+        *marked = bytes.len();
+    }
+}
+
 /// EXPERIMENT: print the time of each part of the opening when
 /// `HALO2_FULL_BITZ_TRACE` is set. Each call starts the next part.
 fn stage_marker() -> impl FnMut(&str) {
@@ -1206,7 +1251,17 @@ pub(super) struct Exchange<'a> {
     compact_work: bool,
     /// EXPERIMENT (verifier prep, A2): a GKR round sends two coefficients.
     gkr_coefficients: bool,
+    /// EXPERIMENT (published proof size, `shortwork`): a challenge with
+    /// work of `SILENT_WORK_BITS` or less sends no nonce. Each side takes
+    /// the least valid nonce. Each other challenge sends two bytes.
+    silent_work: bool,
 }
+
+/// EXPERIMENT (published proof size): the largest work, in bits, whose
+/// nonce the verifier searches itself. The search takes `2^bits` hashes on
+/// average. At this size each transcript kind searches the nonces in
+/// rising order, so the first hit is the least nonce.
+const SILENT_WORK_BITS: u32 = 3;
 
 impl Exchange<'_> {
     fn message<const LEN: usize>(
@@ -1261,10 +1316,26 @@ impl Exchange<'_> {
         // Match the previous opening's local work for a challenge block.
         // The optimistic algebraic term is bounded by 3k / 2^128.
         let bits = (3 * coordinates - 1).ilog2() + 1;
+        self.work(bits)?;
+        Some(self.transcript.fields(coordinates))
+    }
+
+    /// Do (prover) or check (verifier) the work of `bits` bits before a
+    /// challenge.
+    fn work(&mut self, bits: u32) -> Option<()> {
+        // EXPERIMENT (published proof size): no nonce on the wire. The
+        // search absorbs the least valid nonce on each side. The verifier
+        // accepts one nonce where it accepted each valid nonce before, and
+        // a prover still pays the search before it sees the challenge.
+        if self.silent_work && bits <= SILENT_WORK_BITS {
+            self.transcript.grind(bits);
+            return Some(());
+        }
+        let compact = self.compact_work || self.silent_work;
         match &mut self.wire {
             Wire::Prove(bytes) => {
                 let nonce = self.transcript.grind(bits);
-                if self.compact_work {
+                if compact {
                     // The local challenge work is small enough for a u16 nonce.
                     // The transcript still absorbs the nonce as a u64.
                     bytes.extend_from_slice(&u16::try_from(nonce).ok()?.to_le_bytes());
@@ -1273,7 +1344,7 @@ impl Exchange<'_> {
                 }
             }
             Wire::Verify(bytes) => {
-                let nonce = if self.compact_work {
+                let nonce = if compact {
                     let (nonce, rest) = bytes.split_at_checked(2)?;
                     *bytes = rest;
                     u64::from(u16::from_le_bytes(nonce.try_into().ok()?))
@@ -1285,11 +1356,20 @@ impl Exchange<'_> {
                 self.transcript.check_work(nonce, bits)?;
             }
         };
-        Some(self.transcript.fields(coordinates))
+        Some(())
     }
 
     pub(super) fn scalar(&mut self) -> Option<F> {
         Some(self.challenge(1)?[0])
+    }
+
+    /// EXPERIMENT (published proof size): a challenge for an identity of
+    /// two polynomials of degree `degree` or less. The algebraic term is
+    /// `degree / 2^128`, and the work before the challenge has the bits of
+    /// `degree`.
+    pub(super) fn point_for_degree(&mut self, degree: usize) -> Option<F> {
+        self.work(degree.max(2).next_power_of_two().ilog2())?;
+        Some(self.transcript.fields(1)[0])
     }
 
     fn into_bytes(self) -> Vec<u8> {
@@ -1339,6 +1419,7 @@ impl<'a> Exchange<'a> {
             wire: proof.map_or_else(Wire::new, Wire::Verify),
             compact_work: false,
             gkr_coefficients: false,
+            silent_work: false,
         }
     }
 
@@ -1484,6 +1565,7 @@ mod opening_tests {
             wire: Wire::new(),
             compact_work: false,
             gkr_coefficients: false,
+            silent_work: false,
         };
         assert_eq!(exchange.challenge(0), Some(Vec::new()));
         assert!(exchange.into_bytes().is_empty());
@@ -1828,22 +1910,31 @@ mod opening_tests {
     /// folds, for joined product trees and for separate product trees.
     #[test]
     fn sparse_lift_opens_the_read_blocks_with_private_folds() {
-        check_sparse_private_opening(11, true);
-        check_sparse_private_opening(7, false);
+        check_sparse_private_opening(11, true, false);
+        check_sparse_private_opening(7, false, false);
+        // EXPERIMENT (published proof size): the proof holds the sums of
+        // the live columns only. The grids have 5 live blocks in 8 columns
+        // and 10 live blocks in 16 columns.
+        check_sparse_private_opening(11, true, true);
+        check_sparse_private_opening(7, false, true);
     }
 
-    fn check_sparse_private_opening(block_log: usize, joined: bool) {
+    fn check_sparse_private_opening(block_log: usize, joined: bool, live_sums: bool) {
         const WORDS: usize = 600;
         let shape = Shape::new(13, 5).unwrap();
         let bits = WORDS << PACKING_LOG;
-        // The last slot is in the block where the pads start.
-        let slots = [
+        // The last slot is in the block where the pads start. The slot at
+        // 20000 gives a grid with columns that hold no block.
+        let mut slots = vec![
             (100, 300),
             (5000, 64),
             (70000, 255),
             (70255, 3),
             (76700, 64),
         ];
+        if live_sums {
+            slots.insert(2, (20000, 10));
+        }
         let lift = SparseLift::new(shape, slots.into_iter(), |grid| {
             grid.log_rows() == block_log
         })
@@ -1854,6 +1945,12 @@ mod opening_tests {
                 .unwrap();
         assert_eq!(private.joins_trees(grid), joined);
         assert_eq!(lift.compact_bit(bits).is_some(), block_log == 11);
+        let private = if live_sums {
+            assert!(lift.blocks() < grid.columns());
+            private.with_live_columns(lift.blocks())
+        } else {
+            private
+        };
         let binary_masks =
             BinaryMasks::new(bits, shape, true, None).with_private_folds(private, grid);
         let opening_shape = private.opening_shape();
@@ -1974,5 +2071,358 @@ mod opening_tests {
         unread.words[30000 / 64] ^= 1 << (30000 % 64);
         assert_eq!(value(&unread), honest);
         assert_eq!(run(&unread, honest, honest), Some(true));
+    }
+
+    // EXPERIMENT (review of the published proof size): the tests below
+    // are the tests of the review of `shortwork` and `livesums`.
+
+    use ff::PrimeField as _;
+
+    use crate::plonk::bitz::transcript::Kind;
+
+    const REVIEW_KINDS: [Kind; 3] = [Kind::Running, Kind::Chained, Kind::Sponge];
+
+    /// A transcript of `kind` that absorbed `seed`. Two calls give the
+    /// same state.
+    fn review_transcript(kind: Kind, seed: u64) -> Blake3Transcript {
+        let mut transcript = Blake3Transcript::with_kind("review of shortwork", kind);
+        transcript.absorb_slice(&seed.to_le_bytes());
+        transcript
+    }
+
+    /// The nonce of a search is the least valid nonce, for each transcript
+    /// kind and for each number of threads. The work of 3 bits or less is
+    /// the work without a nonce on the wire. The larger work is the work
+    /// whose nonce the prover sends. In a test build each search with more
+    /// than one thread takes the parallel path of `parallel::first_hit`.
+    #[test]
+    fn review_a_search_gives_the_least_nonce_for_each_thread_count() {
+        let pools: Vec<_> = [1, 2, 3, 8]
+            .into_iter()
+            .map(|threads| {
+                maybe_rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        for kind in REVIEW_KINDS {
+            for bits in [1, 2, 3, 4, 5, 8, 11, 12, 13] {
+                let seeds = if bits <= SILENT_WORK_BITS { 300 } else { 5 };
+                for seed in 0..seeds {
+                    let least = pools[0].install(|| review_transcript(kind, seed).grind(bits));
+                    for nonce in 0..least {
+                        assert!(
+                            review_transcript(kind, seed)
+                                .check_work(nonce, bits)
+                                .is_none(),
+                            "{kind:?}, {bits} bits, seed {seed}: nonce {nonce} is below {least}"
+                        );
+                    }
+                    assert!(review_transcript(kind, seed)
+                        .check_work(least, bits)
+                        .is_some());
+                    for pool in &pools[1..] {
+                        let nonce = pool.install(|| review_transcript(kind, seed).grind(bits));
+                        assert_eq!(nonce, least, "{kind:?}, {bits} bits, seed {seed}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The exchange with `shortwork` draws the challenges of the old
+    /// exchange. Its bytes are the old bytes without the nonces of the
+    /// small work and with two bytes of each other nonce. So the nonce is
+    /// in the transcript as before, and the new view is a function of the
+    /// old view. The old verifier accepts a second nonce for the same
+    /// messages and gives another challenge for it. The new verifier reads
+    /// no nonce for a small work.
+    #[test]
+    fn review_silent_work_is_the_old_exchange_without_its_nonce_bytes() {
+        for kind in REVIEW_KINDS {
+            let exchange = |silent_work, wire| Exchange {
+                transcript: review_transcript(kind, 7),
+                wire,
+                compact_work: false,
+                gkr_coefficients: false,
+                silent_work,
+            };
+            // Work of 2, 3, 1, 3, 4 and 8 bits, with one message.
+            let script = |exchange: &mut Exchange<'_>| -> Option<Vec<F>> {
+                let mut drawn = exchange.challenge(1)?;
+                drawn.push(exchange.field(|| F::from_bits(99))?);
+                drawn.extend(exchange.challenge(2)?);
+                drawn.push(exchange.point_for_degree(2)?);
+                drawn.push(exchange.point_for_degree(8)?);
+                drawn.extend(exchange.challenge(3)?);
+                drawn.push(exchange.point_for_degree(240)?);
+                Some(drawn)
+            };
+            let mut old = exchange(false, Wire::new());
+            let old_drawn = script(&mut old).unwrap();
+            let old_bytes = old.into_bytes();
+            let mut new = exchange(true, Wire::new());
+            let new_drawn = script(&mut new).unwrap();
+            let new_bytes = new.into_bytes();
+            assert!(old_drawn == new_drawn, "{kind:?}");
+            // Old: six nonces of 8 bytes and the message. The message is
+            // after the first nonce. The nonces of 4 and 8 bits are last.
+            assert_eq!(old_bytes.len(), 6 * 8 + 16);
+            let expected = [&old_bytes[8..24], &old_bytes[48..50], &old_bytes[56..58]].concat();
+            assert!(new_bytes == expected, "{kind:?}");
+            assert!(old_bytes[50..56].iter().all(|&byte| byte == 0));
+            assert!(old_bytes[58..64].iter().all(|&byte| byte == 0));
+            // Each verifier draws the same values and reads each byte.
+            for (silent_work, bytes) in [(false, &old_bytes), (true, &new_bytes)] {
+                let mut verifier = exchange(silent_work, Wire::Verify(bytes));
+                assert!(script(&mut verifier).unwrap() == old_drawn, "{kind:?}");
+                assert!(verifier.remaining().is_empty());
+            }
+            // A verifier of the other form refuses the bytes.
+            assert!(script(&mut exchange(true, Wire::Verify(&old_bytes)))
+                .is_none_or(|drawn| drawn != old_drawn));
+            assert!(script(&mut exchange(false, Wire::Verify(&new_bytes))).is_none());
+            // The old verifier accepts the next valid nonce of the first
+            // challenge too, with another challenge.
+            let first = u64::from_le_bytes(old_bytes[..8].try_into().unwrap());
+            let second = (first + 1..)
+                .find(|&nonce| review_transcript(kind, 7).check_work(nonce, 2).is_some())
+                .unwrap();
+            let bytes = second.to_le_bytes();
+            let other = exchange(false, Wire::Verify(&bytes)).challenge(1).unwrap();
+            assert!(other[0] != old_drawn[0], "{kind:?}");
+        }
+    }
+
+    /// The verifier searches the nonce of a small work itself. Count the
+    /// tries of 20,000 transcripts for work of 3 bits: the mean is near 8,
+    /// and no search is long. A try fails with the chance 7/8, so a prover
+    /// that tries `2^w` transcripts finds one with about `5.2 w` tries.
+    #[test]
+    fn review_the_search_of_the_verifier_for_small_work_is_short() {
+        const TRANSCRIPTS: u64 = 20_000;
+        for kind in REVIEW_KINDS {
+            let mut most = 0;
+            let mut total = 0;
+            for seed in 0..TRANSCRIPTS {
+                let nonce = review_transcript(kind, seed).grind(SILENT_WORK_BITS);
+                most = most.max(nonce + 1);
+                total += nonce + 1;
+            }
+            eprintln!(
+                "REVIEW small work, {kind:?}: {TRANSCRIPTS} transcripts, {total} tries, most {most}"
+            );
+            assert!((7 * TRANSCRIPTS..9 * TRANSCRIPTS).contains(&total));
+            assert!(most < 200);
+        }
+    }
+
+    /// `livesums`, for joined product trees and for separate ones.
+    #[test]
+    fn review_live_sums_bind_the_pads_of_the_columns_without_a_sum() {
+        review_live_sums(11, true);
+        review_live_sums(7, false);
+    }
+
+    /// The statement of `check_sparse_private_opening` with `livesums`.
+    ///
+    /// First part: the key is honest. A prover writes an integer in the
+    /// pad word of a column without a block, and claims the Pallas value
+    /// that this integer gives. The verifier must refuse.
+    ///
+    /// Second part: a wrong key gives one column with data no sum. The
+    /// honest prover (pad zero) can not prove. A prover that writes the
+    /// true sums of this column in its pad words proves the true value and
+    /// no other value. So the Pallas value does not depend on the columns
+    /// that the key gives a sum: the verifier binds each sum to the bits.
+    fn review_live_sums(block_log: usize, joined: bool) {
+        const WORDS: usize = 600;
+        let shape = Shape::new(13, 5).unwrap();
+        let bits = WORDS << PACKING_LOG;
+        let slots = [
+            (100, 300),
+            (5000, 64),
+            (20000, 10),
+            (70000, 255),
+            (70255, 3),
+            (76700, 64),
+        ];
+        let lift = SparseLift::new(shape, slots.into_iter(), |grid| {
+            grid.log_rows() == block_log
+        })
+        .unwrap();
+        let grid = lift.shape();
+        let plain =
+            masked_pallas_folds::Layout::new(shape, grid, grid.log_bits(), bits, false, None)
+                .unwrap();
+        assert_eq!(plain.joins_trees(grid), joined);
+        let live = lift.blocks();
+        assert!(live < grid.columns());
+        let mut witness = Packed::new(1 << shape.log_bits());
+        for (i, word) in witness.words[..2 * WORDS].iter_mut().enumerate() {
+            *word = (i as u64 + 1).wrapping_mul(0xc32b_ad02_da66_7dcd);
+        }
+        let weights: RowExponents = std::array::from_fn(|fold| {
+            (0..grid.rows())
+                .map(|i| (OPENING_RADIX - 1) - ((fold + 2) * i) as u128)
+                .collect()
+        });
+        let columns: Vec<_> = (0..grid.columns())
+            .map(|i| Fp::from(i as u64 + 1))
+            .collect();
+        // The three sums of each column of the lift.
+        let sums = |witness: &Packed| {
+            let compact = lift.compact(witness, grid.log_bits());
+            integer_folds::integer_folds(&compact, grid, &weights)
+        };
+        let value = |witness: &Packed| {
+            let sums = sums(witness);
+            let folds: [Vec<u128>; ARITHMETIC_FOLDS] =
+                std::array::from_fn(|fold| sums.iter().map(|column| column[fold]).collect());
+            recompose(&folds, &columns)
+        };
+        // Write `pad` in the pad word of the sum `fold` of `column`. The
+        // pad words follow the witness words. The casts keep the low and
+        // the high half of the word.
+        let set_pad = |padded: &mut Packed, column: usize, fold: usize, pad: u128| {
+            let word = 2 * (WORDS + fold * grid.columns() + column);
+            padded.words[word] = pad as u64;
+            padded.words[word + 1] = (pad >> 64) as u64;
+        };
+        // Commit to `opened` with the pads that `tamper` changes. The
+        // prover claims the Pallas value `proved`. The verifier checks the
+        // value `checked`. `None`: the prover can not make a proof. The
+        // prover does not stop at a false claim on the bits
+        // (`UNCHECKED_BIT_CLAIM`), so the verifier must refuse the proof.
+        let run = |private: masked_pallas_folds::Layout,
+                   opened: &Packed,
+                   tamper: &dyn Fn(&mut Packed),
+                   proved: Fp,
+                   checked: Fp| {
+            let binary_masks =
+                BinaryMasks::new(bits, shape, true, None).with_private_folds(private, grid);
+            let policy = Policy::new(
+                private.opening_shape().log_packed_len(),
+                [4, 5],
+                0,
+                4,
+                Some(binary_masks.committed_words()),
+            )
+            .unwrap();
+            let mut padded = private.pad(opened).unwrap().witness;
+            tamper(&mut padded);
+            let committed = CommittedWitness::new(&policy, &padded, Some(binary_masks)).unwrap();
+            let binding = committed.binding(&policy);
+            let statement = Opening {
+                shape,
+                policy: &policy,
+                root: committed.root(),
+                binding: &binding,
+                context: [37; 32],
+                compact_work: false,
+                binary_masks: Some(binary_masks),
+                binary_circuit: None,
+                sparse: Some(&lift),
+                lazy_circuit: None,
+                lazy_witness: None,
+            };
+            let claim = |value| ArithmeticClaim {
+                rows: &weights,
+                columns: &columns,
+                value,
+                pallas_masks: &[],
+            };
+            let compact = lift.compact(opened, grid.log_bits());
+            UNCHECKED_BIT_CLAIM.set(true);
+            let proof = statement.prove(
+                &claim(proved),
+                None,
+                opened,
+                Some(&padded),
+                Some(&compact),
+                &committed,
+            );
+            UNCHECKED_BIT_CLAIM.set(false);
+            Some(statement.verify(&claim(checked), None, &proof?).is_some())
+        };
+        let untouched = |_: &mut Packed| {};
+        let honest = value(&witness);
+        let radix = Fp::from_u128(OPENING_RADIX);
+
+        // First part: the honest key.
+        let private = plain.with_live_columns(live);
+        assert_eq!(
+            run(private, &witness, &untouched, honest, honest),
+            Some(true)
+        );
+        for (column, fold, bit) in [(live, 0, 0), (grid.columns() - 1, 2, 5), (live, 1, 40)] {
+            assert!(sums(&witness)[column] == [0; ARITHMETIC_FOLDS]);
+            let tamper = |padded: &mut Packed| set_pad(padded, column, fold, 1 << bit);
+            // The value that the recomposition gives with this pad bit.
+            let shift = columns[column] * radix.pow([fold as u64]) * Fp::from_u128(1 << bit);
+            for claimed in [honest + shift, honest] {
+                let outcome = run(private, &witness, &tamper, claimed, claimed);
+                eprintln!(
+                    "REVIEW livesums, block_log {block_log}: pad bit {bit} of sum {fold} of \
+                     column {column}, shifted claim {}: {outcome:?}",
+                    claimed != honest
+                );
+                // With the shifted claim the prover has its carries and
+                // makes a proof. The verifier refuses it. With the true
+                // claim the honest code finds no carries.
+                let expected = (claimed != honest).then_some(false);
+                assert_eq!(outcome, expected, "column {column}");
+            }
+        }
+
+        // Second part: a key that gives the last column with data no sum.
+        let column = live - 1;
+        let wrong = plain.with_live_columns(column);
+        let data = sums(&witness)[column];
+        assert!(data.iter().all(|&sum| sum != 0));
+        let outcome = run(wrong, &witness, &untouched, honest, honest);
+        eprintln!("REVIEW livesums, block_log {block_log}: wrong key, pad zero: {outcome:?}");
+        assert_eq!(outcome, None);
+        let with_sums = |data: [u128; ARITHMETIC_FOLDS]| {
+            move |padded: &mut Packed| {
+                for (fold, &sum) in data.iter().enumerate() {
+                    set_pad(padded, column, fold, sum);
+                }
+            }
+        };
+        let tamper = with_sums(data);
+        assert_eq!(run(wrong, &witness, &tamper, honest, honest), Some(true));
+        assert_eq!(
+            run(wrong, &witness, &tamper, honest, honest + Fp::ONE),
+            Some(false)
+        );
+        assert_ne!(
+            run(wrong, &witness, &tamper, honest + Fp::ONE, honest + Fp::ONE),
+            Some(true)
+        );
+        // A changed bit of this column. Bit 76700 is in its block for
+        // each of the two block sizes.
+        let mut changed = Packed {
+            words: witness.words.clone(),
+        };
+        changed.words[76700 / 64] ^= 1 << (76700 % 64);
+        let other = value(&changed);
+        let other_data = sums(&changed)[column];
+        assert!(other != honest && other_data != data);
+        let other_tamper = with_sums(other_data);
+        assert_eq!(
+            run(wrong, &changed, &other_tamper, other, other),
+            Some(true)
+        );
+        assert_eq!(
+            run(wrong, &changed, &other_tamper, other, honest),
+            Some(false)
+        );
+        // The prover commits to the changed bit and keeps the old sums in
+        // the pad words: the old value does not pass.
+        let outcome = run(wrong, &changed, &tamper, honest, honest);
+        eprintln!("REVIEW livesums, block_log {block_log}: wrong key, old sums: {outcome:?}");
+        assert_eq!(outcome, Some(false));
     }
 }

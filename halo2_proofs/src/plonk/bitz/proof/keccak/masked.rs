@@ -23,6 +23,12 @@
 //! then linear in the pads and in the witness bits. The opening checks
 //! them against the commitment.
 //!
+//! EXPERIMENT (published proof size): in the batched form (`padbatch`) a
+//! layer commits to the five products of its pads and to nothing else. One
+//! check at the end of the block covers the 120 products of the 24 layers
+//! (`pcs/gkr/transcript_masks.rs`). The block then sends two values for
+//! all products, in place of two values for each product.
+//!
 //! This file holds no proof of zero knowledge.
 
 use std::time::Duration;
@@ -81,6 +87,27 @@ impl Layout {
         1 + layer * Self::layer_words(self.log) + 2 * self.log + 3 * DENSE_ROUNDS + x
     }
 
+    /// EXPERIMENT (published proof size): the same layout in the batched
+    /// form. A layer has the five product words of its pads.
+    pub(in crate::plonk::bitz) fn batched(self) -> Self {
+        let rounds = 1 + ROUNDS * Self::layer_words(self.log);
+        Self {
+            masks: CircuitMasks::with_products(rounds, ROUNDS * SLICES, ROUNDS * SLICES, ROUNDS),
+            log: self.log,
+        }
+    }
+
+    /// The three words of the product `v_(x+1) * v_(x+2)` of a layer in
+    /// the batched form: the two pads and their product.
+    fn batched_product_words(self, layer: usize, x: usize) -> [usize; 3] {
+        let products = 1 + ROUNDS * Self::layer_words(self.log);
+        [
+            self.slice_word(layer, (x + 1) % SLICES),
+            self.slice_word(layer, (x + 2) % SLICES),
+            products + layer * SLICES + x,
+        ]
+    }
+
     /// The six words of the product `v_(x+1) * v_(x+2)` of a layer: the two
     /// pads, their product, and the second triple.
     fn product_words(self, layer: usize, x: usize) -> [usize; 6] {
@@ -98,6 +125,11 @@ impl Layout {
 
     /// Set the product word of each triple.
     pub(in crate::plonk::bitz) fn prepare(self, words: &mut [Gf]) {
+        if self.masks.is_batched() {
+            let triples = (0..ROUNDS * SLICES)
+                .map(|number| self.batched_product_words(number / SLICES, number % SLICES));
+            return self.masks.prepare_batch(words, triples);
+        }
         for layer in 0..ROUNDS {
             for x in 0..SLICES {
                 let [a, b, c, a_alt, b_alt, c_alt] = self.product_words(layer, x);
@@ -274,12 +306,21 @@ pub(in crate::plonk::bitz) fn reduce(
         let mut end = sum;
         for x in 0..SLICES {
             let (next, after) = ((x + 1) % SLICES, (x + 2) % SLICES);
-            let product = masks.multiply(
-                exchange,
-                &slices[next],
-                &slices[after],
-                layout.product_words(layer, x),
-            )?;
+            let product = if layout.masks.is_batched() {
+                masks.multiply_in_batch(
+                    &slices[next],
+                    &slices[after],
+                    layer * SLICES + x,
+                    layout.batched_product_words(layer, x),
+                )?
+            } else {
+                masks.multiply(
+                    exchange,
+                    &slices[next],
+                    &slices[after],
+                    layout.product_words(layer, x),
+                )?
+            };
             end.add_scaled(&slices[x], folded[x]);
             end.add_scaled(&slices[after], folded[x]);
             end.add_scaled(&product, folded[x]);

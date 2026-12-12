@@ -91,6 +91,8 @@ pub struct OpeningProfile<'a> {
     /// lane-aware mask for the BEEP commitment.
     /// Compact profiles can append `~p-q` to use Johnson slacks `2^-p`
     /// and `2^-q` with the finite list and distinct-query bounds.
+    /// EXPERIMENT (query bounds): with the switch `third=<f>/<r>~<s>` the
+    /// third level has the slack `2^-s` and the same bounds.
     pub ladder: &'a str,
     /// Base-two logarithm of the witness grid's row count.
     pub row_log: Option<usize>,
@@ -561,7 +563,15 @@ impl Key {
                 let bit_rounds = sparse
                     .as_ref()
                     .map_or(shape.log_bits(), |_| Self::compact_log(lift));
-                Some(private_layout(lift, bit_rounds).ok_or("invalid padded BitZ opening shape")?)
+                let layout =
+                    private_layout(lift, bit_rounds).ok_or("invalid padded BitZ opening shape")?;
+                // EXPERIMENT (published proof size): the switch `livesums`.
+                Some(match &sparse {
+                    Some(sparse) if Policy::live_sums(prep) => {
+                        layout.with_live_columns(sparse.blocks())
+                    }
+                    _ => layout,
+                })
             } else {
                 None
             };
@@ -587,12 +597,19 @@ impl Key {
                 layout = layout.with_lift_shape(lift);
             }
             // EXPERIMENT (masked last proof): the masks of our blocks.
-            // An fp64 key takes no block: its mask layout is the one of the
-            // bridge, as `Fp64Key::from_hinoki` builds it.
+            // An fp64 key takes no block and no batch of pads: its mask
+            // layout is the one of the bridge, as `Fp64Key::from_hinoki`
+            // builds it.
             let layout = if fp64.is_some() {
                 layout
             } else {
-                layout.with_blocks(&relation.binary)
+                let layout = layout.with_blocks(&relation.binary);
+                // EXPERIMENT (published proof size): the switch `padbatch`.
+                if Policy::batched_pads(prep) {
+                    layout.with_batched_pads()
+                } else {
+                    layout
+                }
             };
             (rates, Some(layout.committed_words()), Some(layout))
         } else if let Some(rates) = profile.ladder.strip_prefix("beep-mask-binary:") {
@@ -624,12 +641,10 @@ impl Key {
             Some(_) => return Err("explicit Johnson slack requires compact BEEP masking".into()),
             None => (rates, None),
         };
-        // The form `~p-q` counts distinct queries. A switch that draws
-        // positions with repeats, or that adds a level, excludes it.
-        if slack_logs.is_some() {
-            prep.check_distinct_query_bound()
-                .map_err(|error| error.to_string())?;
-        }
+        // EXPERIMENT (query bounds): the form `~p-q` has one slack for
+        // each level. A third level gives its slack in its switch.
+        prep.check_slack_form(slack_logs.is_some())
+            .map_err(|error| error.to_string())?;
         let (first, second) = rates
             .split_once('-')
             .map_or((rates, None), |(first, second)| (first, Some(second)));
@@ -643,11 +658,13 @@ impl Key {
             .log_packed_len();
         let second_fold_log = profile.recursive_k;
         let rates = [first, second];
+        // EXPERIMENT (published proof size): the switch `qwork<b>`.
+        let query_grinding = Policy::query_work(prep).unwrap_or(profile.query_grinding);
         let policy = if compact_rates.is_some() {
             Policy::compact_request(
                 packed_log,
                 rates,
-                profile.query_grinding,
+                query_grinding,
                 second_fold_log,
                 active_words.ok_or("missing compact mask layout")?,
                 slack_logs,
@@ -656,7 +673,7 @@ impl Key {
             Policy::request(
                 packed_log,
                 rates,
-                profile.query_grinding,
+                query_grinding,
                 second_fold_log,
                 active_words,
             )

@@ -23,6 +23,8 @@ impl Proof {
         }
         bytes.extend_from_slice(&self.witness_binding.values);
         bytes.extend_from_slice(&self.batch_nonce.to_le_bytes());
+        // EXPERIMENT (query bounds): the end of each part, for the census.
+        let mut marks = vec![("root_and_binding", bytes.len())];
         match &self.pallas {
             PallasProof::Clear(proof) => {
                 bytes.extend_from_slice(proof.linear.to_repr().as_ref());
@@ -42,7 +44,9 @@ impl Proof {
             }
             PallasProof::Masked(proof) => write_stream(&mut bytes, proof),
         }
+        marks.push(("pallas_checks", bytes.len()));
         write_rounds(&mut bytes, &self.bits);
+        marks.push(("bit_rounds", bytes.len()));
         // EXPERIMENT (deferred claims): the values of the Pallas matrix work.
         if let Some(values) = &self.pallas_values {
             for value in values.fields() {
@@ -52,6 +56,7 @@ impl Proof {
         if let Some(evaluation) = self.evaluation {
             bytes.extend_from_slice(evaluation.to_repr().as_ref());
         }
+        marks.push(("pallas_values", bytes.len()));
         if let Some(binary) = &self.binary {
             binary.write(&mut bytes);
             // EXPERIMENT (deferred claims): the constant of the projection.
@@ -66,14 +71,34 @@ impl Proof {
                 bytes.extend_from_slice(&constant.to_bytes());
             }
         }
+        marks.push(("clear_gates", bytes.len()));
         if let Some(gf_rows) = &self.gf_rows {
             gf_rows.write(&mut bytes);
         }
+        marks.push(("clear_product_rows", bytes.len()));
         if let Some(gf_exps) = &self.gf_exps {
             gf_exps.write(&mut bytes);
         }
+        marks.push(("clear_exponent_rows", bytes.len()));
         if let Some(keccak) = &self.keccak {
             keccak.write(&mut bytes);
+        }
+        marks.push(("clear_keccak", bytes.len()));
+        // EXPERIMENT (query bounds): the bytes of each part, for a measurement.
+        if std::env::var_os("HALO2_BITZ_SIZE_CENSUS").is_some() {
+            let mut last = 0;
+            for (name, end) in &marks {
+                eprintln!("proof_census part={name} bytes={}", end - last);
+                last = *end;
+            }
+            eprintln!(
+                "proof_census part=reduction_stream bytes={}",
+                size_of::<u32>() + self.opening.reduction.len()
+            );
+            eprintln!(
+                "proof_census part=opening_stream bytes={}",
+                size_of::<u32>() + self.opening.opening.len()
+            );
         }
         let checks = bytes.len();
         let stream_bytes = |stream: &[u8]| size_of::<u32>() + stream.len();

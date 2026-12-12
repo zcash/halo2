@@ -196,7 +196,12 @@ impl Block {
             );
         }
         // A changed sent byte gives another claim, or no claim.
-        for at in (0..proved.bytes.len()).step_by(5.max(proved.bytes.len() / 300)) {
+        // EXPERIMENT (published proof size): the last 8 bytes are the work
+        // nonce of the batch of the checks. Another valid nonce there gives
+        // another combination of the same true checks, so the claim holds.
+        // The test does not change these bytes.
+        let end = proved.bytes.len() - 8;
+        for at in (0..end).step_by(5.max(proved.bytes.len() / 300)) {
             let mut bytes = proved.bytes.clone();
             bytes[at] ^= 1;
             let accepted = self
@@ -248,6 +253,96 @@ impl Block {
         }
         // The same pads give the same bytes: the block draws no randomness.
         assert!(base == run(&pads));
+    }
+
+    /// EXPERIMENT (review of the published proof size): the bytes of this
+    /// block fit the witness of `other`. This is a check of the argument
+    /// for zero knowledge of one block, with ideal pads. It is not a proof.
+    ///
+    /// `sent` is the list of `check_pads` for a batched layout. Its last
+    /// two entries are the two values of the batch. The function takes the
+    /// bytes of an honest run on the witness of `self`. Then it finds pad
+    /// words for the witness of `other` with which the prover sends the
+    /// same bytes:
+    ///
+    /// - A value before the batch is a clear value plus its pad word. The
+    ///   function adds the difference of the two sent values to this word.
+    ///   A later value depends on the challenges, so the function repeats
+    ///   the run until each value is equal.
+    /// - A value of the batch is affine in its free word (`a_0` or `b_0`).
+    ///   The function measures the slope with a second run.
+    ///
+    /// At the end the two runs have the same bytes, each work nonce
+    /// included. The claim of the verifier holds on each witness with its
+    /// own pad words, and on no mixed pair.
+    pub(in crate::plonk::bitz::proof) fn check_bytes_fit_another_witness<L: PadLayout>(
+        &self,
+        other: &Self,
+        reduce: Reduce<L>,
+        layout: L,
+        sent: &[(usize, usize)],
+    ) {
+        assert!(self.witness.words != other.witness.words);
+        let pads = Self::pads(layout, 9);
+        let target = self
+            .run(reduce, layout, Some((&self.witness, &pads)), None)
+            .unwrap()
+            .bytes;
+        let field = |bytes: &[u8], offset: usize| {
+            Gf::from_bytes(bytes[offset..offset + 16].try_into().unwrap())
+        };
+        let run = |pads: &[Gf]| {
+            other
+                .run(reduce, layout, Some((&other.witness, pads)), None)
+                .unwrap()
+                .bytes
+        };
+        let (values, batch) = sent.split_at(sent.len() - 2);
+        let mut fitted = pads.clone();
+        let mut passes = 0;
+        let bytes = loop {
+            layout.prepare(&mut fitted);
+            let bytes = run(&fitted);
+            assert_eq!(bytes.len(), target.len());
+            let mut moved = false;
+            for &(offset, word) in values {
+                let difference = field(&bytes, offset) + field(&target, offset);
+                if difference != Gf::ZERO {
+                    fitted[word] += difference;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break bytes;
+            }
+            passes += 1;
+            assert!(passes <= 2 * sent.len(), "the pad words do not settle");
+        };
+        // Each byte before the batch is equal, so the point is the same.
+        let start = batch[0].0;
+        assert!(bytes[..start] == target[..start]);
+        assert!(bytes != target, "the free words of the batch matter");
+        for &(offset, word) in batch {
+            let mut probe = fitted.clone();
+            probe[word] += Gf::ONE;
+            layout.prepare(&mut probe);
+            let slope = field(&run(&probe), offset) + field(&bytes, offset);
+            assert!(slope != Gf::ZERO, "the free word {word} has a weight");
+            let difference = field(&bytes, offset) + field(&target, offset);
+            fitted[word] += difference * slope.inverse();
+        }
+        layout.prepare(&mut fitted);
+        assert!(run(&fitted) == target, "the two witnesses give the bytes");
+        eprintln!(
+            "REVIEW fit: {} sent values, {} bytes, {passes} passes",
+            sent.len(),
+            target.len()
+        );
+        let mut verified = self.run(reduce, layout, None, Some(&target)).unwrap();
+        assert!(self.holds(&mut verified, &self.witness, &pads));
+        assert!(self.holds(&mut verified, &other.witness, &fitted));
+        assert!(!self.holds(&mut verified, &other.witness, &pads));
+        assert!(!self.holds(&mut verified, &self.witness, &fitted));
     }
 }
 
@@ -309,6 +404,19 @@ fn the_masked_row_claim_holds_on_the_bits_and_the_pads() {
     }
 }
 
+/// EXPERIMENT (published proof size): the batched form of the one product.
+#[test]
+fn the_batched_row_claim_holds_on_the_bits_and_the_pads() {
+    for start in [0, 127] {
+        let block = rows_block(start);
+        let layout = masked::layout(&block.circuit).batched();
+        // `linear`, two words for each round, one triple, and the batch:
+        // two free words and two values of `C`.
+        assert_eq!(layout.words(), 1 + 2 * 3 + 3 + 4);
+        block.check_honest(masked::reduce, layout, &[0, 5, 128, 300, 511, 640]);
+    }
+}
+
 #[test]
 fn a_wrong_row_breaks_the_masked_row_claim() {
     let block = rows_block(3);
@@ -341,7 +449,13 @@ fn each_sent_value_of_the_masked_rows_has_a_pad_of_its_own() {
 
 #[test]
 fn masked_profiles_prove_product_rows() {
-    for ladder in LADDERS {
+    // EXPERIMENT (published proof size): each profile also with the two
+    // switches.
+    let switched = LADDERS.map(|ladder| format!("{ladder}+shortwork+padbatch"));
+    for ladder in LADDERS
+        .into_iter()
+        .chain(switched.iter().map(String::as_str))
+    {
         let (statement, _) = chain(20, 10);
         let proven = statement.key(ladder).unwrap();
         assert!(!proven.key.has_gf_rows(), "{ladder}");

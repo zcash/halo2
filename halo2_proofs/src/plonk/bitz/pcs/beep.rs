@@ -14,6 +14,9 @@ use crate::plonk::bitz::{
 pub(super) mod closed;
 mod compact_mask;
 mod prep;
+/// EXPERIMENT (review of the query bounds): the error of each round.
+#[cfg(test)]
+mod review;
 /// EXPERIMENT (first recursion): the shape of an opening, for a circuit.
 pub(in crate::plonk::bitz) mod recursion_api;
 mod witness_masking;
@@ -35,6 +38,10 @@ const MAX_LEVELS: usize = 3;
 const MAX_PACKED_LOG: usize = 18;
 /// EXPERIMENT (verifier prep, A6): the largest message with three levels.
 const MAX_PACKED_LOG_THIRD: usize = 20;
+/// EXPERIMENT (query bounds): the shares of the query stages in the ladder
+/// form `~p-q`, for two and for three levels (`Policy::query_share_bits`).
+/// The query stage of a level has an error of `2^-(TARGET + bits)` or less.
+const QUERY_SHARE_BITS: [&[usize]; MAX_LEVELS - 1] = [&[1, 1], &[2, 1, 2]];
 const BINDING_BYTES: usize = BINDING_SAMPLES * size_of::<F>();
 pub(in crate::plonk::bitz) struct Binding {
     pub(in crate::plonk::bitz) mixer_seed: Option<Hash>,
@@ -181,6 +188,29 @@ impl Policy {
     /// EXPERIMENT (verifier prep, A2): the form of the GKR round messages.
     pub(in crate::plonk::bitz) fn gkr_coefficients(&self) -> bool {
         self.prep.gkr_coefficients
+    }
+
+    /// EXPERIMENT (published proof size): the exchanges send short work nonces.
+    pub(in crate::plonk::bitz) fn short_work(&self) -> bool {
+        self.prep.short_work
+    }
+
+    /// EXPERIMENT (published proof size): the masked lift sends the sums
+    /// of the live columns only.
+    pub(in crate::plonk::bitz) fn live_sums(prep: Prep) -> bool {
+        prep.live_sums
+    }
+
+    /// EXPERIMENT (published proof size): the query work that the switches
+    /// give, in bits.
+    pub(in crate::plonk::bitz) fn query_work(prep: Prep) -> Option<usize> {
+        prep.query_work.map(usize::from)
+    }
+
+    /// EXPERIMENT (published proof size): a masked block checks the
+    /// products of its pads in one batch.
+    pub(in crate::plonk::bitz) fn batched_pads(prep: Prep) -> bool {
+        prep.batched_pads
     }
 
     /// EXPERIMENT (deferred claims): the verifier has a core and a settle
@@ -386,11 +416,13 @@ impl Policy {
         prep: Prep,
         slack_logs: Option<[u8; 2]>,
     ) -> Option<Self> {
-        // The ladder form `~p-q` has two slacks, and its query count is the
-        // bound for distinct positions. The switch `cap` draws positions
-        // with repeats, and the switch `third` adds a level. So the form
-        // excludes these two switches.
-        if slack_logs.is_some() && !prep.allows_distinct_query_bound() {
+        // EXPERIMENT (query bounds): the ladder form `~p-q` has one slack
+        // for each level. A third level gives its slack in its switch.
+        if prep.check_slack_form(slack_logs.is_some()).is_err()
+            || prep
+                .third_slack_log
+                .is_some_and(|log| !(MIN_SLACK_LOG..=MAX_SLACK_LOG).contains(&log))
+        {
             return None;
         }
         let [first, second] = inverse_rate_logs;
@@ -603,17 +635,42 @@ impl Policy {
         }
     }
 
+    /// EXPERIMENT (query bounds): the Johnson slack of a level in the
+    /// ladder form `~p-q`. The ladder gives the slacks of the first two
+    /// levels. The switch `third=<f>/<r>~<s>` gives the slack of the third.
+    fn slack_log(&self, level: usize) -> Option<u8> {
+        let logs = self.slack_logs?;
+        match logs.get(level) {
+            Some(&log) => Some(log),
+            None => self.prep.third_slack_log,
+        }
+    }
+
+    /// EXPERIMENT (query bounds): the query stage of `level` gets the share
+    /// `2^-bits` of the target error budget. The shares of the levels of
+    /// one policy sum to one or less, so the sum of the stage errors is
+    /// `2^-TARGET` or less. Two levels have a half each, as before.
+    ///
+    /// With three levels the second level has the half. A query at rate
+    /// `2^-8` gives almost four bits, so 28 queries give almost 112 bits.
+    /// The half needs 111 bits there, and a quarter needs 112 bits. Each
+    /// split with a sum of one or less is correct. This one gives the
+    /// smallest counts for the ladders in use.
+    fn query_share_bits(&self, level: usize) -> usize {
+        QUERY_SHARE_BITS[self.level_count - 2][level]
+    }
+
     fn security(&self, params: &Code, level: usize) -> Security {
         let positions = params.positions();
         let rate = 2.0f64.powi(-(params.log_inv_rate as i32));
         let agreement = rate.sqrt() + JOHNSON_SLACK;
         let legacy_bad_positions = ((1.0 - agreement) * positions as f64).floor() as usize;
         let legacy_list = (1.0 / (agreement * agreement - rate)).ceil() as usize;
-        let (bad_positions, list) = self
-            .slack_logs
-            .map_or((legacy_bad_positions, legacy_list), |logs| {
-                johnson(params, logs[level])
-            });
+        // `at_geometry` makes sure that each level of the form has a slack.
+        let slack_log = self.slack_log(level);
+        let (bad_positions, list) = slack_log.map_or((legacy_bad_positions, legacy_list), |log| {
+            johnson(params, log)
+        });
         // Retain the conservative DEEP schedule when it covers the new
         // list. Each sample contributes at least FIELD_BITS - half_log bits.
         let legacy_sample_bits = TARGET
@@ -626,9 +683,20 @@ impl Policy {
         };
         let work = self.query_work;
         let queries = if self.slack_logs.is_some() {
-            // Give each of the two query stages half of the target error
-            // budget, using the bound for sampling without replacement.
-            distinct_queries(positions, positions - bad_positions, TARGET + 1 - work)
+            // Give each of the query stages its share of the target error
+            // budget (a half each with two levels). Use the bound for
+            // sampling without replacement.
+            //
+            // EXPERIMENT (query bounds): the switch `cap` draws positions
+            // with repeats. Then the bound is the one for independent
+            // positions.
+            let required_bits = TARGET + self.query_share_bits(level) - work;
+            let agreement = positions - bad_positions;
+            if self.prep.cap_log.is_some() {
+                repeated_queries(positions, agreement, required_bits)
+            } else {
+                distinct_queries(positions, agreement, required_bits)
+            }
         } else {
             let miss = 1.0 - bad_positions as f64 / positions as f64;
             (((TARGET - work) as f64) / -miss.log2()).ceil() as usize + 1
@@ -684,6 +752,33 @@ fn distinct_queries(positions: usize, agreement: usize, required_bits: usize) ->
     agreement + 1
 }
 
+/// EXPERIMENT (query bounds): bound the chance that every independent
+/// uniform query lands in an agreement set. Each query does so with the
+/// chance `agreement / positions`. The arithmetic is the one of
+/// `distinct_queries`: the running upper bound is
+/// `mantissa / 2^(PRECISION + exponent)`, and each step rounds upward.
+fn repeated_queries(positions: usize, agreement: usize, required_bits: usize) -> usize {
+    const PRECISION: u32 = u64::BITS;
+    let unit = 1u128 << PRECISION;
+    let mut mantissa = unit;
+    let mut exponent = 0;
+    // A set of all positions never reaches the bound. The count is then
+    // above the number of positions, and `at_geometry` refuses the policy.
+    for count in 1..=positions {
+        mantissa = (mantissa * agreement as u128).div_ceil(positions as u128);
+        if mantissa == 0 {
+            return count;
+        }
+        let shift = PRECISION - mantissa.ilog2();
+        mantissa <<= shift;
+        exponent += shift as usize;
+        if exponent > required_bits || (exponent == required_bits && mantissa == unit) {
+            return count;
+        }
+    }
+    positions + 1
+}
+
 pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
     witness_masking::fields(count)
 }
@@ -722,6 +817,44 @@ struct Transcript<'a> {
     /// EXPERIMENT (recursion transcript, `hints`): do not absorb the
     /// opened rows, the salts, the caps and the Merkle paths.
     hint_openings: bool,
+    /// EXPERIMENT (published proof size): the switch `shortwork`.
+    short_work: bool,
+    /// EXPERIMENT (query bounds): the bytes of each part of the proof, for
+    /// a measurement. Only the prover fills it (`SIZE_CENSUS`).
+    census: Option<Census>,
+}
+
+/// EXPERIMENT (query bounds): the prover prints the bytes of each part of
+/// the opening when this variable is set. It changes no proof byte.
+const SIZE_CENSUS: &str = "HALO2_BITZ_SIZE_CENSUS";
+
+/// The parts of the opening that the census counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// The answers of the samples out of the domain, for each fold.
+    FoldSamples,
+    /// The two coefficients of the sumcheck round of each fold.
+    Sumcheck,
+    /// The nonces of the proof-of-work checks.
+    Work,
+    /// The root of the next level and its binding values.
+    Switch,
+    /// The last message.
+    FinalMessage,
+    /// The opened rows.
+    Rows,
+    /// The cap and the Merkle paths.
+    Paths,
+    /// The salts of the opened rows.
+    Salts,
+}
+
+#[derive(Default)]
+struct Census {
+    /// The length of the proof at the last mark.
+    marked: usize,
+    /// The bytes of each part of each level.
+    parts: Vec<(usize, Part, usize)>,
 }
 
 enum Work {
@@ -730,6 +863,10 @@ enum Work {
     Query,
 }
 
+/// EXPERIMENT (published proof size): the largest work, in bits, whose
+/// nonce the switch `shortwork` writes in four bytes.
+const SHORT_WORK_BITS: usize = 24;
+
 impl<'a> Transcript<'a> {
     fn new(policy: &Policy, wire: Wire<'a>) -> Self {
         Self {
@@ -737,6 +874,25 @@ impl<'a> Transcript<'a> {
             wire,
             grinding: None,
             hint_openings: policy.prep.hint_openings,
+            short_work: policy.prep.short_work,
+            census: None,
+        }
+    }
+
+    /// EXPERIMENT (query bounds): give the bytes since the last mark to a
+    /// part of a level.
+    fn mark(&mut self, level: usize, part: Part) {
+        if let (Some(census), Wire::Prove(bytes)) = (&mut self.census, &self.wire) {
+            let added = bytes.len() - census.marked;
+            census.marked = bytes.len();
+            match census
+                .parts
+                .iter_mut()
+                .find(|(at, name, _)| (*at, *name) == (level, part))
+            {
+                Some((_, _, sum)) => *sum += added,
+                None => census.parts.push((level, part, added)),
+            }
         }
     }
 
@@ -874,6 +1030,10 @@ impl<'a> Transcript<'a> {
     }
 
     fn work(&mut self, bits: usize, phase: Work) -> Option<()> {
+        // EXPERIMENT (published proof size, `shortwork`): a nonce of four
+        // bytes for work of `SHORT_WORK_BITS` bits or less. The transcript
+        // absorbs the nonce as a u64, as before.
+        let short = self.short_work && bits <= SHORT_WORK_BITS;
         match &mut self.wire {
             Wire::Prove(bytes) => {
                 let start = self.grinding.is_some().then(Instant::now);
@@ -881,13 +1041,25 @@ impl<'a> Transcript<'a> {
                 if let (Some(start), Some(grinding)) = (start, &mut self.grinding) {
                     grinding[phase as usize] += start.elapsed();
                 }
-                bytes.extend_from_slice(&nonce.to_le_bytes());
+                if short {
+                    // A search of `SHORT_WORK_BITS` bits or less ends
+                    // below 2^32 but for a chance of `e^-256`.
+                    bytes.extend_from_slice(&u32::try_from(nonce).ok()?.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&nonce.to_le_bytes());
+                }
                 Some(())
             }
             Wire::Verify(bytes) => {
-                let (prefix, rest) = bytes.split_at_checked(8)?;
-                *bytes = rest;
-                let nonce = u64::from_le_bytes(prefix.try_into().ok()?);
+                let nonce = if short {
+                    let (prefix, rest) = bytes.split_at_checked(4)?;
+                    *bytes = rest;
+                    u64::from(u32::from_le_bytes(prefix.try_into().ok()?))
+                } else {
+                    let (prefix, rest) = bytes.split_at_checked(8)?;
+                    *bytes = rest;
+                    u64::from_le_bytes(prefix.try_into().ok()?)
+                };
                 self.challenger.check_work(nonce, bits as u32)
             }
         }
@@ -1007,6 +1179,7 @@ fn prove_or_verify(
         .map(|chunk| F::from_bytes(chunk.try_into().unwrap()))
         .collect();
     transcript.work(initial.batch_work, Work::Batch)?;
+    transcript.mark(0, Part::Work);
     let gamma = transcript.points(pins.len() + 1);
     let mut claim = gamma[0] * target + dot(&gamma[1..], &pin_claims);
     counters::scope(Phase::BeepWeights, || {
@@ -1052,6 +1225,7 @@ fn prove_or_verify(
                     })
                     .collect()
             })?;
+            transcript.mark(level, Part::FoldSamples);
             let polynomial = transcript.fields(2, || {
                 let message = &witness.as_ref().unwrap().message;
                 let mut coefficients: [ProductSum; 2] = Default::default();
@@ -1061,6 +1235,7 @@ fn prove_or_verify(
                 }
                 coefficients.map(ProductSum::sum).to_vec()
             })?;
+            transcript.mark(level, Part::Sumcheck);
             transcript.work(security.fold_work, Work::Fold)?;
             let x = transcript.challenger.field();
             if first_masked_fold && x == F::ZERO {
@@ -1076,6 +1251,7 @@ fn prove_or_verify(
             }
 
             transcript.work(security.batch_work, Work::Batch)?;
+            transcript.mark(level, Part::Work);
             let gamma = transcript.points(evaders.len() + 1);
             claim *= gamma[0];
             for (pair, &coeff) in answers.chunks_exact(2).zip(&gamma[1..]) {
@@ -1089,6 +1265,7 @@ fn prove_or_verify(
         let (next, final_message) = if level + 1 == policy.level_count {
             let message =
                 transcript.fields(1 << log, || witness.as_ref().unwrap().message.clone())?;
+            transcript.mark(level, Part::FinalMessage);
             if dot(&weights, &message) != claim {
                 return None;
             }
@@ -1110,6 +1287,7 @@ fn prove_or_verify(
                 let message = &witness.as_ref().unwrap().message;
                 pins.iter().map(|row| dot(message, row)).collect()
             })?;
+            transcript.mark(level, Part::Switch);
             (
                 Some((
                     new_params,
@@ -1124,6 +1302,7 @@ fn prove_or_verify(
         };
 
         transcript.work(policy.query_work, Work::Query)?;
+        transcript.mark(level, Part::Work);
         // EXPERIMENT (verifier prep, A3): the cap of this tree, if the
         // proof has a fixed shape. A small tree has a small cap.
         let cap_log = policy
@@ -1150,6 +1329,7 @@ fn prove_or_verify(
         } else {
             transcript.opened_rows(security.queries * width, query_values)?
         };
+        transcript.mark(level, Part::Rows);
         let (cap, siblings) = if let Some(cap_log) = cap_log {
             // The root is the cap of one node. The proof does not repeat it.
             let cap = if cap_log == 0 {
@@ -1175,10 +1355,12 @@ fn prove_or_verify(
             })?;
             (None, siblings)
         };
+        transcript.mark(level, Part::Paths);
         let leaf_hashes: Vec<_> = if policy.active_words.is_some() {
             let salts = transcript.opening_hashes(indices.len(), || {
                 witness.as_ref().unwrap().oracle().salts(&indices)
             })?;
+            transcript.mark(level, Part::Salts);
             opened
                 .chunks_exact(width)
                 .zip(&salts)
@@ -1229,6 +1411,7 @@ fn prove_or_verify(
         }
         let (new_params, new_security, new_root, new_oracle, pins, pin_claims) = next?;
         transcript.work(new_security.batch_work, Work::Batch)?;
+        transcript.mark(level, Part::Work);
         let gamma = transcript.points(1 + pin_claims.len() + indices.len());
         let (pin_coefficients, query_coefficients) = gamma[1..].split_at(pin_claims.len());
         claim = gamma[0] * claim
@@ -1270,7 +1453,29 @@ pub(super) fn prove(
     };
     let mut transcript = Transcript::new(policy, Wire::Prove(Vec::new()));
     transcript.grinding = start.map(|_| [Duration::ZERO; 3]);
+    transcript.census = std::env::var_os(SIZE_CENSUS).map(|_| Census::default());
     prove_or_verify(policy, claim, &mut transcript, Some(witness))?;
+    if let Some(census) = &transcript.census {
+        let mut log = policy.packed_log;
+        for (level, geometry) in policy.levels().iter().enumerate() {
+            let security = policy.security(&policy.params(level, log), level);
+            log -= geometry.lanes_log;
+            eprintln!(
+                "beep_census level={level} positions_log={} lanes_log={} rate_log={} queries={} list={} fold_work={} batch_work={}",
+                security.positions.ilog2(),
+                geometry.lanes_log,
+                geometry.inverse_rate_log,
+                security.queries,
+                security.list,
+                security.fold_work,
+                security.batch_work,
+            );
+        }
+        for (level, part, bytes) in &census.parts {
+            eprintln!("beep_census level={level} part={part:?} bytes={bytes}");
+        }
+        eprintln!("beep_census total bytes={}", census.marked);
+    }
     if let (Some(start), Some([fold, batch, query])) = (start, transcript.grinding) {
         eprintln!(
             "beep_opening total_ms={:.3} fold_grind_ms={:.3} batch_grind_ms={:.3} query_grind_ms={:.3}",
@@ -1561,12 +1766,10 @@ mod tests {
         assert!(Policy::new_compact(15, [6, 8], 18, 3, 30_000, Some([15, 10])).is_none());
     }
 
-    /// EXPERIMENT (upstream merge 4): the form `~p-q` counts distinct
-    /// queries and has two slacks. It excludes the switch `cap` (positions
-    /// with repeats) and the switch `third` (a third level). The other
-    /// switches keep the query counts of the form.
+    /// EXPERIMENT (upstream merge 4, query bounds): the switches that do
+    /// not change the levels keep the query counts of the form `~p-q`.
     #[test]
-    fn the_distinct_query_bound_excludes_repeated_positions_and_a_third_level() {
+    fn the_other_switches_keep_the_query_counts_of_the_ladder_form() {
         let request = Policy::compact_request(15, [6, 8], 18, 3, 30_000, Some([14, 10]));
         let queries = |policy: &Policy| {
             let first = policy.security(&policy.initial_params(), 0);
@@ -1582,33 +1785,279 @@ mod tests {
             hint_openings: true,
             ..Prep::default()
         };
-        assert_eq!(other.check_distinct_query_bound(), Ok(()));
         let switched = request.build(other).unwrap();
         assert_eq!(queries(&switched), (37, 28));
         assert_ne!(switched.frame(), plain.frame());
         assert_eq!(switched.frame()[..6], plain.frame()[..]);
+        // Without the form, the switch `cap` works as before.
         let cap = Prep {
             cap_log: Some(5),
             ..Prep::default()
         };
-        let third = Prep {
-            third: Some((3, 8)),
+        let legacy = Policy::compact_request(15, [6, 8], 18, 3, 30_000, None);
+        assert_eq!(queries(&legacy.build(cap).unwrap()), (39, 30));
+    }
+
+    /// The security of each level of a policy, in the order of the levels.
+    fn level_security(policy: &Policy) -> Vec<Security> {
+        let mut log = policy.packed_log;
+        policy
+            .levels()
+            .iter()
+            .enumerate()
+            .map(|(level, geometry)| {
+                let security = policy.security(&policy.params(level, log), level);
+                log -= geometry.lanes_log;
+                security
+            })
+            .collect()
+    }
+
+    /// The sum of the query stage errors of a policy, as a base-two
+    /// logarithm. Floating point, as a check that does not use the code of
+    /// `distinct_queries` and `repeated_queries`.
+    fn query_error_log2(policy: &Policy) -> f64 {
+        level_security(policy)
+            .iter()
+            .map(|security| {
+                let agreement = security.positions - security.bad_positions;
+                let stage: f64 = (0..security.queries)
+                    .map(|i| {
+                        let i = if policy.prep.cap_log.is_some() { 0 } else { i };
+                        ((agreement - i) as f64 / (security.positions - i) as f64).log2()
+                    })
+                    .sum();
+                2f64.powf(stage - policy.query_work as f64 + TARGET as f64)
+            })
+            .sum::<f64>()
+            .log2()
+            - TARGET as f64
+    }
+
+    /// EXPERIMENT (query bounds): the shares of the query stages sum to one
+    /// or less, for each number of levels.
+    #[test]
+    fn the_query_shares_stay_in_the_error_budget() {
+        for (shares, levels) in QUERY_SHARE_BITS.iter().zip(2..) {
+            assert_eq!(shares.len(), levels);
+            // The sum of `2^-bits`, in units of `2^-8`.
+            let sum: usize = shares.iter().map(|&bits| 256 >> bits).sum();
+            assert!(sum <= 256, "{shares:?}");
+        }
+        assert_eq!(QUERY_SHARE_BITS[0], [1, 1]);
+    }
+
+    /// EXPERIMENT (query bounds): the ladder form `~p-q` with a third
+    /// level. Each level has its slack and its list. The sum of the three
+    /// query stage errors is `2^-TARGET` or less.
+    #[test]
+    fn the_ladder_form_takes_a_third_level() {
+        let third = |slack| Prep {
+            third: Some((4, 8)),
+            third_slack_log: slack,
             ..Prep::default()
         };
+        // The geometry of the last proof of the line: 2^18 words.
+        let legacy = Policy::compact_request(18, [6, 8], 18, 3, 170_000, None)
+            .build(third(None))
+            .unwrap();
+        let request = Policy::compact_request(18, [6, 8], 18, 3, 170_000, Some([14, 14]));
+        let policy = request.build(third(Some(14))).unwrap();
+        let counts = |policy: &Policy| {
+            level_security(policy)
+                .iter()
+                .map(|security| security.queries)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&legacy), [39, 30, 30]);
+        assert_eq!(counts(&policy), [38, 28, 28]);
+        let security = level_security(&policy);
         assert_eq!(
-            cap.check_distinct_query_bound(),
-            Err(PrepError::DistinctQueryBound("cap"))
+            security
+                .iter()
+                .map(|security| security.positions)
+                .collect::<Vec<_>>(),
+            [1 << 20, 1 << 19, 1 << 15]
         );
         assert_eq!(
-            third.check_distinct_query_bound(),
-            Err(PrepError::DistinctQueryBound("third"))
+            security
+                .iter()
+                .map(|security| security.list)
+                .collect::<Vec<_>>(),
+            [6748, 6148, 1538]
         );
-        assert!(request.build(cap).is_none());
-        assert!(request.build(third).is_none());
-        // Without the form, the two switches work as before.
-        let legacy = Policy::compact_request(15, [6, 8], 18, 3, 30_000, None);
-        assert!(legacy.build(cap).is_some());
-        assert_eq!(queries(&legacy.build(cap).unwrap()), (39, 30));
+        assert_eq!(
+            security
+                .iter()
+                .map(|security| (security.fold_work, security.batch_work))
+                .collect::<Vec<_>>(),
+            [(20, 13), (19, 13), (16, 11)]
+        );
+        assert!(query_error_log2(&policy) <= -(TARGET as f64));
+        assert!(query_error_log2(&legacy) <= -(TARGET as f64));
+        // One query less at a level breaks the budget of that level.
+        for (level, security) in security.iter().enumerate() {
+            let agreement = (security.positions - security.bad_positions) as f64;
+            let bits = -(agreement / security.positions as f64).log2();
+            let required = (TARGET + policy.query_share_bits(level) - policy.query_work) as f64;
+            assert!(
+                (security.queries - 1) as f64 * bits < required,
+                "level {level}"
+            );
+        }
+        // The frame binds the three slacks.
+        let other = request.build(third(Some(10))).unwrap();
+        assert_ne!(policy.frame(), other.frame());
+        assert_eq!(policy.frame()[..6], [0xd2, 18, 4, 0x76, 3, 0x78]);
+        assert_eq!(policy.frame()[16..18], [4, 0x78]);
+        assert_eq!(other.frame()[16..18], [4, 0x38]);
+        assert_eq!(legacy.frame()[16..18], [4, 8]);
+        // The form needs the slack of the third level, in its range. The
+        // slack needs the form.
+        assert!(request.build(third(None)).is_none());
+        assert!(request.build(third(Some(7))).is_none());
+        assert!(request.build(third(Some(15))).is_none());
+        assert!(Policy::compact_request(18, [6, 8], 18, 3, 170_000, None)
+            .build(third(Some(14)))
+            .is_none());
+        // Two levels keep the counts of upstream.
+        let two = Policy::compact_request(15, [6, 8], 18, 3, 30_000, Some([14, 10]))
+            .build(Prep::default())
+            .unwrap();
+        assert_eq!(counts(&two), [37, 28]);
+        assert!(query_error_log2(&two) <= -(TARGET as f64));
+    }
+
+    /// EXPERIMENT (query bounds): an opening in the ladder form with a
+    /// third level. A verifier with another slack, or without the form,
+    /// must fail.
+    #[test]
+    fn opens_with_a_third_level_in_the_ladder_form() {
+        let third = |slack| Prep {
+            third: Some((3, 5)),
+            third_slack_log: slack,
+            ..Prep::default()
+        };
+        let request = Policy::compact_request(14, [4, 5], 18, 3, 5000, Some([14, 12]));
+        let new = request.build(third(Some(10))).unwrap();
+        assert_eq!(new.levels().len(), 3);
+        assert!(query_error_log2(&new) <= -(TARGET as f64));
+        assert!(open_with(&new, &new, false).1);
+        assert!(!open_with(&new, &new, true).1);
+        let others = [
+            request.build(third(Some(11))).unwrap(),
+            Policy::compact_request(14, [4, 5], 18, 3, 5000, Some([14, 11]))
+                .build(third(Some(10)))
+                .unwrap(),
+            Policy::compact_request(14, [4, 5], 18, 3, 5000, None)
+                .build(third(None))
+                .unwrap(),
+            request.build(Prep::default()).unwrap(),
+        ];
+        for other in &others {
+            assert_ne!(other.frame(), new.frame());
+            assert!(!open_with(&new, other, false).1);
+            assert!(!open_with(other, &new, false).1);
+        }
+    }
+
+    /// EXPERIMENT (published proof size): the opening with the switch
+    /// `shortwork`. Its work nonces have four bytes. A verifier with the
+    /// other form must refuse the proof, and a wrong weight must fail.
+    #[test]
+    fn opens_with_short_work_nonces() {
+        let third = |short_work| Prep {
+            third: Some((3, 5)),
+            third_slack_log: Some(10),
+            short_work,
+            ..Prep::default()
+        };
+        let request = Policy::compact_request(14, [4, 5], 18, 3, 5000, Some([14, 12]));
+        let (long, short) = (
+            request.build(third(false)).unwrap(),
+            request.build(third(true)).unwrap(),
+        );
+        assert_ne!(long.frame(), short.frame());
+        assert!(open_with(&long, &long, false).1);
+        assert!(open_with(&short, &short, false).1);
+        assert!(!open_with(&short, &short, true).1);
+        assert!(!open_with(&short, &long, false).1);
+        assert!(!open_with(&long, &short, false).1);
+    }
+
+    /// EXPERIMENT (query bounds): the ladder form with the switch `cap`.
+    /// The positions repeat, so the count is the bound for independent
+    /// positions. It is never below the count for distinct positions.
+    #[test]
+    fn the_ladder_form_counts_repeated_positions_under_a_cap() {
+        let cap = Prep {
+            cap_log: Some(2),
+            ..Prep::default()
+        };
+        for (request, third) in [
+            (
+                Policy::compact_request(15, [6, 8], 18, 3, 30_000, Some([14, 10])),
+                None,
+            ),
+            (
+                Policy::compact_request(14, [4, 5], 18, 3, 5000, Some([14, 12])),
+                Some((3, 5)),
+            ),
+        ] {
+            let third = Prep {
+                third,
+                third_slack_log: third.map(|_| 10),
+                ..Prep::default()
+            };
+            let distinct = request.build(third).unwrap();
+            let repeated = request
+                .build(Prep {
+                    cap_log: cap.cap_log,
+                    ..third
+                })
+                .unwrap();
+            for (a, b) in level_security(&distinct)
+                .iter()
+                .zip(level_security(&repeated))
+            {
+                assert_eq!((a.bad_positions, a.list), (b.bad_positions, b.list));
+                assert!(b.queries >= a.queries);
+            }
+            assert!(query_error_log2(&repeated) <= -(TARGET as f64));
+            assert_ne!(distinct.frame(), repeated.frame());
+        }
+        let request = Policy::compact_request(14, [4, 5], 18, 3, 5000, Some([14, 12]));
+        let plain = request.build(Prep::default()).unwrap();
+        let fixed = request.build(cap).unwrap();
+        let (proof, accepted) = open_with(&fixed, &fixed, false);
+        assert!(accepted);
+        assert_eq!(open_with(&fixed, &fixed, false).0.len(), proof.len());
+        assert!(!open_with(&fixed, &fixed, true).1);
+        assert!(!open_with(&plain, &fixed, false).1);
+        assert!(!open_with(&fixed, &plain, false).1);
+    }
+
+    #[test]
+    fn repeated_query_bound_handles_exact_thresholds_and_exhaustion() {
+        assert_eq!(repeated_queries(16, 8, 1), 1);
+        assert_eq!(repeated_queries(16, 8, 2), 2);
+        assert_eq!(repeated_queries(16, 1, 10), 3);
+        assert_eq!(repeated_queries(16, 4, 10), 5);
+        assert_eq!(repeated_queries(16, 0, 10), 1);
+        assert_eq!(repeated_queries(16, 16, 1), 17);
+        // The count is the smallest one, but for the upward rounding.
+        for (positions, agreement, bits) in [
+            (1usize << 20, 131_136usize, 112usize),
+            (1 << 19, 32_800, 111),
+            (1 << 15, 2050, 112),
+            (1 << 17, 16_392, 111),
+        ] {
+            let count = repeated_queries(positions, agreement, bits);
+            let query_bits = -(agreement as f64 / positions as f64).log2();
+            assert!(count as f64 * query_bits >= bits as f64);
+            assert!((count - 1) as f64 * query_bits < bits as f64 + 1e-6);
+            assert!(count >= distinct_queries(positions, agreement, bits));
+        }
     }
 
     #[test]

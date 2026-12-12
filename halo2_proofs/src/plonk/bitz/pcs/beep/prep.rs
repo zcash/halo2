@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use super::{MAX_SLACK_LOG, MIN_SLACK_LOG};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::plonk::bitz) struct Prep {
     /// A1 (`noweights`): the BEEP transcript does not absorb the weight vector.
@@ -22,6 +24,10 @@ pub(in crate::plonk::bitz) struct Prep {
     /// A6 (`third=<f>/<r>`): BEEP has a third level. It folds `f` variables
     /// under a code of rate `2^-r`. The message can then have `2^20` words.
     pub(super) third: Option<(u8, u8)>,
+    /// EXPERIMENT (query bounds, `third=<f>/<r>~<s>`): the Johnson slack
+    /// `2^-s` of the third level. The ladder form `~p-q` needs it, and
+    /// only this form takes it.
+    pub(super) third_slack_log: Option<u8>,
     /// EXPERIMENT (recursion transcript, `rtx`): each transcript has a
     /// chained state of 32 bytes. A work check is a part of the step that
     /// absorbs the message. The ring switch transcript absorbs a digest of
@@ -49,6 +55,23 @@ pub(in crate::plonk::bitz) struct Prep {
     /// sponge. It has the step format of `rtx`. The switch `sha3` selects
     /// SHA3 for the three roles.
     pub(super) sha3_transcript: bool,
+    /// EXPERIMENT (published proof size, `shortwork`): the exchanges of the
+    /// opening send no nonce for work of 3 bits or less, and a nonce of two
+    /// bytes for more work.
+    pub(super) short_work: bool,
+    /// EXPERIMENT (published proof size, `padbatch`): each masked block
+    /// checks the products of its pads with one polynomial identity at a
+    /// random point, in place of one second triple for each product.
+    pub(super) batched_pads: bool,
+    /// EXPERIMENT (published proof size, `qwork<b>`): the proof of work
+    /// before the query positions of each level has `b` bits, in place of
+    /// the number of the key. The frame of the policy holds the number.
+    /// More bits cost prover time.
+    pub(super) query_work: Option<u8>,
+    /// EXPERIMENT (published proof size, `livesums`): the masked lift
+    /// sends the three sums of a column only when the column holds a live
+    /// block of the sparse lift.
+    pub(super) live_sums: bool,
 }
 
 /// A failure to read the switches of a profile.
@@ -58,9 +81,12 @@ pub(in crate::plonk::bitz) enum PrepError {
     UnknownSwitch(String),
     /// The value of a switch is not a number in its range.
     InvalidValue(String),
-    /// The ladder form `~p-q` (explicit Johnson slacks, a query count for
-    /// distinct positions) is used with a switch that it excludes.
-    DistinctQueryBound(&'static str),
+    /// The ladder form `~p-q` has one Johnson slack for each level. The
+    /// switch `third` gives no slack for its level.
+    ThirdLevelWithoutSlack,
+    /// The switch `third` gives a Johnson slack, but the ladder does not
+    /// have the form `~p-q`.
+    ThirdSlackWithoutLadderForm,
 }
 
 impl fmt::Display for PrepError {
@@ -70,9 +96,13 @@ impl fmt::Display for PrepError {
             Self::InvalidValue(switch) => {
                 write!(formatter, "invalid value in BEEP switch `{switch}`")
             }
-            Self::DistinctQueryBound(switch) => write!(
+            Self::ThirdLevelWithoutSlack => write!(
                 formatter,
-                "the ladder form `~p-q` excludes the BEEP switch `{switch}`"
+                "the ladder form `~p-q` needs a slack for the third level: `third=<f>/<r>~<s>`"
+            ),
+            Self::ThirdSlackWithoutLadderForm => write!(
+                formatter,
+                "the slack of `third=<f>/<r>~<s>` needs the ladder form `~p-q`"
             ),
         }
     }
@@ -82,6 +112,9 @@ impl Prep {
     const VARIABLE: &'static str = "HALO2_BITZ_PREP";
     /// The largest cap is `2^10` nodes.
     const MAX_CAP_LOG: u8 = 10;
+    /// The largest query work of the switch `qwork<b>`, in bits. One
+    /// search of 30 bits takes about `2^30` hashes.
+    const MAX_QUERY_WORK: u8 = 30;
 
     /// Split `ladder` at the first `+`. Return the ladder and its switches.
     /// A ladder without a suffix takes the switches of the variable.
@@ -113,21 +146,46 @@ impl Prep {
                 "sha3l" => prep.sha3_leaves = true,
                 "sha3n" => prep.sha3_nodes = true,
                 "sha3t" => prep.sha3_transcript = true,
+                "shortwork" => prep.short_work = true,
+                "padbatch" => prep.batched_pads = true,
+                "livesums" => prep.live_sums = true,
                 "sha3" => {
                     (prep.sha3_leaves, prep.sha3_nodes, prep.sha3_transcript) = (true, true, true);
                 }
                 _ => {
                     if let Some(level) = switch.strip_prefix("third=") {
                         let (fold, rate) = level.split_once('/').ok_or_else(invalid)?;
+                        // EXPERIMENT (query bounds): `~<s>` after the rate
+                        // is the Johnson slack of the third level.
+                        let (rate, slack) = match rate.split_once('~') {
+                            Some((rate, slack)) => (rate, Some(slack)),
+                            None => (rate, None),
+                        };
                         let fold = fold.parse().map_err(|_| invalid())?;
                         let rate = rate.parse().map_err(|_| invalid())?;
                         prep.third = Some((fold, rate));
+                        prep.third_slack_log = match slack {
+                            Some(slack) => {
+                                let slack: u8 = slack.parse().map_err(|_| invalid())?;
+                                if !(MIN_SLACK_LOG..=MAX_SLACK_LOG).contains(&slack) {
+                                    return Err(invalid());
+                                }
+                                Some(slack)
+                            }
+                            None => None,
+                        };
                     } else if let Some(rows) = switch.strip_prefix("lift") {
                         let rows: u8 = rows.parse().map_err(|_| invalid())?;
                         if !(7..=27).contains(&rows) {
                             return Err(invalid());
                         }
                         prep.lift_rows = Some(rows);
+                    } else if let Some(bits) = switch.strip_prefix("qwork") {
+                        let bits: u8 = bits.parse().map_err(|_| invalid())?;
+                        if bits > Self::MAX_QUERY_WORK {
+                            return Err(invalid());
+                        }
+                        prep.query_work = Some(bits);
                     } else if let Some(cap_log) = switch.strip_prefix("cap") {
                         let cap_log: u8 = cap_log.parse().map_err(|_| invalid())?;
                         if cap_log > Self::MAX_CAP_LOG {
@@ -165,22 +223,19 @@ impl Prep {
         }
     }
 
-    /// The ladder form `~p-q` counts the queries with the bound for
-    /// distinct positions, and it has one slack for each of two levels.
-    /// `cap` draws positions with repeats. `third` adds a level. Return the
-    /// name of the first switch that excludes the form.
-    pub(in crate::plonk::bitz) fn check_distinct_query_bound(self) -> Result<(), PrepError> {
-        if self.cap_log.is_some() {
-            return Err(PrepError::DistinctQueryBound("cap"));
+    /// EXPERIMENT (query bounds): the ladder form `~p-q` has one Johnson
+    /// slack for each level. With the form, a third level needs its slack.
+    /// Without the form, a third level takes no slack. `ladder_form` tells
+    /// if the ladder has the form.
+    pub(in crate::plonk::bitz) fn check_slack_form(
+        self,
+        ladder_form: bool,
+    ) -> Result<(), PrepError> {
+        match (ladder_form, self.third, self.third_slack_log) {
+            (true, Some(_), None) => Err(PrepError::ThirdLevelWithoutSlack),
+            (false, _, Some(_)) => Err(PrepError::ThirdSlackWithoutLadderForm),
+            _ => Ok(()),
         }
-        if self.third.is_some() {
-            return Err(PrepError::DistinctQueryBound("third"));
-        }
-        Ok(())
-    }
-
-    pub(super) fn allows_distinct_query_bound(self) -> bool {
-        self.check_distinct_query_bound().is_ok()
     }
 
     /// Add the switches to the frame of the policy. Add nothing when each
@@ -197,7 +252,12 @@ impl Prep {
                     | (u8::from(self.defer_pallas) << 5),
             );
             frame.push(self.cap_log.map_or(0, |cap_log| cap_log + 1));
-            let (fold, rate) = self.third.unwrap_or((0, 0));
+            let (fold, mut rate) = self.third.unwrap_or((0, 0));
+            if let Some(log) = self.third_slack_log {
+                // As in the frame of the first two levels: the rate log is
+                // in the low half of the byte, the slack in the high half.
+                rate |= (1 + log.saturating_sub(MIN_SLACK_LOG)) << 4;
+            }
             frame.extend([fold, rate]);
             // The frame of the other switches does not change.
             if let Some(rows) = self.lift_rows {
@@ -210,6 +270,14 @@ impl Prep {
                 | (u8::from(self.sha3_transcript) << 2);
             if hashes != 0 {
                 frame.extend([b'h', hashes]);
+            }
+            // EXPERIMENT (published proof size): the forms of the masked
+            // exchanges, in the same way.
+            let forms = u8::from(self.short_work)
+                | (u8::from(self.batched_pads) << 1)
+                | (u8::from(self.live_sums) << 2);
+            if forms != 0 {
+                frame.extend([b'w', forms]);
             }
         }
     }
@@ -239,6 +307,43 @@ mod tests {
             Prep::for_ladder("beep:6+third=3"),
             Err(PrepError::InvalidValue("third=3".into()))
         );
+        // EXPERIMENT (query bounds): the slack of the third level.
+        let (_, slack) = Prep::for_ladder("beep:6+third=4/8~14").unwrap();
+        assert_eq!(slack.third, Some((4, 8)));
+        assert_eq!(slack.third_slack_log, Some(14));
+        let (_, plain) = Prep::for_ladder("beep:6+third=4/8").unwrap();
+        assert_eq!(plain.third_slack_log, None);
+        for text in ["third=4/8~7", "third=4/8~15", "third=4/8~", "third=4/8~x"] {
+            assert_eq!(
+                Prep::parse(text),
+                Err(PrepError::InvalidValue(text.into())),
+                "{text}"
+            );
+        }
+        assert_eq!(slack.check_slack_form(true), Ok(()));
+        assert_eq!(plain.check_slack_form(false), Ok(()));
+        assert_eq!(Prep::default().check_slack_form(true), Ok(()));
+        assert_eq!(
+            plain.check_slack_form(true),
+            Err(PrepError::ThirdLevelWithoutSlack)
+        );
+        assert_eq!(
+            slack.check_slack_form(false),
+            Err(PrepError::ThirdSlackWithoutLadderForm)
+        );
+        // The frame binds the slack. The frame without a slack is the old one.
+        let frame_of = |prep: Prep| {
+            let mut frame = Vec::new();
+            prep.extend_frame(&mut frame);
+            frame
+        };
+        let other = Prep {
+            third_slack_log: Some(10),
+            ..slack
+        };
+        assert_eq!(frame_of(plain)[10..12], [4, 8]);
+        assert_eq!(frame_of(slack)[10..12], [4, 0x78]);
+        assert_eq!(frame_of(other)[10..12], [4, 0x38]);
         assert_eq!(
             Prep::for_ladder("beep:6+cap11"),
             Err(PrepError::InvalidValue("cap11".into()))
@@ -289,6 +394,30 @@ mod tests {
             assert_eq!(frame.len(), frames[0].len() + 2);
             assert!(role_frames[..i].iter().all(|other| other != frame));
             assert!(frames.iter().all(|other| other != frame));
+        }
+        // EXPERIMENT (published proof size): the forms of the masked
+        // exchanges have their own frames.
+        assert!(Prep::parse("livesums").unwrap().live_sums);
+        let forms: Vec<_> = ["shortwork", "padbatch", "shortwork+padbatch"]
+            .map(|text| {
+                let prep = Prep::parse(text).unwrap();
+                let mut frame = Vec::new();
+                prep.extend_frame(&mut frame);
+                (prep, frame)
+            })
+            .to_vec();
+        assert_eq!(Prep::parse("qwork24").unwrap().query_work, Some(24));
+        assert_eq!(
+            Prep::parse("qwork31"),
+            Err(PrepError::InvalidValue("qwork31".into()))
+        );
+        assert!(forms[0].0.short_work && !forms[0].0.batched_pads);
+        assert!(!forms[1].0.short_work && forms[1].0.batched_pads);
+        assert!(forms[2].0.short_work && forms[2].0.batched_pads);
+        for (i, (_, frame)) in forms.iter().enumerate() {
+            assert_eq!(frame.len(), frames[0].len() + 2);
+            assert!(forms[..i].iter().all(|(_, other)| other != frame));
+            assert!(role_frames.iter().all(|other| other != frame));
         }
         let mut frame = Vec::new();
         Prep::default().extend_frame(&mut frame);
