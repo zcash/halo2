@@ -11,6 +11,7 @@
 //! pad, so the words below the first data word in its block are mixed too.
 
 use super::{witness_masking, Hash, F};
+use crate::plonk::bitz::counters;
 
 pub(super) const PAD_WORDS: usize = 2048;
 
@@ -54,6 +55,13 @@ impl Layout {
                 mix(pos, available[i], scale);
             }
         }
+        // The stream gives 24 bytes for each data word. Each 64 bytes of
+        // it are one compression.
+        let stream_bytes = 24 * self.active as u64;
+        counters::compressions(
+            counters::Hash::MixerStream,
+            stream_bytes.div_ceil(64).max(1),
+        );
         Some(())
     }
 

@@ -22,12 +22,18 @@ use super::{
     },
 };
 
+/// EXPERIMENT (deferred claims): the verifier core and the claim fold.
+pub(super) mod deferred;
+
 pub(super) struct BinaryProof {
     batch_nonce: u64,
     linear: Gf,
     products: Vec<Round<Gf>>,
     product_values: [Gf; 2],
     combine_nonce: u64,
+    /// EXPERIMENT (deferred claims): the public constant of the projection.
+    /// The proof holds it only when the profile has the switch `defer`.
+    constant: Gf,
 }
 
 impl BinaryProof {
@@ -80,6 +86,7 @@ impl BinaryProof {
                 products,
                 product_values,
                 combine_nonce,
+                constant: claim.target() + target,
             },
             claim,
         ))
@@ -139,6 +146,7 @@ impl BinaryProof {
             products,
             product_values,
             combine_nonce,
+            constant: Gf::ZERO,
         })
     }
 }
@@ -252,6 +260,9 @@ pub(in crate::plonk::bitz) fn masked_circuit(
 /// Split an equality table into its low and high address coordinates.
 enum GateWeights {
     Dense(Vec<Gf>),
+    /// EXPERIMENT (deferred claims): the table of a list that is shorter
+    /// than the cube. The settle step and the fold use it.
+    Short(Vec<Gf>),
     Factored {
         lo: Vec<Gf>,
         hi: Vec<Gf>,
@@ -273,7 +284,7 @@ impl GateWeights {
     #[inline]
     fn at(&self, i: usize) -> Gf {
         match self {
-            Self::Dense(table) => table[i],
+            Self::Dense(table) | Self::Short(table) => table[i],
             Self::Factored { lo, hi, split } => lo[i & (lo.len() - 1)] * hi[i >> split],
         }
     }
@@ -501,13 +512,17 @@ fn project(
     let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
     let mut derived = vec![Gf::ZERO; relation.derived.len()];
     let mut product_weights = match weights {
+        // EXPERIMENT (deferred claims): only the entries of the products.
         GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
+        GateWeights::Short(_) => {
+            GateWeights::Short(deferred::eq_prefix(point, relation.products.len(), Gf::ONE))
+        }
         GateWeights::Factored { .. } => GateWeights::factored(point),
     };
     // Both product projections use eta times the product equality weight.
     // Apply eta once to one factor of the short table when it is factored.
     let scaled = match &mut product_weights {
-        GateWeights::Dense(table) => table,
+        GateWeights::Dense(table) | GateWeights::Short(table) => table,
         GateWeights::Factored { hi, .. } => hi,
     };
     scaled.iter_mut().for_each(|value| *value *= eta);

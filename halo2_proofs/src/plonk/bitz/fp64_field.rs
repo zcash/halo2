@@ -2,7 +2,7 @@
 
 use std::ops::{Add, Mul, Sub};
 
-use super::transcript::Blake3Transcript;
+use super::{counters, transcript::Blake3Transcript};
 
 pub(in crate::plonk::bitz) const MODULUS: u64 = u64::MAX - 58;
 const RADIX_RESIDUE: u64 = MODULUS.wrapping_neg();
@@ -74,6 +74,7 @@ impl Mul for Fq {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self {
+        counters::fq_mul(1);
         Self::from_integer(u128::from(self.0) * u128::from(rhs.0))
     }
 }

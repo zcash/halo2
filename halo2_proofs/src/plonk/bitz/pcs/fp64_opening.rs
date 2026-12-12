@@ -631,6 +631,7 @@ mod tests {
             transcript: Blake3Transcript::with_domain("test private congruence"),
             wire: Wire::new(),
             compact_work: false,
+            gkr_coefficients: false,
         };
         let factors = congruence(
             &mut exchange,

@@ -12,15 +12,45 @@ use super::{
 
 const LANES: usize = 1 << PACKING_LOG;
 
+#[cfg(test)]
+thread_local! {
+    /// The next clear proofs of this thread do not check the bit claim.
+    pub(in crate::plonk::bitz) static UNCHECKED_PROVER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn reduce(
     exchange: &mut Exchange<'_>,
     shape: Shape,
     claim: SumClaimGf,
     witness: Option<&Packed>,
 ) -> Option<(Vec<F>, F)> {
-    let terminal = bit_sumcheck(exchange, shape, claim, witness, None)?;
+    reduce_with(exchange, shape, claim, witness, false)
+}
+
+/// EXPERIMENT (deferred claims): with `send_weight`, the prover sends the
+/// value of the weights at the point of the sumcheck. A verifier core reads
+/// it and does not evaluate the weights (`pcs/deferred.rs`).
+pub(super) fn reduce_with(
+    exchange: &mut Exchange<'_>,
+    shape: Shape,
+    claim: SumClaimGf,
+    witness: Option<&Packed>,
+    send_weight: bool,
+) -> Option<(Vec<F>, F)> {
+    let mut terminal = bit_sumcheck(exchange, shape, claim, witness, None)?;
+    if send_weight {
+        let weight = terminal.weight;
+        terminal.weight = exchange.field(|| weight)?;
+    }
     let evaluation = exchange.field(|| terminal.witness_value.unwrap())?;
-    if terminal.target != evaluation * terminal.weight {
+    // EXPERIMENT (GF rows): a test can make the prover go on with a false
+    // claim. The verifier must then reject the proof at this check.
+    #[cfg(test)]
+    let unchecked = witness.is_some() && UNCHECKED_PROVER.get();
+    #[cfg(not(test))]
+    let unchecked = false;
+    if !unchecked && terminal.target != evaluation * terminal.weight {
         return None;
     }
     let point = terminal.point;

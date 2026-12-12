@@ -17,6 +17,9 @@ use crate::plonk::bitz::{
     transcript::Blake3Transcript,
 };
 
+/// EXPERIMENT (deferred claims): the projection as a claim.
+pub(super) mod deferred;
+
 pub(super) struct Proof(Vec<Fp>);
 
 pub(super) struct Claim {
@@ -104,6 +107,9 @@ pub(super) fn project(
             &claim.point,
         )?;
         target += power * claim.sum + power * eta * (constant - claim.denominator);
+        // EXPERIMENT (deferred claims): the prover sends this constant.
+        batch.lookups.push(constant);
+        crate::plonk::bitz::counters::fp_square();
         power *= eta.square();
     }
     Some(target)
@@ -200,6 +206,7 @@ pub(super) fn project_masked(
         target.add_scaled(&claim.sum, power);
         target.add_scaled(&Affine::public(constant), eta * power);
         target.add_scaled(&claim.denominator, -eta * power);
+        crate::plonk::bitz::counters::fp_square();
         power *= eta.square();
     }
     Some(())
@@ -211,6 +218,7 @@ pub(super) fn reduce_masked(
     exchange: &mut MaskedExchange<'_>,
 ) -> Option<MaskedClaim> {
     let beta = exchange.challenge();
+    crate::plonk::bitz::counters::fp_square();
     let beta2 = beta.square();
     let weights = [Fp::ONE, beta, beta2, beta2 * beta];
     let shift = exchange.challenge();
@@ -415,6 +423,7 @@ fn reduce(
 ) -> Option<Claim> {
     exchange.transcript.absorb_slice(b"Pallas indexed LogUp v1");
     let beta = exchange.challenge();
+    crate::plonk::bitz::counters::fp_square();
     let beta2 = beta.square();
     let weights = [Fp::ONE, beta, beta2, beta2 * beta];
     let shift = exchange.challenge();
@@ -570,6 +579,7 @@ mod tests {
             words: vec![Fp::ZERO; values.len()],
             equations: Vec::new(),
             constant: Fp::ZERO,
+            lookups: Vec::new(),
         };
         let expected = project(
             std::slice::from_ref(lookup),

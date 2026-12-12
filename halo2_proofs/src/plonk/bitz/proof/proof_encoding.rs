@@ -5,6 +5,8 @@ use pasta_curves::pallas::Base as Fp;
 
 use super::{
     binary_sumcheck::BinaryProof,
+    gf_exp::GfExpProof,
+    gf_rows::GfRowsProof,
     indexed_lookup,
     sumcheck::{arity, Round, SumcheckField},
     ClearPallasProof, Key, PallasProof, ProductProof, Proof,
@@ -40,11 +42,30 @@ impl Proof {
             PallasProof::Masked(proof) => write_stream(&mut bytes, proof),
         }
         write_rounds(&mut bytes, &self.bits);
+        // EXPERIMENT (deferred claims): the values of the Pallas matrix work.
+        if let Some(values) = &self.pallas_values {
+            for value in values.fields() {
+                bytes.extend_from_slice(value.to_repr().as_ref());
+            }
+        }
         if let Some(evaluation) = self.evaluation {
             bytes.extend_from_slice(evaluation.to_repr().as_ref());
         }
         if let Some(binary) = &self.binary {
             binary.write(&mut bytes);
+            // EXPERIMENT (deferred claims): the constant of the projection.
+            // With product rows it is the sum of the two constants.
+            if self.deferred {
+                let rows = self.gf_rows.as_ref().map(GfRowsProof::constant);
+                let constant = rows.map_or(binary.constant(), |rows| binary.constant() + rows);
+                bytes.extend_from_slice(&constant.to_bytes());
+            }
+        }
+        if let Some(gf_rows) = &self.gf_rows {
+            gf_rows.write(&mut bytes);
+        }
+        if let Some(gf_exps) = &self.gf_exps {
+            gf_exps.write(&mut bytes);
         }
         let checks = bytes.len();
         let stream_bytes = |stream: &[u8]| size_of::<u32>() + stream.len();
@@ -101,14 +122,40 @@ impl Proof {
                 combine_nonce,
             })
         };
-        let bits = read_rounds(&mut bytes, key.shape.log_bits())?;
+        let bits = read_rounds(&mut bytes, key.bit_log())?;
+        let pallas_values = if key.defers_pallas() {
+            let mut values = Vec::new();
+            for _ in 0..key.relation.lookups.len() + 2 {
+                values.push(Fp::decode(&mut bytes)?);
+            }
+            Some(super::deferred::PallasValues::from_fields(values)?)
+        } else {
+            None
+        };
         let evaluation = if key.masks_pallas_bits() {
             None
         } else {
             Some(Fp::decode(&mut bytes)?)
         };
         let binary = if key.ordinary_binary_proof() {
-            Some(BinaryProof::read(&mut bytes, &key.relation.binary)?)
+            let mut binary = BinaryProof::read(&mut bytes, &key.relation.binary)?;
+            // EXPERIMENT (deferred claims): the constant of the projection.
+            if key.defers() {
+                binary.set_constant(crate::plonk::bitz::binary_field::F128::from_bytes(take(
+                    &mut bytes,
+                )?));
+            }
+            Some(binary)
+        } else {
+            None
+        };
+        let gf_rows = if key.has_gf_rows() {
+            Some(GfRowsProof::read(&mut bytes, &key.relation.binary)?)
+        } else {
+            None
+        };
+        let gf_exps = if key.has_gf_exps() {
+            Some(GfExpProof::read(&mut bytes, &key.relation.binary)?)
         } else {
             None
         };
@@ -124,7 +171,11 @@ impl Proof {
             bits,
             evaluation,
             binary,
+            gf_rows,
+            gf_exps,
             opening,
+            deferred: key.defers(),
+            pallas_values,
         })
     }
 }

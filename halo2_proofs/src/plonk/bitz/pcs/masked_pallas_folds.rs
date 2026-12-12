@@ -15,8 +15,8 @@ use super::super::proof::masked_pallas;
 use super::{
     beep, dot, equality_table, gkr,
     integer_folds::{digits, integer_folds, row_claim, row_images, Powers},
-    ArithmeticClaim, Exchange, Packed, Shape, SumClaimGf, Weights, ARITHMETIC_FOLDS, F, FOLD_LANES,
-    FOLD_LOG, OPENING_RADIX, PACKING_LOG,
+    ArithmeticClaim, Exchange, Packed, Shape, SparseLift, SumClaimGf, Weights, ARITHMETIC_FOLDS, F,
+    FOLD_LANES, FOLD_LOG, OPENING_RADIX, PACKING_LOG,
 };
 
 const WORD_BITS: usize = 1 << PACKING_LOG;
@@ -35,20 +35,23 @@ pub(in crate::plonk::bitz) struct Layout {
 }
 
 impl Layout {
+    /// `shape` is the witness grid. `lift` is the grid of the product
+    /// trees, and `bit_rounds` is the number of rounds of the Pallas bit
+    /// sumcheck. Without the sparse lift, `lift` is `shape` and
+    /// `bit_rounds` is `shape.log_bits()`.
     pub(in crate::plonk::bitz) fn new(
         shape: Shape,
+        lift: Shape,
+        bit_rounds: usize,
         witness_bits: usize,
         mask_pallas_bits: bool,
         pallas_arithmetic: Option<masked_pallas::Layout>,
     ) -> Option<Self> {
         let first_word = witness_bits.div_ceil(WORD_BITS);
-        let folds = shape.columns() * ARITHMETIC_FOLDS;
-        let fold_bits = LIMB_BITS + shape.log_rows();
-        let pallas_rounds = if mask_pallas_bits {
-            shape.log_bits()
-        } else {
-            0
-        };
+        // Each column of the lift has one pad word for each digit.
+        let folds = lift.columns() * ARITHMETIC_FOLDS;
+        let fold_bits = LIMB_BITS + lift.log_rows();
+        let pallas_rounds = if mask_pallas_bits { bit_rounds } else { 0 };
         let pallas_words =
             pallas_rounds * 2 + pallas_arithmetic.map_or(0, masked_pallas::Layout::words);
         let terms = folds * fold_bits + pallas_words * 256;
@@ -134,7 +137,7 @@ impl Layout {
             .with_tree(FOLD_LOG, self.aux_tree_log())
     }
 
-    pub(super) fn joins_trees(self, shape: Shape) -> bool {
+    pub(in crate::plonk::bitz) fn joins_trees(self, shape: Shape) -> bool {
         // The unused fourth limb has room for all three carry-check lanes.
         // Each lane has the witness row count in each of two branches.
         shape.columns() >= ARITHMETIC_FOLDS && self.aux_tree_log() <= shape.log_rows() + 1
@@ -271,6 +274,7 @@ pub(super) fn reduce(
     shape: Shape,
     arithmetic: &ArithmeticClaim<'_>,
     prover: Option<Prover<'_>>,
+    sparse: Option<&SparseLift>,
 ) -> Option<SumClaimGf> {
     let powers = Powers::new();
     let clear = prover
@@ -365,10 +369,21 @@ pub(super) fn reduce(
         }
     }
     let opening_shape = layout.opening_shape();
-    columns.resize(opening_shape.columns(), F::ZERO);
-    for (offset, weight) in padding_weights.iter_mut().enumerate() {
-        let bit = layout.start() + offset;
-        *weight += rows[bit % shape.rows()] * columns[bit / shape.rows()];
+    if let Some(lift) = sparse {
+        // EXPERIMENT (sparse lift): the first term stays on the lift grid.
+        // `SparseLift::batch` moves it to the opening grid. A pad bit has a
+        // data weight only when it is in a live block.
+        for (offset, weight) in padding_weights.iter_mut().enumerate() {
+            if let Some(bit) = lift.compact_bit(layout.start() + offset) {
+                *weight += rows[bit % shape.rows()] * columns[bit / shape.rows()];
+            }
+        }
+    } else {
+        columns.resize(opening_shape.columns(), F::ZERO);
+        for (offset, weight) in padding_weights.iter_mut().enumerate() {
+            let bit = layout.start() + offset;
+            *weight += rows[bit % shape.rows()] * columns[bit / shape.rows()];
+        }
     }
     claim.terms.extend(padding_terms(
         opening_shape,

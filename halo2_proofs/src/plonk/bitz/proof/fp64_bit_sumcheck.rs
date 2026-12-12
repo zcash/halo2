@@ -15,6 +15,7 @@ use super::{
 };
 use crate::plonk::bitz::{
     circuit::relation::{Packed, Relation, WordShape},
+    counters,
     fp64_field::Fq2,
     pcs::{
         fp64_opening::{self, COLUMNS, LIMBS, LIMB_BITS},
@@ -154,6 +155,9 @@ impl Layout {
             .limbs
             .iter()
             .map(|limb| {
+                // EXPERIMENT (counters): two products of a digit with a
+                // coordinate for each column of the limb.
+                counters::fq_mul(2 * LIMBS as u64);
                 let mut weighted = [0; 2];
                 let digit = usize::from(limb.digit);
                 for (&digit, mix) in digits[limb.slot as usize]

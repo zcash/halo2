@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
-use super::super::transcript::Blake3Transcript;
+use super::super::{counters, transcript::Blake3Transcript};
 
 pub(in crate::plonk::bitz) const COUNT: usize = 3;
 
@@ -29,6 +29,7 @@ pub(in crate::plonk::bitz) fn sample(transcript: &mut Blake3Transcript) -> [Prim
 }
 
 fn is_prime(n: u64) -> bool {
+    counters::prime_test();
     if n < 2 {
         return false;
     }
@@ -69,6 +70,7 @@ fn is_prime(n: u64) -> bool {
 }
 
 fn mul_mod(a: u64, b: u64, modulus: u64) -> u64 {
+    counters::prime_mul();
     ((a as u128 * b as u128) % modulus as u128) as u64
 }
 
@@ -139,6 +141,7 @@ impl Prime {
 
     #[inline]
     fn multiply(self, a: u64, b: u64) -> u64 {
+        counters::prime_mul();
         let value = u128::from(a) * u128::from(b);
         let correction =
             u128::from((value as u64).wrapping_mul(self.inverse)) * u128::from(self.modulus);

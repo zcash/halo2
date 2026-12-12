@@ -10,6 +10,7 @@ use pasta_curves::pallas::Base as Fp;
 use crate::plonk::{
     bitz::{
         circuit::relation::{Packed, Relation},
+        counters::{self, Phase},
         fp64_field::Fq2,
         pcs::{
             fp64_opening::{self, COLUMNS},
@@ -98,7 +99,9 @@ impl Fp64Key {
 
     /// Reuse a compiled circuit and the compact masked BEEP rate and fold
     /// schedule. Reserve fresh committed pads for the small-field bridge.
-    pub fn from_hinoki(mut native: Key) -> Result<Self, &'static str> {
+    pub fn from_hinoki(native: Key) -> Result<Self, &'static str> {
+        // EXPERIMENT (sparse lift): an fp64 key does not use the sparse lift.
+        let mut native = native.without_sparse_lift();
         let pallas = native
             .masks_pallas_arithmetic()
             .ok_or("fp64 requires masked Pallas gates")?;
@@ -235,7 +238,10 @@ impl Fp64Key {
 
     /// Verify all bridge constraints together with the masked witness opening.
     pub fn verify(&self, instance: &[&[Fp]], proof: &Fp64Proof) -> bool {
-        self.verify_inner(instance, proof).is_some()
+        counters::start();
+        let accepted = self.verify_inner(instance, proof).is_some();
+        counters::finish(accepted);
+        accepted
     }
 
     fn verify_inner(&self, instance: &[&[Fp]], proof: &Fp64Proof) -> Option<()> {
@@ -245,6 +251,7 @@ impl Fp64Key {
         transcript.absorb_slice(TRANSCRIPT_TAG);
         check_work(&mut transcript, proof.nonce)?;
         let mut batch = key.batch(instance, &mut transcript);
+        counters::phase(Phase::PallasGates);
         let bridge = masked_pallas::verify(
             self.pallas,
             &key.relation,
@@ -252,12 +259,14 @@ impl Fp64Key {
             &proof.pallas,
             &mut transcript,
         )?;
+        counters::phase(Phase::AkitaBits);
         let terminal = self.bits.verify(
             &batch.words,
             key.shape.log_bits(),
             &proof.bits,
             &mut transcript,
         )?;
+        counters::phase(Phase::Lift);
         let mut context = [0; 32];
         transcript.fill_sampling_bytes(&mut context);
         let (rows, columns) = opening_weights(key, &terminal);
@@ -283,6 +292,7 @@ impl Fp64Key {
             compact_work: key.relation.compact_opening_work(),
             binary_masks: key.binary_masks,
             binary_circuit: key.masked_circuit(operands),
+            sparse: None,
         }
     }
 }

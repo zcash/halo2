@@ -41,6 +41,7 @@ impl F128 {
 
     #[inline(always)]
     pub(super) fn square(self) -> Self {
+        super::counters::gf_square();
         // Squaring a binary polynomial has no cross term.
         let low = self.0 as u64;
         let high = (self.0 >> 64) as u64;
@@ -51,7 +52,7 @@ impl F128 {
 
     pub(super) fn inverse(self) -> Self {
         assert_ne!(self, Self::ZERO);
-        self.pow(u128::MAX - 1)
+        super::counters::gf_inverse(|| self.pow(u128::MAX - 1))
     }
 
     #[inline(always)]
@@ -87,6 +88,7 @@ impl Mul for F128 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
+        super::counters::gf_mul();
         Self(reduce_product(product_parts(self, rhs)))
     }
 }
@@ -191,6 +193,7 @@ pub(super) struct ProductSum([u128; 3]);
 impl ProductSum {
     #[inline(always)]
     pub(super) fn add(&mut self, left: F128, right: F128) {
+        super::counters::gf_mul();
         for (sum, product) in self.0.iter_mut().zip(product_parts(left, right)) {
             *sum ^= product;
         }

@@ -284,6 +284,7 @@ mod tests {
             coordinate_mix: equation_point[0],
             words: vec![Fp::ZERO; witness.len()],
             constant: Fp::ZERO,
+            lookups: Vec::new(),
         };
         let mut prover = Prover::new(&selection, &initial_batch, &witness);
         for &challenge in &point {
@@ -306,6 +307,7 @@ mod tests {
                 coordinate_mix: equation_point[0],
                 words: vec![Fp::ZERO; witness.len()],
                 constant: Fp::ZERO,
+                lookups: Vec::new(),
             };
             project(&selection, &point, weights, &mut batch);
             let got: Fp = batch.words.iter().zip(&witness).map(|(w, v)| *w * v).sum();

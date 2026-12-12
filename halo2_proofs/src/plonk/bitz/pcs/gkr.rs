@@ -9,6 +9,7 @@ use crate::multicore::TheBestReduce;
 
 use super::{
     super::binary_field::{equality_table, interpolate, ProductSum},
+    super::counters::{self, Phase},
     BitLinearMap, Exchange, Packed, Shape, ARITHMETIC_FOLDS, F, FOLD_LANES, FOLD_LOG,
 };
 
@@ -759,6 +760,7 @@ pub(super) fn reduce(
     claim: F,
     layout: Option<(MaskLayout, Option<&[F]>)>,
 ) -> Option<(Vec<F>, F, Vec<F>)> {
+    let _scope = counters::enter(Phase::Gkr);
     let mut masks = MaskState::new(layout);
     let (point, claim) = reduce_witness(
         exchange,
@@ -782,6 +784,7 @@ pub(super) fn reduce_witness(
     claim: Affine,
     masks: &mut MaskState<'_>,
 ) -> Option<(Vec<F>, Affine)> {
+    let _scope = counters::enter(Phase::Gkr);
     let forest = witness.map(|witness| {
         Forest::new(
             shape,
@@ -821,6 +824,7 @@ pub(super) fn reduce_witness_with_auxiliary(
     masks: &mut MaskState<'_>,
     witness_products: WitnessProducts,
 ) -> Option<(Vec<F>, F, Affine)> {
+    let _scope = counters::enter(Phase::Gkr);
     let (forest, trees) = prover.map_or((None, None), |(witness, trees)| {
         (
             Some(Forest::new(
@@ -1105,6 +1109,7 @@ pub(super) fn reduce_dense(
     start_depth: usize,
     tree_log: usize,
 ) -> Option<(Vec<F>, Affine)> {
+    let _scope = counters::enter(Phase::Gkr);
     let mut forest = leaves.map(|leaves| {
         debug_assert_eq!(leaves.len(), 1 << (point.len() + tree_log));
         let mut layers = vec![leaves];
@@ -1221,6 +1226,9 @@ fn reduce_round(
     y: F,
     coefficients: Option<[F; 2]>,
 ) -> Option<F> {
+    if exchange.gkr_coefficients {
+        return reduce_round_coefficients(exchange, masks, claim, y, coefficients);
+    }
     let endpoint = masks.round_field(exchange, || coefficients.unwrap()[0])?;
     let high = masks.round_field(exchange, || coefficients.unwrap()[1])?;
     let x = exchange.scalar()?;
@@ -1233,6 +1241,38 @@ fn reduce_round(
     claim.scale(prior_weight);
     claim.add_scaled(&endpoint, endpoint_weight);
     claim.add_scaled(&high, x * (F::ONE + x));
+    Some(x)
+}
+
+/// EXPERIMENT (verifier prep, A2): the same round in coefficient form.
+///
+/// Write q = q0 + q1 X + q2 X^2. The incoming claim is q0 + y (q1 + q2).
+/// The prover sends q1 and q2. Thus q(x) = claim + (x + y) q1 + (x^2 + y) q2.
+/// The verifier uses no inverse and no branch on y. The message fixes one
+/// polynomial of degree two that agrees with the claim, as before.
+fn reduce_round_coefficients(
+    exchange: &mut Exchange<'_>,
+    masks: &mut MaskState<'_>,
+    claim: &mut Affine,
+    y: F,
+    coefficients: Option<[F; 2]>,
+) -> Option<F> {
+    // The prover has q at one endpoint: q(1) when y is zero, q(0) otherwise.
+    // It computes the other endpoint from the claim.
+    let linear = coefficients.map(|[endpoint, high]| {
+        let prior = masks.clear(claim);
+        let other = if y == F::ZERO {
+            prior
+        } else {
+            (prior + (F::ONE + y) * endpoint) * y.inverse()
+        };
+        endpoint + other + high
+    });
+    let linear = masks.round_field(exchange, || linear.unwrap())?;
+    let high = masks.round_field(exchange, || coefficients.unwrap()[1])?;
+    let x = exchange.scalar()?;
+    claim.add_scaled(&linear, x + y);
+    claim.add_scaled(&high, x * x + y);
     Some(x)
 }
 
@@ -1374,12 +1414,64 @@ mod tests {
     #[test]
     fn joined_products_match_the_dense_terminal_evaluation() {
         for mode in [WitnessProducts::Stream, WitnessProducts::Reuse] {
-            joined_products_with_column_prefix(4, mode);
-            joined_products_with_column_prefix(3, mode);
+            joined_products_with_column_prefix(4, mode, false);
+            joined_products_with_column_prefix(3, mode, false);
         }
     }
 
-    fn joined_products_with_column_prefix(active_columns: usize, mode: WitnessProducts) {
+    /// EXPERIMENT (verifier prep, A2): the same check with rounds in coefficient form.
+    #[test]
+    fn joined_products_match_in_coefficient_form() {
+        for mode in [WitnessProducts::Stream, WitnessProducts::Reuse] {
+            joined_products_with_column_prefix(4, mode, true);
+            joined_products_with_column_prefix(3, mode, true);
+        }
+    }
+
+    /// EXPERIMENT (verifier prep, A2): one round gives q(x) in both forms,
+    /// also for y = 0. The verifier reads the bytes of the prover.
+    #[test]
+    fn coefficient_round_gives_the_round_polynomial_at_the_challenge() {
+        let [q0, q1, q2] = [0x51f3, 0x9a27_11, 0x77_0f0f].map(F::from_bits);
+        for y in [F::ZERO, F::ONE, F::from_bits(0x1234_5678_9abc)] {
+            for gkr_coefficients in [false, true] {
+                let exchange = |wire| Exchange {
+                    transcript: super::super::Blake3Transcript::with_domain("GKR round test"),
+                    wire,
+                    compact_work: false,
+                    gkr_coefficients,
+                };
+                let claim = q0 + y * (q1 + q2);
+                // The prover has q(1) when y is zero, q(0) otherwise.
+                let endpoint = if y == F::ZERO { q0 + q1 + q2 } else { q0 };
+                let mut prover = exchange(super::super::Wire::new());
+                let mut proved = Affine::public(claim);
+                let mut masks = MaskState::new(None);
+                let x = reduce_round(
+                    &mut prover,
+                    &mut masks,
+                    &mut proved,
+                    y,
+                    Some([endpoint, q2]),
+                )
+                .unwrap();
+                assert_eq!(proved.announced, q0 + x * (q1 + x * q2));
+                let bytes = prover.into_bytes();
+                let mut verifier = exchange(super::super::Wire::Verify(&bytes));
+                let mut verified = Affine::public(claim);
+                let mut masks = MaskState::new(None);
+                let at = reduce_round(&mut verifier, &mut masks, &mut verified, y, None).unwrap();
+                assert_eq!((at, verified.announced), (x, proved.announced));
+                assert!(verifier.remaining().is_empty());
+            }
+        }
+    }
+
+    fn joined_products_with_column_prefix(
+        active_columns: usize,
+        mode: WitnessProducts,
+        gkr_coefficients: bool,
+    ) {
         let shape = Shape::new(7, 2).unwrap();
         let width = shape.columns() * FOLD_LANES;
         let active = shape.columns() * ARITHMETIC_FOLDS;
@@ -1413,6 +1505,7 @@ mod tests {
             transcript: super::super::Blake3Transcript::with_domain("combined GKR test"),
             wire: super::super::Wire::new(),
             compact_work: true,
+            gkr_coefficients,
         };
         let lane_log = shape.columns_log + FOLD_LOG;
         let challenge = exchange.challenge(lane_log).unwrap();

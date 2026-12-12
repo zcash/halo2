@@ -3,18 +3,24 @@
 
 mod beep;
 mod commitment;
+pub(super) mod deferred;
 pub(super) mod fp64_opening;
 mod gkr;
 pub(super) mod integer_folds;
 pub(super) mod masked_pallas_folds;
 mod prime_fingerprints;
+pub(super) mod recursion_api;
 mod ring_switch;
+mod sparse_lift;
 mod trace_packing;
 
 use pasta_curves::pallas::Base as Fp;
 
 pub(super) use self::beep::{Binding, Policy};
 pub(super) use self::gkr::transcript_masks::{Layout as CircuitMasks, State as MaskState};
+#[cfg(test)]
+pub(super) use self::ring_switch::UNCHECKED_PROVER as UNCHECKED_BIT_CLAIM;
+pub(super) use self::sparse_lift::SparseLift;
 use self::{
     beep::PackedClaim,
     commitment::{Hash, Oracle},
@@ -45,8 +51,10 @@ impl Shape {
     pub(super) fn new(rows_log: usize, columns_log: usize) -> Option<Self> {
         // The integer lifts must fit strictly inside the group order.
         let rows = 1usize.checked_shl(rows_log.try_into().ok()?)?;
+        // EXPERIMENT (verifier prep, A6): the old limit was 25. The lift
+        // needs only the bound on the rows below. BEEP has its own limit.
         (rows_log >= PACKING_LOG
-            && rows_log.checked_add(columns_log)? <= 25
+            && rows_log.checked_add(columns_log)? <= 27
             && (rows as u128).checked_mul(OPENING_RADIX - 1)? < u128::MAX)
             .then_some(Self {
                 rows_log,
@@ -126,6 +134,23 @@ impl SumClaimGf {
         }
         sum == self.target
     }
+
+    /// EXPERIMENT (GF rows): give the target and, for each column, the row
+    /// weights of the first term that covers only this column with the
+    /// column weight one. Another stage can add a claim on these bits.
+    pub(super) fn unit_columns(&mut self) -> (Vec<Option<&mut [F]>>, &mut F) {
+        let width = self.terms.first().map_or(0, |(_, columns)| columns.len());
+        let mut rows: Vec<Option<&mut [F]>> = (0..width).map(|_| None).collect();
+        for (weights, columns) in &mut self.terms {
+            let mut nonzero = columns.iter().enumerate().filter(|(_, w)| **w != F::ZERO);
+            if let (Some((column, weight)), None) = (nonzero.next(), nonzero.next()) {
+                if *weight == F::ONE && rows[column].is_none() {
+                    rows[column] = Some(weights);
+                }
+            }
+        }
+        (rows, &mut self.target)
+    }
 }
 
 pub(super) struct PairedProof {
@@ -156,6 +181,12 @@ impl BinaryMasks {
             circuit: binary_arity.map(CircuitMasks::for_circuit),
             private_folds: None,
         }
+    }
+
+    /// EXPERIMENT (sparse lift): the masked GKR runs on the grid of the lift.
+    pub(super) fn with_lift_shape(mut self, lift: Shape) -> Self {
+        self.gkr = self.gkr.map(|_| gkr::MaskLayout::new(lift));
+        self
     }
 
     pub(super) fn with_private_folds(
@@ -271,6 +302,8 @@ pub(super) struct Opening<'a> {
     pub(super) compact_work: bool,
     pub(super) binary_masks: Option<BinaryMasks>,
     pub(super) binary_circuit: Option<MaskedCircuit<'a>>,
+    /// EXPERIMENT (sparse lift): the lift uses the compact vector when set.
+    pub(super) sparse: Option<&'a SparseLift>,
 }
 
 pub(super) struct MaskedCircuit<'a> {
@@ -285,6 +318,11 @@ impl Opening<'_> {
         self.binary_masks
             .and_then(BinaryMasks::private_folds)
             .map_or(self.shape, masked_pallas_folds::Layout::opening_shape)
+    }
+
+    /// The grid of the integer folds and the product trees.
+    fn lift_shape(&self) -> Shape {
+        self.sparse.map_or(self.shape, |lift| lift.shape)
     }
 
     fn masked_binary_claim(
@@ -313,7 +351,7 @@ impl Opening<'_> {
     }
 
     fn exchange<'a>(&self, domain: &str, wire: Wire<'a>) -> Exchange<'a> {
-        let mut transcript = Blake3Transcript::with_domain(domain);
+        let mut transcript = self.policy.transcript(domain);
         transcript.absorb_slice(&self.context);
         transcript.absorb_slice(&self.root.0);
         self.binding.absorb(&mut transcript);
@@ -321,6 +359,10 @@ impl Opening<'_> {
         transcript.absorb_slice(&self.policy.frame());
         if self.compact_work {
             transcript.absorb_slice(b"compact opening work v1");
+        }
+        if let Some(lift) = self.sparse {
+            transcript.absorb_slice(b"sparse lift v1");
+            transcript.absorb_slice(lift.frame());
         }
         if self.binary_masks.is_some() {
             transcript.absorb_slice(b"masked binary reduction v1");
@@ -331,7 +373,7 @@ impl Opening<'_> {
         if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
             transcript.absorb_slice(b"private integer folds v2");
             transcript.absorb_slice(&layout.opening_shape().frame());
-            if layout.joins_trees(self.shape) {
+            if layout.joins_trees(self.lift_shape()) {
                 transcript.absorb_slice(b"joint private fold products v1");
             }
         }
@@ -339,6 +381,7 @@ impl Opening<'_> {
             transcript,
             wire,
             compact_work: self.compact_work,
+            gkr_coefficients: self.policy.gkr_coefficients(),
         }
     }
 
@@ -348,46 +391,48 @@ impl Opening<'_> {
         binary: Option<SumClaimGf>,
         witness: &Packed,
         padded: Option<&Packed>,
+        compact: Option<&Packed>,
         committed: &CommittedWitness,
     ) -> Option<PairedProof> {
+        let mut exp_mark = stage_marker();
         let mut reduction = self.exchange("Halo2 BitZ product reduction v2", Wire::new());
         let gkr = self
             .binary_masks
             .and_then(|masks| masks.gkr)
             .map(|layout| (layout, committed.binary_masks.as_deref()));
+        // The sparse lift runs on the compact vector and its own grid.
+        let (shape, bits) = match (self.sparse, compact) {
+            (Some(lift), Some(compact)) => (lift.shape, compact),
+            (None, None) => (self.shape, witness),
+            _ => return None,
+        };
         let arithmetic =
             if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
                 masked_pallas_folds::reduce(
                     &mut reduction,
                     layout,
-                    self.shape,
+                    shape,
                     arithmetic,
                     Some(masked_pallas_folds::Prover {
-                        data: witness,
+                        data: bits,
                         padded: padded?,
                         masks: committed.binary_masks.as_deref()?,
                     }),
+                    self.sparse,
                 )?
             } else {
-                integer_reduction(
-                    &mut reduction,
-                    self.shape,
-                    arithmetic.rows,
-                    Some(witness),
-                    gkr,
-                )?
-                .0
+                integer_reduction(&mut reduction, shape, arithmetic.rows, Some(bits), gkr)?.0
             };
+        let link = reduction.link();
+        let reduction = reduction.into_bytes();
+        exp_mark("lift (integer folds + product trees)");
         self.prove_opening(
-            arithmetic,
-            binary,
-            witness,
-            padded,
-            committed,
-            reduction.into_bytes(),
+            arithmetic, binary, witness, padded, committed, reduction, link,
         )
     }
 
+    /// The fp64 reduction has its own grid rule (a prefix of the columns).
+    /// An opening with a sparse lift does not use it.
     pub(super) fn prove_fp64(
         &self,
         layout: fp64_opening::Layout,
@@ -396,6 +441,10 @@ impl Opening<'_> {
         padded: &Packed,
         committed: &CommittedWitness,
     ) -> Option<PairedProof> {
+        if self.sparse.is_some() {
+            return None;
+        }
+        let mut exp_mark = stage_marker();
         let mut reduction = self.exchange(FP64_REDUCTION_DOMAIN, Wire::new());
         let arithmetic = fp64_opening::reduce(
             &mut reduction,
@@ -407,16 +456,21 @@ impl Opening<'_> {
                 masks: committed.binary_masks.as_deref()?,
             }),
         )?;
+        let link = reduction.link();
+        let reduction = reduction.into_bytes();
+        exp_mark("lift (fp64 folds + fingerprints + product trees)");
         self.prove_opening(
             arithmetic,
             None,
             witness,
             Some(padded),
             committed,
-            reduction.into_bytes(),
+            reduction,
+            link,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prove_opening(
         &self,
         arithmetic: SumClaimGf,
@@ -425,13 +479,19 @@ impl Opening<'_> {
         padded: Option<&Packed>,
         committed: &CommittedWitness,
         reduction: Vec<u8>,
+        link: Option<[u8; 32]>,
     ) -> Option<PairedProof> {
+        let mut exp_mark = stage_marker();
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::new());
-        opening.transcript.absorb_slice(&reduction);
+        opening.absorb_reduction(&reduction, link);
         let binary = self
             .masked_binary_claim(&mut opening, committed.binary_masks.as_deref())?
             .or(binary);
-        let claim = batch(&mut opening, arithmetic, binary);
+        exp_mark("binary gates (masked)");
+        let claim = match self.sparse {
+            Some(lift) => lift.batch(&mut opening, self.opening_shape(), arithmetic, binary)?,
+            None => batch(&mut opening, arithmetic, binary),
+        };
         let (weights, target) = match self.binary_masks {
             Some(layout) => ring_switch::reduce_masked(
                 &mut opening,
@@ -443,8 +503,16 @@ impl Opening<'_> {
                     committed.binary_masks.as_deref()?,
                 )),
             )?,
-            None => ring_switch::reduce(&mut opening, self.shape, claim, Some(witness))?,
+            // EXPERIMENT (deferred claims): the prover also sends the weight.
+            None => ring_switch::reduce_with(
+                &mut opening,
+                self.shape,
+                claim,
+                Some(witness),
+                self.defers(),
+            )?,
         };
+        exp_mark("ring switch");
         let claim = PackedClaim {
             root: self.root.0,
             binding: self.binding,
@@ -453,6 +521,7 @@ impl Opening<'_> {
             target,
         };
         let proof = beep::prove(self.policy, claim, &committed.message, &committed.oracle)?;
+        exp_mark("beep opening");
         let mut opening = opening.into_bytes();
         opening.extend_from_slice(&proof);
         Some(PairedProof { reduction, opening })
@@ -464,6 +533,10 @@ impl Opening<'_> {
         binary: Option<SumClaimGf>,
         proof: &PairedProof,
     ) -> Option<()> {
+        // EXPERIMENT (deferred claims): run the core, then settle its claim.
+        if self.defers() {
+            return self.verify_split(arithmetic, binary, proof);
+        }
         let mut reduction = self.exchange(
             "Halo2 BitZ product reduction v2",
             Wire::Verify(&proof.reduction),
@@ -474,10 +547,18 @@ impl Opening<'_> {
             .map(|layout| (layout, None));
         let arithmetic =
             if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
-                masked_pallas_folds::reduce(&mut reduction, layout, self.shape, arithmetic, None)?
+                masked_pallas_folds::reduce(
+                    &mut reduction,
+                    layout,
+                    self.lift_shape(),
+                    arithmetic,
+                    None,
+                    self.sparse,
+                )?
             } else {
+                let shape = self.lift_shape();
                 let (claim, folds) =
-                    integer_reduction(&mut reduction, self.shape, arithmetic.rows, None, gkr)?;
+                    integer_reduction(&mut reduction, shape, arithmetic.rows, None, gkr)?;
                 if recompose(&folds, arithmetic.columns) != arithmetic.value {
                     return None;
                 }
@@ -486,7 +567,8 @@ impl Opening<'_> {
         if !reduction.remaining().is_empty() {
             return None;
         }
-        self.verify_opening(arithmetic, binary, proof)
+        let link = reduction.link();
+        self.verify_opening(arithmetic, binary, proof, link)
     }
 
     pub(super) fn verify_fp64(
@@ -495,12 +577,16 @@ impl Opening<'_> {
         claim: &fp64_opening::Claim<'_>,
         proof: &PairedProof,
     ) -> Option<()> {
+        if self.sparse.is_some() {
+            return None;
+        }
         let mut reduction = self.exchange(FP64_REDUCTION_DOMAIN, Wire::Verify(&proof.reduction));
         let arithmetic = fp64_opening::reduce(&mut reduction, layout, claim, None)?;
         if !reduction.remaining().is_empty() {
             return None;
         }
-        self.verify_opening(arithmetic, None, proof)
+        let link = reduction.link();
+        self.verify_opening(arithmetic, None, proof, link)
     }
 
     fn verify_opening(
@@ -508,11 +594,19 @@ impl Opening<'_> {
         arithmetic: SumClaimGf,
         binary: Option<SumClaimGf>,
         proof: &PairedProof,
+        link: Option<[u8; 32]>,
     ) -> Option<()> {
+        super::counters::phase(super::counters::Phase::RingSwitch);
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
-        opening.transcript.absorb_slice(&proof.reduction);
-        let binary = self.masked_binary_claim(&mut opening, None)?.or(binary);
-        let claim = batch(&mut opening, arithmetic, binary);
+        opening.absorb_reduction(&proof.reduction, link);
+        let binary = super::counters::scope(super::counters::Phase::BinaryGates, || {
+            self.masked_binary_claim(&mut opening, None)
+        })?
+        .or(binary);
+        let claim = match self.sparse {
+            Some(lift) => lift.batch(&mut opening, self.opening_shape(), arithmetic, binary)?,
+            None => batch(&mut opening, arithmetic, binary),
+        };
         let (weights, target) = match self.binary_masks {
             Some(layout) => {
                 ring_switch::reduce_masked(&mut opening, self.opening_shape(), claim, layout, None)?
@@ -527,6 +621,22 @@ impl Opening<'_> {
             target,
         };
         beep::verify(self.policy, claim, opening.remaining()).then_some(())
+    }
+}
+
+/// EXPERIMENT: print the time of each part of the opening when
+/// `HALO2_FULL_BITZ_TRACE` is set. Each call starts the next part.
+fn stage_marker() -> impl FnMut(&str) {
+    let on = std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some();
+    let mut start = std::time::Instant::now();
+    move |name: &str| {
+        if on {
+            eprintln!(
+                "  opening_part {name} ms={:.3}",
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        start = std::time::Instant::now();
     }
 }
 
@@ -574,6 +684,8 @@ pub(super) struct Exchange<'a> {
     pub(super) transcript: Blake3Transcript,
     wire: Wire<'a>,
     compact_work: bool,
+    /// EXPERIMENT (verifier prep, A2): a GKR round sends two coefficients.
+    gkr_coefficients: bool,
 }
 
 impl Exchange<'_> {
@@ -679,6 +791,22 @@ impl Exchange<'_> {
         self.transcript.fill_sampling_bytes(&mut context);
         context
     }
+
+    /// EXPERIMENT (recursion transcript): a digest of this exchange, for
+    /// the next exchange. The chained transcript gives it with one output.
+    /// The running transcript gives `None`.
+    fn link(&mut self) -> Option<[u8; 32]> {
+        self.transcript.is_chained().then(|| self.context())
+    }
+
+    /// Bind the product reduction into this exchange: its digest, or all
+    /// its bytes when there is no digest.
+    fn absorb_reduction(&mut self, reduction: &[u8], link: Option<[u8; 32]>) {
+        match &link {
+            Some(digest) => self.transcript.absorb_slice(digest),
+            None => self.transcript.absorb_slice(reduction),
+        }
+    }
 }
 
 /// Lookup tables for a binary linear form in groups of eight coefficients.
@@ -726,6 +854,7 @@ mod opening_tests {
             transcript: Blake3Transcript::with_domain("empty challenge test"),
             wire: Wire::new(),
             compact_work: false,
+            gkr_coefficients: false,
         };
         assert_eq!(exchange.challenge(0), Some(Vec::new()));
         assert!(exchange.into_bytes().is_empty());
@@ -775,7 +904,15 @@ mod opening_tests {
             let layout = BinaryMasks::new(bits, shape, mask_gkr, None);
             if private {
                 layout.with_private_folds(
-                    masked_pallas_folds::Layout::new(shape, bits, false, None).unwrap(),
+                    masked_pallas_folds::Layout::new(
+                        shape,
+                        shape,
+                        shape.log_bits(),
+                        bits,
+                        false,
+                        None,
+                    )
+                    .unwrap(),
                     shape,
                 )
             } else {
@@ -821,6 +958,7 @@ mod opening_tests {
             compact_work: false,
             binary_masks,
             binary_circuit: None,
+            sparse: None,
         };
         let weights: RowExponents = std::array::from_fn(|fold| {
             (0..shape.rows())
@@ -877,6 +1015,7 @@ mod opening_tests {
                 Some(binary()),
                 &witness,
                 padded.as_ref(),
+                None,
                 &committed,
             )
             .unwrap();
@@ -918,5 +1057,285 @@ mod opening_tests {
         assert!(statement
             .verify(&arithmetic, Some(binary()), &proof)
             .is_none());
+    }
+
+    /// EXPERIMENT (sparse lift): the lift opens the read blocks. A changed
+    /// bit in a read block must fail. A changed bit in an unread block has
+    /// no effect on the Pallas claim.
+    #[test]
+    fn sparse_lift_opens_the_read_blocks_only() {
+        for binary_columns in [&[(9, 57), (11, 17)][..], &[(0, 57)][..], &[][..]] {
+            check_sparse_opening(binary_columns);
+        }
+    }
+
+    fn check_sparse_opening(binary_columns: &[(usize, u128)]) {
+        let shape = Shape::new(9, 8).unwrap();
+        let slots = [(100, 300), (5000, 64), (70000, 255), (70255, 3)];
+        let lift = SparseLift::new(shape, slots.into_iter(), |_| true).unwrap();
+        let grid = lift.shape();
+        assert_eq!((grid.log_rows(), lift.blocks()), (7, 8));
+        assert_eq!(lift.compact_bit(70255), Some(7 * 128 + 70255 % 128));
+        assert_eq!(lift.compact_bit(30000), None);
+        let policy = Policy::new(shape.log_packed_len(), [4, 5], 0, 4, None).unwrap();
+        let mut witness = Packed::new(1 << shape.log_bits());
+        for (i, word) in witness.words.iter_mut().enumerate() {
+            *word = (i as u64 + 1).wrapping_mul(0xc32b_ad02_da66_7dcd);
+        }
+        let weights: RowExponents = std::array::from_fn(|fold| {
+            (0..grid.rows())
+                .map(|i| (OPENING_RADIX - 1) - ((fold + 2) * i) as u128)
+                .collect()
+        });
+        let columns: Vec<_> = (0..grid.columns())
+            .map(|i| Fp::from(i as u64 + 1))
+            .collect();
+        // The Pallas value of the compact vector of a witness.
+        let value = |witness: &Packed| {
+            let compact = lift.compact(witness, grid.log_bits());
+            let folds = weights.each_ref().map(|rows| {
+                (0..grid.columns())
+                    .map(|col| {
+                        rows.iter()
+                            .enumerate()
+                            .filter(|(row, _)| compact.bit(col * grid.rows() + row))
+                            .map(|(_, &weight)| weight)
+                            .sum()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            recompose(&folds, &columns)
+        };
+        let binary = |witness: &Packed| {
+            if binary_columns.is_empty() {
+                return None;
+            }
+            let rows: Vec<_> = (0..shape.rows())
+                .map(|row| F::from_bits((3 * row + 1) as u128))
+                .collect();
+            let mut columns = vec![F::ZERO; shape.columns()];
+            let mut expected = F::ZERO;
+            for &(col, weight) in binary_columns {
+                columns[col] = F::from_bits(weight);
+                for (row, &row_weight) in rows.iter().enumerate() {
+                    if witness.bit(col * shape.rows() + row) {
+                        expected += F::from_bits(weight) * row_weight;
+                    }
+                }
+            }
+            SumClaimGf::new(shape, vec![(rows, columns)], expected)
+        };
+        // Commit to `opened` and prove that its Pallas value is `claimed`.
+        let run = |opened: &Packed, claimed: Fp, sparse: bool| {
+            let committed = CommittedWitness::new(&policy, opened, None).unwrap();
+            let binding = committed.binding(&policy);
+            let statement = Opening {
+                shape,
+                policy: &policy,
+                root: committed.root(),
+                binding: &binding,
+                context: [37; 32],
+                compact_work: false,
+                binary_masks: None,
+                binary_circuit: None,
+                sparse: Some(&lift),
+            };
+            let arithmetic = ArithmeticClaim {
+                rows: &weights,
+                columns: &columns,
+                value: claimed,
+                pallas_masks: &[],
+            };
+            let compact = lift.compact(opened, grid.log_bits());
+            let proof = statement
+                .prove(
+                    &arithmetic,
+                    binary(opened),
+                    opened,
+                    None,
+                    Some(&compact),
+                    &committed,
+                )
+                .unwrap();
+            let verifier = Opening {
+                sparse: sparse.then_some(&lift),
+                ..statement
+            };
+            verifier
+                .verify(&arithmetic, binary(opened), &proof)
+                .is_some()
+        };
+        let honest = value(&witness);
+        assert!(run(&witness, honest, true));
+        assert!(!run(&witness, honest + Fp::ONE, true));
+        // The verifier must use the same block list.
+        assert!(!run(&witness, honest, false));
+
+        // Bit 120 is in the first slot. The old value must fail.
+        let mut changed = Packed {
+            words: witness.words.clone(),
+        };
+        changed.words[1] ^= 1 << 56;
+        assert_ne!(value(&changed), honest);
+        assert!(!run(&changed, honest, true));
+        assert!(run(&changed, value(&changed), true));
+
+        // Bit 30000 is in an unread block. The Pallas value does not change.
+        let mut unread = Packed {
+            words: witness.words.clone(),
+        };
+        unread.words[30000 / 64] ^= 1 << (30000 % 64);
+        assert_eq!(value(&unread), honest);
+        assert!(run(&unread, honest, true));
+    }
+
+    /// EXPERIMENT (sparse lift): the same checks with private integer
+    /// folds, for joined product trees and for separate product trees.
+    #[test]
+    fn sparse_lift_opens_the_read_blocks_with_private_folds() {
+        check_sparse_private_opening(11, true);
+        check_sparse_private_opening(7, false);
+    }
+
+    fn check_sparse_private_opening(block_log: usize, joined: bool) {
+        const WORDS: usize = 600;
+        let shape = Shape::new(13, 5).unwrap();
+        let bits = WORDS << PACKING_LOG;
+        // The last slot is in the block where the pads start.
+        let slots = [
+            (100, 300),
+            (5000, 64),
+            (70000, 255),
+            (70255, 3),
+            (76700, 64),
+        ];
+        let lift = SparseLift::new(shape, slots.into_iter(), |grid| {
+            grid.log_rows() == block_log
+        })
+        .unwrap();
+        let grid = lift.shape();
+        let private =
+            masked_pallas_folds::Layout::new(shape, grid, grid.log_bits(), bits, false, None)
+                .unwrap();
+        assert_eq!(private.joins_trees(grid), joined);
+        assert_eq!(lift.compact_bit(bits).is_some(), block_log == 11);
+        let binary_masks =
+            BinaryMasks::new(bits, shape, true, None).with_private_folds(private, grid);
+        let opening_shape = private.opening_shape();
+        let policy = Policy::new(
+            opening_shape.log_packed_len(),
+            [4, 5],
+            0,
+            4,
+            Some(binary_masks.committed_words()),
+        )
+        .unwrap();
+        let mut witness = Packed::new(1 << shape.log_bits());
+        for (i, word) in witness.words[..2 * WORDS].iter_mut().enumerate() {
+            *word = (i as u64 + 1).wrapping_mul(0xc32b_ad02_da66_7dcd);
+        }
+        let weights: RowExponents = std::array::from_fn(|fold| {
+            (0..grid.rows())
+                .map(|i| (OPENING_RADIX - 1) - ((fold + 2) * i) as u128)
+                .collect()
+        });
+        let columns: Vec<_> = (0..grid.columns())
+            .map(|i| Fp::from(i as u64 + 1))
+            .collect();
+        let value = |witness: &Packed| {
+            let compact = lift.compact(witness, grid.log_bits());
+            let folds = weights.each_ref().map(|rows| {
+                (0..grid.columns())
+                    .map(|col| {
+                        rows.iter()
+                            .enumerate()
+                            .filter(|(row, _)| compact.bit(col * grid.rows() + row))
+                            .map(|(_, &weight)| weight)
+                            .sum()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            recompose(&folds, &columns)
+        };
+        let binary = |witness: &Packed| {
+            let rows: Vec<_> = (0..shape.rows())
+                .map(|row| F::from_bits((3 * row + 1) as u128))
+                .collect();
+            let mut columns = vec![F::ZERO; opening_shape.columns()];
+            let mut expected = F::ZERO;
+            // These columns hold no pad bits.
+            for (col, weight) in [(0, 57), (3, 17)] {
+                columns[col] = F::from_bits(weight);
+                for (row, &row_weight) in rows.iter().enumerate() {
+                    if witness.bit(col * shape.rows() + row) {
+                        expected += F::from_bits(weight) * row_weight;
+                    }
+                }
+            }
+            SumClaimGf::new(opening_shape, vec![(rows, columns)], expected)
+        };
+        // Commit to `opened`. The prover claims the Pallas value `proved`.
+        // The verifier checks the value `checked`. Return `None` when the
+        // prover cannot make a proof.
+        let run = |opened: &Packed, proved: Fp, checked: Fp| {
+            let padded = private.pad(opened).unwrap().witness;
+            let committed = CommittedWitness::new(&policy, &padded, Some(binary_masks)).unwrap();
+            let binding = committed.binding(&policy);
+            let statement = Opening {
+                shape,
+                policy: &policy,
+                root: committed.root(),
+                binding: &binding,
+                context: [37; 32],
+                compact_work: false,
+                binary_masks: Some(binary_masks),
+                binary_circuit: None,
+                sparse: Some(&lift),
+            };
+            let claim = |value| ArithmeticClaim {
+                rows: &weights,
+                columns: &columns,
+                value,
+                pallas_masks: &[],
+            };
+            let compact = lift.compact(opened, grid.log_bits());
+            let proof = statement.prove(
+                &claim(proved),
+                binary(opened),
+                opened,
+                Some(&padded),
+                Some(&compact),
+                &committed,
+            )?;
+            Some(
+                statement
+                    .verify(&claim(checked), binary(opened), &proof)
+                    .is_some(),
+            )
+        };
+        let honest = value(&witness);
+        assert_eq!(run(&witness, honest, honest), Some(true));
+        assert_eq!(run(&witness, honest, honest + Fp::ONE), Some(false));
+
+        // Bit 120 is in the first slot. A proof for the changed witness
+        // fails against the old value. The prover cannot make the carries
+        // for the old value.
+        let mut changed = Packed {
+            words: witness.words.clone(),
+        };
+        changed.words[1] ^= 1 << 56;
+        let other = value(&changed);
+        assert_ne!(other, honest);
+        assert_eq!(run(&changed, other, honest), Some(false));
+        assert_eq!(run(&changed, other, other), Some(true));
+        assert_eq!(run(&changed, honest, honest), None);
+
+        // Bit 30000 is in an unread block. The Pallas value does not change.
+        let mut unread = Packed {
+            words: witness.words.clone(),
+        };
+        unread.words[30000 / 64] ^= 1 << (30000 % 64);
+        assert_eq!(value(&unread), honest);
+        assert_eq!(run(&unread, honest, honest), Some(true));
     }
 }

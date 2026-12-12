@@ -109,6 +109,10 @@ unstable-verifier-fingerprint = []
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
 unstable-hinoki = ["dep:blake3", "dep:rand"]
+# EXPERIMENT (verifier prep): operation counters of the BitZ verifier.
+unstable-bitz-counters = ["unstable-hinoki"]
+# This one needs a patched `pasta_curves`. See `experiments/README.md`.
+unstable-bitz-counters-pallas = ["unstable-bitz-counters"]
 # Add flags for in-development features above this line.
 
 [lib]

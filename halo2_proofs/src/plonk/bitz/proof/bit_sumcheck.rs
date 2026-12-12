@@ -10,13 +10,16 @@ use super::sumcheck::{
 use crate::{
     multicore::TheBestReduce,
     plonk::bitz::{
-        circuit::relation::{Packed, Relation, WordShape},
+        circuit::relation::{Packed, Slot, WordShape},
         fp64_field::Fq2,
         transcript::Blake3Transcript,
     },
 };
 
-const CHUNK_LOG: usize = 18;
+/// EXPERIMENT (deferred claims): the bit weights from a closed form.
+mod closed;
+
+pub(super) const CHUNK_LOG: usize = 18;
 const CHUNK_BITS: usize = 1 << CHUNK_LOG;
 // Fold at most 32 bits per group before building the dense tables.
 const MAX_PACKED_ROUNDS: usize = 5;
@@ -29,14 +32,18 @@ pub(super) struct BitChunks {
     order: Vec<u32>,
     offsets: Vec<std::ops::Range<usize>>,
     log: usize,
+    /// EXPERIMENT (deferred claims): constants of the closed form.
+    closed: std::sync::OnceLock<closed::Slots>,
 }
 
 impl BitChunks {
-    pub(super) fn new(relation: &Relation, log: usize) -> Self {
+    /// `slots` gives the bit interval of each Pallas word. `bits` is the
+    /// number of used bits of the vector of `1 << log` bits.
+    pub(super) fn new(slots: &[Slot], bits: usize, log: usize) -> Self {
         let radix = Fp::from_u128(1u128 << u64::BITS);
         let mut words = Vec::new();
         let mut pallas_bases = Vec::new();
-        for (slot, span) in relation.slots.iter().enumerate() {
+        for (slot, span) in slots.iter().enumerate() {
             let mut basis = Fp::ONE;
             for word in span.words() {
                 words.push(word);
@@ -44,7 +51,7 @@ impl BitChunks {
                 basis *= radix;
             }
         }
-        Self::from_words(words, pallas_bases, relation.bits, log)
+        Self::from_words(words, pallas_bases, bits, log)
     }
 
     pub(super) fn from_intervals(words: Vec<WordShape>, bits: usize, log: usize) -> Self {
@@ -83,6 +90,7 @@ impl BitChunks {
             order,
             offsets,
             log,
+            closed: std::sync::OnceLock::new(),
         }
     }
 
@@ -635,6 +643,7 @@ mod tests {
             order: Vec::new(),
             offsets: Vec::new(),
             log: 7,
+            closed: std::sync::OnceLock::new(),
         };
         let mut values: Vec<_> = (0..128)
             .map(|bit| S::from_word(u64::from(witness.bit(bit))))

@@ -5,7 +5,10 @@ use std::sync::LazyLock;
 
 use maybe_rayon::prelude::*;
 
-use crate::plonk::bitz::binary_field::{ProductSum, F128 as F};
+use crate::plonk::bitz::{
+    binary_field::{ProductSum, F128 as F},
+    counters::{self, Phase},
+};
 
 pub(in crate::plonk::bitz) type Hash = [u8; 32];
 
@@ -169,6 +172,7 @@ pub(super) struct NovelBasis {
 
 impl NovelBasis {
     pub(super) fn new(log: usize) -> Self {
+        let _scope = counters::enter(Phase::Constants);
         let mut normalizers = Vec::with_capacity(log);
         for i in 0..log {
             let mut value = F::from_bits(1 << i);
@@ -200,6 +204,21 @@ impl NovelBasis {
             value *= value + self.normalizers[i];
         }
         output
+    }
+
+    /// EXPERIMENT (deferred claims): entry `j` of `at(log, point)` is the
+    /// product of the factors of the set bits of `j`.
+    pub(super) fn factors(&self, log: usize, point: F) -> Vec<F> {
+        let mut value = point;
+        (0..log)
+            .map(|i| {
+                let normalized = value * self.inverses[i];
+                if i + 1 < log {
+                    value *= value + self.normalizers[i];
+                }
+                normalized
+            })
+            .collect()
     }
 
     fn subspace(&self, i: usize, mut point: F) -> F {
@@ -394,6 +413,7 @@ mod batch {
 }
 
 fn hash_node(left: &Hash, right: &Hash) -> Hash {
+    counters::compressions(counters::Hash::MerkleNode, 1);
     let mut block = [0; 64];
     block[..32].copy_from_slice(left);
     block[32..].copy_from_slice(right);
@@ -401,10 +421,15 @@ fn hash_node(left: &Hash, right: &Hash) -> Hash {
 }
 
 pub(super) fn hash_leaf(row: &[F]) -> Hash {
+    counters::one_hash(counters::Hash::MerkleLeaf, size_of_val(row));
     hash_row(LEAF_HASHER.clone(), row)
 }
 
 pub(super) fn hash_salted_leaf(row: &[F], salt: &Hash) -> Hash {
+    counters::one_hash(
+        counters::Hash::MerkleLeaf,
+        size_of_val(salt) + size_of_val(row),
+    );
     let mut hash = SALTED_LEAF_HASHER.clone();
     hash.update(salt);
     hash_row(hash, row)
@@ -495,6 +520,72 @@ impl Oracle {
         );
         siblings
     }
+}
+
+impl Oracle {
+    /// EXPERIMENT (verifier prep, A3): the `2^cap_log` nodes below the root.
+    pub(super) fn cap(&self, cap_log: usize) -> Vec<Hash> {
+        self.levels[self.levels.len() - 1 - cap_log].clone()
+    }
+
+    /// EXPERIMENT (verifier prep, A3): for each position, in the given
+    /// order, the siblings from the leaf up to the cap.
+    pub(super) fn open_paths(&self, positions: &[usize], cap_log: usize) -> Vec<Hash> {
+        let length = self.levels.len() - 1 - cap_log;
+        positions
+            .iter()
+            .flat_map(|&position| {
+                (0..length).map(move |level| self.levels[level][(position >> level) ^ 1])
+            })
+            .collect()
+    }
+}
+
+/// EXPERIMENT (verifier prep, A3): check one full path below the cap for
+/// each position. The positions can be in any order and can repeat. The
+/// number of node hashes depends only on the sizes:
+/// `positions.len() * (log2(leaves) - cap_log) + 2^cap_log - 1`.
+pub(super) fn verify_paths(
+    root: Hash,
+    leaves: usize,
+    cap: &[Hash],
+    positions: &[usize],
+    hashes: &[Hash],
+    siblings: &[Hash],
+) -> bool {
+    let height = leaves.ilog2() as usize;
+    if !cap.len().is_power_of_two() || cap.len() > leaves {
+        return false;
+    }
+    let length = height - cap.len().ilog2() as usize;
+    if positions.len() != hashes.len()
+        || siblings.len() != positions.len() * length
+        || positions.iter().any(|&position| position >= leaves)
+    {
+        return false;
+    }
+    // The cap hashes to the root.
+    let mut level = cap.to_vec();
+    while level.len() > 1 {
+        level = level
+            .chunks_exact(2)
+            .map(|pair| hash_node(&pair[0], &pair[1]))
+            .collect();
+    }
+    let mut valid = level[0] == root;
+    // Do the same work for each path. Do not stop at the first failure.
+    for (i, (&position, &leaf)) in positions.iter().zip(hashes).enumerate() {
+        let mut hash = leaf;
+        for (level, sibling) in siblings[i * length..(i + 1) * length].iter().enumerate() {
+            hash = if (position >> level) & 1 == 0 {
+                hash_node(&hash, sibling)
+            } else {
+                hash_node(sibling, &hash)
+            };
+        }
+        valid &= hash == cap[position >> length];
+    }
+    valid
 }
 
 /// Traverse sorted distinct positions from the leaves up. Each visited
@@ -610,6 +701,44 @@ mod tests {
             &opened,
             &proof
         ));
+
+        // EXPERIMENT (verifier prep, A3): full paths below a cap, with a
+        // position that repeats and positions that are not in order.
+        let positions = [63, 5, 17, 5, 0];
+        let opened: Vec<_> = positions
+            .iter()
+            .map(|&pos| hash_leaf(&codeword[pos * 4..][..4]))
+            .collect();
+        for cap_log in 0..=6 {
+            let cap = oracle.cap(cap_log);
+            let mut paths = oracle.open_paths(&positions, cap_log);
+            assert_eq!(cap.len(), 1 << cap_log);
+            assert_eq!(paths.len(), positions.len() * (6 - cap_log));
+            let check = |cap: &[Hash], opened: &[Hash], paths: &[Hash]| {
+                verify_paths(
+                    oracle.root(),
+                    code.positions(),
+                    cap,
+                    &positions,
+                    opened,
+                    paths,
+                )
+            };
+            assert!(check(&cap, &opened, &paths));
+            let mut wrong = opened.clone();
+            wrong[3][0] ^= 1;
+            assert!(!check(&cap, &wrong, &paths));
+            if cap_log > 0 {
+                let mut wrong = cap.clone();
+                wrong[1][0] ^= 1;
+                assert!(!check(&wrong, &opened, &paths));
+            }
+            if let Some(last) = paths.last_mut() {
+                last[0] ^= 1;
+                assert!(!check(&cap, &opened, &paths));
+            }
+            assert!(!check(&cap[..cap.len() / 2], &opened, &paths));
+        }
     }
 
     #[test]

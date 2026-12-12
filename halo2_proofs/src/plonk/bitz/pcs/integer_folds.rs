@@ -225,6 +225,7 @@ static ROW_POWERS: LazyLock<[Vec<F>; ROW_POWER_WINDOWS]> = LazyLock::new(|| {
 
 impl Powers {
     pub(super) fn new() -> Self {
+        let _scope = super::super::counters::enter(super::super::counters::Phase::Constants);
         // X generates the multiplicative group of this polynomial field.
         // The test below checks all nine prime factors of its order.
         let mut power = F::from_bits(2);

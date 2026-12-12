@@ -128,6 +128,17 @@ impl<'a> State<'a> {
         Some(Affine::check(announced, mask.map(|i| (i, F::ONE))))
     }
 
+    /// EXPERIMENT (verifier prep, A2): the value that `claim` represents.
+    /// Only the prover can call this, because it reads the pads.
+    pub(in crate::plonk::bitz::pcs) fn clear(&self, claim: &Affine) -> F {
+        claim
+            .coefficients
+            .iter()
+            .fold(claim.announced, |sum, &(i, weight)| {
+                sum + weight * self.pads.expect("prover pads")[i]
+            })
+    }
+
     pub(in crate::plonk::bitz) fn round_field(
         &mut self,
         exchange: &mut Exchange<'_>,
@@ -238,6 +249,7 @@ mod tests {
                 transcript: Blake3Transcript::with_domain("GKR mask checks test"),
                 wire,
                 compact_work: false,
+                gkr_coefficients: false,
             };
             let mut state = State::new(Some((layout, secrets)));
             let [left, right] = state

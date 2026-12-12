@@ -10,7 +10,7 @@ use pasta_curves::pallas::Base as Fp;
 use super::proof_encoding::take;
 use crate::{
     multicore::TheBestReduce,
-    plonk::bitz::{binary_field::F128, transcript::Blake3Transcript},
+    plonk::bitz::{binary_field::F128, counters, transcript::Blake3Transcript},
 };
 
 const WORK_BITS: u32 = 10;
@@ -47,7 +47,7 @@ pub(super) fn sample_eq(transcript: &mut Blake3Transcript, log: usize) -> (Vec<F
 
 fn work(transcript: &mut Blake3Transcript) -> blake3::Hasher {
     let mut seed = [0; 32];
-    transcript.fill_sampling_bytes(&mut seed);
+    counters::grinding(|| transcript.fill_sampling_bytes(&mut seed));
     let mut work = blake3::Hasher::new_derive_key("zcash/halo2-blake3-bitz/work/v1");
     work.update(&seed);
     work
@@ -59,6 +59,11 @@ fn valid_work(work: &blake3::Hasher, nonce: u64) -> bool {
 }
 
 pub(super) fn grind(transcript: &mut Blake3Transcript) -> u64 {
+    // EXPERIMENT (recursion transcript): the chained transcript has one
+    // work format. The step that absorbs the nonce gives the work bits.
+    if transcript.is_chained() {
+        return transcript.grind(WORK_BITS);
+    }
     let work = work(transcript);
     let nonce = (0..).find(|&n| valid_work(&work, n)).unwrap();
     transcript.absorb_slice(&nonce.to_le_bytes());
@@ -66,6 +71,12 @@ pub(super) fn grind(transcript: &mut Blake3Transcript) -> u64 {
 }
 
 pub(super) fn check_work(transcript: &mut Blake3Transcript, nonce: u64) -> Option<()> {
+    if transcript.is_chained() {
+        return transcript.check_work(nonce, WORK_BITS);
+    }
+    counters::event(counters::Event::WorkChecks, 1);
+    // One hash of the seed and the nonce.
+    counters::one_hash(counters::Hash::Grinding, 32 + 8);
     if !valid_work(&work(transcript), nonce) {
         return None;
     }

@@ -7,6 +7,7 @@ use pasta_curves::Fp;
 
 use super::layout::CellAddress;
 
+pub(crate) mod gf;
 mod span;
 pub(super) mod word_additions;
 use span::Span;
@@ -136,6 +137,10 @@ pub struct BinaryCircuit {
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) additions: Vec<word_additions::Addition>,
+    /// EXPERIMENT (GF rows): the products of words in GF(2^128).
+    pub(crate) gf_rows: gf::Rows,
+    /// EXPERIMENT (exponent rows): the powers of public bases.
+    pub(crate) gf_exps: gf::exp::ExpRows,
 }
 
 impl BinaryCircuit {
@@ -211,11 +216,38 @@ impl BinaryCircuit {
         for (&slot, &value) in self.inputs.iter().zip(values) {
             bits[slot as usize] = value;
         }
-        let mut additions = self.additions.iter().peekable();
+        let mut additions = self.additions.iter().enumerate().peekable();
+        // EXPERIMENT (GF rows): set the output word of each product row that
+        // was made before the given gate and the given word addition.
+        let mut next_row = 0;
+        let has_rows = !self.gf_rows.is_empty();
+        // EXPERIMENT (exponent rows): the two kinds of rows run in
+        // construction order. An exponent row names the product row that
+        // follows it.
+        let has_exps = !self.gf_exps.is_empty();
+        let mut next_exp = 0;
+        let mut gf_rows = |bits: &mut [bool], gate: usize, addition: usize| {
+            while has_exps && self.gf_exps.ready(next_exp, gate, addition, next_row) {
+                self.gf_exps.assign(next_exp, bits);
+                next_exp += 1;
+            }
+            while has_rows && self.gf_rows.ready(next_row, gate, addition) {
+                self.gf_rows.assign(next_row, bits);
+                next_row += 1;
+                while has_exps && self.gf_exps.ready(next_exp, gate, addition, next_row) {
+                    self.gf_exps.assign(next_exp, bits);
+                    next_exp += 1;
+                }
+            }
+        };
         for (index, (gate, through)) in self.scheduled_gates().enumerate() {
-            while let Some(addition) = additions.next_if(|add| add.before_gate == index) {
+            while let Some((order, addition)) =
+                additions.next_if(|(_, add)| add.before_gate == index)
+            {
+                gf_rows(&mut bits[..self.bits], index, order);
                 addition.evaluate(&mut bits[..self.bits]);
             }
+            gf_rows(&mut bits[..self.bits], index, usize::MAX);
             for affine in &self.derived[bits.len() - self.bits..through] {
                 bits.push(self.evaluate_affine(affine, &bits));
             }
@@ -227,9 +259,11 @@ impl BinaryCircuit {
             });
             bits[gate.output as usize] = self.evaluate_affine(&gate.linear, &bits) ^ product;
         }
-        for addition in additions {
+        for (order, addition) in additions {
+            gf_rows(&mut bits[..self.bits], usize::MAX, order);
             addition.evaluate(&mut bits[..self.bits]);
         }
+        gf_rows(&mut bits[..self.bits], usize::MAX, usize::MAX);
         bits.truncate(self.bits);
         Ok(bits)
     }
@@ -296,6 +330,12 @@ impl BinaryCircuit {
                 addition.absorb(hash);
             }
         }
+        if !self.gf_rows.is_empty() {
+            self.gf_rows.absorb(hash);
+        }
+        if !self.gf_exps.is_empty() {
+            self.gf_exps.absorb(hash);
+        }
         hash.update(&(self.bindings.len() as u64).to_le_bytes());
         for binding in &self.bindings {
             for value in [binding.start, binding.bits, binding.cell.0, binding.cell.1] {
@@ -336,6 +376,8 @@ pub struct BinaryCircuitBuilder {
     fold_constants: bool,
     word_addition_budgets: [usize; 2],
     word_operands: HashMap<AffineBuilder, u32>,
+    /// EXPERIMENT (GF rows): the index of each word in `gf_rows.words`.
+    gf_words: HashMap<u32, u32>,
 }
 
 impl BinaryCircuitBuilder {
@@ -603,6 +645,8 @@ impl BinaryCircuitBuilder {
         circuit.derivation_steps.shrink_to_fit();
         circuit.wire_offsets.shrink_to_fit();
         circuit.wide_spans.shrink_to_fit();
+        circuit.gf_rows.shrink_to_fit();
+        circuit.gf_exps.shrink_to_fit();
         circuit
     }
 }

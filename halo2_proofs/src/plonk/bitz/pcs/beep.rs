@@ -7,11 +7,18 @@ use std::time::{Duration, Instant};
 use super::commitment::{self, Code, Hash, NovelBasis, Oracle};
 use crate::plonk::bitz::{
     binary_field::{dot, equality_table, interpolate, ProductSum, F128 as F},
+    counters::{self, Phase},
     transcript::Blake3Transcript,
 };
 
+pub(super) mod closed;
 mod compact_mask;
+mod prep;
+/// EXPERIMENT (first recursion): the shape of an opening, for a circuit.
+pub(in crate::plonk::bitz) mod recursion_api;
 mod witness_masking;
+
+use prep::{Prep, PrepError};
 
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
@@ -20,6 +27,12 @@ const MIN_SLACK_LOG: u8 = 8;
 const MAX_SLACK_LOG: u8 = 14;
 const FIRST_FOLD_LOG: usize = 4;
 const BINDING_SAMPLES: usize = 2;
+/// EXPERIMENT (verifier prep, A6): the switch `third=` adds a third level.
+const MAX_LEVELS: usize = 3;
+/// The largest message has `2^18` words with two levels.
+const MAX_PACKED_LOG: usize = 18;
+/// EXPERIMENT (verifier prep, A6): the largest message with three levels.
+const MAX_PACKED_LOG_THIRD: usize = 20;
 const BINDING_BYTES: usize = BINDING_SAMPLES * size_of::<F>();
 pub(in crate::plonk::bitz) struct Binding {
     pub(in crate::plonk::bitz) mixer_seed: Option<Hash>,
@@ -41,15 +54,33 @@ struct Level {
     inverse_rate_log: usize,
 }
 
+/// The inputs of a policy. `Request::build` makes the policy for given switches.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::plonk::bitz) struct Request {
+    packed_log: usize,
+    inverse_rate_logs: [usize; 2],
+    query_work: usize,
+    second_fold_log: usize,
+    active_words: Option<usize>,
+    compact: bool,
+    /// The Johnson slacks of the ladder form `~p-q`. Only a compact
+    /// request has them.
+    slack_logs: Option<[u8; 2]>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(in crate::plonk::bitz) struct Policy {
     packed_log: usize,
-    levels: [Level; 2],
+    /// The first `level_count` entries are the levels of the opening.
+    levels: [Level; MAX_LEVELS],
+    level_count: usize,
     query_work: usize,
     slack_logs: Option<[u8; 2]>,
     active_words: Option<usize>,
     compact_mask: bool,
     first_masked_samples: Option<usize>,
+    /// EXPERIMENT (verifier prep): the switches of this policy.
+    prep: Prep,
 }
 
 struct Security {
@@ -66,7 +97,16 @@ fn ceil_log2(x: usize) -> usize {
     usize::BITS as usize - (x - 1).leading_zeros() as usize
 }
 
+impl Request {
+    /// Make the policy of these inputs with the given switches.
+    pub(in crate::plonk::bitz) fn build(self, prep: Prep) -> Option<Policy> {
+        Policy::build(self, prep)
+    }
+}
+
 impl Policy {
+    /// The profile builds its policy with `Policy::request`. The tests use this.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::plonk::bitz) fn new(
         packed_log: usize,
         inverse_rate_logs: [usize; 2],
@@ -74,6 +114,108 @@ impl Policy {
         second_fold_log: usize,
         active_words: Option<usize>,
     ) -> Option<Self> {
+        Self::request(
+            packed_log,
+            inverse_rate_logs,
+            query_work,
+            second_fold_log,
+            active_words,
+        )
+        .build(Prep::from_env().ok()?)
+    }
+
+    /// EXPERIMENT (verifier prep): the inputs of `Policy::new`. A switch can
+    /// allow inputs that have no policy without it.
+    pub(in crate::plonk::bitz) fn request(
+        packed_log: usize,
+        inverse_rate_logs: [usize; 2],
+        query_work: usize,
+        second_fold_log: usize,
+        active_words: Option<usize>,
+    ) -> Request {
+        Request {
+            packed_log,
+            inverse_rate_logs,
+            query_work,
+            second_fold_log,
+            active_words,
+            compact: false,
+            slack_logs: None,
+        }
+    }
+
+    /// EXPERIMENT (verifier prep): the inputs of `Policy::new_compact`.
+    pub(in crate::plonk::bitz) fn compact_request(
+        packed_log: usize,
+        inverse_rate_logs: [usize; 2],
+        query_work: usize,
+        second_fold_log: usize,
+        active_words: usize,
+        slack_logs: Option<[u8; 2]>,
+    ) -> Request {
+        Request {
+            compact: true,
+            slack_logs,
+            ..Self::request(
+                packed_log,
+                inverse_rate_logs,
+                query_work,
+                second_fold_log,
+                Some(active_words),
+            )
+        }
+    }
+
+    /// EXPERIMENT (verifier prep): split the switches from the ladder of a profile.
+    pub(in crate::plonk::bitz) fn split_ladder(ladder: &str) -> Result<(&str, Prep), PrepError> {
+        Prep::for_ladder(ladder)
+    }
+
+    /// EXPERIMENT (deferred claims): the block size that the switches give to the lift.
+    pub(in crate::plonk::bitz) fn lift_rows(prep: Prep) -> Option<usize> {
+        prep.lift_rows.map(usize::from)
+    }
+
+    /// EXPERIMENT (verifier prep, A2): the form of the GKR round messages.
+    pub(in crate::plonk::bitz) fn gkr_coefficients(&self) -> bool {
+        self.prep.gkr_coefficients
+    }
+
+    /// EXPERIMENT (deferred claims): the verifier has a core and a settle
+    /// step. Only the clear profile has this split.
+    pub(in crate::plonk::bitz) fn defers(&self) -> bool {
+        self.prep.defer && self.active_words.is_none()
+    }
+
+    /// EXPERIMENT (deferred claims): the core also defers the Pallas matrix work.
+    pub(in crate::plonk::bitz) fn defers_pallas(&self) -> bool {
+        self.defers() && self.prep.defer_pallas
+    }
+
+    /// EXPERIMENT (recursion transcript): a transcript in the mode of this policy.
+    pub(in crate::plonk::bitz) fn transcript(&self, domain: &str) -> Blake3Transcript {
+        Blake3Transcript::with_mode(domain, self.prep.chained_transcript)
+    }
+
+    /// EXPERIMENT (recursion transcript): the circuit transcript in the
+    /// mode of this policy.
+    pub(in crate::plonk::bitz) fn circuit_transcript(&self) -> Blake3Transcript {
+        Blake3Transcript::circuit(self.prep.chained_transcript)
+    }
+
+    fn build(request: Request, prep: Prep) -> Option<Self> {
+        let Request {
+            packed_log,
+            inverse_rate_logs,
+            query_work,
+            second_fold_log,
+            active_words,
+            compact,
+            slack_logs,
+        } = request;
+        if compact {
+            return Self::build_compact(request, prep);
+        }
         if active_words.is_some() {
             // Try to fit the low-degree masks in the old padding. With
             // fewer lanes each one gets a larger share of those coefficients.
@@ -93,7 +235,8 @@ impl Policy {
                     second_fold_log,
                     active_words,
                     false,
-                    None,
+                    prep,
+                    slack_logs,
                 )
             })
         } else {
@@ -105,13 +248,15 @@ impl Policy {
                 second_fold_log,
                 None,
                 false,
-                None,
+                prep,
+                slack_logs,
             )
         }
     }
 
     /// Select the compact masking profile and check that its mask
     /// budget covers the number of disclosed linear functions.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::plonk::bitz) fn new_compact(
         packed_log: usize,
         inverse_rate_logs: [usize; 2],
@@ -120,6 +265,26 @@ impl Policy {
         active_words: usize,
         slack_logs: Option<[u8; 2]>,
     ) -> Option<Self> {
+        Self::compact_request(
+            packed_log,
+            inverse_rate_logs,
+            query_work,
+            second_fold_log,
+            active_words,
+            slack_logs,
+        )
+        .build(Prep::from_env().ok()?)
+    }
+
+    fn build_compact(request: Request, prep: Prep) -> Option<Self> {
+        let Request {
+            packed_log,
+            inverse_rate_logs,
+            query_work,
+            second_fold_log,
+            ..
+        } = request;
+        let active_words = request.active_words?;
         let log = packed_log.max(ceil_log2(
             active_words.checked_add(compact_mask::PAD_WORDS)?,
         ));
@@ -131,7 +296,8 @@ impl Policy {
             second_fold_log,
             Some(active_words),
             true,
-            slack_logs,
+            prep,
+            request.slack_logs,
         )?;
         let layout = policy.compact_layout()?;
         let hidden_pads_per_lane =
@@ -154,27 +320,33 @@ impl Policy {
         active_words: usize,
     ) -> Option<Self> {
         self.uses_compact_mask().then_some(())?;
-        Self::new_compact(
+        // EXPERIMENT (verifier prep): the compact profile has two levels.
+        // The new policy keeps the switches of this one.
+        let [first, second] = self.levels() else {
+            return None;
+        };
+        Self::compact_request(
             packed_log,
-            self.levels.map(|level| level.inverse_rate_log),
+            [first.inverse_rate_log, second.inverse_rate_log],
             self.query_work,
-            self.levels[1].lanes_log,
+            second.lanes_log,
             active_words,
             self.slack_logs,
         )
+        .build(self.prep)
     }
 
     fn view_count(&self) -> usize {
         let mut log = self.packed_log;
         let mut views = BINDING_SAMPLES;
-        for (level, geometry) in self.levels.iter().enumerate() {
+        for (level, geometry) in self.levels().iter().enumerate() {
             let params = self.params(level, log);
             let security = self.security(&params, level);
             for _ in 0..geometry.lanes_log {
                 log -= 1;
                 views += 2 * security.fold_samples(log) + 2;
             }
-            let final_level = level + 1 == self.levels.len();
+            let final_level = level + 1 == self.level_count;
             views += security.queries * (params.lanes() - usize::from(final_level));
             views += if final_level {
                 1 << log
@@ -200,6 +372,7 @@ impl Policy {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn at_geometry(
         packed_log: usize,
         inverse_rate_logs: [usize; 2],
@@ -208,10 +381,39 @@ impl Policy {
         second_fold_log: usize,
         active_words: Option<usize>,
         compact_mask: bool,
+        prep: Prep,
         slack_logs: Option<[u8; 2]>,
     ) -> Option<Self> {
+        // The ladder form `~p-q` has two slacks, and its query count is the
+        // bound for distinct positions. The switch `cap` draws positions
+        // with repeats, and the switch `third` adds a level. So the form
+        // excludes these two switches.
+        if slack_logs.is_some() && !prep.allows_distinct_query_bound() {
+            return None;
+        }
         let [first, second] = inverse_rate_logs;
-        if !(10..=18).contains(&packed_log)
+        // EXPERIMENT (verifier prep, A6): the third level has the limits of
+        // the second level. Its parameters come from the same formulas.
+        let third = match prep.third {
+            Some((fold, rate)) => {
+                let level = Level {
+                    lanes_log: fold.into(),
+                    inverse_rate_log: rate.into(),
+                };
+                if !(3..=4).contains(&level.lanes_log) || !(5..=8).contains(&level.inverse_rate_log)
+                {
+                    return None;
+                }
+                Some(level)
+            }
+            None => None,
+        };
+        let max_packed_log = if third.is_some() {
+            MAX_PACKED_LOG_THIRD
+        } else {
+            MAX_PACKED_LOG
+        };
+        if !(10..=max_packed_log).contains(&packed_log)
             || !(4..=7).contains(&first)
             || !(5..=8).contains(&second)
             || !(3..=4).contains(&second_fold_log)
@@ -234,12 +436,18 @@ impl Policy {
                     lanes_log: second_fold_log,
                     inverse_rate_log: second,
                 },
+                third.unwrap_or(Level {
+                    lanes_log: 0,
+                    inverse_rate_log: 0,
+                }),
             ],
+            level_count: 2 + usize::from(third.is_some()),
             query_work,
             slack_logs,
             active_words,
             compact_mask,
             first_masked_samples: None,
+            prep,
         };
         let initial = policy.security(&policy.initial_params(), 0);
         let next = policy.security(&policy.params(1, packed_log - first_fold_log), 1);
@@ -248,6 +456,17 @@ impl Policy {
             || next.queries > next.positions
         {
             return None;
+        }
+        if let Some(level) = third {
+            // The third level needs a message of two rows or more for each lane.
+            let log = (packed_log - first_fold_log).checked_sub(second_fold_log)?;
+            if log <= level.lanes_log {
+                return None;
+            }
+            let last = policy.security(&policy.params(2, log), 2);
+            if last.queries > last.positions {
+                return None;
+            }
         }
         // The initial evaluations, the first DEEP round, and the first row
         // queries each use one point per even lane. Its random low-degree
@@ -272,10 +491,14 @@ impl Policy {
         self.params(0, self.packed_log)
     }
 
+    fn levels(&self) -> &[Level] {
+        &self.levels[..self.level_count]
+    }
+
     pub(in crate::plonk::bitz) fn final_log(&self) -> usize {
         self.packed_log
             - self
-                .levels
+                .levels()
                 .iter()
                 .map(|level| level.lanes_log)
                 .sum::<usize>()
@@ -303,8 +526,10 @@ impl Policy {
         }
     }
 
-    pub(in crate::plonk::bitz) fn frame(&self) -> [u8; 6] {
-        let mut rates = self.levels.map(|level| level.inverse_rate_log as u8);
+    /// The transcripts absorb this frame. It has six bytes when no switch
+    /// of `Prep` is on. Then the transcripts are the same as before.
+    pub(in crate::plonk::bitz) fn frame(&self) -> Vec<u8> {
+        let mut rates = [0, 1].map(|level| self.levels[level].inverse_rate_log as u8);
         if let Some(logs) = self.slack_logs {
             for (rate, log) in rates.iter_mut().zip(logs) {
                 // Rate logs fit in the low nibble. The high nibble binds
@@ -312,7 +537,7 @@ impl Policy {
                 *rate |= (1 + log - MIN_SLACK_LOG) << 4;
             }
         }
-        [
+        let mut frame = vec![
             self.packed_log as u8
                 | (u8::from(self.active_words.is_some()) << 7)
                 | (u8::from(self.compact_mask) << 6),
@@ -321,7 +546,9 @@ impl Policy {
             rates[0],
             self.levels[1].lanes_log as u8,
             rates[1],
-        ]
+        ];
+        self.prep.extend_frame(&mut frame);
+        frame
     }
 
     fn bind_policy(&self, challenger: &mut Blake3Transcript, root: Hash, seed: Option<&Hash>) {
@@ -336,12 +563,13 @@ impl Policy {
     }
 
     fn binding_rows(&self, root: Hash, basis: &NovelBasis, seed: Option<&Hash>) -> Vec<Vec<F>> {
-        let mut challenger = Blake3Transcript::with_domain("Halo2 BEEP witness binding v1");
+        let mut challenger = self.transcript("Halo2 BEEP witness binding v1");
         self.bind_policy(&mut challenger, root, seed);
         challenger
             .fields(BINDING_SAMPLES)
             .into_iter()
             .map(|z| {
+                let _scope = counters::enter(Phase::BeepWeights);
                 if self.active_words.is_some() {
                     witness_masking::evaluation(basis, self.packed_log, self.levels[0].lanes_log, z)
                 } else {
@@ -486,6 +714,9 @@ struct Transcript<'a> {
     challenger: Blake3Transcript,
     wire: Wire<'a>,
     grinding: Option<[Duration; 3]>,
+    /// EXPERIMENT (recursion transcript, `hints`): do not absorb the
+    /// opened rows, the salts, the caps and the Merkle paths.
+    hint_openings: bool,
 }
 
 enum Work {
@@ -495,11 +726,12 @@ enum Work {
 }
 
 impl<'a> Transcript<'a> {
-    fn new(wire: Wire<'a>) -> Self {
+    fn new(policy: &Policy, wire: Wire<'a>) -> Self {
         Self {
-            challenger: Blake3Transcript::with_domain("Halo2 BEEP opening v1"),
+            challenger: policy.transcript("Halo2 BEEP opening v1"),
             wire,
             grinding: None,
+            hint_openings: policy.prep.hint_openings,
         }
     }
 
@@ -531,26 +763,65 @@ impl<'a> Transcript<'a> {
     }
 
     fn fields(&mut self, len: usize, produce: impl FnOnce() -> Vec<F>) -> Option<Vec<F>> {
-        let bytes = self.fixed(len, || produce().into_iter().map(F::to_bytes).collect())?;
-        let values: Vec<_> = bytes.iter().copied().map(F::from_bytes).collect();
+        let values = self.hint_fields(len, produce)?;
         for &value in &values {
             self.challenger.absorb_slice(&value.to_bytes());
         }
         Some(values)
     }
 
+    /// Read field elements. The transcript does not absorb them.
+    fn hint_fields(&mut self, len: usize, produce: impl FnOnce() -> Vec<F>) -> Option<Vec<F>> {
+        let bytes = self.fixed(len, || produce().into_iter().map(F::to_bytes).collect())?;
+        Some(bytes.iter().copied().map(F::from_bytes).collect())
+    }
+
+    /// The rows that a query opens. A Merkle path binds each row to an
+    /// absorbed root. EXPERIMENT (recursion transcript, `hints`): the
+    /// transcript then does not absorb the rows.
+    fn opened_rows(&mut self, len: usize, produce: impl FnOnce() -> Vec<F>) -> Option<Vec<F>> {
+        if self.hint_openings {
+            self.hint_fields(len, produce)
+        } else {
+            self.fields(len, produce)
+        }
+    }
+
+    /// Salts, caps and Merkle paths. The check against an absorbed root
+    /// binds them. EXPERIMENT (recursion transcript, `hints`): the
+    /// transcript then does not absorb them.
+    fn opening_hashes(
+        &mut self,
+        len: usize,
+        produce: impl FnOnce() -> Vec<Hash>,
+    ) -> Option<Vec<Hash>> {
+        if self.hint_openings {
+            self.fixed(len, produce)
+        } else {
+            self.hashes(len, produce)
+        }
+    }
+
     /// The revealed terminal polynomial fixes one linear combination of
     /// each queried row. Omit one lane with nonzero weight on the wire and
     /// absorb the full reconstructed row in both transcript directions.
+    ///
+    /// EXPERIMENT (verifier prep, A3): with `fixed_lane`, the omitted lane
+    /// is lane zero. A zero weight on lane zero is a failure.
     fn final_rows(
         &mut self,
         count: usize,
         fold_basis: &[F],
+        fixed_lane: bool,
         produce: impl FnOnce() -> Vec<F>,
         expected: impl Fn(usize) -> F,
     ) -> Option<Vec<F>> {
         let width = fold_basis.len();
-        let omitted = fold_basis.iter().position(|&weight| weight != F::ZERO)?;
+        let omitted = if fixed_lane {
+            (fold_basis[0] != F::ZERO).then_some(0)?
+        } else {
+            fold_basis.iter().position(|&weight| weight != F::ZERO)?
+        };
         let values = match &mut self.wire {
             Wire::Prove(bytes) => {
                 let values = produce();
@@ -581,8 +852,10 @@ impl<'a> Transcript<'a> {
                 values
             }
         };
-        for &value in &values {
-            self.challenger.absorb_slice(&value.to_bytes());
+        if !self.hint_openings {
+            for &value in &values {
+                self.challenger.absorb_slice(&value.to_bytes());
+            }
         }
         Some(values)
     }
@@ -622,9 +895,18 @@ impl<'a> Transcript<'a> {
     fn positions(&mut self, count: usize, positions: usize) -> Vec<usize> {
         let mut indices = BTreeSet::new();
         while indices.len() < count {
-            indices.insert(self.challenger.field().bits() as usize & (positions - 1));
+            indices.insert(self.challenger.position() & (positions - 1));
         }
         indices.into_iter().collect()
+    }
+
+    /// EXPERIMENT (verifier prep, A3): draw exactly `count` positions. Keep
+    /// the order of the draws. A position can repeat. The query count of
+    /// `Policy::security` is the bound for independent uniform positions.
+    fn repeated_positions(&mut self, count: usize, positions: usize) -> Vec<usize> {
+        (0..count)
+            .map(|_| self.challenger.position() & (positions - 1))
+            .collect()
     }
 }
 
@@ -686,6 +968,7 @@ fn prove_or_verify(
         return None;
     }
     if let Some(layout) = policy.compact_layout() {
+        let _scope = counters::enter(Phase::BeepWeights);
         weights = layout.extend_weights(&weights, binding.mixer_seed.as_ref()?)?;
     } else if let Some(active) = policy.active_words {
         weights = witness_masking::extend_weights(&weights, active, 1 << (policy.packed_log - 1));
@@ -704,8 +987,12 @@ fn prove_or_verify(
     );
     transcript.challenger.absorb_slice(&binding.values);
     transcript.challenger.absorb_slice(&context);
-    for &weight in &weights {
-        transcript.challenger.absorb_slice(&weight.to_bytes());
+    // EXPERIMENT (verifier prep, A1): the context is a digest of the
+    // transcript that fixes the weights. The frame binds the switch.
+    if !policy.prep.no_weights {
+        for &weight in &weights {
+            transcript.challenger.absorb_slice(&weight.to_bytes());
+        }
     }
     transcript.challenger.absorb_slice(&target.to_bytes());
     let pins = policy.binding_rows(root, &basis, binding.mixer_seed.as_ref());
@@ -717,9 +1004,11 @@ fn prove_or_verify(
     transcript.work(initial.batch_work, Work::Batch)?;
     let gamma = transcript.points(pins.len() + 1);
     let mut claim = gamma[0] * target + dot(&gamma[1..], &pin_claims);
-    batch_weights(&mut weights, &gamma, &pins);
+    counters::scope(Phase::BeepWeights, || {
+        batch_weights(&mut weights, &gamma, &pins)
+    });
 
-    for (level, geometry) in policy.levels.iter().enumerate() {
+    for (level, geometry) in policy.levels().iter().enumerate() {
         let security = policy.security(&params, level);
         let mut fold_point = Vec::with_capacity(geometry.lanes_log);
         for fold in 0..geometry.lanes_log {
@@ -736,6 +1025,7 @@ fn prove_or_verify(
                 .points(samples)
                 .into_iter()
                 .map(|z| {
+                    let _scope = counters::enter(Phase::BeepWeights);
                     if first_masked_fold {
                         witness_masking::evaluation(&basis, log, geometry.lanes_log - 1, z)
                     } else {
@@ -775,7 +1065,7 @@ fn prove_or_verify(
             // The constant term and quadratic coefficient determine the
             // linear term through h(0) + h(1) = claim.
             claim = polynomial[0] + x * (claim + (x + F::ONE) * polynomial[1]);
-            bind_low(&mut weights, x);
+            counters::scope(Phase::BeepWeights, || bind_low(&mut weights, x));
             if let Some(state) = &mut witness {
                 bind_low(&mut state.message, x);
             }
@@ -786,10 +1076,12 @@ fn prove_or_verify(
             for (pair, &coeff) in answers.chunks_exact(2).zip(&gamma[1..]) {
                 claim += coeff * interpolate(pair[0], pair[1], x);
             }
-            batch_weights(&mut weights, &gamma, &evaders);
+            counters::scope(Phase::BeepWeights, || {
+                batch_weights(&mut weights, &gamma, &evaders)
+            });
         }
 
-        let (next, final_message) = if level + 1 == policy.levels.len() {
+        let (next, final_message) = if level + 1 == policy.level_count {
             let message =
                 transcript.fields(1 << log, || witness.as_ref().unwrap().message.clone())?;
             if dot(&weights, &message) != claim {
@@ -807,7 +1099,7 @@ fn prove_or_verify(
             let pins: Vec<_> = transcript
                 .points(new_security.binding_samples(log))
                 .into_iter()
-                .map(|z| basis.at(log, z))
+                .map(|z| counters::scope(Phase::BeepWeights, || basis.at(log, z)))
                 .collect();
             let pin_claims = transcript.fields(pins.len(), || {
                 let message = &witness.as_ref().unwrap().message;
@@ -827,23 +1119,59 @@ fn prove_or_verify(
         };
 
         transcript.work(policy.query_work, Work::Query)?;
-        let indices = transcript.positions(security.queries, security.positions);
+        // EXPERIMENT (verifier prep, A3): the cap of this tree, if the
+        // proof has a fixed shape. A small tree has a small cap.
+        let cap_log = policy
+            .prep
+            .cap_log
+            .map(|cap_log| usize::from(cap_log).min(security.positions.ilog2() as usize));
+        let indices = if cap_log.is_some() {
+            transcript.repeated_positions(security.queries, security.positions)
+        } else {
+            transcript.positions(security.queries, security.positions)
+        };
         let width = params.lanes();
         let fold_basis = equality_table(&fold_point);
         let query_values = || witness.as_ref().unwrap().oracle().rows(&indices);
         let opened = if let Some(message) = &final_message {
-            transcript.final_rows(security.queries, &fold_basis, query_values, |j| {
-                dot(message, &basis.at(log, F::from_bits(indices[j] as u128)))
-            })?
+            let fixed_lane = cap_log.is_some();
+            transcript.final_rows(
+                security.queries,
+                &fold_basis,
+                fixed_lane,
+                query_values,
+                |j| dot(message, &basis.at(log, F::from_bits(indices[j] as u128))),
+            )?
         } else {
-            transcript.fields(security.queries * width, query_values)?
+            transcript.opened_rows(security.queries * width, query_values)?
         };
-        let hash_count = commitment::sibling_count(&indices, security.positions);
-        let siblings = transcript.hashes(hash_count, || {
-            witness.as_ref().unwrap().oracle().open(&indices)
-        })?;
+        let (cap, siblings) = if let Some(cap_log) = cap_log {
+            // The root is the cap of one node. The proof does not repeat it.
+            let cap = if cap_log == 0 {
+                vec![root]
+            } else {
+                transcript.opening_hashes(1 << cap_log, || {
+                    witness.as_ref().unwrap().oracle().cap(cap_log)
+                })?
+            };
+            let length = security.positions.ilog2() as usize - cap_log;
+            let siblings = transcript.opening_hashes(indices.len() * length, || {
+                witness
+                    .as_ref()
+                    .unwrap()
+                    .oracle()
+                    .open_paths(&indices, cap_log)
+            })?;
+            (Some(cap), siblings)
+        } else {
+            let hash_count = commitment::sibling_count(&indices, security.positions);
+            let siblings = transcript.opening_hashes(hash_count, || {
+                witness.as_ref().unwrap().oracle().open(&indices)
+            })?;
+            (None, siblings)
+        };
         let leaf_hashes: Vec<_> = if policy.active_words.is_some() {
-            let salts = transcript.hashes(indices.len(), || {
+            let salts = transcript.opening_hashes(indices.len(), || {
                 witness.as_ref().unwrap().oracle().salts(&indices)
             })?;
             opened
@@ -857,7 +1185,18 @@ fn prove_or_verify(
                 .map(commitment::hash_leaf)
                 .collect()
         };
-        if !commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings) {
+        let authentic = match &cap {
+            Some(cap) => commitment::verify_paths(
+                root,
+                security.positions,
+                cap,
+                &indices,
+                &leaf_hashes,
+                &siblings,
+            ),
+            None => commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings),
+        };
+        if !authentic {
             return None;
         }
         if final_message.is_some() && witness.is_none() {
@@ -884,6 +1223,7 @@ fn prove_or_verify(
         claim = gamma[0] * claim
             + dot(pin_coefficients, &pin_claims)
             + dot(query_coefficients, &folded_queries);
+        let _scope = counters::enter(Phase::BeepWeights);
         batch_weights(&mut weights, &gamma[..1 + pins.len()], &pins);
         for (&coeff, i) in query_coefficients.iter().zip(indices) {
             for (weight, value) in
@@ -917,7 +1257,7 @@ pub(super) fn prove(
         initial: oracle,
         switched: None,
     };
-    let mut transcript = Transcript::new(Wire::Prove(Vec::new()));
+    let mut transcript = Transcript::new(policy, Wire::Prove(Vec::new()));
     transcript.grinding = start.map(|_| [Duration::ZERO; 3]);
     prove_or_verify(policy, claim, &mut transcript, Some(witness))?;
     if let (Some(start), Some([fold, batch, query])) = (start, transcript.grinding) {
@@ -936,7 +1276,8 @@ pub(super) fn prove(
 }
 
 pub(super) fn verify(policy: &Policy, claim: PackedClaim<'_>, proof: &[u8]) -> bool {
-    let mut transcript = Transcript::new(Wire::Verify(proof));
+    let _scope = counters::enter(Phase::Beep);
+    let mut transcript = Transcript::new(policy, Wire::Verify(proof));
     prove_or_verify(policy, claim, &mut transcript, None).is_some()
         && matches!(transcript.wire, Wire::Verify([]))
 }
@@ -944,6 +1285,218 @@ pub(super) fn verify(policy: &Policy, claim: PackedClaim<'_>, proof: &[u8]) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commit to a message and open one claim with the policy `prover`.
+    /// Return the proof and the result of the policy `verifier`.
+    fn open_with(prover: &Policy, verifier: &Policy, wrong_weight: bool) -> (Vec<u8>, bool) {
+        let len = 1usize << prover.packed_log;
+        let active = prover.active_words.unwrap_or(len);
+        let mut words: Vec<_> = (0..active as u128)
+            .map(|i| F::from_bits((i + 3) * 0x9912_ab43_dc67_8fc2_aa52_1829))
+            .collect();
+        words.resize(len, F::ZERO);
+        let mut weights: Vec<_> = (0..active as u128)
+            .map(|i| F::from_bits((i + 7) * 0x1253_fe11_6071))
+            .collect();
+        weights.resize(len, F::ZERO);
+        let target = dot(&words, &weights);
+        let (message, seed) = prover.prepare_message(words).unwrap();
+        let oracle = prover.commit(prover.initial_params(), &message).unwrap();
+        let binding = prover.bind(oracle.root(), &message, seed);
+        let claim = |weights: Vec<F>| PackedClaim {
+            root: oracle.root(),
+            binding: &binding,
+            context: [5; 32],
+            weights,
+            target,
+        };
+        let proof = prove(prover, claim(weights.clone()), &message, &oracle).unwrap();
+        if wrong_weight {
+            weights[1] += F::ONE;
+        }
+        let accepted = verify(verifier, claim(weights), &proof);
+        (proof, accepted)
+    }
+
+    /// Check a proof of `open_with` for a clear policy again.
+    fn reopen(policy: &Policy, proof: &[u8]) -> bool {
+        let len = 1usize << policy.packed_log;
+        let words: Vec<_> = (0..len as u128)
+            .map(|i| F::from_bits((i + 3) * 0x9912_ab43_dc67_8fc2_aa52_1829))
+            .collect();
+        let weights: Vec<_> = (0..len as u128)
+            .map(|i| F::from_bits((i + 7) * 0x1253_fe11_6071))
+            .collect();
+        let target = dot(&words, &weights);
+        let (message, seed) = policy.prepare_message(words).unwrap();
+        let oracle = policy.commit(policy.initial_params(), &message).unwrap();
+        let binding = policy.bind(oracle.root(), &message, seed);
+        let claim = PackedClaim {
+            root: oracle.root(),
+            binding: &binding,
+            context: [5; 32],
+            weights,
+            target,
+        };
+        verify(policy, claim, proof)
+    }
+
+    /// EXPERIMENT (verifier prep, A1): the opening without the weight vector
+    /// in the transcript. A changed weight must fail. A verifier with
+    /// another switch setting must fail.
+    #[test]
+    fn opens_without_the_weight_vector_in_the_transcript() {
+        let prep = Prep {
+            no_weights: true,
+            ..Prep::default()
+        };
+        for active in [None, Some(900)] {
+            let request = Policy::request(10, [4, 5], 0, 4, active);
+            let old = request.build(Prep::default()).unwrap();
+            let new = request.build(prep).unwrap();
+            assert_ne!(old.frame(), new.frame());
+            assert!(open_with(&old, &old, false).1);
+            assert!(open_with(&new, &new, false).1);
+            assert!(!open_with(&new, &new, true).1);
+            assert!(!open_with(&old, &new, false).1);
+            assert!(!open_with(&new, &old, false).1);
+        }
+    }
+
+    /// EXPERIMENT (recursion transcript): the opening with the chained
+    /// transcript, alone, with hints and with the other switches. Another
+    /// switch setting must fail. A changed proof byte must fail, also in
+    /// the parts that the transcript does not absorb.
+    #[test]
+    fn opens_with_the_chained_transcript() {
+        let chained = Prep {
+            chained_transcript: true,
+            ..Prep::default()
+        };
+        let hints = Prep {
+            hint_openings: true,
+            ..chained
+        };
+        let all = Prep {
+            no_weights: true,
+            gkr_coefficients: true,
+            cap_log: Some(3),
+            ..hints
+        };
+        for active in [None, Some(900)] {
+            let request = Policy::request(10, [4, 5], 0, 4, active);
+            let old = request.build(Prep::default()).unwrap();
+            let mut frames = vec![old.frame()];
+            for prep in [chained, hints, all] {
+                let new = request.build(prep).unwrap();
+                assert!(!frames.contains(&new.frame()));
+                frames.push(new.frame());
+                let (proof, accepted) = open_with(&new, &new, false);
+                assert!(accepted);
+                assert!(!open_with(&new, &new, true).1);
+                assert!(!open_with(&old, &new, false).1);
+                assert!(!open_with(&new, &old, false).1);
+                // The same switches with the running transcript must fail.
+                let running = request
+                    .build(Prep {
+                        chained_transcript: false,
+                        ..prep
+                    })
+                    .unwrap();
+                assert!(!open_with(&running, &new, false).1);
+                assert!(!open_with(&new, &running, false).1);
+                // The last bytes are Merkle paths or salts. The bytes
+                // before them are opened rows. A clear proof is
+                // deterministic, so the claim of the first run still holds.
+                if active.is_none() {
+                    assert!(reopen(&new, &proof));
+                    let step = (proof.len() / 97).max(1);
+                    for at in (0..proof.len()).step_by(step).chain([proof.len() - 1]) {
+                        let mut changed = proof.clone();
+                        changed[at] ^= 1;
+                        assert!(!reopen(&new, &changed), "byte {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// EXPERIMENT (verifier prep, A3): the proof with a fixed shape. Its
+    /// length depends only on the policy.
+    #[test]
+    fn opens_with_a_fixed_proof_shape() {
+        for active in [None, Some(900)] {
+            let request = Policy::request(10, [4, 5], 0, 4, active);
+            let old = request.build(Prep::default()).unwrap();
+            let mut lengths = Vec::new();
+            for cap_log in [0, 3, 10] {
+                let prep = Prep {
+                    cap_log: Some(cap_log),
+                    ..Prep::default()
+                };
+                let new = request.build(prep).unwrap();
+                let (proof, accepted) = open_with(&new, &new, false);
+                assert!(accepted);
+                assert_eq!(open_with(&new, &new, false).0.len(), proof.len());
+                assert!(!open_with(&new, &new, true).1);
+                assert!(!open_with(&old, &new, false).1);
+                assert!(!open_with(&new, &old, false).1);
+                lengths.push(proof.len());
+            }
+            assert!(lengths[0] > lengths[1]);
+        }
+    }
+
+    /// EXPERIMENT (verifier prep, A6): the opening with a third level, in
+    /// the clear, masked and compact profiles, alone and with a fixed shape.
+    #[test]
+    fn opens_with_a_third_level() {
+        let third = Prep {
+            third: Some((3, 5)),
+            ..Prep::default()
+        };
+        let fixed = Prep {
+            cap_log: Some(2),
+            ..third
+        };
+        let requests = [
+            Policy::request(13, [4, 5], 0, 3, None),
+            Policy::request(13, [4, 5], 0, 3, Some(7000)),
+            Policy::compact_request(14, [4, 5], 18, 3, 5000, None),
+        ];
+        for request in requests {
+            let old = request.build(Prep::default()).unwrap();
+            for prep in [third, fixed] {
+                let new = request.build(prep).unwrap();
+                assert_eq!(new.levels().len(), 3);
+                assert_eq!(new.final_log(), old.final_log() - 3);
+                assert!(open_with(&new, &new, false).1);
+                assert!(!open_with(&new, &new, true).1);
+                assert!(!open_with(&old, &new, false).1);
+                assert!(!open_with(&new, &old, false).1);
+            }
+        }
+        // The third level has the limits of the second level.
+        let request = Policy::request(13, [4, 5], 0, 3, None);
+        for (fold, rate) in [(2, 5), (5, 5), (3, 4), (3, 9)] {
+            let prep = Prep {
+                third: Some((fold, rate)),
+                ..Prep::default()
+            };
+            assert!(request.build(prep).is_none());
+        }
+        // A message of 2^19 or 2^20 words needs the third level.
+        for packed_log in [19, 20] {
+            assert!(Policy::new(packed_log, [6, 8], 18, 3, None).is_none());
+            let request = Policy::request(packed_log, [6, 8], 18, 3, None);
+            let prep = Prep {
+                third: Some((3, 8)),
+                ..Prep::default()
+            };
+            assert!(request.build(Prep::default()).is_none());
+            assert!(request.build(prep).is_some());
+        }
+    }
 
     #[test]
     fn compact_recovery_geometry_matches_the_size_model() {
@@ -985,6 +1538,56 @@ mod tests {
         assert!(Policy::new_compact(15, [6, 8], 18, 3, 30_000, Some([15, 10])).is_none());
     }
 
+    /// EXPERIMENT (upstream merge 4): the form `~p-q` counts distinct
+    /// queries and has two slacks. It excludes the switch `cap` (positions
+    /// with repeats) and the switch `third` (a third level). The other
+    /// switches keep the query counts of the form.
+    #[test]
+    fn the_distinct_query_bound_excludes_repeated_positions_and_a_third_level() {
+        let request = Policy::compact_request(15, [6, 8], 18, 3, 30_000, Some([14, 10]));
+        let queries = |policy: &Policy| {
+            let first = policy.security(&policy.initial_params(), 0);
+            let second = policy.security(&policy.params(1, 11), 1);
+            (first.queries, second.queries)
+        };
+        let plain = request.build(Prep::default()).unwrap();
+        assert_eq!(queries(&plain), (37, 28));
+        let other = Prep {
+            no_weights: true,
+            gkr_coefficients: true,
+            chained_transcript: true,
+            hint_openings: true,
+            ..Prep::default()
+        };
+        assert_eq!(other.check_distinct_query_bound(), Ok(()));
+        let switched = request.build(other).unwrap();
+        assert_eq!(queries(&switched), (37, 28));
+        assert_ne!(switched.frame(), plain.frame());
+        assert_eq!(switched.frame()[..6], plain.frame()[..]);
+        let cap = Prep {
+            cap_log: Some(5),
+            ..Prep::default()
+        };
+        let third = Prep {
+            third: Some((3, 8)),
+            ..Prep::default()
+        };
+        assert_eq!(
+            cap.check_distinct_query_bound(),
+            Err(PrepError::DistinctQueryBound("cap"))
+        );
+        assert_eq!(
+            third.check_distinct_query_bound(),
+            Err(PrepError::DistinctQueryBound("third"))
+        );
+        assert!(request.build(cap).is_none());
+        assert!(request.build(third).is_none());
+        // Without the form, the two switches work as before.
+        let legacy = Policy::compact_request(15, [6, 8], 18, 3, 30_000, None);
+        assert!(legacy.build(cap).is_some());
+        assert_eq!(queries(&legacy.build(cap).unwrap()), (39, 30));
+    }
+
     #[test]
     fn distinct_query_bound_handles_exact_thresholds_and_exhaustion() {
         assert_eq!(distinct_queries(16, 8, 1), 1);
@@ -1005,25 +1608,31 @@ mod tests {
         let weights = [F::ZERO, F::from_bits(11), F::from_bits(3), F::ONE];
         let values: Vec<_> = (1..=8).map(F::from_bits).collect();
         let expected = |i: usize| dot(&values[i * 4..(i + 1) * 4], &weights);
-        let mut prover = Transcript::new(Wire::Prove(Vec::new()));
+        let policy = Policy::new(10, [4, 5], 0, 4, None).unwrap();
+        let mut prover = Transcript::new(&policy, Wire::Prove(Vec::new()));
         assert_eq!(
-            prover.final_rows(2, &weights, || values.clone(), expected),
+            prover.final_rows(2, &weights, false, || values.clone(), expected),
             Some(values.clone())
         );
         let Wire::Prove(encoded) = prover.wire else {
             unreachable!()
         };
         assert_eq!(encoded.len(), 6 * size_of::<F>());
-        let mut verifier = Transcript::new(Wire::Verify(&encoded));
+        let mut verifier = Transcript::new(&policy, Wire::Verify(&encoded));
         assert_eq!(
-            verifier.final_rows(2, &weights, || unreachable!(), expected),
+            verifier.final_rows(2, &weights, false, || unreachable!(), expected),
             Some(values.clone())
         );
         assert!(matches!(verifier.wire, Wire::Verify([])));
         assert_eq!(prover.challenger.field(), verifier.challenger.field());
-        let mut truncated = Transcript::new(Wire::Verify(&encoded[..encoded.len() - 1]));
+        let mut truncated = Transcript::new(&policy, Wire::Verify(&encoded[..encoded.len() - 1]));
         assert!(truncated
-            .final_rows(2, &weights, || unreachable!(), expected)
+            .final_rows(2, &weights, false, || unreachable!(), expected)
+            .is_none());
+        // EXPERIMENT (verifier prep, A3): lane zero has a zero weight here.
+        let mut fixed = Transcript::new(&policy, Wire::Prove(Vec::new()));
+        assert!(fixed
+            .final_rows(2, &weights, true, || values.clone(), expected)
             .is_none());
     }
 }

@@ -284,9 +284,98 @@ pub(super) fn first_nonce(digest: &[u8; 32], bits: u32) -> u64 {
     panic!("proof of work exists in the nonce domain")
 }
 
+/// EXPERIMENT (recursion transcript): the first nonce for the work of a
+/// step of the chained transcript.
+///
+/// The step ends with one block of `len` bytes. The nonce is the 8 bytes at
+/// `at`. The hash is the BLAKE3 keyed hash of the block with the key `key`.
+/// The first 8 output bytes, as a little-endian integer, must have `bits`
+/// leading zeros. Each try is one compression. Four tries run together.
+pub(super) fn first_keyed_nonce(
+    key: &[u8; 32],
+    block: &[u8; 64],
+    at: usize,
+    len: usize,
+    bits: u32,
+) -> u64 {
+    const KEYED_HASH: u32 = 16;
+    debug_assert!(bits <= 32 && at + 8 <= len && len <= 64);
+    let flags = KEYED_HASH | CHUNK_START | CHUNK_END | ROOT;
+    let ceiling = u32::MAX.checked_shr(bits).unwrap_or(0);
+    // SAFETY: the module is compiled only when NEON is enabled.
+    let chaining: [uint32x4_t; 8] = std::array::from_fn(|i| unsafe {
+        vdupq_n_u32(u32::from_le_bytes(
+            key[4 * i..4 * i + 4].try_into().unwrap(),
+        ))
+    });
+    // Only the words that hold the nonce change between two tries.
+    let mut lanes = [*block; 4];
+    let mut words = [[0u32; 4]; 16];
+    let load = |lanes: &[[u8; 64]; 4], words: &mut [[u32; 4]; 16], word: usize| {
+        for (lane, bytes) in lanes.iter().enumerate() {
+            words[word][lane] =
+                u32::from_le_bytes(bytes[4 * word..4 * word + 4].try_into().unwrap());
+        }
+    };
+    (0..16).for_each(|word| load(&lanes, &mut words, word));
+    for base in (0..=u64::MAX).step_by(4) {
+        for (lane, bytes) in lanes.iter_mut().enumerate() {
+            bytes[at..at + 8].copy_from_slice(&(base + lane as u64).to_le_bytes());
+        }
+        (at / 4..=(at + 7) / 4).for_each(|word| load(&lanes, &mut words, word));
+        // SAFETY: a vector holds four little-endian u32 lanes.
+        let message =
+            words.map(|word| unsafe { std::mem::transmute::<[u32; 4], uint32x4_t>(word) });
+        let output = compress(chaining, &message, len as u32, flags);
+        // The leading-zero count of a little-endian u64 begins with its
+        // upper word. That is the second output word.
+        // SAFETY: as above.
+        let upper: [u32; 4] = unsafe { std::mem::transmute(output[1]) };
+        if let Some(i) = upper.iter().position(|&word| word <= ceiling) {
+            return base + i as u64;
+        }
+    }
+    panic!("proof of work exists in the nonce domain")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EXPERIMENT (recursion transcript): the batched search finds the
+    /// first nonce that the BLAKE3 keyed hash accepts.
+    #[test]
+    fn keyed_nonce_matches_blake3() {
+        for (at, bits) in [
+            (0usize, 6u32),
+            (5, 9),
+            (32, 12),
+            (41, 10),
+            (55, 14),
+            (17, 0),
+        ] {
+            let key = *blake3::hash(&[at as u8, bits as u8]).as_bytes();
+            let mut block = [0u8; 64];
+            for (i, byte) in block[..at].iter_mut().enumerate() {
+                *byte = i as u8 + 1;
+            }
+            block[at + 8] = bits as u8;
+            let len = at + 9;
+            let valid = |nonce: u64| {
+                let mut bytes = block;
+                bytes[at..at + 8].copy_from_slice(&nonce.to_le_bytes());
+                let mut word = [0; 8];
+                blake3::Hasher::new_keyed(&key)
+                    .update(&bytes[..len])
+                    .finalize_xof()
+                    .fill(&mut word);
+                u64::from_le_bytes(word).leading_zeros() >= bits
+            };
+            let nonce = first_keyed_nonce(&key, &block, at, len, bits);
+            assert!(valid(nonce));
+            assert!((0..nonce).all(|earlier| !valid(earlier)));
+        }
+    }
 
     #[test]
     fn nonce_digest_matches_blake3() {
