@@ -2,7 +2,7 @@
 
 use ff::{Field, PrimeField, PrimeFieldBits};
 use halo2_proofs::{
-    circuit::{AssignedCell, Cell, Layouter, Value},
+    circuit::{AssignedCell, Cell, CellAnnotation, Layouter, Value},
     plonk::{Advice, Column, Error, Expression},
 };
 
@@ -28,6 +28,24 @@ impl<F: Field> FieldValue<F> for Value<F> {
 impl<F: Field> FieldValue<F> for AssignedCell<F, F> {
     fn value(&self) -> Value<&F> {
         self.value()
+    }
+}
+
+/// The annotation a gadget gives a protocol-level value that it declares: the
+/// name the circuit chose, and how the gadget's cells represent the value.
+#[derive(Debug)]
+pub(crate) struct Declared {
+    pub(crate) name: &'static str,
+    pub(crate) representation: String,
+}
+
+impl CellAnnotation for Declared {
+    fn as_str(&self) -> &str {
+        self.name
+    }
+
+    fn cell_type(&self) -> Option<&str> {
+        Some(&self.representation)
     }
 }
 
