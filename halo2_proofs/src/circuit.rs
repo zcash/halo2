@@ -543,6 +543,62 @@ pub trait Layouter<F: Field> {
         row: usize,
     ) -> Result<(), Error>;
 
+    /// Declares that the cells `cells` returns, in order, hold the protocol-level
+    /// value that `annotation` names.
+    ///
+    /// A declaration constrains nothing and places nothing. It tells tooling
+    /// that describes the circuit which cells a statement about the circuit is
+    /// about, as opposed to the cells that only carry intermediate values.
+    ///
+    /// Neither closure is called unless the layouter records declarations, so a
+    /// declaration costs nothing when creating or verifying a proof.
+    fn declare_value<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        let _ = (annotation, cells);
+        Ok(())
+    }
+
+    /// Declares that the cells `cells` returns, in order, hold the intermediate
+    /// value that `annotation` names: one the circuit computes from its witnesses
+    /// and public inputs, and that a statement about the circuit names on the way
+    /// to its conclusion, such as the output of a hash.
+    ///
+    /// Like [`Layouter::declare_value`], a declaration constrains nothing, and
+    /// neither closure is called unless the layouter records declarations.
+    fn declare_intermediate<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        let _ = (annotation, cells);
+        Ok(())
+    }
+
+    /// Declares that the cell of the instance column `column` at the absolute row
+    /// `row` holds the protocol-level value that `annotation` names.
+    ///
+    /// Like [`Layouter::declare_value`], a declaration constrains nothing.
+    fn declare_instance<A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Instance>,
+        row: usize,
+    ) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        let _ = (annotation, column, row);
+        Ok(())
+    }
+
     /// Gets the "root" of this assignment, bypassing the namespacing.
     ///
     /// Not intended for downstream consumption; use [`Layouter::namespace`] instead.
@@ -606,6 +662,39 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
         row: usize,
     ) -> Result<(), Error> {
         self.0.constrain_instance(cell, column, row)
+    }
+
+    fn declare_value<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        self.0.declare_value(annotation, cells)
+    }
+
+    fn declare_intermediate<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        self.0.declare_intermediate(annotation, cells)
+    }
+
+    fn declare_instance<A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Instance>,
+        row: usize,
+    ) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        self.0.declare_instance(annotation, column, row)
     }
 
     fn get_root(&mut self) -> &mut Self::Root {
