@@ -3,7 +3,7 @@
 use super::{BaseFitsInScalarInstructions, EccInstructions, FixedPoints};
 use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
-    UtilitiesInstructions,
+    Declared, UtilitiesInstructions,
 };
 use arrayvec::ArrayVec;
 
@@ -391,9 +391,26 @@ pub struct EccScalarFixed {
     /// The circuit-assigned windows representing this scalar, or `None` if the scalar has
     /// not been used yet.
     windows: Option<ArrayVec<AssignedCell<pallas::Base, pallas::Base>, { NUM_WINDOWS }>>,
+    /// The protocol-level value this scalar was declared to hold, to be declared over
+    /// its windows once they are assigned.
+    declared: Option<&'static str>,
 }
 
 // TODO: Make V a `u64`
+impl EccScalarFixed {
+    /// The annotation for a scalar declared, over its windows, to hold the
+    /// protocol-level value `name`.
+    fn declared(name: &'static str) -> Declared {
+        Declared {
+            name,
+            representation: format!(
+                "Pallas scalar as {NUM_WINDOWS} little-endian {FIXED_BASE_WINDOW_SIZE}-bit \
+                 windows, not necessarily canonical"
+            ),
+        }
+    }
+}
+
 type MagnitudeCell = AssignedCell<pallas::Base, pallas::Base>;
 // TODO: Make V an enum Sign { Positive, Negative }
 type SignCell = AssignedCell<pallas::Base, pallas::Base>;
@@ -569,7 +586,75 @@ where
             value,
             // This chip uses lazy witnessing.
             windows: None,
+            declared: None,
         })
+    }
+
+    fn declare_point(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        point: &Self::Point,
+    ) -> Result<(), Error> {
+        layouter.declare_value(
+            || Declared {
+                name,
+                representation: "affine Pallas point (x, y), or (0, 0) for the identity".into(),
+            },
+            || [point.x().cell(), point.y().cell()],
+        )
+    }
+
+    fn declare_intermediate_point(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        point: &Self::Point,
+    ) -> Result<(), Error> {
+        layouter.declare_intermediate(
+            || Declared {
+                name,
+                representation: "affine Pallas point (x, y), or (0, 0) for the identity".into(),
+            },
+            || [point.x().cell(), point.y().cell()],
+        )
+    }
+
+    fn declare_point_non_id(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        point: &Self::NonIdentityPoint,
+    ) -> Result<(), Error> {
+        layouter.declare_value(
+            || Declared {
+                name,
+                representation: "affine Pallas point (x, y), not the identity".into(),
+            },
+            || [point.x().cell(), point.y().cell()],
+        )
+    }
+
+    fn declare_scalar_fixed(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        scalar: Self::ScalarFixed,
+    ) -> Result<Self::ScalarFixed, Error> {
+        match &scalar.windows {
+            Some(windows) => {
+                layouter.declare_value(
+                    || EccScalarFixed::declared(name),
+                    || windows.iter().map(|window| window.cell()),
+                )?;
+                Ok(scalar)
+            }
+            // The windows are assigned where the scalar is first used.
+            None => Ok(EccScalarFixed {
+                declared: Some(name),
+                ..scalar
+            }),
+        }
     }
 
     fn scalar_fixed_from_signed_short(

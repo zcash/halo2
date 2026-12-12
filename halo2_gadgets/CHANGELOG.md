@@ -6,6 +6,22 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- `halo2_gadgets::ecc`:
+  - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
+    mark a gadget value as a witness to the circuit's statement, declaring it
+    with `halo2_proofs::circuit::Layouter::declare_value`. A value that is not
+    declared is internal to the circuit.
+  - `Point::declare_intermediate` marks a point the circuit computed as an
+    intermediate value of its statement, with
+    `EccInstructions::declare_intermediate_point`, which does nothing by default.
+  - `EccInstructions::{declare_point, declare_point_non_id, declare_scalar_fixed}`,
+    which do nothing by default. `chip::EccChip` declares a point over its
+    coordinates, and a full-width fixed-base scalar over its windows where it
+    assigns them.
+    Each declaration states, as the declared type, how the chip's cells
+    represent the value: a point as affine coordinates and whether it may be
+    the identity, and a scalar as its windows.
 
 ## [0.6.0] - 2026-09-29
 ### Changed
