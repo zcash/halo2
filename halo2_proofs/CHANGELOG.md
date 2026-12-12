@@ -25,6 +25,17 @@ and this project adheres to Rust's notion of
   each lookup table column used by a lookup but never assigned. An explicitly
   loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
   handle the new variant.
+- `circuit::Layouter::{declare_value, declare_instance}` declare which cells
+  and instance cells hold the protocol-level values a statement about the
+  circuit is about. A declaration constrains nothing and places nothing, and
+  both methods do nothing by default, so existing `Layouter` implementations
+  are unaffected. The name and the cells are given as closures that the
+  default implementations never call. `NamespacedLayouter` and `dev::TracingFloorPlanner` forward
+  them.
+- `circuit::Layouter::declare_intermediate` declares which cells hold an
+  intermediate value: one a circuit computes from its witnesses and public
+  inputs, such as the output of a hash. Like `declare_value` it constrains
+  nothing and does nothing by default.
 - `dev::lean::transcribe` runs a circuit's `configure` and synthesizes it
   without invoking its floor planner, returning a `Transcription`: the
   constraint system before selector compression, and the logical layout by
