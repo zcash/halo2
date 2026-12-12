@@ -155,7 +155,13 @@ impl Compiler {
                 continue;
             }
             let start = addresses[slot.bit] as usize;
-            if addresses[slot.bit + slot.width - 1] as usize != start + slot.width - 1 {
+            // Every bit must keep its offset. A slot that alternates between
+            // two adjacent regions can keep its endpoints and swap the rest.
+            let moved = addresses[slot.bit..slot.bit + slot.width]
+                .iter()
+                .enumerate()
+                .any(|(offset, &address)| address as usize != start + offset);
+            if moved {
                 return Err("binary split would break a packed slot");
             }
             slot.bit = start;

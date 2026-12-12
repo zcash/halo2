@@ -1303,6 +1303,37 @@ mod tests {
     }
 
     #[test]
+    fn separated_remap_rejects_a_slot_that_alternates_between_regions() {
+        let mut builder = BinaryCircuit::builder();
+        for _ in 0..2 {
+            builder.input().unwrap();
+        }
+        let mut relation = Relation::compile(&binary_data(false), None).unwrap();
+        relation.binary = builder.build();
+        let mut compiler = Compiler {
+            sources: vec![None; relation.advice_len],
+            widths: vec![1; relation.advice_len],
+            views: BTreeMap::new(),
+            materialized: BTreeMap::new(),
+            packed_public: Vec::new(),
+            relation,
+        };
+        // Four one-bit cells occupy consecutive bits. Binding the second and
+        // fourth moves them behind the other two.
+        for cell in 0..4 {
+            compiler.read(Atom::Cell(cell)).unwrap();
+        }
+        // This view starts on the first cell and ends on the last. Its
+        // endpoints stay three addresses apart while the middle bits swap.
+        compiler.view(0, 4);
+        let bindings = vec![(0, 1, Atom::Cell(1)), (1, 1, Atom::Cell(3))];
+        assert_eq!(
+            compiler.bind_separated_binary(bindings, 128),
+            Err("binary split would break a packed slot")
+        );
+    }
+
+    #[test]
     fn whole_word_overflow_is_checked() {
         const WORD_BITS: usize = u64::BITS as usize;
         let mut builder = BinaryCircuit::builder();

@@ -61,7 +61,7 @@ impl<F> AdviceStorage<F> for Vec<Vec<Assigned<F>>> {
 }
 
 /// Maps the cells read by a compiled relation into a compact advice vector.
-#[cfg(feature = "unstable-plonk-bitz")]
+#[cfg(feature = "unstable-hinoki")]
 pub(in crate::plonk) struct AdviceSelection {
     rows: usize,
     columns: usize,
@@ -70,7 +70,7 @@ pub(in crate::plonk) struct AdviceSelection {
     len: usize,
 }
 
-#[cfg(feature = "unstable-plonk-bitz")]
+#[cfg(feature = "unstable-hinoki")]
 impl AdviceSelection {
     const WORD_BITS: usize = u64::BITS as usize;
 
@@ -116,13 +116,13 @@ impl AdviceSelection {
     }
 }
 
-#[cfg(feature = "unstable-plonk-bitz")]
+#[cfg(feature = "unstable-hinoki")]
 struct SelectedAdvice<'a, F> {
     selection: &'a AdviceSelection,
     values: Vec<Assigned<F>>,
 }
 
-#[cfg(feature = "unstable-plonk-bitz")]
+#[cfg(feature = "unstable-hinoki")]
 impl<F> AdviceStorage<F> for SelectedAdvice<'_, F> {
     fn slot(&mut self, column: usize, row: usize) -> Result<Option<&mut Assigned<F>>, Error> {
         if column >= self.selection.columns || row >= self.selection.rows {
@@ -136,7 +136,7 @@ impl<F> AdviceStorage<F> for SelectedAdvice<'_, F> {
     }
 }
 
-#[cfg(feature = "unstable-plonk-bitz")]
+#[cfg(feature = "unstable-hinoki")]
 pub(in crate::plonk) fn synthesize_selected_advice<'a, F, C>(
     k: u32,
     circuit: &C,
@@ -282,7 +282,7 @@ mod tests {
 
     use super::*;
 
-    #[cfg(feature = "unstable-plonk-bitz")]
+    #[cfg(feature = "unstable-hinoki")]
     #[test]
     fn selected_advice_keeps_the_last_assignment_and_checks_unretained_cells() {
         let selection = AdviceSelection::new(128, 256, [129, 0, 65, 65].into_iter());

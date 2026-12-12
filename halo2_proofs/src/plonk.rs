@@ -26,8 +26,8 @@ mod vanishing;
 mod prover;
 mod verifier;
 
-#[cfg(feature = "unstable-plonk-bitz")]
-#[cfg_attr(docsrs, doc(cfg(feature = "unstable-plonk-bitz")))]
+#[cfg(feature = "unstable-hinoki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki")))]
 pub mod bitz;
 
 #[cfg(feature = "unstable-verifier-fingerprint")]

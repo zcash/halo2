@@ -108,7 +108,7 @@ unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
-unstable-plonk-bitz = ["dep:blake3", "dep:rand"]
+unstable-hinoki = ["dep:blake3", "dep:rand"]
 # Add flags for in-development features above this line.
 
 [lib]

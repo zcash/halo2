@@ -91,7 +91,7 @@ jobs:
           $FEATURE_FLAGS
 
   test-hinoki:
-    name: Hinoki tests on ${{ matrix.os }}
+    name: Hinoki tests on ${{ matrix.os }}${{ matrix.name_suffix }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -99,6 +99,13 @@ jobs:
         # Ubuntu runs the portable field arithmetic and hashing. macOS runs
         # the NEON code.
         os: [ubuntu-latest, macOS-latest]
+        # A dependent crate can enable `unstable-hinoki` on its own, so
+        # the backend also has to build and pass without `multicore`.
+        threads: [multicore, single]
+        include:
+          - threads: single
+            name_suffix: " without multicore"
+            extra_flags: --no-default-features
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,9 +113,9 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: hinoki
+          key: hinoki-${{ matrix.threads }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # `unstable-plonk-bitz` is not part of `nightly`, so the other test jobs
+      # `unstable-hinoki` is not part of `nightly`, so the other test jobs
       # never compile or run these tests.
       - name: Run tests
         run: >
@@ -116,7 +123,8 @@ jobs:
           --verbose
           --release
           --package halo2_proofs
-          --features unstable-plonk-bitz
+          ${{ matrix.extra_flags }}
+          --features unstable-hinoki
           --lib
           plonk::bitz
 
