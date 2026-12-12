@@ -457,15 +457,15 @@ where
     Lookup: PallasLookupRangeCheck,
 {
     #[allow(clippy::type_complexity)]
-    fn swap(
+    fn swap_with_witnesses(
         &self,
         layouter: impl Layouter<pallas::Base>,
         pair: (Self::Var, Value<pallas::Base>),
         swap: Value<bool>,
-    ) -> Result<(Self::Var, Self::Var), Error> {
+    ) -> Result<((Self::Var, Self::Var), (Self::Var, Self::Var)), Error> {
         let config = self.config().cond_swap_config.clone();
         let chip = CondSwapChip::<pallas::Base>::construct(config);
-        chip.swap(layouter, pair, swap)
+        chip.swap_with_witnesses(layouter, pair, swap)
     }
 
     fn mux(

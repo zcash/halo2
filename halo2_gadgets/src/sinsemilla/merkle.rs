@@ -8,7 +8,9 @@ use pasta_curves::arithmetic::CurveAffine;
 
 use super::{HashDomains, SinsemillaInstructions};
 
-use crate::utilities::{cond_swap::CondSwapInstructions, i2lebsp, UtilitiesInstructions};
+use crate::utilities::{
+    cond_swap::CondSwapInstructions, i2lebsp, Declared, UtilitiesInstructions, Var,
+};
 
 pub mod chip;
 
@@ -61,6 +63,9 @@ pub struct MerklePath<
     leaf_pos: Value<u32>,
     // The Merkle path is ordered from leaves to root.
     path: Value<[C::Base; PATH_LENGTH]>,
+    /// The protocol-level values the path and the leaf position were declared to
+    /// hold, to be declared over their cells once the root is calculated.
+    declared: Option<(&'static str, &'static str)>,
 }
 
 impl<
@@ -93,7 +98,20 @@ where
             domain,
             leaf_pos,
             path,
+            declared: None,
         }
+    }
+
+    /// Declares that this path and its leaf position are witnesses to the
+    /// circuit's statement: the protocol-level values `path` and `leaf_pos`.
+    ///
+    /// The declarations are made in [`MerklePath::calculate_root`], where the
+    /// cells are assigned: `path` over the sibling at each layer, and `leaf_pos`
+    /// over its bits, both ordered from the leaf to the root. A declaration
+    /// constrains nothing; see [`Layouter::declare_value`].
+    pub fn declare(mut self, path: &'static str, leaf_pos: &'static str) -> Self {
+        self.declared = Some((path, leaf_pos));
+        self
     }
 }
 
@@ -138,6 +156,10 @@ where
         let Q = self.domain.Q();
 
         let mut node = leaf;
+        // The cells witnessed at each layer, kept for a declaration. They are held
+        // inline, so that keeping them allocates nothing.
+        let mut siblings = [None; PATH_LENGTH];
+        let mut pos_bits = [None; PATH_LENGTH];
         for (l, ((sibling, pos), chip)) in path.iter().zip(pos.iter()).zip(chips).enumerate() {
             // `l` = MERKLE_DEPTH - layer - 1, which is the index obtained from
             // enumerating this Merkle path (going from leaf to root).
@@ -152,7 +174,11 @@ where
                 let pair = (node, *sibling);
 
                 // Swap node and sibling if needed
-                chip.swap(layouter.namespace(|| "node position"), pair, *pos)?
+                let (pair, (sibling, pos_bit)) =
+                    chip.swap_with_witnesses(layouter.namespace(|| "node position"), pair, *pos)?;
+                siblings[l] = Some(sibling.cell());
+                pos_bits[l] = Some(pos_bit.cell());
+                pair
             };
 
             // Compute the node in layer l from its children:
@@ -163,6 +189,25 @@ where
                 l,
                 pair.0,
                 pair.1,
+            )?;
+        }
+
+        if let Some((path, leaf_pos)) = self.declared {
+            layouter.declare_value(
+                || Declared {
+                    name: path,
+                    representation: format!(
+                        "Merkle path as {PATH_LENGTH} siblings, from the leaf to the root"
+                    ),
+                },
+                || siblings.into_iter().flatten(),
+            )?;
+            layouter.declare_value(
+                || Declared {
+                    name: leaf_pos,
+                    representation: format!("leaf position as {PATH_LENGTH} little-endian bits"),
+                },
+                || pos_bits.into_iter().flatten(),
             )?;
         }
 
@@ -337,6 +382,7 @@ pub mod tests {
                 domain: TestHashDomain,
                 leaf_pos: self.leaf_pos,
                 path: self.merkle_path,
+                declared: None,
             };
 
             let computed_final_root =
@@ -517,6 +563,7 @@ pub mod tests {
                 domain: TestHashDomain,
                 leaf_pos: self.leaf_pos,
                 path: self.merkle_path,
+                declared: None,
             };
 
             let computed_final_root =

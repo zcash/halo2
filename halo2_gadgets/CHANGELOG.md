@@ -22,6 +22,17 @@ and this project adheres to Rust's notion of
     Each declaration states, as the declared type, how the chip's cells
     represent the value: a point as affine coordinates and whether it may be
     the identity, and a scalar as its windows.
+- `halo2_gadgets::sinsemilla::merkle::MerklePath::declare` marks a Merkle path
+  and its leaf position as witnesses to the circuit's statement. They are
+  declared in `calculate_root`, over the sibling and the position bit at each
+  layer from the leaf to the root, which their declared types state.
+- `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap_with_witnesses`,
+  which also returns the element and the flag that a swap witnesses.
+
+### Changed
+- `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap` is now a
+  provided method, implemented with the new required method
+  `swap_with_witnesses`. Implementors of the trait must implement the latter.
 
 ## [0.6.0] - 2026-09-29
 ### Changed
