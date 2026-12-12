@@ -1,0 +1,28 @@
+[package]
+name = "hashonly"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+halo2_proofs = { path = "../../halo2_proofs", default-features = false, features = ["unstable-hinoki", "multicore", "batch", "floor-planner-v1-legacy-pdqsort"] }
+pasta_curves = "0.6.4"
+ff = "0.14"
+blake3 = "1.8"
+# EXPERIMENT (benchmarks of 12 December): the references of `hash=sha3` and of
+# `hash=blake2b` only.
+sha3 = "0.10"
+blake2b_simd = "1"
+libc = "0.2"
+
+[features]
+# EXPERIMENT (verifier prep): operation counters of the verifier. See ../README.md.
+count = ["halo2_proofs/unstable-bitz-counters"]
+# This one needs the patched pasta_curves.
+count-pallas = ["count", "halo2_proofs/unstable-bitz-counters-pallas"]
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[workspace]
