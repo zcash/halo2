@@ -188,6 +188,42 @@ impl Key {
         Self::compile_binary_circuit(k, circuit, domain, instance_shape, binary, true, profile)
     }
 
+    /// EXPERIMENT (in-place cells): compile a shared witness where a bound
+    /// cell reads its bound bits in place.
+    ///
+    /// A cell that is bound to binary bits of its own width has no slot in
+    /// the Pallas region. Its one slot is the view on the bound bits. The
+    /// accepted pairs of bits and cell values do not change. Both parties
+    /// must use the same compilation mode because this changes the
+    /// relation and its digest.
+    pub fn from_circuit_with_cells_in_place<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        let mut cs = ConstraintSystem::default();
+        let config = C::configure(&mut cs);
+        let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
+        let relation = Relation::compile_with_bindings(
+            &data,
+            instance_shape,
+            binary,
+            eliminate_linear_advice,
+            true,
+        )?;
+        Self::from_relation(relation, domain, profile, None)
+    }
+
+    /// EXPERIMENT (in-place cells): the number of bound cells that read
+    /// their bits in place. `None` when the key does not use this mode.
+    pub fn cells_in_place(&self) -> Option<usize> {
+        self.relation.in_place
+    }
+
     fn compile_binary_circuit<C: Circuit<Fp>>(
         k: u32,
         circuit: &C,
@@ -200,8 +236,18 @@ impl Key {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
-        let relation =
-            Relation::compile_with_binary(&data, instance_shape, binary, eliminate_linear_advice)?;
+        // EXPERIMENT (in-place cells), for measurements only: the variable
+        // `HALO2_BITZ_CELLS_IN_PLACE` turns on the mode of
+        // `from_circuit_with_cells_in_place` for a statement that does not
+        // call that function.
+        let in_place = std::env::var_os("HALO2_BITZ_CELLS_IN_PLACE").is_some();
+        let relation = Relation::compile_with_bindings(
+            &data,
+            instance_shape,
+            binary,
+            eliminate_linear_advice,
+            in_place,
+        )?;
         Self::from_relation(relation, domain, profile, None)
     }
 
@@ -248,6 +294,19 @@ impl Key {
         let advice_selection =
             AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
         if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
+            // EXPERIMENT (in-place cells): the bindings of this compile mode.
+            if let Some(cells) = relation.in_place {
+                println!(
+                    "cells in place cells={cells} bindings={} bound_bits={}",
+                    relation.binary.bindings.len(),
+                    relation
+                        .binary
+                        .bindings
+                        .iter()
+                        .map(|binding| binding.bits)
+                        .sum::<usize>(),
+                );
+            }
             println!(
                 "native relation equations={} linear_terms={} products={} slots={} packed_bits={} padded_bits={}",
                 relation.equations.len(),

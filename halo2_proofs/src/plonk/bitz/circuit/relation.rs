@@ -400,7 +400,27 @@ pub(crate) struct Relation {
     pub(crate) rows: usize,
     pub(crate) usable_rows_end: usize,
     pub(crate) advice_len: usize,
+    /// EXPERIMENT (in-place cells): the compile mode where a bound cell
+    /// reads its bound bits, and the number of such cells.
+    pub(crate) in_place: Option<usize>,
     steps: Vec<Step>,
+}
+
+/// EXPERIMENT (in-place cells): the bit of a view on the binary witness
+/// before the start of the binary witness is known. `bind_binary` moves
+/// each such slot to its place.
+const IN_PLACE_BASE: usize = 1 << 60;
+
+/// How a bound Halo2 cell meets its bits of the binary witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BindingMode {
+    /// A view of the bound bits equals the cell (the default).
+    Copy,
+    /// EXPERIMENT (in-place cells): the cell reads its bound bits.
+    InPlace,
+    /// The arithmetic witness is a prefix, for a grid with this number of
+    /// rows. The binary sumcheck checks each binding as bit equalities.
+    Separated(usize),
 }
 
 struct Compiler {
@@ -430,15 +450,53 @@ impl Relation {
         binary: BinaryCircuit,
         eliminate_linear_advice: bool,
     ) -> Result<Self, &'static str> {
-        Self::compile_binary(data, instance_shape, binary, eliminate_linear_advice, None)
+        Self::compile_mode(
+            data,
+            instance_shape,
+            binary,
+            eliminate_linear_advice,
+            BindingMode::Copy,
+        )
     }
 
+    /// EXPERIMENT (in-place cells): with `in_place`, a bound cell takes
+    /// its bound bits as its only source. See `Compiler::bind_in_place`.
+    pub(crate) fn compile_with_bindings(
+        data: &Assembled<Fp>,
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+        in_place: bool,
+    ) -> Result<Self, &'static str> {
+        let mode = if in_place {
+            BindingMode::InPlace
+        } else {
+            BindingMode::Copy
+        };
+        Self::compile_mode(data, instance_shape, binary, eliminate_linear_advice, mode)
+    }
+
+    /// With `separate_at`, the arithmetic witness is a prefix of the packed
+    /// witness. The value is the number of rows of the opening grid.
     pub(in crate::plonk::bitz) fn compile_binary(
         data: &Assembled<Fp>,
         instance_shape: Option<InstanceShape>,
         binary: BinaryCircuit,
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
+    ) -> Result<Self, &'static str> {
+        let mode = separate_at.map_or(BindingMode::Copy, BindingMode::Separated);
+        Self::compile_mode(data, instance_shape, binary, eliminate_linear_advice, mode)
+    }
+
+    /// One relation has one binding mode. The in-place cells and the
+    /// separated layout both move the bound cells, so they exclude each other.
+    fn compile_mode(
+        data: &Assembled<Fp>,
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+        mode: BindingMode,
     ) -> Result<Self, &'static str> {
         // Check physical addresses before copy aliases can merge them. Layout
         // compilation checks the other direction, including any missing cells.
@@ -509,8 +567,14 @@ impl Relation {
                 rows: layout.rows,
                 usable_rows_end: layout.active,
                 advice_len: layout.advice_len,
+                in_place: None,
                 steps: Vec::new(),
             },
+        };
+        let bindings = if mode == BindingMode::InPlace {
+            c.bind_in_place(bindings)?
+        } else {
+            bindings
         };
         for (_, gate) in layout.gates {
             // A rewritten gate may expose a range that was absent when the
@@ -552,12 +616,14 @@ impl Relation {
             }
         }
         for (lookup, table) in layout.lookups.into_iter().zip(tables) {
-            c.lookup(lookup, table, separate_at.is_some())?;
+            c.lookup(lookup, table, matches!(mode, BindingMode::Separated(_)))?;
         }
         c.bind_packed_public()?;
-        match separate_at.filter(|_| c.relation.binary.bits != 0) {
-            Some(rows) => c.bind_separated_binary(bindings, rows)?,
-            None => c.bind_binary(bindings)?,
+        match mode {
+            BindingMode::Separated(rows) if c.relation.binary.bits != 0 => {
+                c.bind_separated_binary(bindings, rows)?
+            }
+            _ => c.bind_binary(bindings)?,
         }
         if c.relation.factored {
             c.relation.products.sort_by_key(|term| term.factors.len());
@@ -733,12 +799,79 @@ impl Relation {
 }
 
 impl Compiler {
+    /// EXPERIMENT (in-place cells): give each bound cell a view on its
+    /// bound bits as its only slot. The cell then has no slot in the
+    /// Pallas region and no equation with a second slot.
+    ///
+    /// A cell qualifies when its width is the width of its binding and it
+    /// has no slot yet. Then the view has the range of the slot that the
+    /// cell had before: the integers below `2^width`, and below the
+    /// modulus for a binding of full width (`canonical`). The other
+    /// bindings are returned. `bind_binary` gives them the equation with a
+    /// second slot, as before.
+    ///
+    /// This runs before the gates are compiled, so the start of the binary
+    /// witness is not known. A view has its bit above `IN_PLACE_BASE`
+    /// until `bind_binary` moves it.
+    fn bind_in_place(
+        &mut self,
+        bindings: Vec<(usize, usize, Atom)>,
+    ) -> Result<Vec<(usize, usize, Atom)>, &'static str> {
+        let mut rest = Vec::new();
+        let mut cells = 0;
+        for (start, width, atom) in bindings {
+            let cell = match atom {
+                Atom::Cell(cell)
+                    if self.sources[cell as usize].is_none()
+                        && self.widths[cell as usize] as usize == width =>
+                {
+                    cell
+                }
+                _ => {
+                    rest.push((start, width, atom));
+                    continue;
+                }
+            };
+            if start
+                .checked_add(width)
+                .is_none_or(|end| end > self.relation.binary.bits)
+            {
+                return Err("invalid binary binding interval");
+            }
+            let view = self.view(IN_PLACE_BASE + start, width);
+            self.relation.steps.push(Step::Packed(view));
+            self.sources[cell as usize] = Some(view);
+            if cell as usize >= self.relation.advice_len {
+                // A public cell keeps its equation with the instance.
+                self.relation
+                    .public
+                    .push((self.relation.equations.len(), cell));
+                self.emit(Poly::value(Value::Var(view)))?;
+            }
+            if width == Fp::NUM_BITS as usize {
+                self.canonical(Value::Var(view))?;
+            }
+            cells += 1;
+        }
+        self.relation.in_place = Some(cells);
+        Ok(rest)
+    }
+
     fn bind_binary(&mut self, bindings: Vec<(usize, usize, Atom)>) -> Result<(), &'static str> {
         let offset = self.relation.bits;
         self.relation.binary_start = offset;
         self.relation.bits = offset
             .checked_add(self.relation.binary.bits)
             .ok_or("binary witness too large")?;
+        // EXPERIMENT (in-place cells): move the views of the bound cells
+        // and of their bits to the binary witness.
+        if self.relation.in_place.is_some() {
+            for slot in &mut self.relation.slots {
+                if slot.bit >= IN_PLACE_BASE {
+                    slot.bit = slot.bit - IN_PLACE_BASE + offset;
+                }
+            }
+        }
         self.bind_word_additions(offset)?;
         for (start, width, atom) in bindings {
             if start
@@ -2251,5 +2384,153 @@ mod tests {
         let mut lookup = table(LookupKind::Tagged, 17);
         lookup.table[0][0] = Fp::from(2);
         assert!(indexed_table(&lookup).is_none());
+    }
+
+    /// EXPERIMENT (in-place cells): compile a relation in the two modes.
+    fn both_modes(data: &Assembled<Fp>, binary: &BinaryCircuit) -> [Relation; 2] {
+        [false, true].map(|in_place| {
+            Relation::compile_with_bindings(data, None, binary.clone(), false, in_place).unwrap()
+        })
+    }
+
+    #[test]
+    fn a_bound_cell_reads_its_bits_in_place() {
+        let data = binary_data(true);
+        let [copy, in_place] = both_modes(&data, &bound_binary(4, (0, 0)));
+        // Two slots before: the cell and the view. One slot now: the view.
+        assert_eq!((copy.slots.len(), copy.bits), (2, 8));
+        assert_eq!((in_place.slots.len(), in_place.bits), (1, 4));
+        assert_eq!((copy.in_place, in_place.in_place), (None, Some(1)));
+        assert_eq!(in_place.binary_start, 0);
+        assert_eq!((in_place.slots[0].bit, in_place.slots[0].width), (0, 4));
+        assert_eq!(in_place.public.len(), 1);
+        assert_eq!(in_place.advice_cells().count(), 0);
+        let advice = vec![vec![Fp::ZERO; data.rows]];
+        // The two modes accept the same pairs of bits and public value.
+        for bits in 0..16u64 {
+            let inputs: Vec<_> = (0..4).map(|i| bits >> i & 1 != 0).collect();
+            for public in [0, 1, 7, 13, 15, 16, 31] {
+                let public = [Fp::from(public)];
+                let instance = [&public[..]];
+                let accepted = [&copy, &in_place].map(|relation| {
+                    relation
+                        .witness_with_binary(&advice, &instance, &inputs)
+                        .is_ok_and(|(_, values, _)| satisfied(relation, &values, &instance))
+                });
+                assert_eq!(accepted[0], accepted[1]);
+                assert_eq!(accepted[1], public[0] == Fp::from(bits));
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_width_cell_in_place_rejects_the_modulus_alias() {
+        let data = binary_data(false);
+        let width = Fp::NUM_BITS as usize;
+        let [copy, in_place] = both_modes(&data, &bound_binary(width, (0, 0)));
+        // The canonical check is the same: one slot and one product for a bit.
+        assert_eq!(copy.products.len(), in_place.products.len());
+        assert_eq!(copy.bits, in_place.bits + width);
+        assert_eq!(copy.equations.len(), in_place.equations.len() + 1);
+        let mut advice = vec![vec![Fp::ZERO; data.rows]];
+        let mut modulus = (-Fp::ONE).to_repr();
+        modulus[0] += 1;
+        let bits = |repr: [u8; 32]| -> Vec<bool> {
+            (0..width)
+                .map(|i| repr[i / 8] >> (i % 8) & 1 != 0)
+                .collect()
+        };
+        let mut above = modulus;
+        above[0] += 5;
+        for (inputs, expected) in [
+            (vec![false; width], true),
+            (bits((-Fp::ONE).to_repr()), true),
+            (bits(Fp::from(77).to_repr()), true),
+            (bits(modulus), false),
+            (bits(above), false),
+            (vec![true; width], false),
+        ] {
+            // The prover gives the cell that agrees with the bits.
+            let mut limbs = [0u64; 4];
+            for (i, _) in inputs.iter().enumerate().filter(|(_, &bit)| bit) {
+                limbs[i / 64] |= 1 << (i % 64);
+            }
+            advice[0][0] = Fp::from_raw(limbs);
+            for relation in [&copy, &in_place] {
+                let accepted = relation
+                    .witness_with_binary(&advice, &[], &inputs)
+                    .is_ok_and(|(_, values, _)| satisfied(relation, &values, &[]));
+                assert_eq!(accepted, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn gates_read_cells_in_place() {
+        let mut cs = ConstraintSystem::default();
+        let columns = [cs.advice_column(), cs.advice_column(), cs.advice_column()];
+        cs.create_gate("pack nibbles", |meta| {
+            let [lo, hi, word] =
+                columns.map(|column| meta.query_advice(column, crate::poly::Rotation::cur()));
+            vec![word - lo - hi * Fp::from(16)]
+        });
+        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let mut builder = BinaryCircuit::builder();
+        for column in 0..2 {
+            let wires = (0..4).map(|_| builder.input().unwrap()).collect::<Vec<_>>();
+            builder.bind((column, 0), &wires).unwrap();
+        }
+        let [copy, in_place] = both_modes(&data, &builder.build());
+        // The word keeps its slot of 8 bits. The two nibbles have no slot
+        // in the Pallas region.
+        assert_eq!(copy.binary_start, in_place.binary_start + 8);
+        assert_eq!(copy.bits, in_place.bits + 8);
+        assert_eq!(in_place.in_place, Some(2));
+        assert_eq!(copy.equations.len(), in_place.equations.len() + 2);
+        for bits in 0..256u64 {
+            let inputs: Vec<_> = (0..8).map(|i| bits >> i & 1 != 0).collect();
+            for word in [bits, bits ^ 1, 0, 255] {
+                // The prover gives the cells that agree with the bits.
+                let mut advice = vec![vec![Fp::ZERO; data.rows]; 3];
+                advice[0][0] = Fp::from(bits & 15);
+                advice[1][0] = Fp::from(bits >> 4);
+                advice[2][0] = Fp::from(word);
+                let accepted = [&copy, &in_place].map(|relation| {
+                    relation
+                        .witness_with_binary(&advice, &[], &inputs)
+                        .is_ok_and(|(_, values, _)| satisfied(relation, &values, &[]))
+                });
+                assert_eq!(accepted[0], accepted[1]);
+                assert_eq!(accepted[1], word == bits);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cell_that_is_narrower_than_its_binding_keeps_its_slot() {
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        cs.create_gate("bit", |meta| {
+            let x = meta.query_advice(advice, crate::poly::Rotation::cur());
+            vec![x.clone() * (crate::plonk::Expression::Constant(Fp::ONE) - x)]
+        });
+        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let [copy, in_place] = both_modes(&data, &bound_binary(4, (0, 0)));
+        // The cell has one bit and the binding has four. The cell keeps
+        // its slot of one bit, so the three high bits must be zero.
+        assert_eq!(in_place.in_place, Some(0));
+        assert_eq!(copy.bits, in_place.bits);
+        assert_eq!(copy.slots.len(), in_place.slots.len());
+        for bits in 0..16u64 {
+            let inputs: Vec<_> = (0..4).map(|i| bits >> i & 1 != 0).collect();
+            let mut values = vec![vec![Fp::ZERO; data.rows]];
+            values[0][0] = Fp::from(bits & 1);
+            for relation in [&copy, &in_place] {
+                let accepted = relation
+                    .witness_with_binary(&values, &[], &inputs)
+                    .is_ok_and(|(_, values, _)| satisfied(relation, &values, &[]));
+                assert_eq!(accepted, bits < 2, "bits {bits}");
+            }
+        }
     }
 }
