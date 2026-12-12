@@ -13,6 +13,8 @@ mod trace_packing;
 
 use pasta_curves::pallas::Base as Fp;
 
+#[cfg(test)]
+pub(super) use self::beep::with_test_seeds;
 pub(super) use self::beep::{Binding, Policy};
 pub(super) use self::gkr::transcript_masks::{Layout as CircuitMasks, State as MaskState};
 use self::{

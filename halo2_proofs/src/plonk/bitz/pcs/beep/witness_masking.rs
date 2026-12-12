@@ -12,9 +12,38 @@ use rand::{rngs::SysRng, TryRng};
 use super::{NovelBasis, F};
 
 pub(super) fn random_seed() -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if let Some(seed) = test_seed() {
+        return Some(seed);
+    }
     let mut seed = [0; 32];
     SysRng.try_fill_bytes(&mut seed).ok()?;
     Some(seed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The key and the count of the seeds that a test fixed on this thread.
+    static TEST_SEEDS: std::cell::Cell<Option<([u8; 32], u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn test_seed() -> Option<[u8; 32]> {
+    let (key, count) = TEST_SEEDS.get()?;
+    TEST_SEEDS.set(Some((key, count + 1)));
+    Some(*blake3::keyed_hash(&key, &count.to_le_bytes()).as_bytes())
+}
+
+/// Run `prove` with fixed random seeds on this thread, so that two runs give
+/// the same proof bytes. Seed `i` is the keyed hash of `i` under `key`. A
+/// seed drawn on another thread still comes from the system.
+#[cfg(test)]
+pub(in crate::plonk::bitz) fn with_test_seeds<T>(key: [u8; 32], prove: impl FnOnce() -> T) -> T {
+    let previous = TEST_SEEDS.replace(Some((key, 0)));
+    let result = prove();
+    TEST_SEEDS.set(previous);
+    result
 }
 
 fn random_stream() -> Option<blake3::OutputReader> {

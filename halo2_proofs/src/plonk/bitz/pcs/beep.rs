@@ -13,6 +13,9 @@ use crate::plonk::bitz::{
 mod compact_mask;
 mod witness_masking;
 
+#[cfg(test)]
+pub(in crate::plonk::bitz) use witness_masking::with_test_seeds;
+
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
 const JOHNSON_SLACK: f64 = 1.0 / 256.0;
