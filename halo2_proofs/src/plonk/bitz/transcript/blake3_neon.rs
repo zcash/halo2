@@ -273,15 +273,19 @@ pub(super) fn first_nonce(digest: &[u8; 32], bits: u32) -> u64 {
     debug_assert!(bits <= 32);
     let prefix = prefix(digest, bits);
     let ceiling = u32::MAX.checked_shr(bits).unwrap_or(0);
-    for high in 0..=u32::MAX {
-        let block = WorkBlock::new(&prefix, high);
-        for low in (0..=u32::MAX).step_by(4) {
-            if let Some(i) = block.words(low).iter().position(|&w| w <= ceiling) {
-                return (u64::from(high) << 32) | (u64::from(low) + i as u64);
-            }
-        }
-    }
-    panic!("proof of work exists in the nonce domain")
+    // A range starts at a multiple of four and stays in one block of 2^32
+    // nonces, so it has one high word.
+    super::first_hit(bits, |range| {
+        let block = WorkBlock::new(&prefix, (range.start >> 32) as u32);
+        range.step_by(4).find_map(|nonce| {
+            // The low word of the nonce: the cast keeps its low 32 bits.
+            let i = block
+                .words(nonce as u32)
+                .iter()
+                .position(|&w| w <= ceiling)?;
+            Some(nonce + i as u64)
+        })
+    })
 }
 
 #[cfg(test)]
