@@ -25,30 +25,56 @@ impl Code {
         1 << self.lanes_log
     }
 
+    /// Hash each coset as it is encoded, and keep only the message. The
+    /// codeword is many times the size of the message, and the opening reads
+    /// few of its rows, so the sampled rows are evaluated from the message
+    /// after the root is bound.
     pub(super) fn commit(self, message: &[F]) -> Oracle {
         assert_eq!(message.len(), 1 << self.message_log);
+        let log = self.message_log - self.lanes_log;
+        let rows_per_coset = 1 << log;
+        let basis = NovelBasis::new(log);
+        let twiddles = basis.twiddles(log);
+        let mut leaves = vec![[0; 32]; self.positions()];
+        let scratch = || vec![F::ZERO; message.len()];
+        let hash_coset = |block: &mut Vec<F>, (coset, leaves): (usize, &mut [Hash])| {
+            block.copy_from_slice(message);
+            basis.evaluate_coset(
+                block,
+                self.lanes(),
+                F::from_bits((coset * rows_per_coset) as u128),
+                &twiddles,
+            );
+            leaves.copy_from_slice(&hash_leaves(block, self.lanes()));
+        };
+        #[cfg(feature = "multicore")]
+        leaves
+            .par_chunks_mut(rows_per_coset)
+            .enumerate()
+            .for_each_init(scratch, hash_coset);
+        #[cfg(not(feature = "multicore"))]
+        {
+            let mut scratch = scratch();
+            for coset in leaves.chunks_mut(rows_per_coset).enumerate() {
+                hash_coset(&mut scratch, coset);
+            }
+        }
+        Oracle::new(self, RowSource::Message(message.to_vec()), leaves)
+    }
+
+    /// The whole codeword, one coset after the other.
+    #[cfg(test)]
+    fn encode(self, message: &[F]) -> Vec<F> {
         let log = self.message_log - self.lanes_log;
         let basis = NovelBasis::new(log);
         let twiddles = basis.twiddles(log);
         let mut codeword = vec![F::ZERO; self.positions() * self.lanes()];
-        let transform = |coset: usize, block: &mut [F]| {
+        for (coset, block) in codeword.chunks_mut(message.len()).enumerate() {
             block.copy_from_slice(message);
             let offset = F::from_bits((coset * (message.len() / self.lanes())) as u128);
             basis.evaluate_coset(block, self.lanes(), offset, &twiddles);
-        };
-        #[cfg(feature = "multicore")]
+        }
         codeword
-            .par_chunks_mut(message.len())
-            .enumerate()
-            .for_each(|(i, block)| transform(i, block));
-        #[cfg(not(feature = "multicore"))]
-        codeword
-            .chunks_mut(message.len())
-            .enumerate()
-            .for_each(|(i, block)| transform(i, block));
-
-        let leaves = hash_leaves(&codeword, self.lanes());
-        Oracle::new(self, RowSource::Encoded(codeword), leaves)
     }
 
     /// Hash each coset as it is encoded. Keep the message and salt seed so
@@ -422,7 +448,7 @@ fn hash_row(mut hash: blake3::Hasher, row: &[F]) -> Hash {
 }
 
 enum RowSource {
-    Encoded(Vec<F>),
+    Message(Vec<F>),
     Salted { message: Vec<F>, seed: Hash },
 }
 
@@ -447,18 +473,9 @@ impl Oracle {
 
     pub(super) fn rows(&self, positions: &[usize]) -> Vec<F> {
         match &self.source {
-            RowSource::Encoded(codeword) => {
-                let lanes = self.code.lanes();
-                positions
-                    .iter()
-                    .flat_map(|&position| {
-                        codeword[position * lanes..(position + 1) * lanes]
-                            .iter()
-                            .copied()
-                    })
-                    .collect()
+            RowSource::Message(message) | RowSource::Salted { message, .. } => {
+                self.code.evaluate_rows(message, positions)
             }
-            RowSource::Salted { message, .. } => self.code.evaluate_rows(message, positions),
         }
     }
 
@@ -572,7 +589,8 @@ mod tests {
         let message: Vec<_> = (0..64).map(|i| F::from_bits(i * 193 + 71)).collect();
         let oracle = code.commit(&message);
         let all_positions: Vec<_> = (0..code.positions()).collect();
-        let codeword = oracle.rows(&all_positions);
+        let codeword = code.encode(&message);
+        assert_eq!(oracle.rows(&all_positions), codeword);
         let basis = NovelBasis::new(4);
         for position in 0..code.positions() {
             let weights = basis.at(4, F::from_bits(position as u128));
@@ -625,7 +643,12 @@ mod tests {
                 let message: Vec<_> = (0..1 << code.message_log)
                     .map(|i: u128| F::from_bits((i + 1) * 0x9912_ab43_dc67_8fc2_aa52_1829))
                     .collect();
-                let encoded = code.commit(&message).rows(&positions);
+                let encoded = code.encode(&message);
+                let unsalted = code.commit(&message);
+                assert_eq!(unsalted.rows(&positions), encoded);
+                let plain_leaves: Vec<_> =
+                    encoded.chunks_exact(code.lanes()).map(hash_leaf).collect();
+                assert_eq!(unsalted.levels[0], plain_leaves);
                 let seed = [0x49; 32];
                 let mut stream = blake3::Hasher::new_keyed(&seed).finalize_xof();
                 let salts: Vec<_> = positions
