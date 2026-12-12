@@ -57,15 +57,18 @@ impl<Fixed: FixedPoints<pallas::Affine>> Config<Fixed> {
         &self,
         region: &mut Region<'_, pallas::Base>,
         offset: usize,
-        scalar: Value<pallas::Scalar>,
+        scalar: &EccScalarFixed,
     ) -> Result<EccScalarFixed, Error> {
         let windows = self.decompose_scalar_fixed::<{ pallas::Scalar::NUM_BITS as usize }>(
-            scalar, offset, region,
+            scalar.value,
+            offset,
+            region,
         )?;
 
         Ok(EccScalarFixed {
-            value: scalar,
+            value: scalar.value,
             windows: Some(windows),
+            declared: scalar.declared,
         })
     }
 
@@ -130,7 +133,7 @@ impl<Fixed: FixedPoints<pallas::Affine>> Config<Fixed> {
 
                 // Lazily witness the scalar.
                 let scalar = match scalar.windows {
-                    None => self.witness(&mut region, offset, scalar.value),
+                    None => self.witness(&mut region, offset, scalar),
                     Some(_) => todo!("unimplemented for halo2_gadgets v0.1.0"),
                 }?;
 
@@ -158,6 +161,15 @@ impl<Fixed: FixedPoints<pallas::Affine>> Config<Fixed> {
                 )
             },
         )?;
+
+        // The scalar was witnessed as its windows above, so a declaration made
+        // when it was constructed is made over them here.
+        if let (Some(name), Some(windows)) = (scalar.declared, &scalar.windows) {
+            layouter.declare_value(
+                || EccScalarFixed::declared(name),
+                || windows.iter().map(|window| window.cell()),
+            )?;
+        }
 
         #[cfg(test)]
         // Check that the correct multiple is obtained.
