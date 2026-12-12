@@ -338,6 +338,55 @@ impl CopyAliases {
     }
 }
 
+/// Halo 2 verifies a query by its index. Specialization uses its column and
+/// rotation, which can disagree with the index for an expression reused from
+/// another constraint system. Check both representations once before folding.
+fn validate_queries(data: &Assembled<Fp>) -> Result<(), &'static str> {
+    let cs = &data.cs;
+    let gates = cs.gates.iter().flat_map(|gate| gate.polynomials());
+    let lookups = cs.lookups.iter().flat_map(|lookup| {
+        lookup
+            .input_expressions
+            .iter()
+            .chain(&lookup.table_expressions)
+    });
+    for expression in gates.chain(lookups) {
+        let valid = expression.evaluate(
+            &|_| true,
+            &|_| false, // Selectors have already been compressed.
+            &|q| {
+                q.column_index < data.fixed.len()
+                    && cs.fixed_queries.get(q.index).is_some_and(|(column, at)| {
+                        column.index() == q.column_index && *at == q.rotation
+                    })
+            },
+            &|q| {
+                q.column_index < cs.num_advice_columns
+                    && cs.advice_queries.get(q.index).is_some_and(|(column, at)| {
+                        column.index() == q.column_index && *at == q.rotation
+                    })
+            },
+            &|q| {
+                q.column_index < cs.num_instance_columns
+                    && cs
+                        .instance_queries
+                        .get(q.index)
+                        .is_some_and(|(column, at)| {
+                            column.index() == q.column_index && *at == q.rotation
+                        })
+            },
+            &|valid| valid,
+            &|a, b| a && b,
+            &|a, b| a && b,
+            &|valid, _| valid,
+        );
+        if !valid {
+            return Err("inconsistent Halo 2 query metadata");
+        }
+    }
+    Ok(())
+}
+
 impl Layout {
     pub(super) fn compile(
         data: &Assembled<Fp>,
@@ -350,6 +399,7 @@ impl Layout {
         if rows == 0 || active > rows {
             return Err("invalid layout rows");
         }
+        validate_queries(data)?;
         // As in Halo 2, public inputs occupy usable rows only.
         if instance.is_some_and(|shape| !shape.fits(cs.num_instance_columns, active)) {
             return Err("unexpected instance layout");
@@ -364,10 +414,25 @@ impl Layout {
             .and_then(|count| advice_len.checked_add(count))
             .filter(|&count| count <= Cell::MAX as usize)
             .ok_or("layout too large")?;
-        let field = |kind: Any, index: usize, row: usize| match kind {
-            Any::Advice => Atom::Cell((index * rows + row) as Cell),
-            Any::Instance => Atom::Cell((advice_len + index * rows + row) as Cell),
-            Any::Fixed => Atom::Const(data.fixed[index][row]),
+        // A zero-width instance cell is zero for every accepted instance.
+        // Fold it and the zero padding before checking for blinded advice,
+        // including when the cell is reached through a copy cycle.
+        let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
+        for (column, cells) in widths[advice_len..].chunks_exact_mut(rows).enumerate() {
+            if let Some(shape) = instance {
+                for (row, width) in cells[..active].iter_mut().enumerate() {
+                    *width = shape.width(column, row);
+                }
+            }
+            cells[active..].fill(0);
+        }
+        let public_cell = |column: usize, row: usize, widths: &[u8]| {
+            let index = advice_len + column * rows + row;
+            if widths[index] == 0 {
+                Atom::Const(Fp::ZERO)
+            } else {
+                Atom::Cell(index as Cell)
+            }
         };
         let mut aliases = CopyAliases::new(advice_len);
         let copy_columns = cs.permutation.get_columns();
@@ -413,12 +478,18 @@ impl Layout {
                     }
                     let copy_column = copy_columns[column];
                     let kind = *copy_column.column_type();
-                    match field(kind, copy_column.index(), row) {
+                    let index = copy_column.index();
+                    let atom = match kind {
+                        Any::Advice => Atom::Cell((index * rows + row) as Cell),
+                        Any::Instance => public_cell(index, row, &widths),
+                        Any::Fixed => Atom::Const(data.fixed[index][row]),
+                    };
+                    match atom {
                         Atom::Cell(cell) if kind == Any::Advice => advice.push(cell),
                         Atom::Cell(cell) => public.push(cell),
                         Atom::Const(value) => {
                             if constant.replace(value).is_some_and(|other| value != other) {
-                                return Err("fixed cells disagree");
+                                return Err("copy constants disagree");
                             }
                         }
                     }
@@ -435,6 +506,11 @@ impl Layout {
                 for cell in public {
                     let value = Atom::Cell(cell);
                     if value != head {
+                        // Keep the public equality even when subsequent queries
+                        // can use the zero forced by this cycle.
+                        if head == Atom::Const(Fp::ZERO) {
+                            widths[cell as usize] = 0;
+                        }
                         gates.push((
                             usize::MAX,
                             Expr::add(Expr::Atom(value), Expr::neg(Expr::Atom(head))),
@@ -452,14 +528,11 @@ impl Layout {
                 &|query| Expr::constant(data.fixed[query.column_index][at(query.rotation.0)]),
                 &|query| Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0))),
                 &|query| {
-                    let row = at(query.rotation.0);
-                    if row < active {
-                        Expr::Atom(Atom::Cell(
-                            (advice_len + query.column_index * rows + row) as Cell,
-                        ))
-                    } else {
-                        Expr::constant(Fp::ZERO)
-                    }
+                    Expr::Atom(public_cell(
+                        query.column_index,
+                        at(query.rotation.0),
+                        &widths,
+                    ))
                 },
                 &Expr::neg,
                 &Expr::add,
@@ -549,7 +622,6 @@ impl Layout {
                 inputs,
             })
             .collect();
-        let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
         for lookup in &lookups {
             let widths_by_column = lookup.column_widths();
             for input in &lookup.inputs {
@@ -564,15 +636,6 @@ impl Layout {
             if let Some((cell, mask)) = gate.range() {
                 let high = u16::BITS - mask.leading_zeros() - 1;
                 widths[cell as usize] = widths[cell as usize].min(high_bits(u64::from(high)));
-            }
-        }
-        // Declared public inputs bound their cells and zero the unused domain rows.
-        if let Some(instance) = instance {
-            for column in 0..cs.num_instance_columns {
-                for row in 0..rows {
-                    let index = advice_len + column * rows + row;
-                    widths[index] = widths[index].min(instance.width(column, row));
-                }
             }
         }
         Ok((
@@ -717,6 +780,71 @@ fn small_signed(value: Fp) -> Option<i64> {
                 .filter(|c| *c <= bound)
                 .map(|c| -(c as i64))
         })
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::{
+        plonk::{keygen::assembly::Assembly, ConstraintSystem},
+        poly::Rotation,
+    };
+
+    fn compile(cs: ConstraintSystem<Fp>) -> Result<(), &'static str> {
+        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        Layout::compile(&data, None).map(drop)
+    }
+
+    #[test]
+    fn cached_queries_must_match_the_final_registry() {
+        let mut cs = ConstraintSystem::default();
+        let a = cs.advice_column();
+        let p = cs.instance_column();
+        let fixed = [cs.fixed_column(), cs.fixed_column()];
+        let table = cs.lookup_table_column();
+        let off = cs.complex_selector();
+
+        // Each cached expression refers to query 0 in the draft. In the
+        // final system that index names a different column or rotation.
+        let mut draft = cs.clone();
+        draft.create_gate("draft", |m| {
+            [
+                m.query_fixed(fixed[1]),
+                m.query_advice(a, Rotation::next()),
+                m.query_instance(p, Rotation::next()),
+            ]
+        });
+        cs.create_gate("final", |m| {
+            let q = m.query_selector(off);
+            [
+                m.query_fixed(fixed[0]),
+                m.query_fixed(fixed[1]),
+                m.query_advice(a, Rotation::cur()),
+                m.query_advice(a, Rotation::next()),
+                m.query_instance(p, Rotation::cur()),
+                m.query_instance(p, Rotation::next()),
+            ]
+            .map(|v| q.clone() * v)
+        });
+        assert!(compile(cs.clone()).is_ok());
+        for cached in draft.gates[0].polynomials() {
+            let mut gate = cs.clone();
+            gate.create_gate("cached", |m| [m.query_selector(off) * cached.clone()]);
+            let mut lookup = cs.clone();
+            lookup.lookup(|_| vec![(cached.clone(), table)]);
+            for source in [gate, lookup] {
+                assert_eq!(compile(source), Err("inconsistent Halo 2 query metadata"));
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_table_column_must_exist_even_if_its_query_is_registered() {
+        let mut cs = ConstraintSystem::default();
+        let foreign = cs.clone().lookup_table_column();
+        cs.lookup(|_| vec![(Expression::Constant(Fp::ZERO), foreign)]);
+        assert_eq!(compile(cs), Err("inconsistent Halo 2 query metadata"));
+    }
 }
 
 #[cfg(test)]

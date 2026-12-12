@@ -361,7 +361,7 @@ mod batch {
         codeword
             .par_chunks_exact(4 * lanes)
             .zip(salts.par_chunks_exact(4))
-            .zip(leaves.par_chunks_exact_mut(4))
+            .zip(leaves.as_chunks_mut::<4>().0.par_iter_mut())
             .for_each(|((rows, salts), leaves)| {
                 leaves.copy_from_slice(&SALTED_LEAF_KEY.hash_four_words(lanes + 2, |word| {
                     std::array::from_fn(|row| {

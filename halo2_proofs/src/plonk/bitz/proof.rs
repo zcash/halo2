@@ -58,6 +58,8 @@ pub struct Key {
     digest: [u8; 32],
     shape: Shape,
     beep: Policy,
+    // Conversion to fp64 can change the opening grid and BEEP message length.
+    requested_final_log: usize,
     binary_masks: Option<BinaryMasks>,
 }
 
@@ -216,7 +218,8 @@ impl Key {
         Self::from_relation(relation, domain, profile, true)
     }
 
-    /// Return the digest of the compiled circuit relation.
+    /// Return the digest of the compiled circuit relation, including the
+    /// accepted public input lengths and any declared value bounds.
     pub fn circuit_digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -234,6 +237,11 @@ impl Key {
     ) -> Result<Self, String> {
         let log = arity(relation.bits).max(20);
         let (shape, beep, binary_masks) = Self::opening_profile(log, &relation, profile)?;
+        // The separated fp64 constructor checks the final policy after sizing
+        // its own bridge. The intermediate Pallas policy is never used.
+        if build_pallas_chunks {
+            Self::check_final_log(profile.final_log, &beep)?;
+        }
         let digest = relation_digest(&relation);
         let factored = relation
             .factored
@@ -271,6 +279,7 @@ impl Key {
             digest,
             shape,
             beep,
+            requested_final_log: profile.final_log,
             binary_masks,
         })
     }
@@ -279,12 +288,21 @@ impl Key {
     pub fn select_opening_profile(&mut self, profile: OpeningProfile<'_>) -> Result<(), String> {
         let log = arity(self.relation.bits).max(20);
         let (shape, beep, binary_masks) = Self::opening_profile(log, &self.relation, profile)?;
+        Self::check_final_log(profile.final_log, &beep)?;
         if shape.log_bits() != self.shape.log_bits() {
             self.chunks = Some(BitChunks::new(&self.relation, shape.log_bits()));
         }
         self.shape = shape;
         self.beep = beep;
+        self.requested_final_log = profile.final_log;
         self.binary_masks = binary_masks;
+        Ok(())
+    }
+
+    fn check_final_log(requested: usize, policy: &Policy) -> Result<(), &'static str> {
+        if requested != 0 && policy.final_log() != requested {
+            return Err("invalid BEEP final message length");
+        }
         Ok(())
     }
 
@@ -395,9 +413,6 @@ impl Key {
             )
         }
         .ok_or("invalid BEEP parameters")?;
-        if profile.final_log != 0 && policy.final_log() != profile.final_log {
-            return Err("invalid BEEP final message length".into());
-        }
         // Only the masked binary sumcheck applies the separated addresses and
         // checks the cell bindings as bit equalities in the opening.
         if relation.separated_binary.is_some()
@@ -1056,6 +1071,11 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
     }
     if let Some(instance_shape) = &relation.instance_shape {
         instance_shape.bind(&mut h);
+    } else if relation.instance_columns != 0 {
+        // The number of usable rows depends on the original queries, even
+        // those eliminated when specializing an always-disabled gate.
+        h.update(b"BitZ instance row limit v1");
+        number(&mut h, relation.usable_rows_end);
     }
     if relation.binary.bits != 0 {
         h.update(b"binary circuit placement v1");
@@ -1558,6 +1578,34 @@ mod tests {
                 assert!(!key.verify(instance, &proof));
             }
         }
+    }
+
+    #[test]
+    fn unshaped_digest_binds_the_usable_instance_rows() {
+        use crate::plonk::keygen::assembly::Assembly;
+
+        // Extra rotations in a disabled gate change the blinding rows but
+        // produce no additional equations.
+        let compile = |rotations: i32| {
+            let mut cs = ConstraintSystem::default();
+            cs.instance_column();
+            let a = cs.advice_column();
+            let off = cs.selector();
+            cs.create_gate("disabled", |m| {
+                let q = m.query_selector(off);
+                (0..rotations)
+                    .map(|i| q.clone() * m.query_advice(a, Rotation(i)))
+                    .collect::<Vec<_>>()
+            });
+            let data = Assembly::new(4, &cs).unwrap().finish(cs);
+            Relation::compile(&data, None).unwrap()
+        };
+        let longer = compile(1);
+        let shorter = compile(6);
+        let column = vec![Fp::ZERO; longer.usable_rows_end];
+        assert!(longer.accepts_instance(&[&column]));
+        assert!(!shorter.accepts_instance(&[&column]));
+        assert_ne!(relation_digest(&longer), relation_digest(&shorter));
     }
 
     #[test]

@@ -375,6 +375,68 @@ fn separated_binary_gates_bind_words_and_reject_tampering() {
 }
 
 #[test]
+fn fp64_reserves_bridge_pads_when_the_witness_fills_the_grid() {
+    let profile = word_profile("beep-mask-pallas-compact:6-8", Some(16));
+    let cells = Cells([false, false, true]);
+    for separated in [false, true] {
+        // The one-bit public cell occupies a whole column in the separated layout.
+        let prefix = if separated { 1 << 16 } else { 1 };
+        let count = (1 << 20) - prefix;
+        let mut builder = BinaryCircuitBuilder::new();
+        for _ in 1..count {
+            builder.input().unwrap();
+        }
+        let last = builder.input().unwrap();
+        builder.bind((0, 2), &[last]).unwrap();
+        let binary = builder.build();
+        let key = if separated {
+            Fp64Key::from_circuit_with_separated_binary(4, &cells, b"grid", None, binary, profile)
+                .unwrap()
+        } else {
+            let native =
+                Key::from_circuit_with_binary(4, &cells, b"grid", None, binary, profile).unwrap();
+            assert_eq!(native.relation.bits, 1 << 20);
+            Fp64Key::from_hinoki(native).unwrap()
+        };
+        assert_eq!(key.opening_columns(), (if separated { 1 } else { 32 }, 32));
+        let mut inputs = vec![false; count];
+        inputs[count - 1] = true;
+        let public = [Fp::ONE];
+        let proof = key
+            .prove_circuit_with_binary(&cells, &[&public], &inputs)
+            .unwrap();
+        let proof = Fp64Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
+        assert!(key.verify(&[&public], &proof));
+        assert!(!key.verify(&[&[Fp::ZERO]], &proof));
+    }
+}
+
+#[test]
+fn fp64_checks_the_final_message_length_after_sizing() {
+    // A four-column witness needs eight columns to hold the bridge lanes.
+    let mut profile = word_profile("beep-mask-pallas-compact:6-8", Some(18));
+    let cells = Cells::default();
+    let compile = |profile| {
+        Fp64Key::from_circuit_with_separated_binary(
+            4,
+            &cells,
+            b"grid",
+            None,
+            BinaryCircuit::default(),
+            profile,
+        )
+    };
+    let mut native = Key::from_circuit(4, &cells, b"grid", profile).unwrap();
+    profile.final_log = native.beep.final_log();
+    native.select_opening_profile(profile).unwrap();
+    let error = "invalid BEEP final message length";
+    assert_eq!(Fp64Key::from_hinoki(native).unwrap_err(), error);
+    assert_eq!(compile(profile).unwrap_err(), error);
+    profile.final_log += 1;
+    assert_eq!(compile(profile).unwrap().opening_columns(), (8, 8));
+}
+
+#[test]
 fn separated_layout_requires_the_masked_binary_sumcheck() {
     let mut cs = ConstraintSystem::default();
     let config = Words::configure(&mut cs);

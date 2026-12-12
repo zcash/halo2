@@ -95,27 +95,9 @@ impl Fp64Key {
             .masks_pallas_arithmetic()
             .ok_or("fp64 requires masked Pallas gates")?;
         native.chunks = None;
-        let bits = fp64_bit_sumcheck::Layout::new(&native.relation, native.shape.log_bits())
-            .ok_or("fp64 bridge column bound exceeds the small field")?;
-        let active_columns =
-            native
-                .relation
-                .separated_binary
-                .as_ref()
-                .map_or(native.shape.columns(), |placement| {
-                    placement
-                        .arithmetic_bits
-                        .div_ceil(native.shape.rows())
-                        .max(1)
-                });
-        let opening = fp64_opening::Layout::new(
-            native.shape,
-            native.relation.bits,
-            pallas,
-            bits.column_bits,
-            active_columns,
-        )
-        .ok_or("fp64 bridge pads or product trees do not fit the witness geometry")?;
+        let (bits, opening) =
+            fp64_bit_sumcheck::Layout::with_opening(&native.relation, native.shape, pallas)?;
+        native.shape = opening.shape;
         let binary_arity = (native.relation.binary.bits != 0)
             .then(|| arity(native.relation.binary.products.len()));
         let masks = BinaryMasks::new(native.relation.bits, native.shape, true, binary_arity)
@@ -124,6 +106,7 @@ impl Fp64Key {
             .beep
             .with_compact_active_words(native.shape.log_packed_len(), masks.committed_words())
             .ok_or("fp64 requires the compact masked BEEP schedule with room for all pads")?;
+        Key::check_final_log(native.requested_final_log, &native.beep)?;
         native.binary_masks = Some(masks);
         Ok(Self {
             native,

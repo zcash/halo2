@@ -185,6 +185,13 @@ impl Poly {
         self.products.retain(|term| term.coefficient != Fp::ZERO);
     }
 
+    // Distribution treats the entire linear form as one factor.
+    fn term_count(&self) -> usize {
+        self.products.len()
+            + usize::from(!self.linear.is_empty())
+            + usize::from(self.constant != Fp::ZERO)
+    }
+
     fn evaluate(&self, values: &[Fp]) -> Fp {
         let mut y = self.constant;
         for &(a, c) in &self.linear {
@@ -206,6 +213,9 @@ impl Poly {
             key.extend_from_slice(coefficient.to_repr().as_ref());
         }
         for term in &self.products {
+            // Materialized expressions can contain products of different
+            // degrees. Frame each product so its factors have a unique parse.
+            key.extend_from_slice(&term.len().to_le_bytes());
             for form in term.forms() {
                 key.extend_from_slice(&(form.len() as u32).to_le_bytes());
                 for (word, coefficient) in form {
@@ -908,8 +918,6 @@ impl Compiler {
     }
 
     fn multiply(&mut self, mut a: Poly, mut b: Poly) -> Result<Poly, &'static str> {
-        // A product of affine forms fits in one sumcheck term. Only
-        // materialize a nonlinear operand when necessary to cap the degree.
         a.normalize();
         b.normalize();
         if a.products.is_empty() && a.linear.is_empty() {
@@ -918,7 +926,14 @@ impl Compiler {
         if b.products.is_empty() && b.linear.is_empty() {
             return Ok(a.scale(b.constant));
         }
-        if !self.relation.factored {
+        // An indexed lookup enables factored gates throughout the circuit.
+        // Bound each distribution so repeated products of sums cannot grow
+        // exponentially. Above this budget, pay for at most two constrained
+        // field slots and multiply the resulting affine forms.
+        const MAX_EXPANDED_TERMS: usize = 64;
+        if !self.relation.factored
+            || a.term_count().saturating_mul(b.term_count()) > MAX_EXPANDED_TERMS
+        {
             for poly in [&mut a, &mut b] {
                 if !poly.products.is_empty() {
                     *poly = self.materialize(std::mem::take(poly))?;
@@ -1426,6 +1441,147 @@ mod tests {
             let data = assembly.finish(cs.clone());
             assert_eq!(Relation::compile(&data, None).err(), expected, "row {row}");
         }
+    }
+
+    #[test]
+    fn public_zeros_disable_blinded_gate_and_lookup_queries() {
+        use crate::plonk::{
+            bitz::InstanceValue::{Signed, Unsigned},
+            VirtualCells,
+        };
+
+        for lookup in [false, true] {
+            let mut cs = ConstraintSystem::default();
+            let a = cs.advice_column();
+            let p = cs.instance_column();
+            let q = cs.complex_selector();
+            let input = |m: &mut VirtualCells<'_, Fp>| {
+                m.query_selector(q)
+                    * m.query_instance(p, Rotation::cur())
+                    * m.query_advice(a, Rotation::prev())
+            };
+            let error = if lookup {
+                let table = cs.lookup_table_column();
+                cs.lookup(|m| vec![(input(m), table)]);
+                "lookup queries blinded advice"
+            } else {
+                cs.create_gate("public switch", |m| [input(m)]);
+                "gate queries blinded advice"
+            };
+            let mut assembly = Assembly::new(4, &cs).unwrap();
+            assembly.enable_selector(|| "first row", &q, 0).unwrap();
+            let data = assembly.finish(cs);
+            for column in [vec![], vec![Unsigned(0)], vec![Signed(0)]] {
+                let shape = InstanceShape::new([column]);
+                assert!(Relation::compile(&data, Some(shape)).is_ok());
+            }
+            for shape in [None, Some(InstanceShape::new([[Unsigned(1)]]))] {
+                assert_eq!(Relation::compile(&data, shape).err(), Some(error));
+            }
+        }
+    }
+
+    #[test]
+    fn copied_public_zero_still_constrains_the_other_public_cell() {
+        use crate::plonk::bitz::InstanceValue::Unsigned;
+
+        let mut cs = ConstraintSystem::default();
+        let a = cs.advice_column();
+        let p = cs.instance_column();
+        cs.enable_equality(a);
+        cs.enable_equality(p);
+        let q = cs.selector();
+        cs.create_gate("copied switch", |m| {
+            let switch = m.query_instance(p, Rotation::cur()) + m.query_advice(a, Rotation::cur());
+            [m.query_selector(q) * switch * m.query_advice(a, Rotation::prev())]
+        });
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly.enable_selector(|| "first row", &q, 0).unwrap();
+        assembly.copy(a.into(), 0, p.into(), 0).unwrap();
+        assembly.copy(a.into(), 0, p.into(), 1).unwrap();
+        let shape = InstanceShape::new([[Unsigned(1), Unsigned(0)]]);
+        let relation = Relation::compile(&assembly.finish(cs), Some(shape)).unwrap();
+        let valid = [Fp::ZERO, Fp::ZERO];
+        let invalid = [Fp::ONE, Fp::ZERO];
+        let (_, values, _) = relation
+            .witness_from_advice(&[&valid], &[], |_| Fp::ZERO)
+            .unwrap();
+        assert!(satisfied(&relation, &values, &[&valid]));
+        assert!(relation.accepts_instance(&[&invalid]));
+        assert!(!satisfied(&relation, &values, &[&invalid]));
+    }
+
+    #[test]
+    fn indexed_lookup_bounds_expansion_of_unrelated_gates() {
+        use crate::{circuit::Value, plonk::Expression};
+
+        let mut cs = ConstraintSystem::default();
+        let x = cs.advice_column();
+        let index = cs.advice_column();
+        let q = cs.complex_selector();
+        let table = cs.lookup_table_column();
+        cs.create_gate("power", |m| {
+            let base = m.query_advice(x, Rotation::cur()) + Expression::Constant(Fp::ONE);
+            [m.query_selector(q) * (1..16).fold(base.clone(), |acc, _| acc * base.clone())]
+        });
+        cs.lookup_with_key(|m| {
+            let i = m.query_selector(q) * m.query_advice(index, Rotation::cur());
+            vec![
+                (i.clone(), table, true),
+                (i.clone(), table, false),
+                (i, table, false),
+            ]
+        });
+        let mut assembly = Assembly::new(11, &cs).unwrap();
+        assembly.enable_selector(|| "one row", &q, 0).unwrap();
+        for row in 0..1024 {
+            assembly
+                .assign_fixed(
+                    || "index",
+                    table.inner(),
+                    row,
+                    || Value::known(Fp::from(row as u64)),
+                )
+                .unwrap();
+        }
+        let data = assembly.finish(cs);
+        let relation =
+            Relation::compile_binary(&data, None, BinaryCircuit::default(), true, Some(1 << 16))
+                .unwrap();
+        assert!(relation.factored);
+        // Unbounded distribution emitted 32,767 products for this gate.
+        assert!(relation.products.len() < 256);
+        let witness = |value| {
+            relation
+                .witness_from_advice(&[], &[], |cell| {
+                    if cell < data.rows {
+                        value
+                    } else {
+                        Fp::from(17)
+                    }
+                })
+                .unwrap()
+                .1
+        };
+        let mut valid = witness(-Fp::ONE);
+        assert!(satisfied(&relation, &valid, &[]));
+        assert!(!satisfied(&relation, &witness(Fp::ZERO), &[]));
+
+        // Check the equation defining a materialized intermediate directly.
+        let intermediate = relation
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Evaluate(var, _)
+                    if relation.slots[*var as usize].width == Fp::NUM_BITS as usize =>
+                {
+                    Some(*var as usize)
+                }
+                _ => None,
+            })
+            .unwrap();
+        valid[intermediate] += Fp::ONE;
+        assert!(!satisfied(&relation, &valid, &[]));
     }
 
     #[test]

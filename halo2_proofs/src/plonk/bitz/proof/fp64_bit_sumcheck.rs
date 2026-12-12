@@ -9,13 +9,17 @@ use pasta_curves::pallas::Base as Fp;
 
 use super::{
     bit_sumcheck::BitChunks,
+    masked_pallas,
     proof_encoding::{read_rounds, take, write_rounds},
     sumcheck::{eq_table, eval_round, replay, Round, SumcheckField},
 };
 use crate::plonk::bitz::{
     circuit::relation::{Packed, Relation, WordShape},
     fp64_field::Fq2,
-    pcs::fp64_opening::{COLUMNS, LIMBS, LIMB_BITS},
+    pcs::{
+        fp64_opening::{self, COLUMNS, LIMBS, LIMB_BITS},
+        Shape,
+    },
     transcript::Blake3Transcript,
 };
 
@@ -47,7 +51,7 @@ struct Limb {
 pub(super) struct Layout {
     limbs: Vec<Limb>,
     chunks: BitChunks,
-    pub(super) column_bits: usize,
+    column_bits: usize,
 }
 
 pub(super) struct Proof {
@@ -64,21 +68,27 @@ pub(super) struct Terminal {
 }
 
 impl Layout {
-    pub(super) fn new(relation: &Relation, log: usize) -> Option<Self> {
+    /// The limb count bounds the bridge columns. Size the opening with this
+    /// bound before building the bit sumcheck for its final grid.
+    pub(super) fn with_opening(
+        relation: &Relation,
+        shape: Shape,
+        pallas: masked_pallas::Layout,
+    ) -> Result<(Self, fp64_opening::Layout), &'static str> {
         let mut limbs = Vec::new();
         let mut words = Vec::new();
-        for (slot, shape) in relation.slots.iter().enumerate() {
-            if shape.width > LIMBS * LIMB_BITS {
-                return None;
+        for (slot, span) in relation.slots.iter().enumerate() {
+            if span.width > LIMBS * LIMB_BITS {
+                return Err("fp64 slot exceeds the limb capacity");
             }
-            for (digit, offset) in (0..shape.width).step_by(LIMB_BITS).enumerate() {
+            for (digit, offset) in (0..span.width).step_by(LIMB_BITS).enumerate() {
                 words.push(WordShape {
-                    bit: shape.bit + offset,
-                    width: (shape.width - offset).min(LIMB_BITS) as u8,
+                    bit: span.bit + offset,
+                    width: (span.width - offset).min(LIMB_BITS) as u8,
                 });
                 limbs.push(Limb {
-                    slot: slot.try_into().ok()?,
-                    digit: digit.try_into().ok()?,
+                    slot: slot.try_into().map_err(|_| "too many fp64 slots")?,
+                    digit: digit.try_into().map_err(|_| "too many fp64 limbs")?,
                 });
             }
         }
@@ -86,18 +96,28 @@ impl Layout {
         let column_bits = bound.checked_ilog2().map_or(1, |log| log as usize + 1);
         // Both the genuine and opened integer columns must fit below q.
         if column_bits > 63 {
-            return None;
+            return Err("fp64 bridge column bound exceeds the small field");
         }
         let arithmetic_bits = relation
             .separated_binary
             .as_ref()
-            .map_or(relation.bits, |placement| placement.arithmetic_bits);
-        let chunks = BitChunks::from_intervals(words, arithmetic_bits, log);
-        Some(Self {
-            limbs,
-            chunks,
-            column_bits,
-        })
+            .map(|placement| placement.arithmetic_bits);
+        let opening =
+            fp64_opening::Layout::new(shape, relation.bits, pallas, column_bits, arithmetic_bits)
+                .ok_or("fp64 bridge pads or product trees do not fit the witness geometry")?;
+        let chunks = BitChunks::from_intervals(
+            words,
+            arithmetic_bits.unwrap_or(relation.bits),
+            opening.shape.log_bits(),
+        );
+        Ok((
+            Self {
+                limbs,
+                chunks,
+                column_bits,
+            },
+            opening,
+        ))
     }
 
     fn column_sums(&self, digits: &[[u32; LIMBS]], witness: &Packed) -> [u64; COLUMNS] {
