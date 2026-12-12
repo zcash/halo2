@@ -1154,7 +1154,18 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plonk::{keygen::assembly::Assembly, Assignment, ConstraintSystem};
+    use crate::{
+        plonk::{keygen::assembly::Assembly, Assignment, Column, ConstraintSystem, Fixed},
+        poly::Rotation,
+    };
+
+    fn assemble_on_usable_rows(cs: ConstraintSystem<Fp>, enabled: Column<Fixed>) -> Assembled<Fp> {
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly
+            .fill_from_row(enabled, 0, crate::circuit::Value::known(Fp::ONE.into()))
+            .unwrap();
+        assembly.finish(cs)
+    }
 
     fn binary_data(public: bool) -> Assembled<Fp> {
         let mut cs = ConstraintSystem::default();
@@ -1340,22 +1351,101 @@ mod tests {
     }
 
     #[test]
+    fn final_row_rotation_constrains_the_first_public_input() {
+        let mut cs = ConstraintSystem::default();
+        let public = cs.instance_column();
+        let advice = cs.advice_column();
+        cs.create_gate("next input is zero", |meta| {
+            [meta.query_instance(public, Rotation::next())]
+        });
+        // The zero-padded instance disables this gate on blinded advice rows.
+        cs.create_gate("input times advice", |meta| {
+            [meta.query_instance(public, Rotation::cur())
+                * meta.query_advice(advice, Rotation::cur())]
+        });
+        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let relation = Relation::compile(&data, None).unwrap();
+
+        // With zero advice, the only violation for input 1 is at row 15.
+        for value in [Fp::ZERO, Fp::ONE] {
+            let column = [value];
+            let instance = [&column[..]];
+            let accepts = relation
+                .witness_from_advice(&instance, &[], |_| Fp::ZERO)
+                .is_ok_and(|(_, values, _)| satisfied(&relation, &values, &instance));
+            assert_eq!(accepts, value == Fp::ZERO);
+        }
+    }
+
+    #[test]
+    fn rejects_a_gate_that_rotates_into_blinded_advice() {
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        let selector = cs.selector();
+        cs.create_gate("previous advice is zero", |meta| {
+            [meta.query_selector(selector) * meta.query_advice(advice, Rotation::prev())]
+        });
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly
+            .enable_selector(|| "first row", &selector, 0)
+            .unwrap();
+        let data = assembly.finish(cs);
+        assert!(matches!(
+            Relation::compile(&data, None),
+            Err("gate queries blinded advice")
+        ));
+    }
+
+    #[test]
+    fn lookup_rotations_only_read_usable_advice() {
+        const K: u32 = 4;
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        let public = cs.instance_column();
+        let selector = cs.complex_selector();
+        let left = cs.lookup_table_column();
+        let right = cs.lookup_table_column();
+        cs.lookup(|meta| {
+            let q = meta.query_selector(selector);
+            let p = meta.query_instance(public, Rotation::cur());
+            let prev = meta.query_advice(advice, Rotation::prev());
+            let next = meta.query_advice(advice, Rotation::next());
+            vec![(q.clone() * p * prev, left), (q * next, right)]
+        });
+
+        // At row 0 the first coordinate wraps into blinding. At the last
+        // usable row the second coordinate advances into blinding. Selecting
+        // row 1 leaves both boundary queries disabled.
+        let last = (1 << K) - cs.blinding_factors() - 2;
+        let blinded = Some("lookup queries blinded advice");
+        for (row, expected) in [(0, blinded), (last, blinded), (1, None)] {
+            let mut assembly = Assembly::new(K, &cs).unwrap();
+            assembly
+                .enable_selector(|| "lookup", &selector, row)
+                .unwrap();
+            let data = assembly.finish(cs.clone());
+            assert_eq!(Relation::compile(&data, None).err(), expected, "row {row}");
+        }
+    }
+
+    #[test]
     fn rewritten_range_is_checked_with_full_width_advice() {
         use crate::plonk::Expression;
-        use crate::poly::Rotation;
 
         let mut cs = ConstraintSystem::default();
+        let enabled = cs.fixed_column();
         let left = cs.advice_column();
         let right = cs.advice_column();
         cs.create_gate("linear definition and range", |meta| {
+            let q = meta.query_fixed(enabled);
             let left = meta.query_advice(left, Rotation::cur());
             let right = meta.query_advice(right, Rotation::cur());
             [
-                left.clone() - right.clone(),
-                left * (Expression::Constant(Fp::ONE) - right),
+                q.clone() * (left.clone() - right.clone()),
+                q * left * (Expression::Constant(Fp::ONE) - right),
             ]
         });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let data = assemble_on_usable_rows(cs, enabled);
         let relation =
             Relation::compile_with_binary(&data, None, BinaryCircuit::default(), true).unwrap();
         let mut advice = vec![vec![Fp::ONE; data.rows]; 2];
@@ -1416,13 +1506,13 @@ mod tests {
     #[test]
     fn binary_binding_widths_propagate_to_packed_preimages() {
         let mut cs = ConstraintSystem::default();
+        let enabled = cs.fixed_column();
         let columns = [cs.advice_column(), cs.advice_column(), cs.advice_column()];
         cs.create_gate("pack nibbles", |meta| {
-            let [lo, hi, word] =
-                columns.map(|column| meta.query_advice(column, crate::poly::Rotation::cur()));
-            vec![word - lo - hi * Fp::from(16)]
+            let [lo, hi, word] = columns.map(|column| meta.query_advice(column, Rotation::cur()));
+            vec![meta.query_fixed(enabled) * (word - lo - hi * Fp::from(16))]
         });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let data = assemble_on_usable_rows(cs, enabled);
         let mut builder = BinaryCircuit::builder();
         for column in 0..2 {
             let wires = (0..4).map(|_| builder.input().unwrap()).collect::<Vec<_>>();

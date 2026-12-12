@@ -1,5 +1,5 @@
-//! Specialize Halo2 gates and lookups at each active row. Resolve a copy
-//! cycle to a single wire, including its fixed and instance endpoints.
+//! Specialize Halo 2 gates on the full domain and lookups on the usable rows.
+//! Resolve each copy cycle to a wire, including its fixed and instance endpoints.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -452,9 +452,14 @@ impl Layout {
                 &|query| Expr::constant(data.fixed[query.column_index][at(query.rotation.0)]),
                 &|query| Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0))),
                 &|query| {
-                    Expr::Atom(Atom::Cell(
-                        (advice_len + query.column_index * rows + at(query.rotation.0)) as Cell,
-                    ))
+                    let row = at(query.rotation.0);
+                    if row < active {
+                        Expr::Atom(Atom::Cell(
+                            (advice_len + query.column_index * rows + row) as Cell,
+                        ))
+                    } else {
+                        Expr::constant(Fp::ZERO)
+                    }
                 },
                 &Expr::neg,
                 &Expr::add,
@@ -462,7 +467,18 @@ impl Layout {
                 &Expr::scale,
             )
         };
-        for row in 0..active {
+        // Halo 2 randomizes unusable advice rows. Check the specialized
+        // expression so disabled gates and lookup inputs have folded away.
+        let queries_blinded_advice = |expr: &Expr| {
+            let mut blinded = false;
+            expr.visit_cells(&mut |cell| {
+                let cell = cell as usize;
+                blinded |= cell < advice_len && cell % rows >= active;
+            });
+            blinded
+        };
+        // A custom gate on a final row can still query a usable cell by rotation.
+        for row in 0..rows {
             for (id, gate) in cs
                 .gates
                 .iter()
@@ -473,6 +489,9 @@ impl Layout {
                 match expression.constant_value() {
                     Some(c) if c == Fp::ZERO => {}
                     Some(_) => return Err("constant gate fails"),
+                    None if queries_blinded_advice(&expression) => {
+                        return Err("gate queries blinded advice");
+                    }
                     None => gates.push((id, expression)),
                 }
             }
@@ -507,6 +526,8 @@ impl Layout {
                     if !table.contains(&constants) {
                         return Err("constant lookup fails");
                     }
+                } else if values.iter().any(queries_blinded_advice) {
+                    return Err("lookup queries blinded advice");
                 } else {
                     inputs.push(values);
                 }
