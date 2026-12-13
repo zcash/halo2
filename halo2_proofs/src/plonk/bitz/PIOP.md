@@ -1,0 +1,85 @@
+# BitZ + BEEP proof flow
+
+The prover and verifier share a key compiled once from the Halo2 layout. Both receive the public instance, and the prover supplies private advice.
+
+Pallas is the field for circuit arithmetic. The packed witness commitment and its opening use the binary field $\mathbb{F}_{2^{128}}$. Expand each stage to see what changes hands and what the verifier checks.
+
+```mermaid
+sequenceDiagram
+    participant P as Prover
+    participant V as Verifier
+    Note over P,V: Compiled relation key and public instance
+    P->>V: Witness Merkle root and binding evaluations
+    Note over P,V: Derive circuit challenges with Fiat-Shamir
+    P->>V: Pallas gate and bit sumcheck messages
+    Note right of V: Check claimed Pallas evaluation
+    P->>V: Integer folds and GKR product checks
+    P->>V: Binary sumcheck and ring-switch slice claims
+    P->>V: BEEP fold messages, authenticated rows, final message
+    Note right of V: Check opening and recompose the Pallas evaluation
+```
+
+Fiat–Shamir gives both sides the same challenges from the transcript. The arrows show the order in which the verifier reads the proof messages.
+
+<details>
+<summary>Witness commitment</summary>
+
+| Prover | Verifier |
+| --- | --- |
+| Materializes the circuit witness. Packs groups of 128 bits into binary-field elements, Reed–Solomon encodes the interleaved message, and builds a BLAKE3 Merkle tree. Sends its root and the witness binding evaluations. | Absorbs the root, binding evaluations, and public instance into the circuit transcript. Saves the root and evaluations for the final opening. |
+
+The binding evaluations are claims at points derived from the root. BEEP authenticates them against the same committed message.
+
+[Commitment](pcs/commitment.rs) · [Witness binding](pcs/beep.rs)
+
+</details>
+
+<details>
+<summary>Pallas gate and bit sumchecks</summary>
+
+| Prover | Verifier |
+| --- | --- |
+| Randomly batches circuit equations. Reduces products with sumcheck. Projects the terminal claims onto the packed witness bits. Sends the bit sumcheck rounds and the claimed witness evaluation $v = W_p(r)$. | Replays the product sumcheck. Recomputes the public bit weights. At the bit sumcheck endpoint, checks that the weight evaluation at $r$ times $v$ gives the reduced claim. |
+
+Here $W_p$ is the multilinear extension of the witness bits over Pallas. The later opening binds $v$ to the committed bits.
+
+[Circuit proof and verifier](proof.rs) · [Bit sumcheck](proof/bit_sumcheck.rs)
+
+</details>
+
+<details>
+<summary>BitZ integer folds and GKR</summary>
+
+| Prover | Verifier |
+| --- | --- |
+| Splits each Pallas row weight into three integer digits. Sends a weighted sum of the bits in each column for each digit. Uses GKR sumchecks down the corresponding product trees. | Checks the fold bounds and exponentiates the claimed sums to obtain claimed product roots. Replays the GKR sumchecks against those roots and derives a weighted binary-field claim on the witness bits. |
+
+For digit weights $d_i$ and witness bits $b_i$ in a column, the fold is $s = \sum_i d_i b_i$. The product tree has leaves $1+(g^{d_i}-1)b_i$, so its claimed root is $g^s$. A zero bit contributes $1$ and a one bit contributes $g^{d_i}$.
+
+After the shared opening succeeds, the verifier recombines the digit folds and column weights in Pallas and checks that the result equals $v$.
+
+[Integer reduction](pcs.rs) · [GKR sumchecks](pcs/gkr.rs) · [Pallas recomposition](proof.rs)
+
+</details>
+
+<details>
+<summary>Ring switch</summary>
+
+| Prover | Verifier |
+| --- | --- |
+| Reduces the GKR bit claim to a binary multilinear evaluation and sends the packed-witness slice evaluations. | Replays the binary sumcheck and reconstructs its endpoint from the slices. Randomly batches the slices into one inner-product claim over the committed 128-bit words. |
+
+[Ring switch](pcs/ring_switch.rs) · [Shared opening](pcs.rs)
+
+</details>
+
+<details>
+<summary>BEEP opening</summary>
+
+| Prover | Verifier |
+| --- | --- |
+| Supplies fold and evaluation messages for the packed inner product. Commits to the intermediate folded message. Reveals sampled codeword rows with Merkle multiproofs and sends the final folded message. | Replays the folds, challenge sampling, and proof-of-work checks. Authenticates the sampled rows against the commitments and checks their fold consistency. Evaluates the final inner product and binds the initial binding evaluations to the same oracle. |
+
+[BEEP opening](pcs/beep.rs)
+
+</details>
