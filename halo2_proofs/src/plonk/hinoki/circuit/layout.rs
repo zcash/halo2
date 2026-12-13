@@ -7,9 +7,12 @@ use crate::plonk::{ConstraintSystem, Expression};
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
+use crate::plonk::hinoki::InstanceShape;
+
 use super::layouter::{Collected, Endpoint};
 
 pub type Cell = u32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Atom {
     Const(Fp),
@@ -227,6 +230,7 @@ impl Layout {
     pub(super) fn compile_collected(
         cs: &ConstraintSystem<Fp>,
         collected: &Collected,
+        instance: Option<&InstanceShape>,
     ) -> Result<Self, &'static str> {
         const BEFORE_REGION: Cell = Cell::MAX;
         fn queries_instance(expr: &Expression<Fp>) -> bool {
@@ -276,7 +280,7 @@ impl Layout {
         }
 
         // An instance column has rows, which are the positions of the public
-        // inputs. It is as long as the circuit reaches.
+        // inputs. It is as long as the circuit or the declared shape reaches.
         let referenced = collected
             .equalities
             .iter()
@@ -291,6 +295,12 @@ impl Layout {
                 return Err("invalid copy layout");
             }
             rows = rows.max(row.checked_add(1).ok_or("layout too large")?);
+        }
+        if let Some(shape) = instance {
+            if !shape.fits(cs.num_instance_columns, usize::MAX) {
+                return Err("unexpected instance layout");
+            }
+            rows = rows.max(shape.rows());
         }
         let cell_count = cs
             .num_instance_columns
@@ -550,6 +560,15 @@ impl Layout {
             .collect();
         let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
         narrow_widths(&gates, &lookups, &mut widths);
+        // Declared public inputs bound their cells and zero the unused domain rows.
+        if let Some(instance) = instance {
+            for column in 0..cs.num_instance_columns {
+                for row in 0..rows {
+                    let index = advice_len + column * rows + row;
+                    widths[index] = widths[index].min(instance.width(column, row));
+                }
+            }
+        }
         propagate_narrow_words(&gates, &mut widths);
         Ok(Self {
             gates,

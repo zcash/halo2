@@ -2,10 +2,16 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use crate::plonk::ConstraintSystem;
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
-use super::layout::{self, Atom, Cell, Expr, Layout};
+use crate::plonk::hinoki::InstanceShape;
+
+use super::{
+    layout::{self, Atom, Cell, Expr, Layout},
+    layouter::Collected,
+};
 
 type Var = u32;
 const WORD_BITS: usize = u64::BITS as usize;
@@ -270,6 +276,7 @@ pub(crate) struct Relation {
     pub(crate) slots: Vec<Slot>,
     pub(crate) public: Vec<(usize, Cell)>,
     pub(crate) bits: usize,
+    pub(crate) instance_shape: Option<InstanceShape>,
     pub(crate) instance_columns: usize,
     /// The length of an instance column.
     pub(crate) instance_rows: usize,
@@ -286,7 +293,14 @@ struct Compiler {
 }
 
 impl Relation {
-    pub(crate) fn compile(layout: Layout, instance_columns: usize) -> Result<Self, &'static str> {
+    /// Compile the relation of a circuit from what Hinoki's layouter collected
+    /// of it, and from its constraint system before selector compression.
+    pub(in crate::plonk::hinoki) fn compile_collected(
+        cs: &ConstraintSystem<Fp>,
+        collected: Collected,
+        instance_shape: Option<InstanceShape>,
+    ) -> Result<Self, &'static str> {
+        let layout = Layout::compile_collected(cs, &collected, instance_shape.as_ref())?;
         let mut c = Compiler {
             sources: vec![None; layout.widths.len()],
             views: BTreeMap::new(),
@@ -299,7 +313,8 @@ impl Relation {
                 slots: Vec::new(),
                 public: Vec::new(),
                 bits: 0,
-                instance_columns,
+                instance_shape,
+                instance_columns: cs.num_instance_columns,
                 instance_rows: layout.instance_rows,
                 advice_len: layout.advice_len,
                 steps: Vec::new(),
@@ -342,7 +357,19 @@ impl Relation {
         Ok(c.relation)
     }
 
-    pub(crate) fn public_cell(&self, instance: &[Vec<Fp>], cell: Cell) -> Fp {
+    /// Check public-input dimensions and any declared lengths and value bounds.
+    pub(crate) fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
+        instance.len() == self.instance_columns
+            && instance
+                .iter()
+                .all(|column| column.len() <= self.instance_rows)
+            && self
+                .instance_shape
+                .as_ref()
+                .is_none_or(|shape| shape.accepts(instance))
+    }
+
+    pub(crate) fn public_cell(&self, instance: &[&[Fp]], cell: Cell) -> Fp {
         let index = cell as usize - self.advice_len;
         instance[index / self.instance_rows]
             .get(index % self.instance_rows)
@@ -352,14 +379,10 @@ impl Relation {
 
     pub(crate) fn witness(
         &self,
-        instance: &[Vec<Fp>],
+        instance: &[&[Fp]],
         advice: impl Fn(usize) -> Fp,
     ) -> Result<(Packed, Vec<Fp>), &'static str> {
-        if instance.len() != self.instance_columns
-            || instance
-                .iter()
-                .any(|column| column.len() > self.instance_rows)
-        {
+        if !self.accepts_instance(instance) {
             return Err("wrong instance columns");
         }
         let mut packed = Packed::new(self.bits);
