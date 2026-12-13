@@ -848,7 +848,7 @@ mod tests {
     #[cfg(feature = "test-dependencies")]
     #[test]
     fn rejects_lies_about_hash_intermediates() {
-        use crate::utilities::rigidity::{self, Lie};
+        use crate::utilities::rigidity;
 
         let circuit = HashCircuit {
             preimage: (0..ONE_BLOCK)
@@ -856,17 +856,19 @@ mod tests {
                 .collect(),
             expose_digest: false,
         };
-        let (honest, sites) =
-            rigidity::sites(|| MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap());
-        honest.assert_satisfied();
-        for site in ["sum nibble", "XOR", "rotated nibble", "packed word"] {
-            let index = sites.iter().position(|name| name == site).unwrap();
-            let (prover, lie) = rigidity::lie(index, || {
-                MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap()
-            });
-            assert!(matches!(lie, Some(Lie::Cell { .. })), "{site}");
-            assert!(prover.verify().is_err(), "{site} accepted a changed value");
-        }
+        // Only the preimage, the circuit's private input, may change; every computed value is pinned.
+        assert_eq!(
+            rigidity::sweep(ROW_LOG, &circuit, &[vec![]], rigidity::LIES_PER_SITE),
+            rigidity::expected(&[
+                ("XOR", false),
+                ("high bit", false),
+                ("next carry", false),
+                ("packed word", false),
+                ("preimage nibble", true),
+                ("rotated nibble", false),
+                ("sum nibble", false),
+            ]),
+        );
     }
 
     /// Re-encodes range-checked words as nibbles, and packs the nibbles back into

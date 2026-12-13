@@ -1173,7 +1173,7 @@ mod tests {
     #[cfg(feature = "test-dependencies")]
     #[test]
     fn rejects_lies_about_curve_intermediates() {
-        use crate::utilities::rigidity::{self, Lie};
+        use crate::utilities::rigidity;
 
         let circuit = CurveCircuit {
             message: (0..MESSAGE_BITS).map(|i| i % 2 == 0).collect(),
@@ -1182,20 +1182,19 @@ mod tests {
             scalar: bits(scalar(2), SCALAR_BITS),
             expose_outputs: false,
         };
-        let (honest, sites) =
-            rigidity::sites(|| MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap());
-        honest.assert_satisfied();
-        for site in [
-            "Sinsemilla generator",
-            "selected fixed point",
-            "selected variable base",
-        ] {
-            let index = sites.iter().position(|name| name == site).unwrap();
-            let (prover, lie) = rigidity::lie(index, || {
-                MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap()
-            });
-            assert!(matches!(lie, Some(Lie::Gadget)), "{site}");
-            assert!(prover.verify().is_err(), "{site} accepted a changed point");
-        }
+        // Only the private message, randomness and scalar may change; every computed value is pinned.
+        assert_eq!(
+            rigidity::sweep(ROW_LOG, &circuit, &[vec![]], rigidity::LIES_PER_SITE),
+            rigidity::expected(&[
+                ("Sinsemilla generator", false),
+                ("decomposition bit", false),
+                ("message", true),
+                ("randomness", true),
+                ("scalar", true),
+                ("selected fixed point", false),
+                ("selected variable base", false),
+                ("symbol", false),
+            ]),
+        );
     }
 }

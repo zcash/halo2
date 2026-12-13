@@ -769,23 +769,18 @@ mod tests {
             words: Value::known([u64::MAX; WIDE_WORDS]),
             expose_result: false,
         };
-        let (honest, sites) =
-            rigidity::sites(|| MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap());
-        honest.assert_satisfied();
-        for site in [
-            "quotient limb",
-            "remainder limb",
-            "complement limb",
-            "limb carry",
-            "decomposition bit",
-        ] {
-            let index = sites.iter().position(|name| name == site).unwrap();
-            let (prover, lie) = rigidity::lie(index, || {
-                MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap()
-            });
-            assert!(lie.is_some(), "{site}");
-            assert!(prover.verify().is_err(), "{site} accepted a changed value");
-        }
+        // Only the private wide limbs may change; every computed value is pinned.
+        assert_eq!(
+            rigidity::sweep(ROW_LOG, &circuit, &[vec![]], rigidity::LIES_PER_SITE),
+            rigidity::expected(&[
+                ("complement limb", false),
+                ("decomposition bit", false),
+                ("limb carry", false),
+                ("quotient limb", false),
+                ("remainder limb", false),
+                ("wide limb", true),
+            ]),
+        );
     }
 
     /// A direct test of the base-field canonicity check, with no public output.
@@ -873,18 +868,15 @@ mod tests {
         let circuit = CanonicalCircuit {
             limbs: [pallas::Base::ZERO; FIELD_WORDS],
         };
-        let (honest, sites) =
-            rigidity::sites(|| MockProver::run(ROW_LOG, &circuit, vec![]).unwrap());
-        honest.assert_satisfied();
-        let index = sites
-            .iter()
-            .position(|name| name == "complement limb")
-            .unwrap();
-        let (prover, lie) = rigidity::lie(index, || {
-            MockProver::run(ROW_LOG, &circuit, vec![]).unwrap()
-        });
-        assert!(lie.is_some());
-        assert!(prover.verify().is_err());
+        // The limbs are fixed, so every computed value is pinned.
+        assert_eq!(
+            rigidity::sweep(ROW_LOG, &circuit, &[], rigidity::LIES_PER_SITE),
+            rigidity::expected(&[
+                ("complement limb", false),
+                ("decomposition bit", false),
+                ("limb carry", false),
+            ]),
+        );
     }
 
     /// Decomposes a base field element into canonical words, reads the words back as
