@@ -176,3 +176,229 @@ mod tests {
         }
     }
 }
+
+/// Lanes in binary mode, in circuits that claim digests as public inputs.
+#[cfg(test)]
+mod gadget_tests {
+    use ff::Field;
+    use halo2_proofs::{
+        circuit::{binary::WordAdditions, Layouter, SimpleFloorPlanner, Value},
+        dev::MockProver,
+        plonk::{Circuit, Column, ConstraintSystem, Instance},
+        poly::commitment::Params,
+    };
+    use pasta_curves::{pallas, vesta};
+
+    use super::*;
+    use crate::blake2b::chip::{Blake2bConfig, Blake2bHasher, CheckedNibble, BLOCK_BYTES};
+
+    const PERSONALIZATION: &[u8; PERSONALIZATION_BYTES] = b"halo2:BLAKE2b-ok";
+    const ROW_LOG: u32 = 13;
+    const LANES: usize = 2;
+
+    fn digest_words(personalization: &[u8; PERSONALIZATION_BYTES], message: &[u8]) -> Vec<u64> {
+        let hash = blake2b_simd::Params::new()
+            .personal(personalization)
+            .hash(message);
+        hash.as_bytes()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
+            .collect()
+    }
+
+    /// Hashes each message in one of two lanes, after the constant byte of the
+    /// message if it has one, and exposes every digest. Every message shares
+    /// the nibble cells of `secret`, as the keys that Orchard derives from one
+    /// spending key do.
+    #[derive(Clone)]
+    pub(super) struct Hashed<const BINARY: bool> {
+        pub(super) secret: Vec<u8>,
+        /// The lane, the personalization, the constant last byte, and the bytes
+        /// of its own of each message.
+        pub(super) messages: Vec<(usize, [u8; PERSONALIZATION_BYTES], Option<u8>, Vec<u8>)>,
+    }
+
+    impl<const BINARY: bool> Hashed<BINARY> {
+        pub(super) fn one(message: &[u8]) -> Self {
+            Self {
+                secret: vec![],
+                messages: vec![(0, *PERSONALIZATION, None, message.to_vec())],
+            }
+        }
+
+        /// The digests that the circuit computes, as its public inputs.
+        pub(super) fn instance(&self) -> Vec<pallas::Base> {
+            self.messages
+                .iter()
+                .flat_map(|(_, personalization, domain, own)| {
+                    let message: Vec<u8> = self
+                        .secret
+                        .iter()
+                        .chain(own)
+                        .chain(domain)
+                        .copied()
+                        .collect();
+                    digest_words(personalization, &message)
+                })
+                .map(pallas::Base::from)
+                .collect()
+        }
+    }
+
+    impl<const BINARY: bool> Circuit<pallas::Base> for Hashed<BINARY> {
+        type Config = ([Blake2bConfig; LANES], Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            self.clone()
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let digests = meta.instance_column();
+            meta.enable_equality(digests);
+            let mut first = Blake2bConfig::configure(meta);
+            if BINARY {
+                let all = WordAdditions {
+                    two_operand: usize::MAX,
+                    three_operand: usize::MAX,
+                };
+                first = first.with_binary_hash(meta, all);
+            }
+            let second = first.second_lane(meta);
+            ([first, second], digests)
+        }
+
+        fn synthesize(
+            &self,
+            (lanes, digests): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            lanes[0].load_table(&mut layouter)?;
+            let bytes = |bytes: &[u8]| bytes.iter().copied().map(Value::known).collect::<Vec<_>>();
+            let preimages: Vec<Vec<CheckedNibble>> = layouter.assign_region(
+                || "preimages",
+                |mut region| {
+                    let mut hasher = Blake2bHasher::new(&lanes[0], &mut region)?;
+                    let secret = hasher.assign_preimage(&bytes(&self.secret))?;
+                    self.messages
+                        .iter()
+                        .map(|(_, _, domain, own)| {
+                            let mut preimage = secret.clone();
+                            preimage.extend(hasher.assign_preimage(&bytes(own))?);
+                            if let Some(domain) = domain {
+                                preimage.extend(hasher.constant_byte(*domain));
+                            }
+                            Ok(preimage)
+                        })
+                        .collect()
+                },
+            )?;
+            let mut row = 0;
+            for ((lane, personalization, _, _), preimage) in self.messages.iter().zip(&preimages) {
+                let words = lanes[*lane].hash(&mut layouter, personalization, preimage)?;
+                for word in &words {
+                    layouter.constrain_instance(word.cell(), digests, row)?;
+                    row += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Messages shorter than a block, of a block, and longer, in both lanes
+    /// and under two personalizations, with shared nibbles and constant bytes.
+    pub(super) fn several<const BINARY: bool>() -> Hashed<BINARY> {
+        let message = |len: usize| (0..len).map(|i| (i * 37 + 11) as u8).collect::<Vec<_>>();
+        Hashed {
+            secret: vec![0x21, 0x43, 0x65],
+            messages: vec![
+                (0, *PERSONALIZATION, Some(0x06), vec![]),
+                (1, *PERSONALIZATION, Some(0x07), message(1)),
+                (0, *b"another personal", Some(0x06), vec![]),
+                (1, *PERSONALIZATION, None, message(BLOCK_BYTES - 3)),
+                (0, *PERSONALIZATION, None, message(BLOCK_BYTES + 41)),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_lane_in_binary_mode_hashes_like_blake2b() {
+        let circuit = several::<true>();
+        let instance = circuit.instance();
+        MockProver::run(ROW_LOG, &circuit, vec![instance.clone()])
+            .unwrap()
+            .assert_satisfied();
+        // The digest cells hold what the gates compute, and nothing else.
+        for word in 0..instance.len() {
+            let mut other = instance.clone();
+            other[word] += pallas::Base::ONE;
+            let prover = MockProver::run(ROW_LOG, &circuit, vec![other]).unwrap();
+            assert!(prover.verify().is_err(), "word {word}");
+        }
+    }
+
+    #[test]
+    fn both_modes_compute_the_same_digests() {
+        let binary = several::<true>();
+        let arithmetic = several::<false>();
+        assert_eq!(binary.instance(), arithmetic.instance());
+        MockProver::run(16, &arithmetic, vec![arithmetic.instance()])
+            .unwrap()
+            .assert_satisfied();
+    }
+
+    #[test]
+    fn a_hash_needs_whole_bytes() {
+        struct Odd;
+
+        impl Circuit<pallas::Base> for Odd {
+            type Config = <Hashed<true> as Circuit<pallas::Base>>::Config;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self
+            }
+
+            fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+                Hashed::<true>::configure(meta)
+            }
+
+            fn synthesize(
+                &self,
+                (lanes, _): Self::Config,
+                mut layouter: impl Layouter<pallas::Base>,
+            ) -> Result<(), Error> {
+                lanes[0].load_table(&mut layouter)?;
+                let nibbles = layouter.assign_region(
+                    || "preimage",
+                    |mut region| {
+                        Blake2bHasher::new(&lanes[0], &mut region)?
+                            .assign_preimage(&[Value::known(7)])
+                    },
+                )?;
+                for preimage in [&nibbles[..1], &[]] {
+                    assert!(matches!(
+                        lanes[0].hash(&mut layouter, PERSONALIZATION, preimage),
+                        Err(Error::Synthesis)
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        MockProver::run(ROW_LOG, &Odd, vec![vec![]]).unwrap();
+    }
+
+    #[test]
+    fn a_backend_without_binary_circuits_rejects_a_lane_in_binary_mode() {
+        let params = Params::<vesta::Affine>::new(ROW_LOG);
+        assert!(matches!(
+            halo2_proofs::plonk::keygen_vk(&params, &Hashed::<true>::one(b"abc")),
+            Err(Error::BinaryCircuitUnsupported)
+        ));
+    }
+}
