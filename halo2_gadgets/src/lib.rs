@@ -22,6 +22,7 @@
 #![deny(unsafe_code)]
 
 pub mod blake2b;
+pub mod blake3;
 pub mod ecc;
 pub mod poseidon;
 pub mod sinsemilla;
