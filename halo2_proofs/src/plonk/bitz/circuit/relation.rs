@@ -374,16 +374,17 @@ impl Relation {
         instance_shape: Option<InstanceShape>,
         binary: BinaryCircuit,
     ) -> Result<Self, &'static str> {
-        let mut layout = Layout::compile(data, instance_shape.as_ref())?;
+        let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref())?;
         let bindings = binary
             .bindings
             .iter()
             .map(|binding| {
-                let atom = layout.resolve(binding.cell)?;
+                let atom = layout.resolve(&aliases, binding.cell)?;
                 layout.bound(atom, binding.bits)?;
                 Ok((binding.start, binding.bits, atom))
             })
             .collect::<Result<Vec<_>, &'static str>>()?;
+        drop(aliases);
         layout.propagate_widths();
         let tables: Vec<_> = layout.lookups.iter().map(indexed_table).collect();
         let mut c = Compiler {
@@ -469,7 +470,16 @@ impl Relation {
             .unwrap_or(Fp::ZERO)
     }
 
-    pub(crate) fn witness_with_binary(
+    /// Physical advice cells read by the compiled witness program.
+    pub(crate) fn advice_cells(&self) -> impl Iterator<Item = usize> + '_ {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Read(_, cell) if (*cell as usize) < self.advice_len => Some(*cell as usize),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    fn witness_with_binary(
         &self,
         advice: &[Vec<Fp>],
         instance: &[&[Fp]],
@@ -482,6 +492,20 @@ impl Relation {
             || advice.iter().any(|column| column.len() != self.rows)
         {
             return Err("wrong advice columns");
+        }
+        self.witness_from_advice(instance, inputs, |index| {
+            advice[index / self.rows][index % self.rows]
+        })
+    }
+
+    pub(crate) fn witness_from_advice(
+        &self,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+        advice: impl Fn(usize) -> Fp,
+    ) -> Result<(Packed, Vec<Fp>, Vec<[bool; 2]>), &'static str> {
+        if !self.accepts_instance(instance) {
+            return Err("wrong instance columns");
         }
         let mut packed = Packed::new(self.bits);
         let mut binary_operands = Vec::with_capacity(self.binary.products.len());
@@ -501,7 +525,7 @@ impl Relation {
         let cell_value = |cell: Cell| {
             let index = cell as usize;
             if index < self.advice_len {
-                advice[index / self.rows][index % self.rows]
+                advice(index)
             } else {
                 self.public_cell(instance, cell)
             }

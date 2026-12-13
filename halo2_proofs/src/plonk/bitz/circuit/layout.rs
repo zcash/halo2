@@ -198,14 +198,57 @@ pub struct Layout {
     pub rows: usize,
     pub active: usize,
     pub advice_len: usize,
-    aliases: Vec<Atom>,
+}
+
+/// A copy cycle can resolve an advice cell to another cell or to a fixed value.
+/// Store the fixed values once per cycle so every advice cell only needs an index.
+pub(super) struct CopyAliases {
+    entries: Vec<u64>,
+    constants: Vec<Fp>,
+}
+
+impl CopyAliases {
+    const CONSTANT_TAG: u64 = 1 << Cell::BITS;
+
+    fn new(advice_len: usize) -> Self {
+        Self {
+            entries: (0..advice_len as u64).collect(),
+            constants: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, members: &[Cell], head: Atom) {
+        if members.is_empty() {
+            return;
+        }
+        let entry = match head {
+            Atom::Cell(cell) => u64::from(cell),
+            Atom::Const(value) => {
+                let index = self.constants.len() as u64;
+                self.constants.push(value);
+                Self::CONSTANT_TAG + index
+            }
+        };
+        for &cell in members {
+            self.entries[cell as usize] = entry;
+        }
+    }
+
+    fn get(&self, index: usize) -> Atom {
+        let entry = self.entries[index];
+        if entry < Self::CONSTANT_TAG {
+            Atom::Cell(entry as Cell)
+        } else {
+            Atom::Const(self.constants[(entry - Self::CONSTANT_TAG) as usize])
+        }
+    }
 }
 
 impl Layout {
-    pub(crate) fn compile(
+    pub(super) fn compile(
         data: &Assembled<Fp>,
         instance: Option<&InstanceShape>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<(Self, CopyAliases), &'static str> {
         let cs = &data.cs;
         let rows = data.rows;
         let active = data.usable_rows.end;
@@ -231,7 +274,7 @@ impl Layout {
             Any::Instance => Atom::Cell((advice_len + index * rows + row) as Cell),
             Any::Fixed => Atom::Const(data.fixed[index][row]),
         };
-        let mut aliases: Vec<_> = (0..cell_count).map(|i| Atom::Cell(i as Cell)).collect();
+        let mut aliases = CopyAliases::new(advice_len);
         let copy_columns = cs.permutation.get_columns();
         if perm.len() != copy_columns.len()
             || perm.iter().any(|mapping| mapping.len() != rows)
@@ -293,9 +336,7 @@ impl Layout {
                     Some(value) => Atom::Const(value),
                     None => Atom::Cell(*public.first().or_else(|| advice.first()).unwrap()),
                 };
-                for cell in advice {
-                    aliases[cell as usize] = head;
-                }
+                aliases.set(&advice, head);
                 for cell in public {
                     let value = Atom::Cell(cell);
                     if value != head {
@@ -314,7 +355,7 @@ impl Layout {
                 &Expr::constant,
                 &|_| unreachable!("compressed selectors"),
                 &|query| Expr::constant(data.fixed[query.column_index][at(query.rotation.0)]),
-                &|query| Expr::Atom(aliases[query.column_index * rows + at(query.rotation.0)]),
+                &|query| Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0))),
                 &|query| {
                     Expr::Atom(Atom::Cell(
                         (advice_len + query.column_index * rows + at(query.rotation.0)) as Cell,
@@ -418,26 +459,29 @@ impl Layout {
                 }
             }
         }
-        Ok(Self {
-            gates,
-            lookups,
-            widths,
-            rows,
-            active,
-            advice_len,
+        Ok((
+            Self {
+                gates,
+                lookups,
+                widths,
+                rows,
+                active,
+                advice_len,
+            },
             aliases,
-        })
+        ))
     }
 
     /// Resolve an active advice address through the same aliases as gate queries.
-    pub(crate) fn resolve(&self, (column, row): CellAddress) -> Result<Atom, &'static str> {
+    pub(super) fn resolve(
+        &self,
+        aliases: &CopyAliases,
+        (column, row): CellAddress,
+    ) -> Result<Atom, &'static str> {
         if column >= self.advice_len / self.rows || row >= self.active {
             return Err("binary binding outside active advice");
         }
-        self.aliases
-            .get(column * self.rows + row)
-            .copied()
-            .ok_or("invalid binary binding")
+        Ok(aliases.get(column * self.rows + row))
     }
 
     pub(crate) fn bound(&mut self, atom: Atom, width: usize) -> Result<(), &'static str> {

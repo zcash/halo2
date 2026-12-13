@@ -12,8 +12,10 @@ mod sumcheck;
 use std::fmt;
 
 use crate::plonk::{
-    assigned::evaluate_columns_vartime, keygen::assembly::assemble,
-    prover::witness::synthesize_advice_columns, Circuit, ConstraintSystem,
+    assigned::evaluate_columns_vartime,
+    keygen::assembly::assemble,
+    prover::witness::{synthesize_selected_advice, AdviceSelection},
+    Circuit, ConstraintSystem,
 };
 use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
@@ -43,6 +45,7 @@ use crate::plonk::bitz::{
 /// A compiled circuit relation and opening profile.
 pub struct Key {
     relation: Relation,
+    advice_selection: AdviceSelection,
     domain: &'static [u8],
     factored: Option<factored_sumcheck::Layout>,
     chunks: BitChunks,
@@ -178,6 +181,8 @@ impl Key {
             .factored
             .then(|| factored_sumcheck::Layout::new(&relation.products));
         let chunks = BitChunks::new(&relation, log);
+        let advice_selection =
+            AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
         println!(
             "native relation equations={} linear_terms={} products={} slots={} packed_bits={} padded_bits={}",
             relation.equations.len(),
@@ -199,6 +204,7 @@ impl Key {
         }
         Ok(Self {
             relation,
+            advice_selection,
             domain,
             factored,
             chunks,
@@ -259,7 +265,7 @@ impl Key {
         circuit: &C,
         instance: &[&[Fp]],
     ) -> Result<Proof, String> {
-        self.prove_inner(&self.circuit_advice(circuit, instance)?, instance)
+        self.prove_circuit_with_binary(circuit, instance, &[])
     }
 
     /// Prove the circuit and binary gates against one committed witness.
@@ -269,20 +275,20 @@ impl Key {
         instance: &[&[Fp]],
         inputs: &[bool],
     ) -> Result<Proof, String> {
-        self.prove_inner_with_binary(&self.circuit_advice(circuit, instance)?, instance, inputs)
+        self.prove_inner(self.circuit_advice(circuit, instance)?, instance, inputs)
     }
 
     fn circuit_advice<C: Circuit<Fp>>(
         &self,
         circuit: &C,
         instance: &[&[Fp]],
-    ) -> Result<Vec<Vec<Fp>>, String> {
+    ) -> Result<Vec<Fp>, String> {
         if !self.accepts_instance(instance) {
             return Err("wrong instance or advice shape".into());
         }
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
-        let advice = synthesize_advice_columns(
+        let advice = synthesize_selected_advice(
             self.relation.rows.trailing_zeros(),
             circuit,
             instance,
@@ -290,24 +296,30 @@ impl Key {
             cs.constants,
             cs.num_advice_columns,
             self.relation.usable_rows_end,
+            &self.advice_selection,
         )
         .map_err(|err| err.to_string())?;
-        Ok(evaluate_columns_vartime(advice))
+        let [advice] = evaluate_columns_vartime(vec![advice])
+            .try_into()
+            .expect("one column of selected advice");
+        Ok(advice)
     }
 
-    fn prove_inner(&self, advice: &[Vec<Fp>], instance: &[&[Fp]]) -> Result<Proof, String> {
-        self.prove_inner_with_binary(advice, instance, &[])
-    }
-
-    fn prove_inner_with_binary(
+    fn prove_inner(
         &self,
-        advice: &[Vec<Fp>],
+        advice: Vec<Fp>,
         instance: &[&[Fp]],
         inputs: &[bool],
     ) -> Result<Proof, String> {
-        let (mut witness, values, binary_operands) = self
-            .relation
-            .witness_with_binary(advice, instance, inputs)?;
+        let (mut witness, values, binary_operands) =
+            self.relation
+                .witness_from_advice(instance, inputs, |cell| {
+                    advice[self
+                        .advice_selection
+                        .rank(cell)
+                        .expect("compiled advice read")]
+                })?;
+        drop(advice);
         stage("witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
         let commitment = CommittedWitness::new(&self.beep, &witness);
