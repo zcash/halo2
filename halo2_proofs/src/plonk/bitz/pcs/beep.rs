@@ -566,7 +566,7 @@ pub(super) fn prove(
     message: &[F],
     oracle: &Oracle,
 ) -> Option<Vec<u8>> {
-    let start = std::env::var_os("IRONWOOD_BITZ_OPENING_TIMINGS")
+    let start = std::env::var_os("HALO2_BITZ_OPENING_TIMINGS")
         .is_some()
         .then(Instant::now);
     let witness = Witness {

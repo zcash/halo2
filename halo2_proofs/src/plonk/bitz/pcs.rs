@@ -268,7 +268,7 @@ fn integer_reduction(
     });
     let folds_done = Instant::now();
     let (point, target) = gkr::reduce(exchange, shape, &images, witness, point, target)?;
-    if witness.is_some() && std::env::var_os("IRONWOOD_BITZ_OPENING_TIMINGS").is_some() {
+    if witness.is_some() && std::env::var_os("HALO2_BITZ_OPENING_TIMINGS").is_some() {
         eprintln!(
             "bitz_integer folds_ms={:.3} product_reduction_ms={:.3}",
             (folds_done - start).as_secs_f64() * 1e3,
