@@ -211,6 +211,7 @@ pub struct Layout {
     /// that a public input can have in it.
     pub instance_rows: usize,
     pub advice_len: usize,
+    aliases: Vec<Atom>,
 }
 
 impl Layout {
@@ -573,14 +574,39 @@ impl Layout {
                 }
             }
         }
-        propagate_narrow_words(&gates, &mut widths);
         Ok(Self {
             gates,
             lookups,
             widths,
             instance_rows: rows,
             advice_len,
+            aliases,
         })
+    }
+
+    /// The wire of an advice cell that the circuit assigned.
+    pub(super) fn resolve_cell(&self, cell: Cell) -> Atom {
+        self.aliases[cell as usize]
+    }
+
+    pub(crate) fn bound(&mut self, atom: Atom, width: usize) -> Result<(), &'static str> {
+        if width == 0 || width > Fp::NUM_BITS as usize {
+            return Err("invalid binary binding width");
+        }
+        match atom {
+            Atom::Cell(cell) => {
+                self.widths[cell as usize] = self.widths[cell as usize].min(width as u8)
+            }
+            Atom::Const(value) if usize::from(bits(value)) > width => {
+                return Err("binary binding constant exceeds its width");
+            }
+            Atom::Const(_) => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn propagate_widths(&mut self) {
+        propagate_narrow_words(&self.gates, &mut self.widths);
     }
 }
 

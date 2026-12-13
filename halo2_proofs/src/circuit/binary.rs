@@ -503,6 +503,60 @@ impl BinaryCircuit {
                 (gate, factors, through)
             })
     }
+
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
+        let has_derived = !self.derived.is_empty();
+        let affine = |hash: &mut blake3::Hasher, value: &Affine| {
+            hash.update(&[u8::from(value.constant())]);
+            let wires = self.wires(value);
+            hash.update(&(wires.len() as u64).to_le_bytes());
+            for wire in wires {
+                let (tag, index) = match wire {
+                    Wire::Witness(slot) => (0, slot),
+                    Wire::Derived(index) => (1, index),
+                };
+                if has_derived {
+                    hash.update(&[tag]);
+                }
+                hash.update(&index.to_le_bytes());
+            }
+        };
+        if has_derived {
+            hash.update(b"bitz-binary-circuit-v2");
+            hash.update(&(self.derived.len() as u64).to_le_bytes());
+            for value in &self.derived {
+                affine(hash, value);
+            }
+        } else {
+            hash.update(b"bitz-binary-circuit-v1");
+        }
+        hash.update(&(self.bits as u64).to_le_bytes());
+        hash.update(&(self.inputs.len() as u64).to_le_bytes());
+        for slot in &self.inputs {
+            hash.update(&slot.to_le_bytes());
+        }
+        hash.update(&(self.gates.len() as u64).to_le_bytes());
+        for (gate, factors, through) in self.scheduled_gates() {
+            hash.update(&gate.output.to_le_bytes());
+            if has_derived {
+                hash.update(&(through as u64).to_le_bytes());
+            }
+            affine(hash, &gate.linear);
+            hash.update(&[u8::from(factors.is_some())]);
+            if let Some([left, right]) = factors {
+                affine(hash, left);
+                affine(hash, right);
+            }
+        }
+        if !self.additions.is_empty() {
+            hash.update(b"bitz-word-additions-v1");
+            hash.update(&(self.additions.len() as u64).to_le_bytes());
+            for addition in &self.additions {
+                addition.absorb(hash);
+            }
+        }
+    }
 }
 
 /// A multiply-and-fold hash for the builder's own tables, whose keys are wire
@@ -1014,6 +1068,23 @@ mod tests {
         assert!(builder.assign(invalid, None).is_err());
         assert_eq!(builder.bit_count(), 1);
         assert_eq!(builder.build().evaluate(&[true]).unwrap(), [true]);
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    #[test]
+    fn absorption_includes_input_order() {
+        let digest = |circuit: &BinaryCircuit| {
+            let mut hash = blake3::Hasher::new();
+            circuit.absorb(&mut hash);
+            hash.finalize()
+        };
+        let mut builder = BinaryCircuit::builder();
+        builder.input().unwrap();
+        builder.input().unwrap();
+        let ordered = builder.build();
+        let mut reversed = ordered.clone();
+        reversed.inputs.reverse();
+        assert_ne!(digest(&ordered), digest(&reversed));
     }
 
     #[test]

@@ -11,5 +11,6 @@ mod pcs;
 mod proof;
 mod transcript;
 
+pub use crate::circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 pub use instance::{InstanceShape, InstanceValue};
 pub use proof::{Key, OpeningProfile, Proof};

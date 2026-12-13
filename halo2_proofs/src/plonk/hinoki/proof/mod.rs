@@ -13,6 +13,7 @@ use pasta_curves::pallas::Base as Fp;
 use crate::multicore::TheBestReduce;
 
 use self::reductions::{
+    binary_sumcheck::BinaryProof,
     bit_sumcheck::BitChunks,
     indexed_lookup, pallas_gate_sumcheck,
     sumcheck::{
@@ -23,7 +24,7 @@ use self::reductions::{
 
 use crate::plonk::hinoki::{
     circuit::{
-        layouter::{collect, witness},
+        layouter::{collect, witness, SegmentSlots},
         relation::{linear_value, Product, Relation, Value},
     },
     pcs::{
@@ -37,6 +38,9 @@ use crate::plonk::hinoki::{
 /// A compiled circuit relation and opening profile.
 pub struct Key {
     relation: Relation,
+    /// The segments of the binary circuit, in the order in which the circuit
+    /// opens them.
+    segments: Vec<SegmentSlots>,
     /// The number of advice cells that the circuit assigns.
     assigned_advice: usize,
     domain: &'static [u8],
@@ -73,6 +77,7 @@ pub struct Proof {
     combine_nonce: u64,
     bits: Vec<Round>,
     evaluation: Fp,
+    binary: Option<BinaryProof>,
     opening: PairedProof,
 }
 
@@ -119,17 +124,28 @@ impl Key {
         Self::compile_circuit(circuit, domain, Some(instance_shape), profile)
     }
 
+    /// Compile a circuit and binary gates that share one committed witness.
+    pub fn from_circuit_with_binary<C: Circuit<Fp>>(
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        let (relation, segments, assigned_advice) = compile_relation(circuit, instance_shape)?;
+        Ok(Self {
+            segments,
+            assigned_advice,
+            ..Self::from_relation(relation, domain, profile)?
+        })
+    }
+
     fn compile_circuit<C: Circuit<Fp>>(
         circuit: &C,
         domain: &'static [u8],
         instance_shape: Option<InstanceShape>,
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
-        let (relation, assigned_advice) = compile_relation(circuit, instance_shape)?;
-        Ok(Self {
-            assigned_advice,
-            ..Self::from_relation(relation, domain, profile)?
-        })
+        Self::from_circuit_with_binary(circuit, domain, instance_shape, profile)
     }
 
     /// Return the digest of the compiled circuit relation.
@@ -175,6 +191,7 @@ impl Key {
         }
         Ok(Self {
             relation,
+            segments: vec![],
             assigned_advice: 0,
             domain,
             factored,
@@ -236,35 +253,50 @@ impl Key {
         circuit: &C,
         instance: &[&[Fp]],
     ) -> Result<Proof, String> {
-        let advice = self.circuit_advice(circuit, instance)?;
-        self.prove_inner(&advice, instance)
+        let (advice, inputs) = self.circuit_advice(circuit, instance)?;
+        self.prove_inner(&advice, instance, &inputs)
     }
 
-    /// Synthesize `circuit`, for the values of its advice cells.
+    /// Synthesize `circuit`, for the values of its advice cells and of the
+    /// inputs to its binary circuit.
     fn circuit_advice<C: Circuit<Fp>>(
         &self,
         circuit: &C,
         instance: &[&[Fp]],
-    ) -> Result<Vec<Fp>, String> {
+    ) -> Result<(Vec<Fp>, Vec<bool>), String> {
         if !self.accepts_instance(instance) {
             return Err("wrong instance or advice shape".into());
         }
         let config = C::configure(&mut ConstraintSystem::default());
-        let witness = witness(circuit, config, instance).map_err(|err| err.to_string())?;
+        let witness = witness(
+            circuit,
+            config,
+            instance,
+            &self.relation.binary,
+            &self.segments,
+        )
+        .map_err(|err| err.to_string())?;
         if witness.advice.len() != self.assigned_advice {
             return Err("the circuit is not the circuit of the key".into());
         }
         let [advice] = evaluate_columns_vartime(vec![witness.advice])
             .try_into()
             .expect("one column of advice");
-        Ok(advice)
+        Ok((advice, witness.inputs))
     }
 
-    fn prove_inner(&self, advice: &[Fp], instance: &[&[Fp]]) -> Result<Proof, String> {
-        let (mut witness, values) = self.relation.witness(instance, |cell| {
-            // A cell that the circuit does not assign has a free value.
-            advice.get(cell).copied().unwrap_or(Fp::ZERO)
-        })?;
+    fn prove_inner(
+        &self,
+        advice: &[Fp],
+        instance: &[&[Fp]],
+        inputs: &[bool],
+    ) -> Result<Proof, String> {
+        let (mut witness, values, binary_operands) =
+            self.relation
+                .witness_from_advice(instance, inputs, |cell| {
+                    // A cell that the circuit does not assign has a free value.
+                    advice.get(cell).copied().unwrap_or(Fp::ZERO)
+                })?;
         stage("witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
         let commitment = CommittedWitness::new(&self.beep, &witness);
@@ -289,8 +321,8 @@ impl Key {
                 layout.prove(terms, &batch.equations, &values, initial, &mut transcript)?;
             (ProductProof::Factored(proof), point)
         } else {
-            let mut left = vec![Fp::ZERO; terms.len()];
-            let mut right = vec![Fp::ZERO; terms.len()];
+            let mut left = vec![Fp::ZERO; terms.len().max(1)];
+            let mut right = vec![Fp::ZERO; terms.len().max(1)];
             left.par_iter_mut()
                 .zip(&mut right)
                 .zip(terms)
@@ -345,6 +377,19 @@ impl Key {
                 .prove(&weights, &witness, claim, &mut transcript)?;
         stage("bit sumcheck");
         absorb(&mut transcript, evaluation);
+        let (binary, binary_claim) = if self.relation.binary.bits != 0 {
+            let (proof, claim) = BinaryProof::prove(
+                &self.relation.binary,
+                self.relation.binary_start,
+                binary_operands,
+                &self.shape,
+                &mut transcript,
+            )?;
+            stage("binary sumcheck");
+            (Some(proof), Some(claim))
+        } else {
+            (None, None)
+        };
         let (weights, _, context) = self.opening(&point, &mut transcript);
         let opening = Opening {
             shape: self.shape,
@@ -354,7 +399,7 @@ impl Key {
             context,
             compact_work: !self.relation.lookups.is_empty(),
         }
-        .prove(&weights, None, &witness, &commitment)
+        .prove(&weights, binary_claim, &witness, &commitment)
         .ok_or("BitZ witness opening failed")?;
         stage("opening");
         Ok(Proof {
@@ -367,6 +412,7 @@ impl Key {
             combine_nonce,
             bits,
             evaluation,
+            binary,
             opening,
         })
     }
@@ -377,7 +423,10 @@ impl Key {
     }
 
     fn verify_inner(&self, instance: &[&[Fp]], proof: &Proof) -> Option<()> {
-        if !self.accepts_instance(instance) || self.relation.lookups.len() != proof.lookups.len() {
+        if !self.accepts_instance(instance)
+            || (self.relation.binary.bits != 0) != proof.binary.is_some()
+            || self.relation.lookups.len() != proof.lookups.len()
+        {
             return None;
         }
         let mut transcript = self.transcript(instance, proof.root, &proof.witness_binding);
@@ -396,7 +445,9 @@ impl Key {
                     initial,
                     &mut transcript,
                 )?;
-                if values[0] * values[1] != claim {
+                if values[0] * values[1] != claim
+                    || (self.relation.products.is_empty() && *values != [Fp::ZERO; 2])
+                {
                     return None;
                 }
                 for &value in values {
@@ -435,6 +486,15 @@ impl Key {
             return None;
         }
         absorb(&mut transcript, proof.evaluation);
+        let binary_claim = match &proof.binary {
+            Some(binary) => Some(binary.verify(
+                &self.relation.binary,
+                self.relation.binary_start,
+                &self.shape,
+                &mut transcript,
+            )?),
+            None => None,
+        };
         let (weights, columns, context) = self.opening(&point, &mut transcript);
         let folds = Opening {
             shape: self.shape,
@@ -444,7 +504,7 @@ impl Key {
             context,
             compact_work: !self.relation.lookups.is_empty(),
         }
-        .verify(&weights, None, &proof.opening)?;
+        .verify(&weights, binary_claim, &proof.opening)?;
         let radix = Fp::from_u128(OPENING_RADIX);
         let evaluation = columns
             .iter()
@@ -582,18 +642,19 @@ fn stage(name: &str) {
     }
 }
 
-/// Collect `circuit` and compile its relation. Return with it the number of
-/// advice cells that the circuit assigns.
+/// Collect `circuit` and compile its relation. Return with it the segments of
+/// the binary circuit and the number of advice cells that the circuit assigns.
 fn compile_relation<C: Circuit<Fp>>(
     circuit: &C,
     instance_shape: Option<InstanceShape>,
-) -> Result<(Relation, usize), String> {
+) -> Result<(Relation, Vec<SegmentSlots>, usize), String> {
     let mut cs = ConstraintSystem::default();
     let config = C::configure(&mut cs);
     let collected = collect(circuit, config).map_err(debug_error)?;
+    let segments = collected.segments.clone();
     let assigned_advice = collected.advice_cells;
     let relation = Relation::compile_collected(&cs, collected, instance_shape)?;
-    Ok((relation, assigned_advice))
+    Ok((relation, segments, assigned_advice))
 }
 
 fn debug_error(error: impl std::fmt::Debug) -> String {
@@ -681,11 +742,17 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
     if let Some(instance_shape) = &relation.instance_shape {
         instance_shape.bind(&mut h);
     }
+    if relation.binary.bits != 0 {
+        h.update(b"binary circuit placement v1");
+        number(&mut h, relation.binary_start);
+        relation.binary.absorb(&mut h);
+    }
     *h.finalize().as_bytes()
 }
 
 #[cfg(test)]
 mod tests {
+    mod binary_circuit;
     mod indexed_lookup;
 
     use super::*;
@@ -837,18 +904,25 @@ mod tests {
             final_log: 0,
         };
         let key = Key::from_circuit(&circuit, b"test circuit", profile).unwrap();
+        let other_domain_key = Key::from_circuit(&circuit, b"other test circuit", profile).unwrap();
+        assert_eq!(key.circuit_digest(), other_domain_key.circuit_digest());
         let proof = key.prove_circuit(&circuit, instance).unwrap();
+        assert!(!other_domain_key.verify(instance, &proof));
         assert!(key.verify(instance, &proof));
         let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
         assert!(key.verify(instance, &decoded));
 
-        let other_key = Key::from_circuit(&circuit, b"other test circuit", profile).unwrap();
-        assert_eq!(key.circuit_digest(), other_key.circuit_digest());
-        assert!(!other_key.verify(instance, &proof));
-
         let invalid = [Fp::ZERO, Fp::ZERO, Fp::from(4)];
         assert!(!key.verify(&[&invalid], &proof));
         assert!(key.prove_circuit(&circuit, &[&[Fp::from(3)]]).is_err());
+
+        let mut builder = crate::plonk::hinoki::BinaryCircuitBuilder::new();
+        builder.input().unwrap();
+        let mut extra = decoded;
+        extra.binary = BinaryProof::read(&mut &[0u8; 64][..], &builder.build());
+        assert!(extra.binary.is_some());
+        assert!(!key.verify(instance, &extra));
+        assert!(Proof::from_bytes(&key, &extra.to_bytes()).is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use pasta_curves::pallas::Base as Fp;
 
 use super::{
     reductions::{
+        binary_sumcheck::BinaryProof,
         indexed_lookup,
         sumcheck::{arity, Round, SumcheckField},
     },
@@ -34,6 +35,9 @@ impl Proof {
         bytes.extend_from_slice(&self.combine_nonce.to_le_bytes());
         write_rounds(&mut bytes, &self.bits);
         bytes.extend_from_slice(self.evaluation.to_repr().as_ref());
+        if let Some(binary) = &self.binary {
+            binary.write(&mut bytes);
+        }
         let checks = bytes.len();
         let stream_bytes = |stream: &[u8]| size_of::<u32>() + stream.len();
         for stream in [&self.opening.reduction, &self.opening.opening] {
@@ -74,6 +78,11 @@ impl Proof {
         let combine_nonce = u64::from_le_bytes(take(&mut bytes)?);
         let bits = read_rounds(&mut bytes, key.shape.log_bits())?;
         let evaluation = Fp::decode(&mut bytes)?;
+        let binary = if key.relation.binary.bits != 0 {
+            Some(BinaryProof::read(&mut bytes, &key.relation.binary)?)
+        } else {
+            None
+        };
         let opening = PairedProof {
             reduction: read_stream(&mut bytes)?,
             opening: read_stream(&mut bytes)?,
@@ -88,6 +97,7 @@ impl Proof {
             combine_nonce,
             bits,
             evaluation,
+            binary,
             opening,
         })
     }
