@@ -25,15 +25,15 @@ pub(super) fn sample(transcript: &mut Blake3Transcript) -> Fp {
     Fp::from_uniform_bytes(&bytes)
 }
 
-pub(super) fn eq_table(point: &[Fp]) -> Vec<Fp> {
-    let mut table = vec![Fp::ZERO; 1 << point.len()];
-    table[0] = Fp::ONE;
+pub(super) fn eq_table<S: SumcheckField>(point: &[S]) -> Vec<S> {
+    let mut table = vec![S::SC_ZERO; 1 << point.len()];
+    table[0] = S::SC_ONE;
     for (i, &at) in point.iter().enumerate() {
         let half = 1 << i;
         let (lo, hi) = table[..2 * half].split_at_mut(half);
         for (l, h) in lo.iter_mut().zip(hi) {
             *h = *l * at;
-            *l -= *h;
+            *l = *l - *h;
         }
     }
     table

@@ -134,6 +134,25 @@ impl Policy {
         Some(policy)
     }
 
+    pub(in crate::plonk::bitz) fn packed_words(&self) -> usize {
+        1 << self.packed_log
+    }
+
+    pub(in crate::plonk::bitz) fn with_compact_active_words(
+        &self,
+        packed_log: usize,
+        active_words: usize,
+    ) -> Option<Self> {
+        self.uses_compact_mask().then_some(())?;
+        Self::new_compact(
+            packed_log,
+            self.levels.map(|level| level.inverse_rate_log),
+            self.query_work,
+            self.levels[1].lanes_log,
+            active_words,
+        )
+    }
+
     fn view_count(&self) -> usize {
         let mut log = self.packed_log;
         let mut views = BINDING_SAMPLES;
