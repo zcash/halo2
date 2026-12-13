@@ -23,6 +23,15 @@ pub fn advice_column_index(column: Column<Advice>) -> usize {
 pub struct CircuitLayout(Assembled<Fp>);
 
 impl CircuitLayout {
+    /// The binary binding context that the circuit configured for this column, if any.
+    pub fn binary_binding_context(&self, column: Column<Advice>) -> Option<&[u8]> {
+        self.0
+            .cs
+            .binary_bound_advice
+            .get(&column.index())
+            .map(AsRef::as_ref)
+    }
+
     /// Run static synthesis, visiting advice assignments with their region index,
     /// region name, advice column, and absolute row. Advice values are not evaluated.
     /// Use this when the delegated hash boundaries depend on floor planning.

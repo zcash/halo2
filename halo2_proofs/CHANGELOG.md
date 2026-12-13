@@ -7,6 +7,13 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- Under `unstable-hinoki`, gadgets can require a matching configuration on
+  both sides of a binary binding with
+  `ConstraintSystem::require_binary_binding_with_context` and
+  `BinaryCircuitBuilder::bind_with_context`. Key generation rejects a
+  missing or mismatched context.
+
 ## [0.4.2] - 2026-11-26
 ### Added
 - Default-enabled `glv` feature flag that enables `pasta_curves/glv` for MSM

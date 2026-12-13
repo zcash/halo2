@@ -140,11 +140,11 @@ impl CapturedHash {
             .map(|_| circuit.input())
             .collect::<Result<Vec<_>, _>>()?;
         for (&cell, bits) in self.preimage.iter().zip(message.chunks_exact(NIBBLE_BITS)) {
-            circuit.bind(cell, bits)?;
+            circuit.bind_with_context(cell, bits, &self.personalization)?;
         }
         let digest = hash(circuit, &self.personalization, &message)?;
         for (&cell, word) in self.digest.iter().zip(&digest) {
-            circuit.bind(cell, word)?;
+            circuit.bind_with_context(cell, word, &self.personalization)?;
         }
         Ok(())
     }
@@ -231,15 +231,22 @@ impl CapturedHashes {
     ///
     /// # Errors
     ///
-    /// Returns an error if synthesis fails, or as [`Self::finish`] does.
+    /// Returns an error if synthesis fails, the circuit configured different
+    /// capture columns or personalization, or [`Self::finish`] fails.
     pub fn from_circuit<C: Circuit<pallas::Base>>(
         k: u32,
         circuit: &C,
         capture: BinaryCapture,
     ) -> Result<Vec<CapturedHash>, String> {
         let mut hashes = Self::new(capture);
-        CircuitLayout::from_circuit(k, circuit, |region, _, cell| hashes.visit(region, cell))
-            .map_err(|error| format!("captured BLAKE2b layout: {error:?}"))?;
+        let layout =
+            CircuitLayout::from_circuit(k, circuit, |region, _, cell| hashes.visit(region, cell))
+                .map_err(|error| format!("captured BLAKE2b layout: {error:?}"))?;
+        for column in [capture.inputs, capture.outputs] {
+            if layout.binary_binding_context(column) != Some(capture.personalization()) {
+                return Err("BLAKE2b capture does not match the circuit configuration".into());
+            }
+        }
         hashes.finish().map_err(String::from)
     }
 }
@@ -582,6 +589,27 @@ mod capture_tests {
             assert!(key(&circuit, &bound).is_err(), "without {omitted}");
         }
         assert!(key(&circuit, &hashes).is_ok());
+    }
+
+    #[test]
+    fn rejects_capture_from_a_different_personalization() {
+        let circuit = Captured::one(&MESSAGE);
+        let (lanes, _) = Captured::configure(&mut ConstraintSystem::default());
+        let mut foreign = lanes[0].binary_capture().unwrap();
+        // Identical columns and message length, but a different initial state.
+        foreign.personalization[0] ^= 1;
+        assert!(CapturedHashes::from_circuit(ROW_LOG, &circuit, foreign).is_err());
+
+        // A caller can also collect hashes while visiting the layout itself.
+        // Key generation must check the binding in that case too.
+        let mut hashes = CapturedHashes::new(foreign);
+        CircuitLayout::from_circuit(ROW_LOG, &circuit, |region, _, cell| {
+            hashes.visit(region, cell);
+        })
+        .unwrap();
+        let hashes = hashes.finish().unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert!(key(&circuit, &hashes).is_err());
     }
 
     #[test]

@@ -34,7 +34,8 @@ and this project adheres to Rust's notion of
   `halo2_gadgets::utilities::blake3::binary`), and a capture mode in which a
   BLAKE2b lane delegates its hashes to them. `blake2b::binary::CapturedHashes`
   finds the hashes that a circuit delegates, and `CapturedHash::bind` binds each
-  one to the binary circuit.
+  one to the binary circuit. Key generation checks that the personalization
+  of each binding matches the lane that captured it.
 - Dependencies on `num-bigint`, for the witnesses of the reduction, and on
   `blake3`.
 

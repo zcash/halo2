@@ -189,9 +189,10 @@ impl Blake2bConfig {
     /// of 64 output bits to each digest word is what makes the word a
     /// [`CheckedWord`].
     ///
-    /// Key generation enforces that every captured cell is bound, through
-    /// [`ConstraintSystem::require_binary_binding`]: a key without the binary
-    /// circuit, including a key for the native prover, cannot be built.
+    /// Key generation requires every captured cell to be bound under this
+    /// personalization through [`ConstraintSystem::require_binary_binding_with_context`].
+    /// A key without the binary circuit, including a key for the native prover,
+    /// cannot be built.
     /// [`MockProver`] checks only this relation, so it accepts any digest.
     ///
     /// [`BinaryCircuitBuilder`]: halo2_proofs::plonk::hinoki::BinaryCircuitBuilder
@@ -207,7 +208,7 @@ impl Blake2bConfig {
         let [inputs, outputs] = core::array::from_fn(|_| meta.advice_column());
         for column in [inputs, outputs] {
             meta.enable_equality(column);
-            meta.require_binary_binding(column);
+            meta.require_binary_binding_with_context(column, personalization);
         }
         self.binary_capture = Some(BinaryCapture {
             inputs,

@@ -1085,9 +1085,9 @@ pub struct ConstraintSystem<F: Field> {
 
     pub(crate) minimum_degree: Option<usize>,
 
-    // Advice columns whose assigned or actively queried cells need binary bindings.
+    // Advice columns that need binary bindings and the context each binding must match.
     #[cfg(feature = "unstable-hinoki")]
-    pub(crate) binary_bound_advice: Vec<Column<Advice>>,
+    pub(crate) binary_bound_advice: std::collections::BTreeMap<usize, Box<[u8]>>,
 }
 
 /// Represents the minimal parameters that determine a `ConstraintSystem`.
@@ -1138,7 +1138,7 @@ impl<F: Field> Default for ConstraintSystem<F> {
             constants: vec![],
             minimum_degree: None,
             #[cfg(feature = "unstable-hinoki")]
-            binary_bound_advice: Vec::new(),
+            binary_bound_advice: Default::default(),
         }
     }
 }
@@ -1200,10 +1200,24 @@ impl<F: Field> ConstraintSystem<F> {
     /// [`MockProver`]: crate::dev::MockProver
     #[cfg(feature = "unstable-hinoki")]
     pub fn require_binary_binding(&mut self, column: Column<Advice>) {
+        self.require_binary_binding_with_context(column, &[]);
+    }
+
+    /// Require a binary binding with the given configuration for every cell covered by
+    /// [`Self::require_binary_binding`]. For example, a hash gadget can supply its
+    /// personalization here and when binding the hash in the binary circuit.
+    ///
+    /// Key generation checks that the two configurations agree. The binary circuit
+    /// must still implement the operation with that configuration. An empty context
+    /// is equivalent to [`Self::require_binary_binding`].
+    #[cfg(feature = "unstable-hinoki")]
+    pub fn require_binary_binding_with_context(&mut self, column: Column<Advice>, context: &[u8]) {
         self.invalid_query |= column.index >= self.num_advice_columns;
-        if !self.binary_bound_advice.contains(&column) {
-            self.binary_bound_advice.push(column);
-        }
+        let existing = self
+            .binary_bound_advice
+            .entry(column.index)
+            .or_insert_with(|| context.into());
+        self.invalid_query |= existing.as_ref() != context;
     }
 
     /// Add a lookup argument for some input expressions and table columns.
