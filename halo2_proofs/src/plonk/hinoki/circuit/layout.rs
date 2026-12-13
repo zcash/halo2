@@ -1,5 +1,5 @@
-//! Specialize Halo2 gates and lookups at each active row. Resolve a copy
-//! cycle to a single wire, including its fixed and instance endpoints.
+//! Specialize Halo 2 gates on the full domain and lookups on the usable rows.
+//! Resolve each copy cycle to a wire, including its fixed and instance endpoints.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -435,6 +435,22 @@ impl Layout {
             .and_then(|count| advice_len.checked_add(count))
             .filter(|&count| count < BEFORE_REGION as usize)
             .ok_or("layout too large")?;
+        let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
+        if let Some(shape) = instance {
+            for (column, cells) in widths[advice_len..].chunks_exact_mut(rows).enumerate() {
+                for (row, width) in cells.iter_mut().enumerate() {
+                    *width = shape.width(column, row);
+                }
+            }
+        }
+        let public_cell = |column: usize, row: usize, widths: &[u8]| {
+            let index = advice_len + column * rows + row;
+            if widths[index] == 0 {
+                Atom::Const(Fp::ZERO)
+            } else {
+                Atom::Cell(index as Cell)
+            }
+        };
 
         // The cells that the equalities join are one wire: a constant if one of
         // them is, else a public input if one of them is, else the first of the
@@ -453,9 +469,7 @@ impl Layout {
                         .and_then(|region| region.fixed.get(&(column, offset)))
                         .ok_or("an equality names a fixed cell that is not assigned")?,
                 ),
-                Endpoint::Instance(column, row) => {
-                    Atom::Cell((advice_len + column * rows + row) as Cell)
-                }
+                Endpoint::Instance(column, row) => public_cell(column, row, &widths),
             };
             let key = match atom {
                 Atom::Cell(cell) => {
@@ -505,7 +519,7 @@ impl Layout {
                 match atom {
                     Atom::Const(value) => {
                         if constant.replace(value).is_some_and(|other| value != other) {
-                            return Err("fixed cells disagree");
+                            return Err("copy constants disagree");
                         }
                     }
                     Atom::Cell(cell) if (cell as usize) < advice_len => advice.push(cell),
@@ -520,6 +534,11 @@ impl Layout {
             for cell in public {
                 let value = Atom::Cell(cell);
                 if value != head {
+                    // Keep the public equality even when subsequent queries
+                    // can use the zero forced by this class.
+                    if head == Atom::Const(Fp::ZERO) {
+                        widths[cell as usize] = 0;
+                    }
                     gates.push((
                         usize::MAX,
                         Expr::add(Expr::Atom(value), Expr::neg(Expr::Atom(head))),
@@ -686,17 +705,7 @@ impl Layout {
                 inputs,
             })
             .collect();
-        let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
         narrow_widths(&gates, &lookups, &mut widths);
-        // Declared public inputs bound their cells and zero the unused domain rows.
-        if let Some(instance) = instance {
-            for column in 0..cs.num_instance_columns {
-                for row in 0..rows {
-                    let index = advice_len + column * rows + row;
-                    widths[index] = widths[index].min(instance.width(column, row));
-                }
-            }
-        }
         Ok((
             Self {
                 gates,

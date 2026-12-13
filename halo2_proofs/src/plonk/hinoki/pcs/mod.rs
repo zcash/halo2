@@ -109,6 +109,22 @@ impl SumClaimGf {
             mask_weights: Vec::new(),
         })
     }
+
+    /// Whether these witness bits satisfy the claim. Mask terms are not included.
+    #[cfg(test)]
+    pub(super) fn holds(&self, witness: &Packed) -> bool {
+        let mut sum = F::ZERO;
+        for (rows, columns) in &self.terms {
+            for (column, &weight) in columns.iter().enumerate() {
+                for (row, &coefficient) in rows.iter().enumerate() {
+                    if witness.bit(column * rows.len() + row) {
+                        sum += weight * coefficient;
+                    }
+                }
+            }
+        }
+        sum == self.target
+    }
 }
 
 pub(super) struct PairedProof {
@@ -605,6 +621,10 @@ impl Exchange<'_> {
     }
 
     pub(super) fn challenge(&mut self, coordinates: usize) -> Option<Vec<F>> {
+        // An empty block samples nothing and needs no work.
+        if coordinates == 0 {
+            return Some(Vec::new());
+        }
         // Match the previous opening's local work for a challenge block.
         // The optimistic algebraic term is bounded by 3k / 2^128.
         let bits = (3 * coordinates - 1).ilog2() + 1;
@@ -698,6 +718,17 @@ mod opening_tests {
     use ff::Field;
 
     use super::*;
+
+    #[test]
+    fn an_empty_challenge_block_needs_no_work() {
+        let mut exchange = Exchange {
+            transcript: Blake3Transcript::with_domain("empty challenge test"),
+            wire: Wire::new(),
+            compact_work: false,
+        };
+        assert_eq!(exchange.challenge(0), Some(Vec::new()));
+        assert!(exchange.into_bytes().is_empty());
+    }
 
     #[test]
     fn opens_integer_and_binary_claims_against_one_commitment() {

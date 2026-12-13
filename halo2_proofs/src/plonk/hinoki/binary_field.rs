@@ -347,4 +347,55 @@ mod tests {
             F128::from_bits(0x87)
         );
     }
+
+    /// Shift-and-add multiplication with one conditional reduction per bit.
+    fn reference_product(a: u128, b: u128) -> u128 {
+        let mut product = 0;
+        let mut shifted = a;
+        for i in 0..128 {
+            if (b >> i) & 1 != 0 {
+                product ^= shifted;
+            }
+            let spill = shifted >> 127;
+            shifted = (shifted << 1) ^ (spill * 0x87);
+        }
+        product
+    }
+
+    #[test]
+    fn field_products_match_a_bitwise_reference() {
+        // On some targets `reduce` is not the reduction behind `Mul`, `square`
+        // and `ProductSum`. Check those directly, including both folding steps.
+        for i in 0..128 {
+            let a = 1u128 << i;
+            assert_eq!(F128(a).square().0, reference_product(a, a));
+            for j in 0..128 {
+                let b = 1u128 << j;
+                assert_eq!((F128(a) * F128(b)).0, reference_product(a, b));
+            }
+        }
+        // A 128-bit linear congruential sequence spreads the remaining inputs.
+        let mut state = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834u128;
+        let mut next = || {
+            state = state
+                .wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645)
+                .wrapping_add(0x5851_f42d_4c95_7f2d_1405_7b7e_f767_814f);
+            state ^ (state >> 67)
+        };
+        let mut sum = ProductSum::default();
+        let mut expected = 0;
+        for i in 0..512 {
+            let (a, b) = match i {
+                0 => (u128::MAX, u128::MAX),
+                1 => (u128::MAX, 1 << 127),
+                _ => (next(), next()),
+            };
+            let product = reference_product(a, b);
+            assert_eq!((F128(a) * F128(b)).0, product);
+            assert_eq!(F128(a).square().0, reference_product(a, a));
+            sum.add(F128(a), F128(b));
+            expected ^= product;
+        }
+        assert_eq!(sum.sum().0, expected);
+    }
 }
