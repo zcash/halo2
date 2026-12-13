@@ -19,12 +19,15 @@ type Coordinates = (
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Config {
-    q_point: Selector,
+    pub(super) point: PointConfig,
     q_point_non_id: Selector,
-    // x-coordinate
-    pub x: Column<Advice>,
-    // y-coordinate
-    pub y: Column<Advice>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PointConfig {
+    q_point: Selector,
+    x: Column<Advice>,
+    y: Column<Advice>,
 }
 
 impl Config {
@@ -33,27 +36,51 @@ impl Config {
         x: Column<Advice>,
         y: Column<Advice>,
     ) -> Self {
-        let config = Self {
+        let point = PointConfig {
             q_point: meta.selector(),
-            q_point_non_id: meta.selector(),
             x,
             y,
         };
+        let q_point_non_id = meta.selector();
+        point.create_gate(meta);
 
+        // https://p.z.cash/halo2-0.1:ecc-witness-non-identity-point
+        meta.create_gate("witness non-identity point", |meta| {
+            let q_point_non_id = meta.query_selector(q_point_non_id);
+            Constraints::with_selector(q_point_non_id, Some(("on_curve", point.curve_eqn(meta))))
+        });
+
+        Self {
+            point,
+            q_point_non_id,
+        }
+    }
+}
+
+impl PointConfig {
+    pub(super) fn configure(
+        meta: &mut ConstraintSystem<pallas::Base>,
+        x: Column<Advice>,
+        y: Column<Advice>,
+    ) -> Self {
+        let config = Self {
+            q_point: meta.selector(),
+            x,
+            y,
+        };
         config.create_gate(meta);
-
         config
     }
 
+    fn curve_eqn(&self, meta: &mut VirtualCells<pallas::Base>) -> Expression<pallas::Base> {
+        let x = meta.query_advice(self.x, Rotation::cur());
+        let y = meta.query_advice(self.y, Rotation::cur());
+
+        // y^2 = x^3 + b
+        y.square() - (x.clone().square() * x) - Expression::Constant(pallas::Affine::b())
+    }
+
     fn create_gate(&self, meta: &mut ConstraintSystem<pallas::Base>) {
-        let curve_eqn = |meta: &mut VirtualCells<pallas::Base>| {
-            let x = meta.query_advice(self.x, Rotation::cur());
-            let y = meta.query_advice(self.y, Rotation::cur());
-
-            // y^2 = x^3 + b
-            y.square() - (x.clone().square() * x) - Expression::Constant(pallas::Affine::b())
-        };
-
         // https://p.z.cash/halo2-0.1:ecc-witness-point
         meta.create_gate("witness point", |meta| {
             // Check that the point being witnessed is either:
@@ -69,19 +96,12 @@ impl Config {
             // parentheses, and thus evaluates as `(q_point * x) * curve_eqn`, which is
             // structurally different in the pinned verifying key.
             [
-                ("x == 0 v on_curve", q_point.clone() * x * curve_eqn(meta)),
-                ("y == 0 v on_curve", q_point * y * curve_eqn(meta)),
+                (
+                    "x == 0 v on_curve",
+                    q_point.clone() * x * self.curve_eqn(meta),
+                ),
+                ("y == 0 v on_curve", q_point * y * self.curve_eqn(meta)),
             ]
-        });
-
-        // https://p.z.cash/halo2-0.1:ecc-witness-non-identity-point
-        meta.create_gate("witness non-identity point", |meta| {
-            // Check that the point being witnessed is a valid curve point y^2 = x^3 + b,
-            // where b = 5 in the Pallas equation
-
-            let q_point_non_id = meta.query_selector(self.q_point_non_id);
-
-            Constraints::with_selector(q_point_non_id, Some(("on_curve", curve_eqn(meta))))
         });
     }
 
@@ -162,7 +182,9 @@ impl Config {
         self.assign_xy_from_constant(value, offset, region)
             .map(|(x, y)| EccPoint::from_coordinates_unchecked(x, y))
     }
+}
 
+impl Config {
     /// Assigns a non-identity point.
     pub(super) fn point_non_id(
         &self,
@@ -181,7 +203,8 @@ impl Config {
             (value.x().into(), value.y().into())
         });
 
-        self.assign_xy(value, offset, region)
+        self.point
+            .assign_xy(value, offset, region)
             .map(|(x, y)| NonIdentityEccPoint::from_coordinates_unchecked(x, y))
     }
 
@@ -205,7 +228,8 @@ impl Config {
             (value.x().into(), value.y().into())
         };
 
-        self.assign_xy_from_constant(value, offset, region)
+        self.point
+            .assign_xy_from_constant(value, offset, region)
             .map(|(x, y)| NonIdentityEccPoint::from_coordinates_unchecked(x, y))
     }
 }
