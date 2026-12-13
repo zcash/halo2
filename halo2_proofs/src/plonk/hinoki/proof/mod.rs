@@ -1101,6 +1101,7 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
 mod tests {
     mod binary_circuit;
     mod indexed_lookup;
+    mod segments;
 
     use super::*;
     use crate::{

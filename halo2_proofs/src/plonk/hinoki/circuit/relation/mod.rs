@@ -403,9 +403,6 @@ impl Relation {
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
     ) -> Result<Self, &'static str> {
-        if !collected.binary.derived.is_empty() {
-            return Err("derived binary wires are not supported");
-        }
         let (mut layout, aliases) =
             Layout::compile_collected(cs, &collected, instance_shape.as_ref())?;
         let bindings = collected
