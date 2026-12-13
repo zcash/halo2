@@ -91,7 +91,7 @@ The masked fp64 bit sumcheck reduces that batched claim to a witness evaluation
 claim in the extension field. The opening checks the terminal claim and links
 the bridge column sums back to Pallas.
 
-[Circuit proof](../halo2_proofs/src/plonk/hinoki/proof/mod.rs) · [Lookup key declaration](../halo2_proofs/src/plonk/circuit.rs) · [Table validation](../halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs) · [Factored lookup checks](../halo2_proofs/src/plonk/hinoki/circuit/relation/split_lookup.rs) · [fp64 bit sumcheck](../halo2_proofs/src/plonk/hinoki/proof/reductions/fp64_bit_sumcheck.rs)
+[Key generation](../halo2_proofs/src/plonk/hinoki/proof/keygen.rs) · [Prover](../halo2_proofs/src/plonk/hinoki/proof/prover.rs) · [Verifier](../halo2_proofs/src/plonk/hinoki/proof/verifier.rs) · [Lookup key declaration](../halo2_proofs/src/plonk/circuit.rs) · [Table validation](../halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs) · [Factored lookup checks](../halo2_proofs/src/plonk/hinoki/circuit/relation/split_lookup.rs) · [fp64 bit sumcheck](../halo2_proofs/src/plonk/hinoki/proof/reductions/fp64_bit_sumcheck.rs)
 
 </details>
 
@@ -140,7 +140,7 @@ Masked GKR batches the row-fold products and the auxiliary product checks
 for those congruences. It reduces them to a binary-field weighted sum of
 witness and pad bits for the shared opening.
 
-[fp64 opening](../halo2_proofs/src/plonk/hinoki/pcs/bitz/mod.rs) · [Prime fingerprints](../halo2_proofs/src/plonk/hinoki/pcs/bitz/prime_fingerprints.rs) · [GKR](../halo2_proofs/src/plonk/hinoki/pcs/gkr/mod.rs)
+[BitZ bridge](../halo2_proofs/src/plonk/hinoki/pcs/bitz/mod.rs) · [Prime fingerprints](../halo2_proofs/src/plonk/hinoki/pcs/bitz/prime_fingerprints.rs) · [GKR](../halo2_proofs/src/plonk/hinoki/pcs/gkr/mod.rs)
 
 </details>
 

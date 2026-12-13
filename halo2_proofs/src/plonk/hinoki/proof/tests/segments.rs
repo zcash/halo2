@@ -2,7 +2,7 @@
 
 use pasta_curves::pallas::Base as Fp;
 
-use super::{HinokiKey, HinokiProof, OpeningProfile};
+use super::super::{HinokiKey, HinokiProof, OpeningProfile};
 use crate::plonk::hinoki::circuit::layouter::tests::Sum;
 
 fn key() -> HinokiKey {
