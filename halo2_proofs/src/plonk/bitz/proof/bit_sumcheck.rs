@@ -18,8 +18,7 @@ use crate::{
 
 const CHUNK_LOG: usize = 18;
 const CHUNK_BITS: usize = 1 << CHUNK_LOG;
-// Target a 2^17-entry dense table, folding at most 32 bits per group.
-const DENSE_LOG: usize = 17;
+// Fold at most 32 bits per group before building the dense tables.
 const MAX_PACKED_ROUNDS: usize = 5;
 
 /// Run the early rounds over packed words, then materialize the smaller
@@ -298,7 +297,7 @@ impl BitChunks {
         };
         let low_rounds = self
             .log
-            .saturating_sub(DENSE_LOG)
+            .saturating_sub(S::DENSE_LOG)
             .clamp(1, MAX_PACKED_ROUNDS);
         let first = self.first_round(coefficients, witness);
         let (round, at) = prove_round(message(0, first), transcript);
@@ -470,12 +469,14 @@ impl<S: PackedField> ChunkFold<S> {
 }
 
 pub(super) trait PackedField: SumcheckField {
+    const DENSE_LOG: usize;
     const SKIP_ZERO: bool;
     fn from_word(value: u64) -> Self;
     fn scale_integer(self, factor: i128) -> Self;
 }
 
 impl PackedField for Fp {
+    const DENSE_LOG: usize = 17;
     const SKIP_ZERO: bool = false;
 
     fn from_word(value: u64) -> Self {
@@ -489,6 +490,8 @@ impl PackedField for Fp {
 }
 
 impl PackedField for Fq2 {
+    // Use the dense fold sooner for the cheaper two-coordinate field.
+    const DENSE_LOG: usize = 18;
     const SKIP_ZERO: bool = true;
 
     fn from_word(value: u64) -> Self {

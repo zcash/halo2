@@ -70,6 +70,8 @@ pub struct OpeningProfile<'a> {
     /// witness evaluation. `beep-mask-pallas:` adds masking to the Pallas
     /// gate and lookup reductions. `beep-mask-pallas-compact:` uses the
     /// experimental lane-aware mask for the BEEP commitment.
+    /// Compact profiles can append `~p-q` to use Johnson slacks `2^-p`
+    /// and `2^-q` with the finite list and distinct-query bounds.
     pub ladder: &'a str,
     /// Base-two logarithm of the witness grid's row count.
     pub row_log: Option<usize>,
@@ -335,6 +337,20 @@ impl Key {
                 None,
             )
         };
+        let (rates, slack_logs) = match rates.split_once('~') {
+            Some((rates, logs)) if compact_rates.is_some() => {
+                let (first, second) = logs.split_once('-').ok_or("expected two Johnson slacks")?;
+                (
+                    rates,
+                    Some([
+                        first.parse().map_err(debug_error)?,
+                        second.parse().map_err(debug_error)?,
+                    ]),
+                )
+            }
+            Some(_) => return Err("explicit Johnson slack requires compact BEEP masking".into()),
+            None => (rates, None),
+        };
         let (first, second) = rates
             .split_once('-')
             .map_or((rates, None), |(first, second)| (first, Some(second)));
@@ -355,6 +371,7 @@ impl Key {
                 profile.query_grinding,
                 second_fold_log,
                 active_words.ok_or("missing compact mask layout")?,
+                slack_logs,
             )
         } else {
             Policy::new(
@@ -844,9 +861,17 @@ impl Key {
         let mut words = vec![Fp::ZERO; relation.slots.len()];
         let mut constant = Fp::ZERO;
         for (equation, &weight) in relation.equations.iter().zip(&equations) {
-            constant += weight * equation.constant;
+            if equation.constant != Fp::ZERO {
+                constant += weight * equation.constant;
+            }
             for &(slot, coefficient) in &equation.linear {
-                words[slot as usize] += weight * coefficient;
+                if coefficient == Fp::ONE {
+                    words[slot as usize] += weight;
+                } else if coefficient == -Fp::ONE {
+                    words[slot as usize] -= weight;
+                } else {
+                    words[slot as usize] += weight * coefficient;
+                }
             }
         }
         for &(equation, cell) in &relation.public {
@@ -912,9 +937,13 @@ impl Batch {
     }
 }
 
-fn stage(name: &str) {
+pub(super) fn stage(name: &str) {
     if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
-        eprintln!("full_bitz completed {name}");
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("benchmark clock")
+            .as_nanos();
+        eprintln!("full_bitz completed {name} ns={ns}");
     }
 }
 
