@@ -288,7 +288,7 @@ fn congruence(
 }
 
 fn pallas_bridge(layout: Layout, claim: &Claim<'_>) -> (Vec<(usize, Canonical)>, Canonical) {
-    let mut terms = Vec::new();
+    let mut terms = Vec::with_capacity(COLUMNS * layout.column_bits + 256 * layout.pallas.words());
     let mut target = claim.pallas_target;
     let mut weight = Fp::ONE;
     let radix = Fp::from(1u64 << LIMB_BITS);
@@ -307,15 +307,16 @@ fn pallas_bridge(layout: Layout, claim: &Claim<'_>) -> (Vec<(usize, Canonical)>,
         }
         weight *= radix;
     }
+    let modulus = Canonical::modulus();
     for (i, &pad_weight) in claim.pallas_weights.iter().enumerate() {
         if pad_weight == Fp::ZERO {
             continue;
         }
         let start = layout.pallas_start() + 256 * i;
-        let mut coefficient = -pad_weight;
+        let mut coefficient = Canonical::new(-pad_weight);
         for j in 0..256 {
-            terms.push((start + j, Canonical::new(coefficient)));
-            coefficient = coefficient.double();
+            terms.push((start + j, coefficient));
+            coefficient = coefficient.double(modulus);
         }
     }
     (terms, Canonical::new(target))
@@ -561,6 +562,7 @@ pub(super) fn reduce(
         point,
         gkr::masking::Affine::public(root),
         &mut masks,
+        gkr::WitnessProducts::Reuse,
     )?;
     let (mut target, mask_weights) = masks.finish(exchange, terminal)?;
     let (lane_point, row_point) = data_point.split_at(shape.columns_log + FOLD_LOG);

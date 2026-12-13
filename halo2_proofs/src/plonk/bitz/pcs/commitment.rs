@@ -75,7 +75,7 @@ impl Code {
             let mut stream = blake3::Hasher::new_keyed(&seed).finalize_xof();
             stream.set_position((first_row * size_of::<Hash>()) as u64);
             stream.fill(salts.as_flattened_mut());
-            leaves.copy_from_slice(&hash_salted_leaves(block, salts, self.lanes()));
+            hash_salted_leaves(block, salts, self.lanes(), leaves);
         };
         #[cfg(feature = "multicore")]
         leaves
@@ -104,16 +104,56 @@ impl Code {
         let lanes = self.lanes();
         let log = self.message_log - self.lanes_log;
         let basis = NovelBasis::new(log);
-        let mut values = Vec::with_capacity(positions.len() * lanes);
-        for &position in positions {
+        let evaluate = |position: usize, log, coefficients: &[F], output: &mut [F]| {
             let weights = basis.at(log, F::from_bits(position as u128));
             let mut sums: Vec<_> = (0..lanes).map(|_| ProductSum::default()).collect();
-            for (words, weight) in message.chunks_exact(lanes).zip(weights) {
+            for (words, weight) in coefficients.chunks_exact(lanes).zip(weights) {
                 for (sum, &word) in sums.iter_mut().zip(words) {
                     sum.add(word, weight);
                 }
             }
-            values.extend(sums.into_iter().map(ProductSum::sum));
+            for (value, sum) in output.iter_mut().zip(sums) {
+                *value = sum.sum();
+            }
+        };
+        let mut ordered: Vec<_> = positions.iter().copied().zip(0..positions.len()).collect();
+        ordered.sort_unstable();
+        let mut values = vec![F::ZERO; positions.len() * lanes];
+        let mut folded = Vec::new();
+        for queries in ordered.chunk_by(|a, b| a.0 >> log == b.0 >> log) {
+            if log == 0 || queries.len() == 1 {
+                for &(position, index) in queries {
+                    evaluate(
+                        position,
+                        log,
+                        message,
+                        &mut values[index * lanes..][..lanes],
+                    );
+                }
+                continue;
+            }
+            // The highest basis coordinate is constant on each half of
+            // this coset. Share its contraction across the queried rows.
+            let half = 1 << (log - 1);
+            let mut upper_half = queries[0].0 & half != 0;
+            let at = basis.subspace(log - 1, F::from_bits(queries[0].0 as u128));
+            let (lo, hi) = message.split_at(message.len() / 2);
+            folded.clear();
+            folded.extend(lo.iter().zip(hi).map(|(&a, &b)| a + b * at));
+            for &(position, index) in queries {
+                if (position & half != 0) != upper_half {
+                    for (value, &coefficient) in folded.iter_mut().zip(hi) {
+                        *value += coefficient;
+                    }
+                    upper_half = !upper_half;
+                }
+                evaluate(
+                    position,
+                    log - 1,
+                    &folded,
+                    &mut values[index * lanes..][..lanes],
+                );
+            }
         }
         values
     }
@@ -258,20 +298,21 @@ fn hash_leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
     codeword.par_chunks_exact(lanes).map(hash_leaf).collect()
 }
 
-fn hash_salted_leaves(codeword: &[F], salts: &[Hash], lanes: usize) -> Vec<Hash> {
+fn hash_salted_leaves(codeword: &[F], salts: &[Hash], lanes: usize, leaves: &mut [Hash]) {
     #[cfg(all(
         target_arch = "aarch64",
         target_feature = "neon",
         target_endian = "little"
     ))]
     if matches!(lanes, 4 | 8 | 16) && salts.len().is_multiple_of(4) {
-        return batch::salted_leaves(codeword, salts, lanes);
+        batch::salted_leaves(codeword, salts, lanes, leaves);
+        return;
     }
     codeword
         .par_chunks_exact(lanes)
         .zip(salts.into_par_iter())
-        .map(|(row, salt)| hash_salted_leaf(row, salt))
-        .collect()
+        .zip(leaves.par_iter_mut())
+        .for_each(|((row, salt), leaf)| *leaf = hash_salted_leaf(row, salt));
 }
 
 fn hash_parents(children: &[Hash]) -> Vec<Hash> {
@@ -316,12 +357,13 @@ mod batch {
         batches.into_flattened()
     }
 
-    pub(super) fn salted_leaves(codeword: &[F], salts: &[Hash], lanes: usize) -> Vec<Hash> {
-        let batches: Vec<_> = codeword
+    pub(super) fn salted_leaves(codeword: &[F], salts: &[Hash], lanes: usize, leaves: &mut [Hash]) {
+        codeword
             .par_chunks_exact(4 * lanes)
             .zip(salts.par_chunks_exact(4))
-            .map(|(rows, salts)| {
-                SALTED_LEAF_KEY.hash_four_words(lanes + 2, |word| {
+            .zip(leaves.par_chunks_exact_mut(4))
+            .for_each(|((rows, salts), leaves)| {
+                leaves.copy_from_slice(&SALTED_LEAF_KEY.hash_four_words(lanes + 2, |word| {
                     std::array::from_fn(|row| {
                         if word < 2 {
                             let start = 16 * word;
@@ -330,10 +372,8 @@ mod batch {
                             rows[row * lanes + word - 2].bits()
                         }
                     })
-                })
-            })
-            .collect();
-        batches.into_flattened()
+                }));
+            });
     }
 
     pub(super) fn parents(children: &[Hash]) -> Vec<Hash> {
@@ -605,6 +645,13 @@ mod tests {
                 let streamed = code.commit_salted(&message, seed);
                 assert_eq!(streamed.levels[0], expected_leaves);
                 assert_eq!(streamed.rows(&positions), encoded);
+                let scattered = [1, 0, code.positions() - 1, 1, code.positions() / 2];
+                let expected: Vec<_> = scattered
+                    .iter()
+                    .flat_map(|&position| &encoded[position * code.lanes()..][..code.lanes()])
+                    .copied()
+                    .collect();
+                assert_eq!(streamed.rows(&scattered), expected);
                 assert_eq!(streamed.salts(&positions), salts);
 
                 let queried = [0, code.positions() / 2, code.positions() - 1];
@@ -637,7 +684,9 @@ fn batched_merkle_hashes_match_individual_hashes() {
             .zip(&salts)
             .map(|(row, salt)| hash_salted_leaf(row, salt))
             .collect();
-        assert_eq!(hash_salted_leaves(&codeword, &salts, lanes), expected);
+        let mut actual = vec![[0; 32]; salts.len()];
+        hash_salted_leaves(&codeword, &salts, lanes, &mut actual);
+        assert_eq!(actual, expected);
         let parents: Vec<_> = leaves
             .chunks_exact(2)
             .map(|pair| hash_node(&pair[0], &pair[1]))

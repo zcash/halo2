@@ -549,19 +549,16 @@ impl Relation {
         let binary_bits = self
             .binary
             .evaluate_recording_products(inputs, |pair| binary_operands.push(pair))?;
-        for (index, bit) in binary_bits.into_iter().enumerate() {
-            packed.write(
-                WordShape {
-                    bit: self
-                        .separated_binary
-                        .as_ref()
-                        .map_or(self.binary_start + index, |placement| {
-                            placement.address(index)
-                        }),
-                    width: 1,
-                },
-                u64::from(bit),
-            )?;
+        // The compiler checked the binary placement. The witness is
+        // still zero, so each evaluated bit can be packed directly.
+        for (index, set) in binary_bits.into_iter().enumerate() {
+            let bit = self
+                .separated_binary
+                .as_ref()
+                .map_or(self.binary_start + index, |placement| {
+                    placement.address(index)
+                });
+            packed.words[bit / u64::BITS as usize] |= u64::from(set) << (bit % u64::BITS as usize);
         }
         let mut values = vec![Fp::ZERO; self.slots.len()];
         let cell_value = |cell: Cell| {
