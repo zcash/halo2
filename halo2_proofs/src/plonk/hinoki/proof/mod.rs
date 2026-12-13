@@ -14,7 +14,7 @@ use crate::multicore::TheBestReduce;
 
 use self::reductions::{
     bit_sumcheck::BitChunks,
-    pallas_gate_sumcheck,
+    indexed_lookup, pallas_gate_sumcheck,
     sumcheck::{
         absorb, arity, check_work, combine, eq_table, grind, prove_dot, replay, sample, sample_eq,
         Round,
@@ -24,7 +24,7 @@ use self::reductions::{
 use crate::plonk::hinoki::{
     circuit::{
         layouter::{collect, witness},
-        relation::{linear_value, Product, Relation},
+        relation::{linear_value, Product, Relation, Value},
     },
     pcs::{
         Binding, CommittedWitness, Opening, PairedProof, Policy, Root, RowExponents, Shape,
@@ -69,6 +69,7 @@ pub struct Proof {
     batch_nonce: u64,
     linear: Fp,
     products: ProductProof,
+    lookups: Vec<indexed_lookup::Proof>,
     combine_nonce: u64,
     bits: Vec<Round>,
     evaluation: Fp,
@@ -312,11 +313,32 @@ impl Key {
             )
         };
         stage("product sumcheck");
+        let (lookups, lookup_claims): (Vec<_>, Vec<_>) = self
+            .relation
+            .lookups
+            .iter()
+            .map(|lookup| indexed_lookup::Proof::prove(lookup, &values, &mut transcript))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("indexed lookup reduction failed")?
+            .into_iter()
+            .unzip();
+        if !lookups.is_empty() {
+            stage("lookup reduction");
+        }
+
         let combine_nonce = grind(&mut transcript);
         let eta = sample(&mut transcript);
         let claim = self
             .project_products(linear, &products, &product_point, eta, &mut batch)
             .ok_or("wrong Pallas sumcheck mode")?;
+        let claim = claim
+            + indexed_lookup::project(
+                &self.relation.lookups,
+                &lookup_claims,
+                &mut transcript,
+                &mut batch,
+            )
+            .ok_or("invalid indexed lookup claim")?;
         let weights = self.chunks.word_weights(&batch.words);
         let (bits, point, [_, evaluation]) =
             self.chunks
@@ -330,7 +352,7 @@ impl Key {
             root,
             binding: &witness_binding,
             context,
-            compact_work: false,
+            compact_work: !self.relation.lookups.is_empty(),
         }
         .prove(&weights, None, &witness, &commitment)
         .ok_or("BitZ witness opening failed")?;
@@ -341,6 +363,7 @@ impl Key {
             batch_nonce,
             linear,
             products,
+            lookups,
             combine_nonce,
             bits,
             evaluation,
@@ -354,7 +377,7 @@ impl Key {
     }
 
     fn verify_inner(&self, instance: &[&[Fp]], proof: &Proof) -> Option<()> {
-        if !self.accepts_instance(instance) {
+        if !self.accepts_instance(instance) || self.relation.lookups.len() != proof.lookups.len() {
             return None;
         }
         let mut transcript = self.transcript(instance, proof.root, &proof.witness_binding);
@@ -383,6 +406,13 @@ impl Key {
             }
             _ => return None,
         };
+        let lookup_claims = self
+            .relation
+            .lookups
+            .iter()
+            .zip(&proof.lookups)
+            .map(|(lookup, proof)| proof.verify(lookup, &mut transcript))
+            .collect::<Option<Vec<_>>>()?;
         check_work(&mut transcript, proof.combine_nonce)?;
         let eta = sample(&mut transcript);
         let initial = self.project_products(
@@ -392,6 +422,13 @@ impl Key {
             eta,
             &mut batch,
         )?;
+        let initial = initial
+            + indexed_lookup::project(
+                &self.relation.lookups,
+                &lookup_claims,
+                &mut transcript,
+                &mut batch,
+            )?;
         let (claim, point) = replay(&proof.bits, self.shape.log_bits(), initial, &mut transcript)?;
         let weights = self.chunks.word_weights(&batch.words);
         if self.chunks.evaluate(&weights, &point) * proof.evaluation != claim {
@@ -405,7 +442,7 @@ impl Key {
             root: proof.root,
             binding: &proof.witness_binding,
             context,
-            compact_work: false,
+            compact_work: !self.relation.lookups.is_empty(),
         }
         .verify(&weights, None, &proof.opening)?;
         let radix = Fp::from_u128(OPENING_RADIX);
@@ -613,6 +650,34 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
         number(&mut h, equation);
         h.update(&cell.to_le_bytes());
     }
+    if !relation.lookups.is_empty() {
+        h.update(b"Pallas indexed LogUp v1");
+        number(&mut h, relation.lookups.len());
+        for lookup in &relation.lookups {
+            let columns = lookup.kind.columns();
+            if columns == 4 {
+                h.update(b"tagged lookup");
+            }
+            number(&mut h, lookup.table.len());
+            for row in &lookup.table {
+                for value in &row[..columns] {
+                    h.update(value.to_repr().as_ref());
+                }
+            }
+            number(&mut h, lookup.inputs.len());
+            for row in &lookup.inputs {
+                for value in &row[..columns] {
+                    match value {
+                        Value::Constant(value) => h.update(&[0]).update(&value.to_repr()),
+                        Value::Var(slot) => h.update(&[1]).update(&slot.to_le_bytes()),
+                    };
+                }
+            }
+            for &slot in &lookup.counts {
+                h.update(&slot.to_le_bytes());
+            }
+        }
+    }
     if let Some(instance_shape) = &relation.instance_shape {
         instance_shape.bind(&mut h);
     }
@@ -621,6 +686,8 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    mod indexed_lookup;
+
     use super::*;
     use crate::{
         circuit::{Layouter, SimpleFloorPlanner, Value as CircuitValue},
