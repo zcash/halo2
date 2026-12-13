@@ -32,7 +32,7 @@ pub mod binary_layout;
 
 #[cfg(feature = "unstable-hinoki")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki")))]
-pub mod bitz;
+pub mod hinoki;
 
 #[cfg(feature = "unstable-verifier-fingerprint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-verifier-fingerprint")))]

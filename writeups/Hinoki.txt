@@ -345,21 +345,21 @@ Hinoki · protocol                                                              
 
 Source links
 
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/PIOP.md
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/beep.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/circuit/relation.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof/bit_sumcheck.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof/fp64_bit_sumcheck.rs
+https://github.com/zcash/halo2/blob/bitz-backend/writeups/PIOP.md
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/proof/mod.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/beep/mod.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/proof/reductions/bit_sumcheck.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/proof/reductions/fp64_bit_sumcheck.rs
 https://github.com/zcash/orchard/blob/ironwood-recovery/src/circuit/recovery/proof/binary.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/circuit/relation/separated_binary.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/fp64_opening.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/ring_switch.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/circuit/relation/separated_binary.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/mod.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/bitz/mod.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/ring_switch/mod.rs
 https://github.com/zcash/orchard/blob/ironwood-recovery/src/circuit/recovery/proof.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof/masked_pallas.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/beep/witness_masking.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/beep/compact_mask.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/proof/reductions/masked_pallas.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/beep/witness_masking.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/beep/compact_mask.rs
 
 Paper links
 
