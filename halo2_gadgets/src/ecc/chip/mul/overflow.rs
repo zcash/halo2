@@ -196,7 +196,9 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
         let num_words = 130 / sinsemilla::K;
         assert!(num_words * sinsemilla::K == 130);
 
-        // Decompose the low 130 bits of `s` using thirteen 10-bit lookups.
+        // Only when the final sum is forced to zero does this prove that s fits
+        // in 130 bits. Otherwise the words need only be in range. Never reuse
+        // them as the low bits of s or as digits of the multiplier.
         let zs = self.lookup_config.copy_check(
             layouter.namespace(|| "Decompose low 130 bits of s"),
             s,

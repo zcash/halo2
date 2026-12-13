@@ -634,10 +634,11 @@ mod tests {
     use halo2_proofs::{
         circuit::SimpleFloorPlanner,
         dev::{
+            Lie,
             LieOutcome::{Accepted, NotFollowed, Rejected},
             MockProver, Replacements,
         },
-        plonk::{Circuit, Instance},
+        plonk::{Assigned, Circuit, Instance},
     };
     use sinsemilla::{CommitDomain, HashDomain};
 
@@ -1023,6 +1024,92 @@ mod tests {
             MockProver::run(ROW_LOG, &circuit, vec![vec![]]),
             Err(Error::Synthesis)
         ));
+    }
+
+    #[test]
+    fn overflow_witnesses_do_not_choose_the_product() {
+        let base = pallas::Point::generator().to_affine();
+        // Whether the constraints accept a multiplication by `alpha` that is
+        // claimed to be one by `claimed`. If `word` is given, every word of the
+        // overflow check's decomposition is that word, and its running sum
+        // follows. If `inverse` is given, it is the inverse of the final sum.
+        let accepts = |alpha: pallas::Base,
+                       word: Option<pallas::Base>,
+                       inverse: Option<pallas::Base>,
+                       claimed: pallas::Base| {
+            let circuit = BaseFieldMulCircuit {
+                base,
+                scalar: alpha,
+            };
+            let scalar = pallas::Scalar::from_repr(claimed.to_repr()).unwrap();
+            let public = vec![coordinates((base * scalar).to_affine()).to_vec()];
+            let sites = MockProver::advice_sites(ROW_LOG, &circuit, public.clone()).unwrap();
+            let site = |namespace: Option<&str>, annotation: &str| {
+                let mut sites = sites.iter().filter(|site| {
+                    site.annotation() == annotation
+                        && namespace.is_none_or(|namespace| {
+                            site.namespaces().iter().any(|n| n == namespace)
+                        })
+                });
+                let site = sites.next().unwrap();
+                assert!(sites.next().is_none());
+                site
+            };
+
+            let mut lies = vec![];
+            if let Some(word) = word {
+                // s = alpha + k_254 ⋅ 2^130 is what the overflow check decomposes.
+                let k_254 = alpha.to_le_bits()[254];
+                let s = alpha
+                    + pallas::Base::from(u64::from(k_254))
+                        * pallas::Base::from(2).pow_vartime([130]);
+                let inv_two_pow_k = pallas::Base::from(1 << K).invert().unwrap();
+                let running_sum = site(Some("Decompose low 130 bits of s"), "running sum");
+                lies.push(Lie::followed(
+                    running_sum,
+                    move |running_sum: &Vec<pallas::Base>| {
+                        let next = |z: &mut pallas::Base, _| {
+                            *z = (*z - word) * inv_two_pow_k;
+                            Some(*z)
+                        };
+                        running_sum.iter().scan(s, next).collect()
+                    },
+                ));
+            }
+            if let Some(inverse) = inverse {
+                lies.push(Lie::followed(
+                    site(None, "η = inv0(z_130)"),
+                    move |_: &Assigned<pallas::Base>| Assigned::Trivial(inverse),
+                ));
+            }
+            let prover = MockProver::run_with_lies(ROW_LOG, &circuit, public, &lies).unwrap();
+            assert!(prover.lied());
+            prover.verify().is_ok()
+        };
+        let zero = pallas::Base::ZERO;
+        let one = pallas::Base::ONE;
+        // k_254 = 0 and z_130 = 1. A correct inverse disables the final-sum
+        // check, even when all thirteen words differ from the honest decomposition.
+        let alpha = pallas::Base::from(2).pow_vartime([130]) + one;
+        let other_word = Some(pallas::Base::from(2));
+        assert!(accepts(alpha, Some(zero), None, alpha));
+        assert!(accepts(alpha, other_word, None, alpha));
+        assert!(!accepts(
+            alpha,
+            Some(pallas::Base::from(1 << K)),
+            None,
+            alpha
+        ));
+        assert!(!accepts(alpha, other_word, Some(zero), alpha));
+        assert!(!accepts(alpha, other_word, None, alpha + one));
+        assert!(!accepts(alpha + one, other_word, None, alpha));
+
+        // With z_130 = 0 or k_254 = 1, the final sum must vanish regardless
+        // of the inverse. Changing the words now violates the overflow gate.
+        for alpha in [one, -one] {
+            assert!(accepts(alpha, None, Some(one), alpha));
+            assert!(!accepts(alpha, other_word, Some(one), alpha));
+        }
     }
 
     /// An all-zero Sinsemilla message with an arbitrary initial point.
