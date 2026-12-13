@@ -508,6 +508,66 @@ impl BinaryCircuit {
             })
     }
 
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
+        let has_derived = !self.derived.is_empty();
+        let affine = |hash: &mut blake3::Hasher, value: &Affine| {
+            hash.update(&[u8::from(value.constant())]);
+            let wires = self.wires(value);
+            hash.update(&(wires.len() as u64).to_le_bytes());
+            for wire in wires {
+                let (tag, index) = match wire {
+                    Wire::Witness(slot) => (0, slot),
+                    Wire::Derived(index) => (1, index),
+                };
+                if has_derived {
+                    hash.update(&[tag]);
+                }
+                hash.update(&index.to_le_bytes());
+            }
+        };
+        if has_derived {
+            hash.update(b"bitz-binary-circuit-v2");
+            hash.update(&(self.derived.len() as u64).to_le_bytes());
+            for value in &self.derived {
+                affine(hash, value);
+            }
+        } else {
+            hash.update(b"bitz-binary-circuit-v1");
+        }
+        hash.update(&(self.bits as u64).to_le_bytes());
+        hash.update(&(self.inputs.len() as u64).to_le_bytes());
+        for slot in &self.inputs {
+            hash.update(&slot.to_le_bytes());
+        }
+        hash.update(&(self.gates.len() as u64).to_le_bytes());
+        for (gate, factors, through) in self.scheduled_gates() {
+            hash.update(&gate.output.to_le_bytes());
+            if has_derived {
+                hash.update(&(through as u64).to_le_bytes());
+            }
+            affine(hash, &gate.linear);
+            hash.update(&[u8::from(factors.is_some())]);
+            if let Some([left, right]) = factors {
+                affine(hash, left);
+                affine(hash, right);
+            }
+        }
+        if !self.additions.is_empty() {
+            hash.update(b"bitz-word-additions-v1");
+            hash.update(&(self.additions.len() as u64).to_le_bytes());
+            for addition in &self.additions {
+                addition.absorb(hash);
+            }
+        }
+        hash.update(&(self.bindings.len() as u64).to_le_bytes());
+        for binding in &self.bindings {
+            for value in [binding.start, binding.bits, binding.cell.0, binding.cell.1] {
+                hash.update(&(value as u64).to_le_bytes());
+            }
+        }
+    }
+
     pub(crate) fn bind_range(
         &mut self,
         cell: CellAddress,
@@ -1080,6 +1140,32 @@ mod tests {
         assert!(circuit.bind_range((3, 8), circuit.bits, 1).is_err());
         assert!(circuit.bind_range((3, 8), 0, 0).is_err());
         assert_eq!(circuit.bindings.len(), 1);
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    #[test]
+    fn absorption_includes_input_order_and_cell_bindings() {
+        let mut builder = BinaryCircuit::builder();
+        let bit = builder.input().unwrap();
+        let unbound = builder.circuit.clone();
+        builder.bind((2, 3), &[bit]).unwrap();
+        let bound = builder.build();
+        let digest = |circuit: &BinaryCircuit| {
+            let mut hash = blake3::Hasher::new();
+            circuit.absorb(&mut hash);
+            hash.finalize()
+        };
+        assert_ne!(digest(&unbound), digest(&bound));
+        let mut changed = bound.clone();
+        changed.bindings[0].cell.1 += 1;
+        assert_ne!(digest(&bound), digest(&changed));
+        let mut builder = BinaryCircuit::builder();
+        builder.input().unwrap();
+        builder.input().unwrap();
+        let ordered = builder.build();
+        let mut reversed = ordered.clone();
+        reversed.inputs.reverse();
+        assert_ne!(digest(&ordered), digest(&reversed));
     }
 
     #[test]
