@@ -6,12 +6,13 @@ use ff::PrimeField;
 use pasta_curves::Fp;
 
 mod span;
+pub(crate) mod word_additions;
 use span::Span;
 
 /// A fixture cell's advice column and row.
 pub type CellAddress = (usize, usize);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 struct AffineBuilder {
     constant: bool,
     slots: Vec<u32>,
@@ -122,6 +123,7 @@ pub struct BinaryCircuit {
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
+    pub(crate) additions: Vec<word_additions::Addition>,
 }
 
 impl BinaryCircuit {
@@ -170,7 +172,11 @@ impl BinaryCircuit {
         for (&slot, &value) in self.inputs.iter().zip(values) {
             bits[slot as usize] = value;
         }
-        for gate in &self.gates {
+        let mut additions = self.additions.iter().peekable();
+        for (index, gate) in self.gates.iter().enumerate() {
+            while let Some(addition) = additions.next_if(|add| add.before_gate == index) {
+                addition.evaluate(&mut bits);
+            }
             let product = gate.product.as_ref().is_some_and(|[a, b]| {
                 let a = self.evaluate_affine(a, &bits);
                 let b = self.evaluate_affine(b, &bits);
@@ -178,6 +184,9 @@ impl BinaryCircuit {
                 a & b
             });
             bits[gate.output as usize] = self.evaluate_affine(&gate.linear, &bits) ^ product;
+        }
+        for addition in additions {
+            addition.evaluate(&mut bits);
         }
         Ok(bits)
     }
@@ -206,6 +215,8 @@ pub struct BinaryCircuitBuilder {
     owner: Arc<()>,
     shared_forms: HashMap<u64, Range<usize>>,
     fold_constants: bool,
+    word_addition_budgets: [usize; 2],
+    word_operands: HashMap<AffineBuilder, u32>,
 }
 
 impl BinaryCircuitBuilder {
