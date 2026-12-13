@@ -10,6 +10,12 @@ and this project adheres to Rust's notion of
 ### Added
 - `halo2_gadgets::ecc::chip::{CompleteAddChip, CompleteAddConfig}` for
   witnessing and adding Pallas points with complete addition.
+- `halo2_gadgets::utilities::reduction`, which reduces 512-bit integers modulo
+  the Pallas base or scalar field and encodes field elements as limbs and bits.
+- `halo2_gadgets::utilities::rigidity`, through which these chips assign the
+  values they compute. With the `test-dependencies` feature, a test can replace
+  one assigned value to check that the constraints reject it.
+- A dependency on `num-bigint`, for the witnesses of the reduction.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

@@ -1,0 +1,314 @@
+//! Assignments that a test can replace, to check that constraints pin each value.
+//!
+//! A chip assigns what it computes with [`Witness::witness`] and reads its operands
+//! back from assigned cells. A point or a limb that another chip witnesses for it passes
+//! through [`point`] or [`limbs`].
+//!
+//! With the `test-dependencies` feature, a test can replace the value of one such
+//! assignment with `lie`. The witness generator then computes every later value from the
+//! replacement, as a prover would who lies about one value and follows the rules from
+//! there, and the test checks where the constraints reject the lie. `sites` lists the
+//! assignments of a synthesis. Without the feature, every assignment is plain.
+
+use halo2_proofs::{
+    circuit::{AssignedCell, Region, Value},
+    plonk::{Advice, Column, Error},
+};
+use pasta_curves::pallas;
+
+#[cfg(feature = "test-dependencies")]
+pub use self::lies::{lie, sites, Lie};
+
+type Cell = AssignedCell<pallas::Base, pallas::Base>;
+
+/// Pass on a point that a chip is about to witness. With the `test-dependencies`
+/// feature, it counts as one assignment, and its replacement is another point of the
+/// curve, so that the curve equation alone accepts it.
+pub fn point(site: &'static str, value: Value<pallas::Affine>) -> Value<pallas::Affine> {
+    #[cfg(feature = "test-dependencies")]
+    return lies::point(site, value);
+    #[cfg(not(feature = "test-dependencies"))]
+    {
+        let _ = site;
+        value
+    }
+}
+
+/// Pass on the limbs that a range check is about to witness. With the
+/// `test-dependencies` feature, each counts as one assignment, and its replacement has
+/// the same number of bits.
+pub fn limbs<const N: usize>(site: &'static str, limbs: Value<[u64; N]>) -> Value<[u64; N]> {
+    #[cfg(feature = "test-dependencies")]
+    return lies::limbs(site, limbs);
+    #[cfg(not(feature = "test-dependencies"))]
+    {
+        let _ = site;
+        limbs
+    }
+}
+
+/// Assignment of the values that a chip computes.
+pub trait Witness {
+    /// Assign a private input, or a value computed from assigned cells.
+    fn witness<V, A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Advice>,
+        offset: usize,
+        to: V,
+    ) -> Result<Cell, Error>
+    where
+        V: FnMut() -> Value<pallas::Base>,
+        A: Fn() -> AR,
+        AR: Into<String>;
+}
+
+impl Witness for Region<'_, pallas::Base> {
+    fn witness<V, A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Advice>,
+        offset: usize,
+        to: V,
+    ) -> Result<Cell, Error>
+    where
+        V: FnMut() -> Value<pallas::Base>,
+        A: Fn() -> AR,
+        AR: Into<String>,
+    {
+        #[cfg(feature = "test-dependencies")]
+        return lies::witness(self, annotation, column, offset, to);
+        #[cfg(not(feature = "test-dependencies"))]
+        self.assign_advice(annotation, column, offset, to)
+    }
+}
+
+#[cfg(feature = "test-dependencies")]
+mod lies {
+    use std::{cell::RefCell, thread_local};
+
+    use ff::{Field, PrimeField};
+    use group::{Curve, Group};
+    use halo2_proofs::{
+        circuit::{Region, Value},
+        plonk::{Advice, Column, Error},
+    };
+    use pasta_curves::pallas;
+
+    use super::Cell;
+
+    /// What a test replaced.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Lie {
+        /// One cell: its column, its row within its region, the value that the
+        /// witness generator computed and the value assigned in its place.
+        Cell {
+            /// The column of the cell.
+            column: Column<Advice>,
+            /// The row of the cell, from the start of its region.
+            offset: usize,
+            /// The value that the witness generator computed.
+            honest: pallas::Base,
+            /// The value assigned in its place.
+            told: pallas::Base,
+        },
+        /// A point or a limb, in whichever cells another chip went on to witness it.
+        Gadget,
+    }
+
+    /// The assignments of the synthesis that runs on this thread.
+    #[derive(Default)]
+    struct Synthesis {
+        /// The number of assignments so far.
+        count: usize,
+        /// The annotation of each one, when a test asks for them.
+        sites: Option<Vec<String>>,
+        /// The assignment to replace, and the replacement once it is made.
+        target: Option<usize>,
+        lie: Option<Lie>,
+    }
+
+    thread_local! {
+        static SYNTHESIS: RefCell<Synthesis> = RefCell::default();
+    }
+
+    /// Clears the state of a synthesis, also when its witness generator panics.
+    struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SYNTHESIS.take();
+        }
+    }
+
+    /// Run a synthesis and return the annotation of each assignment that it makes
+    /// through [`Witness::witness`], [`point`] or [`limbs`], in order.
+    ///
+    /// [`Witness::witness`]: super::Witness::witness
+    /// [`point`]: super::point
+    /// [`limbs`]: super::limbs
+    pub fn sites<T>(synthesis: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let _reset = Reset;
+        SYNTHESIS.with_borrow_mut(|state| state.sites = Some(Vec::new()));
+        let result = synthesis();
+        let sites = SYNTHESIS.with_borrow_mut(|state| state.sites.take());
+        (result, sites.unwrap())
+    }
+
+    /// Run a synthesis with the value of one assignment replaced, counting the
+    /// assignments in the order of [`sites`].
+    pub fn lie<T>(assignment: usize, synthesis: impl FnOnce() -> T) -> (T, Option<Lie>) {
+        let _reset = Reset;
+        SYNTHESIS.with_borrow_mut(|state| state.target = Some(assignment));
+        let result = synthesis();
+        (result, SYNTHESIS.with_borrow_mut(|state| state.lie.take()))
+    }
+
+    /// Count an assignment of this synthesis, and return whether it is the one to
+    /// replace.
+    fn replaces(site: impl FnOnce() -> String) -> bool {
+        SYNTHESIS.with_borrow_mut(|state| {
+            let assignment = state.count;
+            state.count += 1;
+            if let Some(sites) = &mut state.sites {
+                sites.push(site());
+            }
+            state.target == Some(assignment)
+        })
+    }
+
+    fn tell(lie: Lie) {
+        SYNTHESIS.with_borrow_mut(|state| state.lie = Some(lie));
+    }
+
+    /// Flip the lowest bit. The result is another value in every range of the form
+    /// [0, 2^k) that holds the first, so a range check alone accepts it.
+    fn replacement(value: pallas::Base) -> pallas::Base {
+        if value.is_odd().into() {
+            value - pallas::Base::ONE
+        } else {
+            value + pallas::Base::ONE
+        }
+    }
+
+    pub(super) fn point(site: &'static str, value: Value<pallas::Affine>) -> Value<pallas::Affine> {
+        value.map(|honest| {
+            if !replaces(|| site.into()) {
+                return honest;
+            }
+            tell(Lie::Gadget);
+            (pallas::Point::from(honest) + pallas::Point::generator()).to_affine()
+        })
+    }
+
+    pub(super) fn limbs<const N: usize>(
+        site: &'static str,
+        limbs: Value<[u64; N]>,
+    ) -> Value<[u64; N]> {
+        limbs.map(|mut limbs| {
+            for limb in &mut limbs {
+                if replaces(|| site.into()) {
+                    tell(Lie::Gadget);
+                    *limb ^= 1;
+                }
+            }
+            limbs
+        })
+    }
+
+    pub(super) fn witness<V, A, AR>(
+        region: &mut Region<'_, pallas::Base>,
+        annotation: A,
+        column: Column<Advice>,
+        offset: usize,
+        mut to: V,
+    ) -> Result<Cell, Error>
+    where
+        V: FnMut() -> Value<pallas::Base>,
+        A: Fn() -> AR,
+        AR: Into<String>,
+    {
+        region.assign_advice(&annotation, column, offset, || {
+            // A layouter asks for the value once, when it assigns the cell.
+            to().map(|honest| {
+                if !replaces(|| annotation().into()) {
+                    return honest;
+                }
+                let told = replacement(honest);
+                tell(Lie::Cell {
+                    column,
+                    offset,
+                    honest,
+                    told,
+                });
+                told
+            })
+        })
+    }
+}
+
+#[cfg(all(test, feature = "test-dependencies"))]
+mod tests {
+    use halo2_proofs::{
+        circuit::{Layouter, SimpleFloorPlanner},
+        dev::MockProver,
+        plonk::{Circuit, ConstraintSystem, Selector},
+        poly::Rotation,
+    };
+
+    use super::*;
+
+    /// A gate that doubles a private input.
+    struct Doubling;
+
+    impl Circuit<pallas::Base> for Doubling {
+        type Config = (Column<Advice>, Column<Advice>, Selector);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Doubling
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let (input, double, selector) =
+                (meta.advice_column(), meta.advice_column(), meta.selector());
+            meta.create_gate("double", |meta| {
+                let q = meta.query_selector(selector);
+                let input = meta.query_advice(input, Rotation::cur());
+                let double = meta.query_advice(double, Rotation::cur());
+                [q * (input * pallas::Base::from(2) - double)]
+            });
+            (input, double, selector)
+        }
+
+        fn synthesize(
+            &self,
+            (input, double, selector): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            layouter.assign_region(
+                || "doubling",
+                |mut region| {
+                    selector.enable(&mut region, 0)?;
+                    let three = Value::known(pallas::Base::from(3));
+                    let input = region.witness(|| "input", input, 0, || three)?;
+                    let twice = input.value().map(|value| value.double());
+                    region.witness(|| "double", double, 0, || twice)
+                },
+            )?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_lie_changes_one_assignment() {
+        let row_log = 4;
+        let (prover, sites) = sites(|| MockProver::run(row_log, &Doubling, vec![]).unwrap());
+        assert_eq!(sites, ["input", "double"]);
+        assert_eq!(prover.verify(), Ok(()));
+
+        let (prover, lie) = lie(1, || MockProver::run(row_log, &Doubling, vec![]).unwrap());
+        assert!(matches!(lie, Some(Lie::Cell { offset: 0, .. })));
+        assert!(prover.verify().is_err());
+    }
+}
