@@ -75,12 +75,21 @@ impl Circuit<Fp> for And {
 
 #[test]
 fn binary_and_is_bound_to_halo2_cells_and_the_instance() {
+    check_binary_binding("beep:6-8");
+}
+
+#[test]
+fn masked_binary_and_is_bound_to_halo2_cells_and_the_instance() {
+    check_binary_binding("beep-mask-gkr:6-8");
+}
+
+fn check_binary_binding(ladder: &str) {
     let key = Key::from_circuit_with_binary(
         &And::default(),
         b"test circuit",
         None,
         OpeningProfile {
-            ladder: "beep:6-8",
+            ladder,
             row_log: None,
             recursive_k: 3,
             query_grinding: 0,

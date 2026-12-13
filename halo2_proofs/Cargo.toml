@@ -111,7 +111,7 @@ unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
-unstable-hinoki = ["unstable-binary-circuits", "dep:blake3"]
+unstable-hinoki = ["unstable-binary-circuits", "dep:blake3", "dep:rand"]
 # Binary circuits bound to the advice cells of a Halo 2 circuit.
 unstable-binary-circuits = []
 # Add flags for in-development features above this line.

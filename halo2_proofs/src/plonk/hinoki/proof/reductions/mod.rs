@@ -3,5 +3,6 @@
 pub(in crate::plonk::hinoki) mod binary_sumcheck;
 pub(super) mod bit_sumcheck;
 pub(super) mod indexed_lookup;
+pub(in crate::plonk::hinoki) mod masked_pallas;
 pub(super) mod pallas_gate_sumcheck;
 pub(super) mod sumcheck;
