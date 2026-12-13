@@ -73,6 +73,9 @@ and this project adheres to Rust's notion of
 ### Added
 - `halo2_gadgets::ecc::chip::{CompleteAddChip, CompleteAddConfig}` for
   witnessing and adding Pallas points with complete addition.
+- `halo2_gadgets::ecc::chip::CompleteCurveConfig`, for Sinsemilla hashes and
+  commitments and for fixed- and variable-base scalar multiplication by bits,
+  over complete addition alone.
 - `halo2_gadgets::utilities::reduction`, which reduces 512-bit integers modulo
   the Pallas base or scalar field and encodes field elements as limbs and bits.
 - A dependency on `num-bigint`, for the witnesses of the reduction.
