@@ -1,10 +1,11 @@
-//! Experimental padding for the BEEP opening.
+//! Dense witness masking for the BEEP opening.
 //!
 //! Write the committed message as interleaved even and odd entries. The even
 //! entries contain random low-degree coefficients followed by the witness.
 //! The odd entries are independently random and mask the entire first fold.
-//! This experiment covers BEEP's linear views, conditional on its input
-//! opening claim. The circuit and BitZ reduction still expose witness values.
+//! This padding masks BEEP's linear views, conditional on its input opening
+//! claim. In the opening-only profile, the circuit and BitZ reductions still
+//! expose witness values.
 
 use rand::{rngs::SysRng, TryRng};
 
