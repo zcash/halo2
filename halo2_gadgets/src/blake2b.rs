@@ -5,7 +5,7 @@
 //! the one-bit rotations and the packing of nibbles into words. A hash takes its
 //! personalization as a parameter, and no key.
 
-use crate::utilities::{range_check, rigidity::Witness};
+use crate::utilities::{range_check, reduction::CheckedWord, rigidity::Witness};
 use ff::PrimeField;
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, Region, Value},
@@ -109,6 +109,30 @@ const HIGH_BIT_SHIFT: usize = NIBBLE_BITS - 1;
 
 pub(crate) type Word<const N: usize = NIBBLES> = [Cell; N];
 
+/// Where a lane in capture mode assigns the hashes that it delegates to Hinoki, and
+/// the personalization of all of them. [`binary::CapturedHashes`] reads the hashes
+/// back from it.
+#[cfg(feature = "unstable-hinoki")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BinaryCapture {
+    // The column that receives a copy of each call's preimage nibbles.
+    inputs: Column<Advice>,
+    // The column that receives each call's eight digest words, from the call's first
+    // input row.
+    outputs: Column<Advice>,
+    personalization: [u8; PERSONALIZATION_BYTES],
+}
+
+#[cfg(feature = "unstable-hinoki")]
+impl BinaryCapture {
+    /// The personalization of every captured call. The lane rejects a call with any
+    /// other personalization, so the binary circuit takes it from the configuration
+    /// rather than from the witness.
+    pub fn personalization(&self) -> &[u8; PERSONALIZATION_BYTES] {
+        &self.personalization
+    }
+}
+
 /// Configuration of one lane of the BLAKE2b chip.
 ///
 /// A lane is a set of advice columns that hashes in its own regions. Lanes share the
@@ -125,7 +149,7 @@ pub struct Blake2bConfig {
     rotated: Column<Advice>,
     packed: Column<Advice>,
     #[cfg(feature = "unstable-hinoki")]
-    binary_capture: Option<[Column<Advice>; 2]>,
+    binary_capture: Option<BinaryCapture>,
     truth_table: [TableColumn; 4],
     range: Selector,
     xor: Selector,
@@ -152,34 +176,50 @@ impl Blake2bConfig {
         }
     }
 
-    /// Configure this lane and its subsequent lanes to delegate hashes to BitZ.
+    /// Configure this lane and its subsequent lanes to delegate hashes under
+    /// `personalization` to Hinoki.
     ///
     /// In capture mode the gadget assigns the digest but does not constrain the
-    /// BLAKE2b rounds. For each captured call, the caller must use a
-    /// [`BinaryCircuitBuilder`] to implement BLAKE2b with that call's personalization.
-    /// Use [`bind`] to tie the input and output wires to the preimage nibbles and
-    /// all eight digest words in the columns returned by [`Self::binary_capture`].
-    /// Pass the resulting binary circuit to [`Key::from_circuit_with_binary`] at keygen.
-    /// Without these checks, the digest is not constrained to be the hash of the input.
+    /// BLAKE2b rounds, nor the 64-bit range of the digest words. A binary circuit
+    /// does: [`binary::CapturedHashes`] finds the captured calls of a circuit, and
+    /// [`binary::CapturedHash::bind`] adds each call's BLAKE2b to a
+    /// [`BinaryCircuitBuilder`], bound to the call's preimage nibbles and to all eight
+    /// of its digest words. Pass the resulting binary circuit to
+    /// [`Key::from_circuit_with_binary`] at keygen. The binding of 64 output bits to
+    /// each digest word is what makes the word a [`CheckedWord`].
+    ///
+    /// Key generation enforces that every captured cell is bound, through
+    /// [`ConstraintSystem::require_binary_binding`]: a key without the binary
+    /// circuit, including a key for the native prover, cannot be built.
+    /// [`MockProver`] checks only this relation, so it accepts any digest.
     ///
     /// [`BinaryCircuitBuilder`]: halo2_proofs::plonk::hinoki::BinaryCircuitBuilder
-    /// [`bind`]: halo2_proofs::plonk::hinoki::BinaryCircuitBuilder::bind
     /// [`Key::from_circuit_with_binary`]:
     ///     halo2_proofs::plonk::hinoki::Key::from_circuit_with_binary
+    /// [`MockProver`]: halo2_proofs::dev::MockProver
     #[cfg(feature = "unstable-hinoki")]
-    pub fn with_binary_capture(mut self, meta: &mut ConstraintSystem<pallas::Base>) -> Self {
-        let columns = core::array::from_fn(|_| meta.advice_column());
-        for column in columns {
+    pub fn with_binary_capture(
+        mut self,
+        meta: &mut ConstraintSystem<pallas::Base>,
+        personalization: &[u8; PERSONALIZATION_BYTES],
+    ) -> Self {
+        let [inputs, outputs] = core::array::from_fn(|_| meta.advice_column());
+        for column in [inputs, outputs] {
             meta.enable_equality(column);
+            meta.require_binary_binding(column);
         }
-        self.binary_capture = Some(columns);
+        self.binary_capture = Some(BinaryCapture {
+            inputs,
+            outputs,
+            personalization: *personalization,
+        });
         self
     }
 
-    /// Return the columns for the preimage nibbles and the eight digest words.
-    /// Both begin at the same row, and successive calls have a gap in the input column.
+    /// Return where a lane in capture mode assigns its hashes, which every lane made
+    /// from it shares.
     #[cfg(feature = "unstable-hinoki")]
-    pub fn binary_capture(&self) -> Option<[Column<Advice>; 2]> {
+    pub fn binary_capture(&self) -> Option<BinaryCapture> {
         self.binary_capture
     }
 
@@ -265,7 +305,8 @@ impl Blake2bConfig {
         }
     }
 
-    /// Load the table of nibble XORs and high bits, once for every lane.
+    /// Load the table of nibble XORs and high bits. Lanes share the table, so a
+    /// circuit loads it once, through any lane.
     pub fn load_table(&self, layouter: &mut impl Layouter<pallas::Base>) -> Result<(), Error> {
         layouter.assign_table(
             || "nibble XOR and high bit",
@@ -330,13 +371,21 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
     }
 
     pub(crate) fn constant_word<const N: usize>(&self, word: u64) -> Word<N> {
+        const { assert!(N <= NIBBLES, "a 64-bit word has sixteen nibbles") };
+        let width = (N * NIBBLE_BITS) as u32;
+        assert!(
+            word.checked_shr(width).unwrap_or(0) == 0,
+            "the constant {word:#x} does not fit in {N} nibbles"
+        );
         core::array::from_fn(|i| {
             let digit = (word >> (i * NIBBLE_BITS)) % RADIX;
             self.constants[digit as usize].clone()
         })
     }
 
-    /// The checked nibbles of a constant word, least significant first.
+    /// The `N` checked nibbles of a constant word, least significant first.
+    ///
+    /// `N` is at most sixteen, and `word` must fit in `N` nibbles.
     pub fn constant<const N: usize>(&self, word: u64) -> [CheckedNibble; N] {
         self.constant_word(word).map(CheckedNibble)
     }
@@ -381,10 +430,10 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         Ok(nibbles)
     }
 
-    /// Re-encode constrained radix-2^64 words as little-endian hash nibbles.
+    /// Re-encode radix-2^64 words as little-endian hash nibbles.
     pub fn encode_words<'w>(
         &mut self,
-        words: impl Iterator<Item = &'w Cell>,
+        words: impl IntoIterator<Item = &'w CheckedWord>,
     ) -> Result<Vec<CheckedNibble>, Error> {
         let mut encoding = Vec::new();
         for word in words {
@@ -544,9 +593,16 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         Ok(())
     }
 
-    /// Pack little-endian nibbles into the word that they encode.
-    pub fn pack<const N: usize>(&mut self, word: &[CheckedNibble; N]) -> Result<Cell, Error> {
+    /// Pack at most sixteen little-endian nibbles into the word that they encode.
+    pub fn pack<const N: usize>(
+        &mut self,
+        word: &[CheckedNibble; N],
+    ) -> Result<CheckedWord, Error> {
+        // Sixteen nibbles keep the packed integer below 2^64, so it neither wraps
+        // modulo the field nor exceeds a word.
+        const { assert!(N <= NIBBLES, "a 64-bit word has sixteen nibbles") };
         self.pack_word(&word.clone().map(|nibble| nibble.0))
+            .map(CheckedWord)
     }
 
     fn pack_word<const N: usize>(&mut self, word: &Word<N>) -> Result<Cell, Error> {
@@ -575,22 +631,13 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         Ok(acc)
     }
 
+    /// Witness the digest of `preimage` and lay the call out for the binary circuit.
     #[cfg(feature = "unstable-hinoki")]
     fn capture_hash(
         &mut self,
-        [inputs, outputs]: [Column<Advice>; 2],
-        personalization: &[u8; PERSONALIZATION_BYTES],
+        capture: BinaryCapture,
         preimage: &[CheckedNibble],
-    ) -> Result<Vec<Cell>, Error> {
-        let start = self.row;
-        for (index, nibble) in preimage.iter().enumerate() {
-            nibble.cell().copy_advice(
-                || "binary BLAKE2b input nibble",
-                self.region,
-                inputs,
-                start + index,
-            )?;
-        }
+    ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
         let bytes = preimage
             .as_chunks::<NIBBLES_PER_BYTE>()
             .0
@@ -603,7 +650,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
             .collect::<Value<Vec<_>>>();
         let digest = bytes.map(|bytes| {
             let hash = blake2b_simd::Params::new()
-                .personal(personalization)
+                .personal(&capture.personalization)
                 .hash(&bytes);
             core::array::from_fn::<_, DIGEST_WORDS, _>(|word| {
                 u64::from_le_bytes(
@@ -613,34 +660,71 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
                 )
             })
         });
-        // The gap lets the key compiler distinguish calls in the same region.
+        self.assign_capture(capture, preimage, digest)
+    }
+
+    /// Lay out one captured call, which claims that `digest` is the hash of `preimage`.
+    ///
+    /// From the call's first row, the input column holds a copy of each preimage
+    /// nibble and the output column holds the eight digest words. The call takes the
+    /// rows of the longer of the two and one more, so that the input cells of two
+    /// calls in a region never touch. [`binary::CapturedHashes`] reads this layout
+    /// back.
+    #[cfg(feature = "unstable-hinoki")]
+    fn assign_capture(
+        &mut self,
+        BinaryCapture {
+            inputs, outputs, ..
+        }: BinaryCapture,
+        preimage: &[CheckedNibble],
+        digest: Value<[u64; DIGEST_WORDS]>,
+    ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
+        let start = self.row;
+        for (index, nibble) in preimage.iter().enumerate() {
+            nibble.cell().copy_advice(
+                || "binary BLAKE2b input nibble",
+                self.region,
+                inputs,
+                start + index,
+            )?;
+        }
         self.row += preimage.len().max(DIGEST_WORDS) + 1;
-        (0..DIGEST_WORDS)
+        let words = (0..DIGEST_WORDS)
             .map(|word| {
-                self.region.witness(
-                    || "binary BLAKE2b digest word",
-                    outputs,
-                    start + word,
-                    || digest.map(|words| pallas::Base::from(words[word])),
-                )
+                self.region
+                    .witness(
+                        || "binary BLAKE2b digest word",
+                        outputs,
+                        start + word,
+                        || digest.map(|words| pallas::Base::from(words[word])),
+                    )
+                    // The binary circuit binds 64 bits to this word.
+                    .map(CheckedWord)
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(words.try_into().unwrap())
     }
 
     /// Hash the nibbles of `preimage` under `personalization`, and return the digest as
     /// eight 64-bit words. The preimage must contain a nonzero, even number of
     /// checked nibbles, in least-significant-first order within each byte.
+    ///
+    /// A lane in capture mode returns [`Error::Synthesis`] for a personalization other
+    /// than the one it was configured with.
     pub fn hash(
         &mut self,
         personalization: &[u8; PERSONALIZATION_BYTES],
         preimage: &[CheckedNibble],
-    ) -> Result<Vec<Cell>, Error> {
+    ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
         if preimage.is_empty() || preimage.len() % NIBBLES_PER_BYTE != 0 {
             return Err(Error::Synthesis);
         }
         #[cfg(feature = "unstable-hinoki")]
-        if let Some(columns) = self.config.binary_capture {
-            return self.capture_hash(columns, personalization, preimage);
+        if let Some(capture) = self.config.binary_capture {
+            if *personalization != capture.personalization {
+                return Err(Error::Synthesis);
+            }
+            return self.capture_hash(capture, preimage);
         }
 
         let bytes = preimage.len() / NIBBLES_PER_BYTE;
@@ -659,7 +743,12 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
                 index == last,
             )?;
         }
-        h.iter().map(|word| self.pack_word(word)).collect()
+        // Each word packs sixteen nibbles from the XOR lookup.
+        let words = h
+            .iter()
+            .map(|word| self.pack_word(word).map(CheckedWord))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(words.try_into().unwrap())
     }
 }
 
@@ -677,6 +766,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::utilities::reduction::ReductionConfig;
 
     const PERSONALIZATION: &[u8; PERSONALIZATION_BYTES] = b"halo2:BLAKE2b-ok";
     // A partial block, an exact full block, and two blocks with a partial tail.
@@ -784,5 +874,212 @@ mod tests {
             assert!(matches!(lie, Some(Lie::Cell { .. })), "{site}");
             assert!(prover.verify().is_err(), "{site} accepted a changed value");
         }
+    }
+
+    /// Re-encodes range-checked words as nibbles, and packs the nibbles back into
+    /// words that must equal the originals.
+    struct EncodeCircuit {
+        words: [u64; 2],
+    }
+
+    impl Circuit<pallas::Base> for EncodeCircuit {
+        type Config = (Blake2bConfig, ReductionConfig, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self { words: [0; 2] }
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let nibbles = meta.instance_column();
+            meta.enable_equality(nibbles);
+            (
+                Blake2bConfig::configure(meta),
+                ReductionConfig::configure(meta),
+                nibbles,
+            )
+        }
+
+        fn synthesize(
+            &self,
+            (config, reduction, nibbles): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            config.load_table(&mut layouter)?;
+            let words = reduction.witness_words(&mut layouter, "word", Value::known(self.words))?;
+            let (encoded, packed) = layouter.assign_region(
+                || "encode and repack",
+                |mut region| {
+                    let mut hasher = Blake2bHasher::new(&config, &mut region)?;
+                    let encoded = hasher.encode_words(&words)?;
+                    let packed = encoded
+                        .as_chunks::<NIBBLES>()
+                        .0
+                        .iter()
+                        .map(|word| hasher.pack(word))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((encoded, packed))
+                },
+            )?;
+            layouter.assign_region(
+                || "repacked words",
+                |mut region| {
+                    for (word, packed) in words.iter().zip(&packed) {
+                        region.constrain_equal(word.cell(), packed.cell())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            for (row, nibble) in encoded.iter().enumerate() {
+                layouter.constrain_instance(nibble.cell().cell(), nibbles, row)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encodes_words_as_nibbles_and_packs_them_back() {
+        for words in [[0, u64::MAX], [0x0123_4567_89ab_cdef, 1 << 63]] {
+            let mut expected: Vec<_> = words
+                .iter()
+                .flat_map(|word| (0..NIBBLES).map(move |i| (word >> (i * NIBBLE_BITS)) % RADIX))
+                .map(pallas::Base::from)
+                .collect();
+            let circuit = EncodeCircuit { words };
+            MockProver::run(ROW_LOG, &circuit, vec![expected.clone()])
+                .unwrap()
+                .assert_satisfied();
+
+            expected[NIBBLES + 1] += pallas::Base::ONE;
+            assert!(MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .verify()
+                .is_err());
+        }
+    }
+
+    /// Takes the nibbles of a constant that needs more nibbles than it asks for.
+    struct WideConstant;
+
+    impl Circuit<pallas::Base> for WideConstant {
+        type Config = Blake2bConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            Blake2bConfig::configure(meta)
+        }
+
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            layouter.assign_region(
+                || "constant",
+                |mut region| {
+                    let hasher = Blake2bHasher::new(&config, &mut region)?;
+                    hasher.constant::<NIBBLES_PER_BYTE>(0x100);
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in 2 nibbles")]
+    fn rejects_a_constant_wider_than_its_nibbles() {
+        let _ = MockProver::run(ROW_LOG, &WideConstant, vec![]);
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    #[test]
+    fn capture_mode_hashes_only_under_its_personalization() {
+        const PREIMAGE: &[u8] = b"captured";
+
+        struct CaptureCircuit {
+            personalization: [u8; PERSONALIZATION_BYTES],
+        }
+
+        impl Circuit<pallas::Base> for CaptureCircuit {
+            type Config = (Blake2bConfig, Column<Instance>);
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    personalization: self.personalization,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+                let (config, digest) = HashCircuit::configure(meta);
+                (config.with_binary_capture(meta, PERSONALIZATION), digest)
+            }
+
+            fn synthesize(
+                &self,
+                (config, digest): Self::Config,
+                mut layouter: impl Layouter<pallas::Base>,
+            ) -> Result<(), Error> {
+                config.load_table(&mut layouter)?;
+                let words = layouter.assign_region(
+                    || "captured hash",
+                    |mut region| {
+                        let mut hasher = Blake2bHasher::new(&config, &mut region)?;
+                        let bytes: Vec<_> = PREIMAGE.iter().copied().map(Value::known).collect();
+                        let preimage = hasher.assign_preimage(&bytes)?;
+                        hasher.hash(&self.personalization, &preimage)
+                    },
+                )?;
+                for (row, word) in words.iter().enumerate() {
+                    layouter.constrain_instance(word.cell(), digest, row)?;
+                }
+                Ok(())
+            }
+        }
+
+        let (config, _) = CaptureCircuit::configure(&mut ConstraintSystem::default());
+        let capture = config.binary_capture().unwrap();
+        assert_eq!(&capture.personalization, PERSONALIZATION);
+        assert_eq!(
+            config
+                .second_lane(&mut ConstraintSystem::default())
+                .binary_capture(),
+            Some(capture)
+        );
+
+        // The lane witnesses the digest under its own personalization.
+        let expected = blake2b_simd::Params::new()
+            .personal(PERSONALIZATION)
+            .hash(PREIMAGE);
+        let words: Vec<_> = expected
+            .as_array()
+            .as_chunks::<WORD_BYTES>()
+            .0
+            .iter()
+            .map(|word| pallas::Base::from(u64::from_le_bytes(*word)))
+            .collect();
+        let circuit = CaptureCircuit {
+            personalization: *PERSONALIZATION,
+        };
+        MockProver::run(ROW_LOG, &circuit, vec![words])
+            .unwrap()
+            .assert_satisfied();
+
+        // Another personalization would disagree with the binary circuit.
+        let circuit = CaptureCircuit {
+            personalization: *b"another personal",
+        };
+        assert!(matches!(
+            MockProver::run(ROW_LOG, &circuit, vec![vec![]]),
+            Err(Error::Synthesis)
+        ));
     }
 }

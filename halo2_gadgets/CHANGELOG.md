@@ -32,7 +32,9 @@ and this project adheres to Rust's notion of
 - An `unstable-hinoki` feature, which adds binary BLAKE2b-512 and BLAKE3 circuits
   for the Hinoki backend (`halo2_gadgets::blake2b::binary` and
   `halo2_gadgets::utilities::blake3::binary`), and a capture mode in which a
-  BLAKE2b lane delegates its hashes to them.
+  BLAKE2b lane delegates its hashes to them. `blake2b::binary::CapturedHashes`
+  finds the hashes that a circuit delegates, and `CapturedHash::bind` binds each
+  one to the binary circuit.
 - Dependencies on `num-bigint`, for the witnesses of the reduction, and on
   `blake3`.
 
