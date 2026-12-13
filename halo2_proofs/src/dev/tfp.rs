@@ -7,7 +7,7 @@ use crate::{
     circuit::{layouter::RegionLayouter, AssignedCell, Cell, Layouter, Region, Table, Value},
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
-        FloorPlanner, Instance, Selector,
+        FloorPlanner, Instance, Selector, TableCell,
     },
 };
 
@@ -436,6 +436,22 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
             debug!(target: "assign_fixed", name = annotation, column = ?column, row = row);
         }
         self.cs.assign_fixed(|| annotation, column, row, to)
+    }
+
+    fn assign_table_cell(
+        &mut self,
+        annotation: &dyn Fn() -> String,
+        cell: TableCell,
+        to: &mut dyn FnMut() -> Value<Assigned<F>>,
+    ) -> Result<(), Error> {
+        debug!(target: "position", row = cell.row);
+        self.cs.assign_table_cell(annotation, cell, to)
+    }
+
+    fn fill_table_column(&mut self, start: TableCell, to: Value<Assigned<F>>) -> Result<(), Error> {
+        let _guard = debug_span!("positioned").entered();
+        debug!(target: "fill_from_row", column = ?start.column.inner(), row = start.row);
+        self.cs.fill_table_column(start, to)
     }
 
     fn copy(

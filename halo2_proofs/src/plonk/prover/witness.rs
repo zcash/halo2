@@ -196,11 +196,12 @@ impl<'a, F: Field, Storage: AdviceStorage<F>> Assignment<F> for WitnessCollectio
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        self.instances
+        let column = self
+            .instances
             .get(column.index())
-            .and_then(|column| column.get(row))
-            .map(|v| Value::known(*v))
-            .ok_or(Error::BoundsFailure)
+            .ok_or(Error::BoundsFailure)?;
+        // The verifier and MockProver zero-pad each supplied instance column.
+        Ok(Value::known(column.get(row).copied().unwrap_or(F::ZERO)))
     }
 
     fn assign_advice<V, VR, A, AR>(
@@ -323,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_instance_queries() {
+    fn instance_queries_zero_pad_only_usable_rows_of_existing_columns() {
         let instances: &[&[Fp]] = &[&[Fp::from(9)]];
         let columns = WitnessCollection {
             advice: vec![vec![Assigned::Zero; 4]],
@@ -337,10 +338,10 @@ mod tests {
             columns.query_instance(column, 0).unwrap().assign().unwrap(),
             Fp::from(9)
         );
-        assert!(matches!(
-            columns.query_instance(column, 1),
-            Err(Error::BoundsFailure)
-        ));
+        assert_eq!(
+            columns.query_instance(column, 1).unwrap().assign().unwrap(),
+            Fp::ZERO
+        );
         assert!(matches!(
             columns.query_instance(column, 2),
             Err(Error::NotEnoughRowsAvailable { current_k: 2 })
