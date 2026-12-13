@@ -1,4 +1,4 @@
-//! Experimental lane-aware masking for the compact BEEP profile.
+//! Lane-aware witness masking for the compact BEEP profile.
 //!
 //! The public mixer adds a scaled pad to each data word. Its anchor holds
 //! the same pad, so assigning a matching coefficient at the anchor preserves
