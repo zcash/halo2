@@ -5,6 +5,7 @@ use std::ops::{Add, Mul, Sub};
 use super::super::transcript::Blake3Transcript;
 
 pub(in crate::plonk::bitz) const MODULUS: u64 = u64::MAX - 58;
+const RADIX_RESIDUE: u64 = MODULUS.wrapping_neg();
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::plonk::bitz) struct Fq(u64);
@@ -14,27 +15,32 @@ impl Fq {
     pub(in crate::plonk::bitz) const ONE: Self = Self(1);
 
     pub(in crate::plonk::bitz) fn from_integer(value: u128) -> Self {
-        // 2^64 is 59 modulo q. After two folds the value is below 2q.
-        const RESIDUE: u128 = 59;
-        let folded = |value: u128| u128::from(value as u64) + RESIDUE * (value >> 64);
-        let value = folded(folded(value));
-        let modulus = u128::from(MODULUS);
-        Self(
-            (if value >= modulus {
-                value - modulus
-            } else {
-                value
-            }) as u64,
-        )
+        // 2^64 is 59 modulo q.
+        Self::reduce_folded(u128::from(value as u64) + u128::from(RADIX_RESIDUE) * (value >> 64))
+    }
+
+    /// The high part of an already folded product sum is at most 179.
+    #[inline]
+    fn reduce_folded(value: u128) -> Self {
+        let (sum, carry) = (value as u64).overflowing_add((value >> 64) as u64 * RADIX_RESIDUE);
+        Self(if carry || sum >= MODULUS {
+            sum.wrapping_sub(MODULUS)
+        } else {
+            sum
+        })
+    }
+
+    /// Reduce two unreduced products together, doubling the second for
+    /// the real coordinate in the basis with u² = 2.
+    #[inline]
+    fn sum_products<const SHIFT: u32>(a: u128, b: u128) -> Self {
+        let low = u128::from(a as u64) + (u128::from(b as u64) << SHIFT);
+        let high = (a >> 64) + ((b >> 64) << SHIFT);
+        Self::reduce_folded(low + u128::from(RADIX_RESIDUE) * high)
     }
 
     fn from_canonical(value: u64) -> Option<Self> {
         (value < MODULUS).then_some(Self(value))
-    }
-
-    #[inline]
-    fn times_two(self) -> Self {
-        self + self
     }
 }
 
@@ -156,11 +162,12 @@ impl Mul for Fq2 {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self {
-        let [a, b] = self.0;
-        let [c, d] = rhs.0;
-        let ac = a * c;
-        let bd = b * d;
-        Self([ac + bd.times_two(), (a + b) * (c + d) - ac - bd])
+        let [a, b] = self.0.map(|value| u128::from(value.0));
+        let [c, d] = rhs.0.map(|value| u128::from(value.0));
+        Self([
+            Fq::sum_products::<1>(a * c, b * d),
+            Fq::sum_products::<0>(a * d, b * c),
+        ])
     }
 }
 
@@ -218,6 +225,24 @@ mod tests {
             let sampled = Fq2::sample(&mut prover);
             assert_eq!(Fq2::sample(&mut verifier), sampled);
             assert_eq!(Fq2::from_bytes(&sampled.to_bytes()), Some(sampled));
+        }
+    }
+
+    #[test]
+    fn extension_product_matches_separate_coordinate_reductions() {
+        let values = [Fq::ZERO, Fq::ONE, Fq(MODULUS / 2), Fq(MODULUS - 1)];
+        for a in values {
+            for b in values {
+                for c in values {
+                    for d in values {
+                        let bd = b * d;
+                        assert_eq!(
+                            Fq2([a, b]) * Fq2([c, d]),
+                            Fq2([a * c + bd + bd, a * d + b * c])
+                        );
+                    }
+                }
+            }
         }
     }
 }

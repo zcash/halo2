@@ -1,7 +1,7 @@
 //! Word additions over a shared bit witness. Each wrapping addition
 //! has an integer equation with an explicitly packed overflow.
 
-use super::{BinaryCircuitBuilder, BinaryWire};
+use super::{BinaryCircuitBuilder, BinaryWire, Wire};
 
 const WORD32: usize = u32::BITS as usize;
 const WORD_WIDTH: usize = u64::BITS as usize;
@@ -155,9 +155,9 @@ impl BinaryCircuitBuilder {
 
     fn word_operand(&mut self, wire: &BinaryWire) -> Result<Bit, &'static str> {
         let form = &wire.value;
-        match form.slots.as_slice() {
+        match form.wires.as_slice() {
             [] => Ok(Bit::Constant(form.constant)),
-            &[slot] => Ok(Bit::Witness {
+            &[Wire::Witness(slot)] => Ok(Bit::Witness {
                 slot,
                 inverted: form.constant,
             }),
