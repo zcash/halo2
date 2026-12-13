@@ -745,10 +745,10 @@ fn transpose(words: &mut [u64]) {
 
 mod auxiliary;
 mod leaf_cross;
-pub(in crate::plonk::bitz) mod masking;
+pub(in crate::plonk::bitz) mod transcript_masks;
 pub(super) use auxiliary::Tree as AuxiliaryTree;
-pub(super) use masking::Layout as MaskLayout;
-use masking::{Affine, State as MaskState};
+pub(super) use transcript_masks::Layout as MaskLayout;
+use transcript_masks::{Affine, State as MaskState};
 
 pub(super) fn reduce(
     exchange: &mut Exchange<'_>,

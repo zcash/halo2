@@ -6,17 +6,17 @@
 
 mod binary_field;
 mod circuit;
-mod fp64;
+mod fp64_field;
 mod instance;
 mod pcs;
 mod proof;
 mod transcript;
 
-pub use circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
+pub use circuit::binary_circuit::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
-pub use proof::fp64::{Fp64Key, Fp64Proof};
+pub use proof::fp64_proof::{Fp64Key, Fp64Proof};
 #[doc(hidden)]
-pub use proof::fp64::{Fp64Key as AkitaKey, Fp64Proof as AkitaProof};
+pub use proof::fp64_proof::{Fp64Key as AkitaKey, Fp64Proof as AkitaProof};
 pub use proof::{Key, OpeningProfile, Proof};

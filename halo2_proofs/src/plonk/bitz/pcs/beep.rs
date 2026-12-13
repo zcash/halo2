@@ -10,8 +10,8 @@ use crate::plonk::bitz::{
     transcript::Blake3Transcript,
 };
 
-mod compact;
-mod masking;
+mod compact_mask;
+mod witness_masking;
 
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
@@ -120,7 +120,9 @@ impl Policy {
         active_words: usize,
         slack_logs: Option<[u8; 2]>,
     ) -> Option<Self> {
-        let log = packed_log.max(ceil_log2(active_words.checked_add(compact::PAD_WORDS)?));
+        let log = packed_log.max(ceil_log2(
+            active_words.checked_add(compact_mask::PAD_WORDS)?,
+        ));
         let policy = Self::at_geometry(
             log,
             inverse_rate_logs,
@@ -133,9 +135,9 @@ impl Policy {
         )?;
         let layout = policy.compact_layout()?;
         let hidden_pads_per_lane =
-            compact::PAD_WORDS - compact::PAD_WORDS.div_ceil(layout.final_lanes);
+            compact_mask::PAD_WORDS - compact_mask::PAD_WORDS.div_ceil(layout.final_lanes);
         if active_words.div_ceil(layout.final_lanes) > hidden_pads_per_lane
-            || policy.view_count() > compact::PAD_WORDS
+            || policy.view_count() > compact_mask::PAD_WORDS
         {
             return None;
         }
@@ -188,8 +190,8 @@ impl Policy {
         self.compact_mask
     }
 
-    fn compact_layout(&self) -> Option<compact::Layout> {
-        self.compact_mask.then(|| compact::Layout {
+    fn compact_layout(&self) -> Option<compact_mask::Layout> {
+        self.compact_mask.then(|| compact_mask::Layout {
             words: 1 << self.packed_log,
             active: self
                 .active_words
@@ -281,11 +283,11 @@ impl Policy {
 
     pub(super) fn prepare_message(&self, words: Vec<F>) -> Option<(Vec<F>, Option<Hash>)> {
         if let Some(layout) = self.compact_layout() {
-            let seed = masking::random_seed()?;
+            let seed = witness_masking::random_seed()?;
             Some((layout.mask(&words, &seed)?, Some(seed)))
         } else if let Some(active) = self.active_words {
             Some((
-                masking::pad(words, active, 1 << (self.packed_log - 1))?,
+                witness_masking::pad(words, active, 1 << (self.packed_log - 1))?,
                 None,
             ))
         } else {
@@ -295,7 +297,7 @@ impl Policy {
 
     pub(super) fn commit(&self, params: Code, message: &[F]) -> Option<Oracle> {
         if self.active_words.is_some() {
-            Some(params.commit_salted(message, masking::random_seed()?))
+            Some(params.commit_salted(message, witness_masking::random_seed()?))
         } else {
             Some(params.commit(message))
         }
@@ -341,7 +343,7 @@ impl Policy {
             .into_iter()
             .map(|z| {
                 if self.active_words.is_some() {
-                    masking::evaluation(basis, self.packed_log, self.levels[0].lanes_log, z)
+                    witness_masking::evaluation(basis, self.packed_log, self.levels[0].lanes_log, z)
                 } else {
                     basis.at(self.packed_log, z)
                 }
@@ -450,7 +452,7 @@ fn distinct_queries(positions: usize, agreement: usize, required_bits: usize) ->
 }
 
 pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
-    masking::fields(count)
+    witness_masking::fields(count)
 }
 
 impl Security {
@@ -686,7 +688,7 @@ fn prove_or_verify(
     if let Some(layout) = policy.compact_layout() {
         weights = layout.extend_weights(&weights, binding.mixer_seed.as_ref()?)?;
     } else if let Some(active) = policy.active_words {
-        weights = masking::extend_weights(&weights, active, 1 << (policy.packed_log - 1));
+        weights = witness_masking::extend_weights(&weights, active, 1 << (policy.packed_log - 1));
     }
     if weights.len() != 1 << policy.packed_log {
         return None;
@@ -735,7 +737,7 @@ fn prove_or_verify(
                 .into_iter()
                 .map(|z| {
                     if first_masked_fold {
-                        masking::evaluation(&basis, log, geometry.lanes_log - 1, z)
+                        witness_masking::evaluation(&basis, log, geometry.lanes_log - 1, z)
                     } else {
                         basis.at(log, z)
                     }
