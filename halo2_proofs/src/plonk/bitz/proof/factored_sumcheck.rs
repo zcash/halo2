@@ -247,7 +247,6 @@ impl Layout {
             let at = exchange.grind()?;
             claim = claim.scale(at);
             claim.add_scaled(&masked[0], Fp::ONE - at.double());
-            crate::plonk::bitz::counters::fp_square();
             let mut power = at.square();
             for coefficient in &masked[1..] {
                 claim.add_scaled(coefficient, power - at);

@@ -434,7 +434,7 @@ impl BinaryCircuitBuilder {
 
     /// Allocate the word `a * b + d` and add the row `a * b = word + d`.
     ///
-    /// The product is in GF(2^128) = GF(2)[X] / (X^128 + X^7 + X^2 + X + 1),
+    /// The product is in GF(2^128) = GF(2)\[X\] / (X^128 + X^7 + X^2 + X + 1),
     /// the field of `binary_field.rs`. Bit `i` of a word is the coefficient
     /// of X^i. The row costs 128 witness bits and no bit gate.
     pub fn gf_mul_add(

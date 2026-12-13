@@ -1,4 +1,4 @@
-//! EXPERIMENT (Keccak GKR): one GKR for all Keccak-f[1600] permutations.
+//! EXPERIMENT (Keccak GKR): one GKR for all Keccak-f\[1600\] permutations.
 //!
 //! The protocol follows the design of the Keccak chain of MORPS
 //! (`docs/keccak-gkr.tex`, MIT, copyright 2026 Liam Eagen). The code is

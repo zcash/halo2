@@ -112,8 +112,6 @@ unstable-circuit-fixtures = []
 unstable-hinoki = ["dep:blake3", "dep:rand"]
 # EXPERIMENT (verifier prep): operation counters of the BitZ verifier.
 unstable-bitz-counters = ["unstable-hinoki"]
-# This one needs a patched `pasta_curves`. See `experiments/README.md`.
-unstable-bitz-counters-pallas = ["unstable-bitz-counters"]
 # EXPERIMENT (prover memory): the heap probe of `bitz/memprobe.rs`.
 unstable-bitz-memprobe = ["unstable-hinoki"]
 # Add flags for in-development features above this line.

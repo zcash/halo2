@@ -2,7 +2,7 @@
 //!
 //! The statement of `experiments/gfrows` with 2^k product rows and a
 //! number of AND gates. With `HALO2_BITZ_COUNT=1` (and the cargo feature
-//! `count` or `count-pallas`) each step runs one time and prints its counts.
+//! `count`) each step runs one time and prints its counts.
 
 use std::time::Instant;
 

@@ -44,7 +44,6 @@ pub(in crate::plonk::bitz::proof) fn core_target(
     let mut target = Fp::ZERO;
     for (claim, &constant) in claims.iter().zip(constants) {
         target += power * claim.sum + power * eta * (constant - claim.denominator);
-        crate::plonk::bitz::counters::fp_square();
         power *= eta.square();
     }
     let points = claims
@@ -84,7 +83,6 @@ pub(in crate::plonk::bitz::proof) fn settle(
             &point.point,
         )?;
         batch.lookups.push(constant);
-        crate::plonk::bitz::counters::fp_square();
         power *= eta.square();
     }
     Some(())

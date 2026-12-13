@@ -14,8 +14,6 @@ libc = "0.2"
 [features]
 # EXPERIMENT (verifier prep): operation counters of the verifier. See ../README.md.
 count = ["halo2_proofs/unstable-bitz-counters"]
-# This one needs the patched pasta_curves.
-count-pallas = ["count", "halo2_proofs/unstable-bitz-counters-pallas"]
 
 [profile.release]
 opt-level = 3

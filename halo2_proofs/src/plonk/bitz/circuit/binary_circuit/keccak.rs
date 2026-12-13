@@ -20,7 +20,7 @@ use super::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire, Wire};
 pub(crate) const STATE_BITS: usize = 1600;
 /// The number of lanes of a state.
 pub(crate) const LANES: usize = 25;
-/// The number of rounds of Keccak-f[1600].
+/// The number of rounds of Keccak-f\[1600\].
 pub(crate) const ROUNDS: usize = 24;
 /// The rate of SHA3-256 in bits.
 const SHA3_256_RATE: usize = 1088;
@@ -103,7 +103,7 @@ pub(crate) fn layers(input: &[u64; LANES]) -> ([[u64; LANES]; ROUNDS], [u64; LAN
     (states, state)
 }
 
-/// Apply Keccak-f[1600] to a state of 25 lanes. Lane `x + 5 * y` holds the
+/// Apply Keccak-f\[1600\] to a state of 25 lanes. Lane `x + 5 * y` holds the
 /// bits `64 * (x + 5 * y)` and up, the lowest bit first.
 pub fn keccak_f1600(state: &mut [u64; LANES]) {
     *state = layers(state).1;
@@ -262,14 +262,14 @@ impl Permutations {
 }
 
 impl BinaryCircuit {
-    /// Number of Keccak-f[1600] permutations.
+    /// Number of Keccak-f\[1600\] permutations.
     pub fn keccak_count(&self) -> usize {
         self.keccak.len()
     }
 }
 
 impl BinaryCircuitBuilder {
-    /// Number of Keccak-f[1600] permutations so far.
+    /// Number of Keccak-f\[1600\] permutations so far.
     pub fn keccak_count(&self) -> usize {
         self.counts().permutations()
     }

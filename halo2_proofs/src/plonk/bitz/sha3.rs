@@ -53,7 +53,7 @@ const MOVED: [usize; LANES] = {
 static PORTABLE: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("HALO2_BITZ_KECCAK_PORTABLE").is_some());
 
-/// Keccak-f[1600] in place, in plain Rust.
+/// Keccak-f\[1600\] in place, in plain Rust.
 fn permute_portable(state: &mut State) {
     for &constant in &ROUND_CONSTANTS {
         let mut parity = [0u64; 5];
@@ -78,7 +78,7 @@ fn permute_portable(state: &mut State) {
     }
 }
 
-/// Keccak-f[1600] on `2 * P` states, two in each NEON register, with the
+/// Keccak-f\[1600\] on `2 * P` states, two in each NEON register, with the
 /// SHA3 instructions (EOR3, RAX1, XAR, BCAX). The registers run side by side.
 #[cfg(all(
     target_arch = "aarch64",

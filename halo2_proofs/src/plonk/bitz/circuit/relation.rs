@@ -2469,12 +2469,17 @@ mod tests {
     fn gates_read_cells_in_place() {
         let mut cs = ConstraintSystem::default();
         let columns = [cs.advice_column(), cs.advice_column(), cs.advice_column()];
+        // The selector keeps the gate out of the blinded rows.
+        let selector = cs.selector();
         cs.create_gate("pack nibbles", |meta| {
+            let q = meta.query_selector(selector);
             let [lo, hi, word] =
                 columns.map(|column| meta.query_advice(column, crate::poly::Rotation::cur()));
-            vec![word - lo - hi * Fp::from(16)]
+            vec![q * (word - lo - hi * Fp::from(16))]
         });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly.enable_selector(|| "row 0", &selector, 0).unwrap();
+        let data = assembly.finish(cs);
         let mut builder = BinaryCircuit::builder();
         for column in 0..2 {
             let wires = (0..4).map(|_| builder.input().unwrap()).collect::<Vec<_>>();
@@ -2510,11 +2515,16 @@ mod tests {
     fn a_cell_that_is_narrower_than_its_binding_keeps_its_slot() {
         let mut cs = ConstraintSystem::default();
         let advice = cs.advice_column();
+        // The selector keeps the gate out of the blinded rows.
+        let selector = cs.selector();
         cs.create_gate("bit", |meta| {
+            let q = meta.query_selector(selector);
             let x = meta.query_advice(advice, crate::poly::Rotation::cur());
-            vec![x.clone() * (crate::plonk::Expression::Constant(Fp::ONE) - x)]
+            vec![q * x.clone() * (crate::plonk::Expression::Constant(Fp::ONE) - x)]
         });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly.enable_selector(|| "row 0", &selector, 0).unwrap();
+        let data = assembly.finish(cs);
         let [copy, in_place] = both_modes(&data, &bound_binary(4, (0, 0)));
         // The cell has one bit and the binding has four. The cell keeps
         // its slot of one bit, so the three high bits must be zero.

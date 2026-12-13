@@ -1,8 +1,8 @@
 //! Run: `keccakclaims <log2 permutations> <ladder> <chained: 0 or 1> <fold: 0 or 1>`.
 //!
 //! A statement of 2^k Keccak permutations. With `HALO2_BITZ_COUNT=1` (and
-//! the cargo feature `count` or `count-pallas`) each step runs one time
-//! and prints its counts.
+//! the cargo feature `count`) each step runs one time and prints its
+//! counts.
 
 use std::time::Instant;
 

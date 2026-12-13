@@ -440,9 +440,10 @@ fn the_proofs_and_folds_have_the_bytes_of_the_base() {
     hasher.update(pallas_fold.as_bytes());
     let digest = hasher.finalize().to_hex().to_string();
     eprintln!("PIN {digest}");
+    // Updated on 2026-12-13 for the upstream base `f8f290d6`: its layout changes changed the bytes.
     assert_eq!(
         digest,
-        "4afc78c33c414f899ba4f38da06e3caa9b30c1d6b60ffeb7618367e6b756482f"
+        "ba5c436fd05e5bf23a7e578b137fd248b25b56564b640015e266471428f50eac"
     );
 }
 
@@ -466,9 +467,10 @@ fn a_masked_proof_has_the_bytes_of_the_base() {
     assert!(proven.key.verify(&[&proven.instance], &proof));
     let digest = blake3::hash(&proof.to_bytes()).to_hex().to_string();
     eprintln!("PIN {digest}");
+    // Updated on 2026-12-13 for the upstream base `f8f290d6`: its layout changes changed the bytes.
     assert_eq!(
         digest,
-        "9eaeae54ab64b44c9d81c61caeb0b8a6b7b41274b1a625355ebd2cc073e43f94"
+        "dd91305a5481267e81df67142b76fb745a6116f257d4585c980629e77da8e69b"
     );
 }
 

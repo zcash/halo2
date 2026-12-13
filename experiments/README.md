@@ -74,17 +74,11 @@ GF(2^128) operations of one verification, by phase. The rules are at the top of
 `halo2_proofs/src/plonk/bitz/counters.rs`. Set `HALO2_BITZ_COUNT=1` to print the counts after each
 verification.
 
-The feature `unstable-bitz-counters-pallas` adds the Pallas field operations. It needs a patched
-`pasta_curves`:
-
-1. Copy the source of `pasta_curves` 0.6.4 from the cargo registry to a folder of your own.
-2. Apply `experiments/pasta_curves-0.6.4-opcount.patch` in that folder (`patch -p1`).
-3. Build with the patch on the command line. Then no manifest in this repository names the folder:
+For example:
 
 ```
 cd experiments/hashonly
-RUSTFLAGS='-C target-cpu=native' cargo +1.97.1 build --release --features count-pallas \
-  --config 'patch.crates-io.pasta_curves.path="/path/to/pasta_curves"'
+RUSTFLAGS='-C target-cpu=native' cargo +1.97.1 build --release --features count
 RAYON_NUM_THREADS=1 HALO2_BITZ_COUNT=1 target/release/hashonly 8 30 beep:6-8 > run.log
 python3 ../counts.py run.log
 ```
@@ -114,7 +108,7 @@ cd experiments/deferred && RUSTFLAGS='-C target-cpu=native' cargo +1.97.1 build 
 RAYON_NUM_THREADS=1 target/release/deferred 8 30 beep:6-8+noweights+gkrcoef+cap5+defer 2,8,32,64
 ```
 
-With the feature `count-pallas` (see above) and `HALO2_BITZ_COUNT=1`, each step runs one time and prints its
+With the feature `count` (see above) and `HALO2_BITZ_COUNT=1`, each step runs one time and prints its
 counts under its own label (`core`, `settle`, `fold`, `check_fold`, `settle_folded`).
 Run the tests with the split: `HALO2_BITZ_PREP=defer cargo +1.97.1 test -p halo2_proofs --features unstable-hinoki --release --lib bitz`.
 
@@ -149,7 +143,7 @@ RAYON_NUM_THREADS=1 target/release/outer runs=3 ladder=$L fold=0
 RAYON_NUM_THREADS=1 cargo +1.97.1 test --release -- --include-ignored --test-threads=1
 ```
 
-With the feature `count-pallas` and `HALO2_BITZ_COUNT=1`, each step prints its counts. The phase `gf_rows`
+With the feature `count` and `HALO2_BITZ_COUNT=1`, each step prints its counts. The phase `gf_rows`
 holds the row sumcheck and the row projection.
 
 ## Upstream's own benchmark on a halo2 tree
@@ -200,7 +194,7 @@ RAYON_NUM_THREADS=1 target/release/keccak_outer runs=3 inner=sha3 blocks=250 lad
 RAYON_NUM_THREADS=1 cargo +1.97.1 test --release -- --test-threads=1
 ```
 
-With the feature `count-pallas` and `HALO2_BITZ_COUNT=1`, each step prints its counts. The phase `keccak`
+With the feature `count` and `HALO2_BITZ_COUNT=1`, each step prints its counts. The phase `keccak`
 holds the rounds of the GKR (core) and the projection (settle). The phase `keccak_layers` holds the weights of
 the linear layer.
 

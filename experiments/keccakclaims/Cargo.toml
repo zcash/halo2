@@ -16,8 +16,6 @@ blake3 = "1.8"
 [features]
 # Operation counters of the native verifier. See ../README.md.
 count = ["halo2_proofs/unstable-bitz-counters"]
-# This one needs the patched pasta_curves.
-count-pallas = ["count", "halo2_proofs/unstable-bitz-counters-pallas"]
 
 [profile.release]
 opt-level = 3

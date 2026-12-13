@@ -207,7 +207,7 @@ pub struct BinaryCircuit {
     pub(crate) additions: Vec<word_additions::Addition>,
     /// EXPERIMENT (GF rows): the products of words in GF(2^128).
     pub(crate) gf_rows: gf::Rows,
-    /// EXPERIMENT (Keccak GKR): the Keccak-f[1600] permutations.
+    /// EXPERIMENT (Keccak GKR): the Keccak-f\[1600\] permutations.
     pub(crate) keccak: keccak::Permutations,
     /// EXPERIMENT (exponent rows): the powers of public bases.
     pub(crate) gf_exps: gf::exp::ExpRows,
@@ -539,7 +539,7 @@ impl CircuitCounts {
         self.gf_exps
     }
 
-    /// The Keccak-f[1600] permutations.
+    /// The Keccak-f\[1600\] permutations.
     pub fn permutations(&self) -> usize {
         self.permutations
     }

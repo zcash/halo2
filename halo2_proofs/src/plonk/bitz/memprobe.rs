@@ -16,7 +16,7 @@
 //! counts are requested bytes. They do not hold the loss of the system
 //! allocator, the stacks or the code.
 //!
-//! [`mark`] ends a stage. When the environment variable `HALO2_BITZ_MEM` is
+//! `mark` ends a stage. When the environment variable `HALO2_BITZ_MEM` is
 //! set, it prints one line: the live bytes at the entry of the stage, the
 //! peak inside the stage and the live bytes at its end, and the physical
 //! footprint of the process at the mark (macOS). Then the next stage starts.

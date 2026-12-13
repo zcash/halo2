@@ -14,11 +14,11 @@ use crate::plonk::bitz::{
 pub(super) mod closed;
 mod compact_mask;
 mod prep;
+/// EXPERIMENT (first recursion): the shape of an opening, for a circuit.
+pub(in crate::plonk::bitz) mod recursion_api;
 /// EXPERIMENT (review of the query bounds): the error of each round.
 #[cfg(test)]
 mod review;
-/// EXPERIMENT (first recursion): the shape of an opening, for a circuit.
-pub(in crate::plonk::bitz) mod recursion_api;
 mod witness_masking;
 #[cfg(test)]
 pub(in crate::plonk::bitz) use self::witness_masking::FIXED_SEED;

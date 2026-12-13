@@ -15,14 +15,6 @@
 //! - `gf_sq`: squarings in GF(2^128).
 //! - `gf_inv`: inversions in GF(2^128). The products and the squarings
 //!   inside an inversion are in `gf_inv_ops`, not in `gf_mul` or `gf_sq`.
-//! - `fp_mul`, `fp_sq`, `fp_inv`: the same for the Pallas base field. These
-//!   need the feature `unstable-bitz-counters-pallas` and a patched
-//!   `pasta_curves` (see `experiments/README.md`). The patch counts the `*`
-//!   operators, `Field::square`, the steps of `pow_vartime` and the
-//!   inversions. The inherent `Fp::square` is a `const fn` and cannot count,
-//!   so each of its five callers in the verifier calls `fp_square` here. A
-//!   change of representation (bytes or integers to `Fp` and back) is not a
-//!   multiplication in these counts.
 //! - `hash_*`: calls of the BLAKE3 compression function, by purpose.
 //! - `fq_mul`: products in the Akita base field (the prime `2^64 - 59`). A
 //!   product in the quadratic extension is three of them. A product of an
@@ -126,7 +118,7 @@ pub(super) enum Hash {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
     /// A call that absorbs a message.
-    Absorbs = 12,
+    Absorbs = 9,
     /// The bytes of the absorbed messages, without frames.
     AbsorbBytes,
     /// A call that draws challenge bytes.
@@ -162,14 +154,11 @@ mod enabled {
         (Phase::GfExp, "gf_exp"),
         (Phase::AkitaBits, "akita_bits"),
     ];
-    const KINDS: [&str; 21] = [
+    const KINDS: [&str; 18] = [
         "gf_mul",
         "gf_sq",
         "gf_inv",
         "gf_inv_ops",
-        "fp_mul",
-        "fp_sq",
-        "fp_inv",
         "hash_transcript",
         "hash_grinding",
         "hash_leaf",
@@ -189,11 +178,10 @@ mod enabled {
     const GF_SQ: usize = 1;
     const GF_INV: usize = 2;
     const GF_INV_OPS: usize = 3;
-    const FP: usize = 4;
-    const HASH: usize = 7;
-    const FQ_MUL: usize = 18;
-    const PRIME_MUL: usize = 19;
-    const PRIME_TESTS: usize = 20;
+    const HASH: usize = 4;
+    const FQ_MUL: usize = 15;
+    const PRIME_MUL: usize = 16;
+    const PRIME_TESTS: usize = 17;
 
     static COUNTS: [[AtomicU64; KINDS.len()]; PHASES.len()] =
         [const { [const { AtomicU64::new(0) }; KINDS.len()] }; PHASES.len()];
@@ -210,28 +198,10 @@ mod enabled {
             println!("bitz_io {event}");
         }
     }
-    static PALLAS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     #[inline(always)]
     fn add(kind: usize, count: u64) {
         COUNTS[PHASE.load(Relaxed)][kind].fetch_add(count, Relaxed);
-    }
-
-    #[cfg(feature = "unstable-bitz-counters-pallas")]
-    fn pallas_totals() -> [u64; 3] {
-        pasta_curves::opcount::fp()
-    }
-
-    #[cfg(not(feature = "unstable-bitz-counters-pallas"))]
-    fn pallas_totals() -> [u64; 3] {
-        [0; 3]
-    }
-
-    /// Give the Pallas operations since the last call to the current phase.
-    fn flush_pallas() {
-        for ((last, total), kind) in PALLAS.iter().zip(pallas_totals()).zip(FP..) {
-            add(kind, total - last.swap(total, Relaxed));
-        }
     }
 
     /// Restores the phase of the caller when it goes out of scope.
@@ -239,14 +209,12 @@ mod enabled {
 
     impl Drop for Scope {
         fn drop(&mut self) {
-            flush_pallas();
             PHASE.store(self.0, Relaxed);
         }
     }
 
     /// Count in `phase` until the result goes out of scope.
     pub(in crate::plonk::bitz) fn enter(phase: Phase) -> Scope {
-        flush_pallas();
         Scope(PHASE.swap(phase as usize, Relaxed))
     }
 
@@ -279,15 +247,6 @@ mod enabled {
             GF_SQ
         };
         add(kind, 1);
-    }
-
-    /// Count one call of the inherent `Fp::square`. That function is a
-    /// `const fn`, so the patched `pasta_curves` cannot count it.
-    #[inline(always)]
-    pub(in crate::plonk::bitz) fn fp_square() {
-        if cfg!(feature = "unstable-bitz-counters-pallas") {
-            add(FP + 1, 1);
-        }
     }
 
     /// EXPERIMENT (upstream merge 3): products in the Akita base field.
@@ -404,7 +363,6 @@ mod enabled {
 
     /// Clear the counters at the start of a verification.
     pub(in crate::plonk::bitz) fn start() {
-        flush_pallas();
         for kind in COUNTS.iter().flatten() {
             kind.store(0, Relaxed);
         }
@@ -420,7 +378,6 @@ mod enabled {
 
     /// EXPERIMENT (deferred claims): print the counters of the step `label`.
     pub(in crate::plonk::bitz) fn report(label: &str, accepted: bool) {
-        flush_pallas();
         PHASE.store(Phase::Constants as usize, Relaxed);
         if std::env::var_os("HALO2_BITZ_COUNT").is_none() {
             return;
@@ -507,9 +464,6 @@ mod disabled {
 
     #[inline(always)]
     pub(in crate::plonk::bitz) fn gf_square() {}
-
-    #[inline(always)]
-    pub(in crate::plonk::bitz) fn fp_square() {}
 
     #[inline(always)]
     pub(in crate::plonk::bitz) fn fq_mul(_: u64) {}

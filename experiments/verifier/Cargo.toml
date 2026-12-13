@@ -24,8 +24,6 @@ memprobe = ["halo2_proofs/unstable-bitz-memprobe"]
 # EXPERIMENT (engineering pass): the global allocator of the binaries.
 mimalloc = ["dep:mimalloc"]
 jemalloc = ["dep:tikv-jemallocator"]
-# This one needs the patched pasta_curves.
-count-pallas = ["count", "halo2_proofs/unstable-bitz-counters-pallas"]
 
 [profile.release]
 opt-level = 3
