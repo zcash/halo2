@@ -110,7 +110,7 @@ impl Policy {
         }
     }
 
-    /// Select the experimental compact profile and check that its mask
+    /// Select the compact masking profile and check that its mask
     /// budget covers the number of disclosed linear functions.
     pub(in crate::plonk::bitz) fn new_compact(
         packed_log: usize,

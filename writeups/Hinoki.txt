@@ -1,0 +1,378 @@
+Hinoki
+Hinoki is a hash-based, multivariate sumcheck prover built with
+BitZ PCS and BEEP.
+
+1 Proof at a glance
+Let Fp be the Pallas base field, with p a 255-bit prime, q = 264 − 59 the fp64 prime, and
+
+B = F2128 the binary field.
+
+Pallas handles the circuit equations. The bit sumcheck runs over Fq2 , and the packed wit‐
+
+ness is committed and opened over B .
+
+Stage                     What the verifier carries forward
+Commit                    A Merkle root and two binding evaluations of the packed message.
+
+Check the circuit         A masked Pallas claim, bounded bridge sums, and the terminal claim of the
+                          fp64 bit sumcheck.
+
+Bridge fields             GKR reduces the integer folds, prime fingerprints, and fp64 recomposition to a
+                          binary claim on witness and pad bits.
+
+Switch to packed words The binary hash claim joins the GKR claim. A binary sumcheck and ring switch‐
+                          ing give ∑i qi Mi = t over B .
+
+Authenticate              BEEP checks the packed claim against the witness root.
+
+Interactive protocol flow diagram
+
+2 Key generation and witness synthesis
+Key generation runs the circuit’s configure and a static synthesis pass to assemble its lay‐
+out. Hinoki compiles the PLONKish layout into a Relation with Pallas equations, products
+of expressions, lookup checks, public input bindings, and a recipe for deriving witness
+slots. The compiler resolves copies through shared cells. The compiled key is reusable
+across proofs and binds the layout to the transcript.
+
+A slot Slot { bit, width } gives the starting bit index u and the width w of a value in the
+witness. The corresponding Pallas value is ∑w−1
+                                              k=0
+                                                  2k bu+k . For instance, the bits (1, 1, 0, 1) in
+
+increasing index order encode 11. The equations refer to values decoded from these slots.
+
+For each proof, Halo 2 runs synthesis and retains the advice cells that the compiled rela‐
+tion reads. Hinoki evaluates the witness recipe, packs the derived values and binary trace
+into one bit array, and pads it to the grid selected by the key. Advice collection
+
+                                                                                                      1/7
+3 Packing and commitment
+Write ba ∈ {0, 1} for the bit at Boolean address a ∈ {0, 1}m . For a field T used in the proof,
+
+its multilinear extension is
+                                                                                                                            m−1
+                                                                                               eqT (x, a) = ∏ {
+                                                                                                                1 − xk                                               if ak = 0
+                    WT (x) =               ∑ ba eqT (x, a),                                                                                                                    .
+
+                                                                                                                                                                     if ak = 1
+
+                                         a∈{0,1}m                                                           k=0
+                                                                                                                xk
+
+The prover packs each group of 128 bits into one element of B . With βj the binary basis
+
+                                                     127
+element at bit position j , the packed word is Mi = ∑j=0 b128i+j βj . The prover adds its com‐
+
+mitted pads and masks the message before encoding.
+
+The prover interleaves the message into L lanes. Each lane holds a polynomial in the ad‐
+ditive FFT basis, which the encoder evaluates on the expanded domain. At rate ρ, a mes‐
+sage of N words yields Nρ field symbols in ρL
+                                           N
+
+                                              rows. BLAKE3 hashes each row into a
+
+Merkle leaf and the prover sends the root R0 .
+
+The root and opening profile, including the compact mixer seed when present, determine
+two evaluation points. The prover sends both evaluations in the encoder basis. These
+claims enter the transcript before the circuit challenges and are authenticated by BEEP.
+They help pin the candidate message in the list-decoding analysis. Witness binding
+
+4 Circuit checks
+4.1 Pallas circuit reduction
+The verifier batches the Pallas equations with transcript challenges. A multiplication con‐
+straint xy = z contributes the product xy and a linear term −z . The gate sumcheck re‐
+duces batched products to evaluations of their factors. The split Sinsemilla lookup is low‐
+ered to factored Pallas equations. Native Hinoki uses LogUp-GKR for recognized indexed
+lookups. Pallas gate masking also covers the lookup messages. Lookup lowering
+
+The reduction leaves a claim about a weighted sum of witness-slot values. The native
+Pallas bit sumcheck projects the slot weights to bit positions and reduces ∑a K(a) ba to
+
+K(r) v with v = Wp (r). The clear bit sumcheck sends v . The masked bit sumcheck carries
+
+mask corrections into the opening. Pallas bit sumcheck
+
+4.2 Masked fp64 bit sumcheck
+Recovery runs the bit sumcheck in Fq2 . To relate it to the Pallas claim, the prover repre‐
+
+sents each Pallas slot weight wi and the value xi in that slot by their 20-bit digits. Write
+
+Db = 220 and let wi,h and xi,l denote the digits. The coefficient at each power of Db is a
+
+bounded integer sum. Key generation caps each sum at 63 bits, below the fp64 modulus.
+
+                                   Sk = ∑ ∑ wi,h xi,l ,
+                                                                                              ∑ wi xi = ∑ Dbk Sk
+                                                                                                                                                          in Fp .
+
+                                                   i       h+l=k                                    i                           k
+
+Hinoki · protocol                                                                                                                                                                              2/7
+The prover sends the 25 bridge sums Sk XORed with committed pads. The verifier absorbs
+
+the masked sums and derives coefficients in Fq2 to batch them. The bit sumcheck reduces
+
+that batched claim to a weighted evaluation of the bit table at an extension-field point,
+with corrections for the committed pads. The round messages are additively masked.
+
+The two ends of the reduction give the opening different checks. The bridge sums have
+to reconstruct the Pallas claim. The extension-field terminal claim has to match the bits
+under the witness commitment. The verifier rejects sums above the cap. Masked bit sumcheck
+
+4.3 Binary hash checks
+The application supplies binary gates and binds bit intervals to Halo 2 cells at key genera‐
+tion. The Pallas circuit recomputes the note commitment coordinate cmx and uses the
+note’s rho . The binary circuit hashes cmx || rho and follows the supplied BLAKE3 Merkle
+path. It also checks the delegated BLAKE2b calls. The circuit constrains the computed
+root to the public anchor for a nonzero input. The note-tree anchor and the witness com‐
+mitment R0 authenticate different objects. Recovery hash bindings
+
+The native layout checks the bindings with Pallas equalities. Recovery’s separated layout
+checks the hash bytes bit for bit against the canonical Pallas encodings in the binary
+opening. Selected wrapping word additions use Pallas equations. The binary-only columns
+share the witness commitment and skip arithmetic bit sumcheck and row-fold work. A bit‐
+wise comparison with the Pallas modulus keeps each 255-bit binding canonical.
+
+Recovery runs the masked binary gate sumcheck after arithmetic GKR and batches both
+claims before ring switching. Separated layout · Shared opening
+
+5 Integer folds, fingerprints, and GKR
+Arrange the witness bits as a table bi,j and split the sumcheck point into row and column
+
+coordinates. The interpolation weights ai and cj come from the binary addresses of row i
+
+and column j . The witness evaluation has the form ∑j cj ∑i ai bi,j . The bits in each column
+
+select which row weights to add. With 17 row coordinates, the all-zero row has weight
+∏16
+  k=0 (1 − rrow,k ) in every column.
+
+5.1 Native digits and fp64 coordinates
+The native opening lifts each Pallas row weight ai to its canonical integer and splits it into
+
+three digits in radix D = 286 . For each column j and digit position k , the fold is
+sj,k = ∑i di,k bi,j . With 217 rows and 32 columns there are 96 sums, each below 2103 . The ver‐
+
+ifier receives clear sums or, with private folds, sums XORed with committed pads. Private
+folds check recomposition in Pallas with auxiliary products.
+
+                                v = ∑ cj (sj,0 + D sj,1 + D2 sj,2 ).
+
+                                      j
+
+Hinoki · protocol                                                                                         3/7
+The fp64 opening lifts the two base-field coordinates of ai instead. It forms one sum per
+
+coordinate for each arithmetic column. The prover sends these row folds XORed with
+committed pads. These sums come from the evaluation point. The bridge sums Sk came
+
+from the slot and weight digits before the bit sumcheck.
+
+5.2 Prime fingerprints and product checks
+Recombining the bridge sums gives the claimed Pallas weighted sum, including the cor‐
+rections for the Pallas masks. The prover lifts that congruence to a bounded integer
+equality of the form U − V = kp, where p is the Pallas modulus and k is the quotient. It
+binds the masked quotient. The transcript then samples three distinct 64-bit primes. A
+false residual must vanish modulo all three to pass. The prover sends a masked quotient
+per prime and one for each fp64 coordinate congruence. The latter two check the fp64
+endpoint using row folds, column weights, and pad corrections. Pallas bridge
+
+Let g generate B × , of order 2128 − 1. The clear form of a row fold check is
+
+                                                                 g sj,k = ∏(1 + (g di,k − 1) bi,j ).
+
+                                                                                      i
+
+The bounds keep the integer exponent below the group order. Recovery uses committed
+pad factors for the masked row sums and auxiliary product trees for the bridge congru‐
+ences. GKR batches the roots and uses sumcheck to move from parent products to child
+evaluations. The leaf factors are affine in bits, so the endpoint is a binary weighted sum
+over witness and pad bits. fp64 opening and GKR
+
+6 Binary sumcheck and ring switching
+The verifier batches the GKR leaf claim with the binary hash claim. A binary opening sum‐
+check reduces this weighted sum to an evaluation of the unpacked bits at a point z over
+B , with mask corrections.
+Split z into the seven coordinates for a bit within a word and the remaining word-address
+coordinates. Let ei be the word interpolation weight and ℓj the bit interpolation weight.
+
+Define the F2 -linear map L(Mi ) = ∑j ℓj b128i+j . The unmasked evaluation is u = ∑i ei L(Mi ).
+
+Write ei = ∑k βk ei,k with binary ei,k . The clear opening sends 128 slices sk = ∑i ei,k Mi . Each
+
+slice is the XOR of the words selected by one bit of the word weights. The verifier can
+check u = ∑k βk L(sk ) and form one packed claim with fresh coefficients γk .
+
+                                            t = ∑ γk sk ,
+                                                                                   qi = ∑ γk ei,k ,
+                                                                                                                  ∑ qi Mi = t.
+
+                                                 k                                                k                       i
+
+For the Recovery circuit, the slices stay local. Trace packing sends 128 trace-zero values
+encoding the claim bits and masked with committed seeds, then a blinded seed combina‐
+tion. The verifier checks the traces. One packed claim covers the witness, pads, seeds,
+and two blinding words. Ring switching
+
+Hinoki · protocol                                                                                                                                                                 4/7
+7 BEEP authentication
+BEEP batches the packed claim with the two initial binding evaluations. For a fold chal‐
+lenge x, the witness pair (M0 , M1 ) becomes (1 − x)M0 + xM1 . The weights fold at the same
+
+challenge. The verifier derives the linear coefficient of h from the requirement that
+h(0) + h(1) equals the current inner product, then carries forward h(x).
+1.    Intermediate commitment. After the first group of folds, the prover encodes the
+      smaller message and sends a Merkle root and binding evaluations. The verifier au‐
+      thenticates sampled rows from the prior codeword and folds their lanes. Those ex‐
+      pected evaluations join the next packed claim.
+2.    Final message. After the second group of folds, the prover sends the remaining field
+      elements. The verifier computes the final inner product and checks the folds at sam‐
+      pled positions under the intermediate root.
+
+The opening also batches DEEP evaluations to constrain the folded messages against the
+committed codewords. The verifier checks Fiat–Shamir challenges, proof-of-work mes‐
+sages, and Merkle multiproofs. The public target t is the inner product authenticated un‐
+der R0 . BEEP §4.2 · Opening
+
+8 Sizes and parameter choices
+The Recovery benchmark uses a padded 222 -bit grid with 216 rows and 64 bit columns. Of
+those columns, 44 pass through the arithmetic opening. The commitment domain has
+32,768 packed words. Recovery profile
+
+Message                           Packed words   Code rate           Codeword symbols   Row queries
+Initial                                32,768           1
+                                                        64
+
+                                                                          2,097,152             37
+
+After first 16× fold                    2,048           1
+                                                       256
+                                                                           524,288             28
+
+After second 8× fold                     256           —                          —             —
+
+A lower code rate expands the encoding and can reduce the number of queried rows at
+the same modeled error target. The benchmark uses 18-bit query grinding. The final 256
+words occupy 4 KiB. Each final-level query transmits seven words. The verifier recon‐
+structs the lane with the first nonzero fold weight. A first-level query carries 16 words. A
+16× second fold on the same grid would send 128 final words and 15 words per final
+query. Merkle proofs and fold messages also contribute to the proof size.
+
+The verifier folds a dense vector of weights with one entry per packed word. Its opening
+work includes a linear pass over those weights, and the final message scales with the size
+of the table for this fold schedule. FRI’s proximity test uses repeated folding with polylog‐
+arithmic verifier work in the committed codeword size. The full circuit verifier also pro‐
+cesses the compiled relation.
+
+Hinoki · protocol                                                                              5/7
+9 Application circuits and reported performance
+The standard Orchard Action’s variable-base multiplication uses the Halo 2 affine double-
+and-add gadget. Its incomplete rounds use the Eisenträger–Lauter–Montgomery two-
+slope formula for 2A + P , eliding the intermediate y coordinate of A + P . The final rounds
+use complete addition. Recovery’s [ivk] gd uses incomplete ELM steps in the main loop and
+
+complete operations at the boundaries. Its fixed-base multiplications, including Sinsemilla
+blinding, use four-bit windows and complete addition in the last offset-correcting window.
+
+The reported measurements use Orchard 9d2d658f and Halo 2 0af33e3f. The benchmark
+reuses a key. Synthesis measures advice generation. Proving includes binary witness
+preparation and serialization. Peak memory footprint is sampled during proving.
+BENCHMARKS · M3 PRO, SINGLE-THREADED
+                                                    Prove (with Synthesis + Decode +     Proof Peak memory
+Circuit             Pallas backend   Synthesis Zero-Knowledge)       prove     verify    bytes     footprint
+Recovery JoinSplit Portable              16.3 ms       0.335 s     0.351 s    87 ms     62,894     191 MiB
+
+Recovery JoinSplit ARM64 assembly 13.8 ms              0.330 s     0.343 s    86 ms     63,054     241 MiB
+
+Halo 2 benchmarks · Orchard benchmarks
+
+10 Zero knowledge
+Hinoki and Longfellow both mask sumcheck messages with additive pads, commit to pads
+alongside the witness, and salt their Merkle leaves. Salting randomizes the leaf hashes
+separately from the transcript masks. Longfellow pads the Ligero rows and proves con‐
+straints on the padded transcript. Hinoki uses committed multiplication triples for
+masked products and batches the resulting checks into the BitZ and BEEP opening. A sac‐
+rificed triple checks each one, alone or in a batch. Longfellow §4 · §5 · §6.5 · Hinoki masks
+
+For the Recovery circuit, Pallas and fp64 sumchecks use additive masks. Committed bit
+pads mask bridge sums, row folds, and quotients. Binary gates, GKR, and ring switching
+carry pad corrections. The BEEP commitment uses the compact mask with 2,048 random
+pad words in a 32,768-word domain and salted Merkle leaves. The earlier dense profile
+paired each word with a random partner through the first fold.
+Dense BEEP mask · Compact BEEP mask
+
+BitZ’s reported instantiation in §7.3 omits zero knowledge. BEEP §4.2 adapts Zook’s fold‐
+ing and code switching without its zero-knowledge layer. Earlier fixed-challenge rank ex‐
+periments exercised selected BEEP disclosures. Hinoki’s masks require a joint hiding ar‐
+gument for the sampled rows, DEEP evaluations, final message, and earlier transcript.
+The compact mixer reuses pads across packed words. The bridge-sum pads enter both the
+Pallas fingerprints and the fp64 terminal check. A rank argument for BEEP’s linear disclo‐
+sures must bound the probability of bad mixer seeds and challenges. Zero knowledge for
+the Recovery circuit with the compact mask remains open. BitZ §7.3 · BEEP §4.2
+
+Hinoki · protocol                                                                                       6/7
+11 Security
+Hinoki is an experimental backend behind unstable-hinoki . The prototype has hash-based
+polynomial commitments and openings without an ECDLP assumption. The parameter
+analysis uses BEEP Theorem 4.6 and list-decoding cutoffs inside the Johnson radius. The
+agreement thresholds are the square root of the code rate plus slacks of 1/16,384 and
+1/1,024 for the first and second stages, respectively. BitZ’s reported 128-bit instantiation
+uses unique decoding. The raw query bounds give 111.03 and 111.50 bits. Summing the
+two error bounds after crediting 18 bits of work per query stage gives about 128.24 bits
+in the work model. Other rounds use up to 17 bits of proof of work. The three prime fin‐
+gerprints give about 168 bits for a fixed nonzero residual. Coefficients are reduced mod‐
+ulo the Pallas modulus first, so the residual fits in 280 bits and at most four such primes
+divide it. A composed analysis still needs to establish round-by-round soundness, end-to-
+end classical security in the random-oracle model, and zero knowledge.
+Halo 2 PR 1021 · BEEP Theorem 4.6
+
+References
+▸ Remco Bloemen, Albert Garreta, Marcin Kostrzewa, Shreyas Londhe, Lev Soukhanov, and John
+   Wu. BitZ: proofs and commitments in arbitrary rings through binary fields. Cryptology ePrint
+   Archive, 2026/2141. November 2026 revision
+▸ Remco Bloemen and Albert Garreta. BEEP: IOPPs from List Decoding with Better Elimination of
+   Pretenders. Cryptology ePrint Archive, 2026/2930. November 2026 revision
+▸ Eli Ben-Sasson, Iddo Bentov, Yoni Horesh, and Michael Riabzev. Fast Reed–Solomon Interactive
+   Oracle Proofs of Proximity. ICALP 2018. Paper
+▸ Matteo Frigo and abhi shelat. Longfellow ZK. Internet-Draft. Draft
+▸ Matteo Frigo and abhi shelat. Sumcheck bit packing. Cryptology ePrint Archive, 2026/2770. Paper
+
+Hinoki · protocol                                                                                 7/7
+
+Source links
+
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/PIOP.md
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/beep.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/circuit/relation.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof/bit_sumcheck.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof/fp64_bit_sumcheck.rs
+https://github.com/zcash/orchard/blob/ironwood-recovery/src/circuit/recovery/proof/binary.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/circuit/relation/separated_binary.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/fp64_opening.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/ring_switch.rs
+https://github.com/zcash/orchard/blob/ironwood-recovery/src/circuit/recovery/proof.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/proof/masked_pallas.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/beep/witness_masking.rs
+https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/bitz/pcs/beep/compact_mask.rs
+
+Paper links
+
+BitZ PCS  https://opencryptology.org/2026/2141/versions/20261128T184948Z.pdf
+BEEP  https://opencryptology.org/2026/2930/versions/20261128T184421Z.pdf
+GKR  https://guyrothblum.wordpress.com/wp-content/uploads/2014/11/gkr08.pdf
+LogUp-GKR  https://opencryptology.org/2023/1284
+Ring switching  https://opencryptology.org/2024/504
+Sumcheck bit packing  https://opencryptology.org/2026/2770
+BEEP §4.2  https://opencryptology.org/2026/2930/versions/20261128T184421Z.pdf#page=22
+FRI  https://doi.org/10.4230/LIPIcs.ICALP.2018.14
+Longfellow ZK  https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-longfellow-00
+BitZ §7.3  https://opencryptology.org/2026/2141/versions/20261128T184948Z.pdf#page=65
+Zook  https://opencryptology.org/2026/391
+BEEP Theorem 4.6  https://opencryptology.org/2026/2930/versions/20261128T184421Z.pdf#page=23
+BitZ proximity parameter  https://opencryptology.org/2026/2141/versions/20261128T184948Z.pdf#page=35
