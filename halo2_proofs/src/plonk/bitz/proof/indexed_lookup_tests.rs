@@ -198,7 +198,7 @@ fn check_mixed_lookups(ladder: &str, shared: bool) {
             let relation =
                 Relation::compile_binary(&data, None, BinaryCircuit::default(), false, Some(128))
                     .unwrap();
-            Key::from_relation(relation, b"test circuit", profile, true).unwrap()
+            Key::from_relation(relation, b"test circuit", profile, None).unwrap()
         } else {
             Key::from_circuit(11, circuit, b"test circuit", profile).unwrap()
         }

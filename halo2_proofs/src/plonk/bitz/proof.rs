@@ -40,8 +40,9 @@ use self::{
 use crate::plonk::bitz::{
     circuit::relation::{linear_value, Product, Relation, Value},
     pcs::{
-        integer_folds::digits, masked_pallas_folds, ArithmeticClaim, BinaryMasks, Binding,
-        CommittedWitness, MaskedCircuit, Opening, PairedProof, Policy, Root, RowExponents, Shape,
+        fp64_opening, integer_folds::digits, masked_pallas_folds, ArithmeticClaim, BinaryMasks,
+        Binding, CommittedWitness, MaskedCircuit, Opening, PairedProof, Policy, Root, RowExponents,
+        Shape,
     },
     transcript::Blake3Transcript,
     BinaryCircuit, InstanceShape,
@@ -58,6 +59,8 @@ pub struct Key {
     digest: [u8; 32],
     shape: Shape,
     beep: Policy,
+    // Conversion to fp64 can change the opening grid and BEEP message length.
+    requested_final_log: usize,
     binary_masks: Option<BinaryMasks>,
 }
 
@@ -199,7 +202,7 @@ impl Key {
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
         let relation =
             Relation::compile_with_binary(&data, instance_shape, binary, eliminate_linear_advice)?;
-        Self::from_relation(relation, domain, profile, true)
+        Self::from_relation(relation, domain, profile, None)
     }
 
     fn compile_circuit<C: Circuit<Fp>>(
@@ -213,10 +216,11 @@ impl Key {
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
         let relation = Relation::compile(&data, instance_shape)?;
-        Self::from_relation(relation, domain, profile, true)
+        Self::from_relation(relation, domain, profile, None)
     }
 
-    /// Return the digest of the compiled circuit relation.
+    /// Return the digest of the compiled circuit relation, including the
+    /// accepted public input lengths and any declared value bounds.
     pub fn circuit_digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -230,35 +234,39 @@ impl Key {
         relation: Relation,
         domain: &'static [u8],
         profile: OpeningProfile<'_>,
-        build_pallas_chunks: bool,
+        fp64: Option<fp64_opening::Layout>,
     ) -> Result<Self, String> {
-        let log = arity(relation.bits).max(20);
-        let (shape, beep, binary_masks) = Self::opening_profile(log, &relation, profile)?;
+        let (shape, beep, binary_masks) = Self::opening_profile(&relation, profile, fp64)?;
+        Self::check_final_log(profile.final_log, &beep)?;
         let digest = relation_digest(&relation);
         let factored = relation
             .factored
             .then(|| factored_sumcheck::Layout::new(&relation));
-        let chunks = build_pallas_chunks.then(|| BitChunks::new(&relation, shape.log_bits()));
+        let chunks = fp64
+            .is_none()
+            .then(|| BitChunks::new(&relation, shape.log_bits()));
         let advice_selection =
             AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
-        println!(
-            "native relation equations={} linear_terms={} products={} slots={} packed_bits={} padded_bits={}",
-            relation.equations.len(),
-            relation
-                .equations
-                .iter()
-                .map(|e| e.linear.len())
-                .sum::<usize>(),
-            relation.products.len(),
-            relation.slots.len(),
-            relation.bits,
-            1usize << log,
-        );
-        if let Some(layout) = &factored {
+        if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
             println!(
-                "Pallas factored sumcheck degree={} rounds={} terminal_values={}",
-                layout.degree, layout.rounds, layout.terminals,
+                "native relation equations={} linear_terms={} products={} slots={} packed_bits={} padded_bits={}",
+                relation.equations.len(),
+                relation
+                    .equations
+                    .iter()
+                    .map(|e| e.linear.len())
+                    .sum::<usize>(),
+                relation.products.len(),
+                relation.slots.len(),
+                relation.bits,
+                1usize << shape.log_bits(),
             );
+            if let Some(layout) = &factored {
+                println!(
+                    "Pallas factored sumcheck degree={} rounds={} terminal_values={}",
+                    layout.degree, layout.rounds, layout.terminals,
+                );
+            }
         }
         Ok(Self {
             relation,
@@ -269,55 +277,78 @@ impl Key {
             digest,
             shape,
             beep,
+            requested_final_log: profile.final_log,
             binary_masks,
         })
     }
 
     /// Select a new opening profile for the compiled relation.
     pub fn select_opening_profile(&mut self, profile: OpeningProfile<'_>) -> Result<(), String> {
-        let log = arity(self.relation.bits).max(20);
-        let (shape, beep, binary_masks) = Self::opening_profile(log, &self.relation, profile)?;
+        let (shape, beep, binary_masks) = Self::opening_profile(&self.relation, profile, None)?;
+        Self::check_final_log(profile.final_log, &beep)?;
         if shape.log_bits() != self.shape.log_bits() {
             self.chunks = Some(BitChunks::new(&self.relation, shape.log_bits()));
         }
         self.shape = shape;
         self.beep = beep;
+        self.requested_final_log = profile.final_log;
         self.binary_masks = binary_masks;
         Ok(())
     }
 
-    fn opening_profile(
-        log: usize,
-        relation: &Relation,
-        profile: OpeningProfile<'_>,
-    ) -> Result<(Shape, Policy, Option<BinaryMasks>), String> {
-        let compact_rates = profile.ladder.strip_prefix("beep-mask-pallas-compact:");
-        let pallas_arithmetic = (compact_rates.is_some()
-            || profile.ladder.starts_with("beep-mask-pallas:"))
-        .then(|| masked_pallas::Layout::new(relation));
-        let pallas_bits =
-            pallas_arithmetic.is_some() || profile.ladder.starts_with("beep-mask-pallas-bits:");
-        let private_folds = pallas_bits || profile.ladder.starts_with("beep-mask-folds:");
-        let witness_bits = relation.bits;
+    fn check_final_log(requested: usize, policy: &Policy) -> Result<(), &'static str> {
+        if requested != 0 && policy.final_log() != requested {
+            return Err("invalid BEEP final message length");
+        }
+        Ok(())
+    }
+
+    fn witness_shape(bits: usize, profile: OpeningProfile<'_>) -> Result<Shape, &'static str> {
+        let log = arity(bits).max(20);
         let log_rows = profile
             .row_log
             .unwrap_or_else(|| (log.div_ceil(2).max(16) + 2).min(log - 1));
         let log_columns = log
             .checked_sub(log_rows)
             .ok_or("row log exceeds witness arity")?;
-        let shape = Shape::new(log_rows, log_columns).ok_or("invalid BitZ witness shape")?;
-        let private = if private_folds {
-            Some(
-                masked_pallas_folds::Layout::new(
-                    shape,
-                    witness_bits,
-                    pallas_bits,
-                    pallas_arithmetic,
-                )
-                .ok_or("invalid padded BitZ opening shape")?,
-            )
+        Shape::new(log_rows, log_columns).ok_or("invalid BitZ witness shape")
+    }
+
+    fn opening_profile(
+        relation: &Relation,
+        profile: OpeningProfile<'_>,
+        fp64: Option<fp64_opening::Layout>,
+    ) -> Result<(Shape, Policy, Option<BinaryMasks>), String> {
+        let compact_rates = profile.ladder.strip_prefix("beep-mask-pallas-compact:");
+        let witness_bits = relation.bits;
+        // The fp64 bridge already sized its pads and may have widened the grid.
+        // Only the arithmetic prefix needs the bridge's private column sums.
+        let (shape, private) = if let Some(opening) = fp64 {
+            if compact_rates.is_none() {
+                return Err("fp64 requires the compact masked BEEP schedule".into());
+            }
+            (opening.shape, None)
         } else {
-            None
+            let shape = Self::witness_shape(witness_bits, profile)?;
+            let pallas_arithmetic = (compact_rates.is_some()
+                || profile.ladder.starts_with("beep-mask-pallas:"))
+            .then(|| masked_pallas::Layout::new(relation));
+            let pallas_bits =
+                pallas_arithmetic.is_some() || profile.ladder.starts_with("beep-mask-pallas-bits:");
+            let private = if pallas_bits || profile.ladder.starts_with("beep-mask-folds:") {
+                Some(
+                    masked_pallas_folds::Layout::new(
+                        shape,
+                        witness_bits,
+                        pallas_bits,
+                        pallas_arithmetic,
+                    )
+                    .ok_or("invalid padded BitZ opening shape")?,
+                )
+            } else {
+                None
+            };
+            (shape, private)
         };
         let (rates, active_words, binary_masks) = if let Some(rates) = compact_rates
             .or_else(|| profile.ladder.strip_prefix("beep-mask-pallas:"))
@@ -328,7 +359,9 @@ impl Key {
             let circuit_arity =
                 (relation.binary.bits != 0).then(|| arity(relation.binary.products.len()));
             let mut layout = BinaryMasks::new(witness_bits, shape, true, circuit_arity);
-            if let Some(private) = private {
+            if let Some(opening) = fp64 {
+                layout = layout.with_fp64(opening);
+            } else if let Some(private) = private {
                 layout = layout.with_private_folds(private, shape);
             }
             (rates, Some(layout.committed_words()), Some(layout))
@@ -393,8 +426,12 @@ impl Key {
             )
         }
         .ok_or("invalid BEEP parameters")?;
-        if profile.final_log != 0 && policy.final_log() != profile.final_log {
-            return Err("invalid BEEP final message length".into());
+        // Only the masked binary sumcheck applies the separated addresses and
+        // checks the cell bindings as bit equalities in the opening.
+        if relation.separated_binary.is_some()
+            && !binary_masks.is_some_and(BinaryMasks::masks_circuit)
+        {
+            return Err("separated binary layout requires a masked binary circuit".into());
         }
         Ok((shape, policy, binary_masks))
     }
@@ -1047,6 +1084,11 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
     }
     if let Some(instance_shape) = &relation.instance_shape {
         instance_shape.bind(&mut h);
+    } else if relation.instance_columns != 0 {
+        // The number of usable rows depends on the original queries, even
+        // those eliminated when specializing an always-disabled gate.
+        h.update(b"BitZ instance row limit v1");
+        number(&mut h, relation.usable_rows_end);
     }
     if relation.binary.bits != 0 {
         h.update(b"binary circuit placement v1");
@@ -1208,6 +1250,86 @@ mod tests {
                     Ok(())
                 },
             )
+        }
+    }
+
+    /// Each public cell is constrained only by a range check that the packed
+    /// witness discharges through its slot width.
+    struct PublicRangeCircuit(Fp);
+
+    #[derive(Clone)]
+    struct PublicRangeConfig {
+        advice: Column<Advice>,
+        public: Column<Instance>,
+        table: crate::plonk::TableColumn,
+        bit: Selector,
+        lookup: Selector,
+    }
+
+    impl Circuit<Fp> for PublicRangeCircuit {
+        type Config = PublicRangeConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self(Fp::ZERO)
+        }
+
+        fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let config = PublicRangeConfig {
+                advice: cs.advice_column(),
+                public: cs.instance_column(),
+                table: cs.lookup_table_column(),
+                bit: cs.selector(),
+                lookup: cs.complex_selector(),
+            };
+            cs.enable_equality(config.advice);
+            cs.enable_equality(config.public);
+            cs.create_gate("public bit", |meta| {
+                let q = meta.query_selector(config.bit);
+                let p = meta.query_instance(config.public, Rotation::cur());
+                [q * p.clone() * (Expression::Constant(Fp::ONE) - p)]
+            });
+            cs.lookup(|meta| {
+                let q = meta.query_selector(config.lookup);
+                let a = meta.query_advice(config.advice, Rotation::cur());
+                vec![(q * a, config.table)]
+            });
+            config
+        }
+
+        fn synthesize(
+            &self,
+            config: PublicRangeConfig,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            layouter.assign_table(
+                || "two-bit range",
+                |mut table| {
+                    for value in 0..4 {
+                        table.assign_cell(
+                            || "range value",
+                            config.table,
+                            value,
+                            || CircuitValue::known(Fp::from(value as u64)),
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let copied = layouter.assign_region(
+                || "public range checks",
+                |mut region| {
+                    config.bit.enable(&mut region, 0)?;
+                    config.lookup.enable(&mut region, 1)?;
+                    region.assign_advice(
+                        || "copied public input",
+                        config.advice,
+                        1,
+                        || CircuitValue::known(self.0),
+                    )
+                },
+            )?;
+            layouter.constrain_instance(copied.cell(), config.public, 1)
         }
     }
 
@@ -1418,11 +1540,85 @@ mod tests {
         let longer = [column[0], column[1], column[2], column[3], Fp::ZERO];
         assert!(unshaped.accepts_instance(&[&column[..3]]));
         assert!(unshaped.accepts_instance(&[&longer]));
+        // As in Halo 2, public inputs cannot extend past the usable rows.
+        let usable = unshaped.relation.usable_rows_end;
+        assert!(usable < unshaped.relation.rows);
+        assert!(unshaped.accepts_instance(&[&vec![Fp::ZERO; usable]]));
+        assert!(!unshaped.accepts_instance(&[&vec![Fp::ZERO; usable + 1]]));
         for instance in [&[&column[..3]][..], &[&longer[..]][..], &[][..]] {
             assert!(!key.accepts_instance(instance));
             assert!(key.prove_circuit(&circuit, instance).is_err());
             assert!(!key.verify(instance, &proof));
         }
+    }
+
+    #[test]
+    fn range_checks_bind_public_cells_without_other_readers() {
+        let circuit = PublicRangeCircuit(Fp::from(3));
+        let profile = OpeningProfile {
+            ladder: "beep:6-8",
+            row_log: None,
+            recursive_k: 3,
+            query_grinding: 0,
+            final_log: 0,
+        };
+        let keys = [
+            Key::from_circuit(4, &circuit, b"test circuit", profile).unwrap(),
+            Key::from_circuit_with_linear_advice_elimination(
+                4,
+                &circuit,
+                b"test circuit",
+                None,
+                BinaryCircuit::default(),
+                profile,
+            )
+            .unwrap(),
+        ];
+        let column = [Fp::ONE, Fp::from(3)];
+        let instance: &[&[Fp]] = &[&column];
+        for key in &keys {
+            // The gate and the lookup each leave one public cell with no other
+            // reader. Both still need a slot and an instance equation.
+            assert_eq!(key.relation.public.len(), 2);
+            let proof = key.prove_circuit(&circuit, instance).unwrap();
+            assert!(key.verify(instance, &proof));
+
+            for invalid in [[Fp::from(2), column[1]], [column[0], Fp::from(4)]] {
+                let instance: &[&[Fp]] = &[&invalid];
+                assert!(key
+                    .prove_circuit(&PublicRangeCircuit(invalid[1]), instance)
+                    .is_err());
+                assert!(!key.verify(instance, &proof));
+            }
+        }
+    }
+
+    #[test]
+    fn unshaped_digest_binds_the_usable_instance_rows() {
+        use crate::plonk::keygen::assembly::Assembly;
+
+        // Extra rotations in a disabled gate change the blinding rows but
+        // produce no additional equations.
+        let compile = |rotations: i32| {
+            let mut cs = ConstraintSystem::default();
+            cs.instance_column();
+            let a = cs.advice_column();
+            let off = cs.selector();
+            cs.create_gate("disabled", |m| {
+                let q = m.query_selector(off);
+                (0..rotations)
+                    .map(|i| q.clone() * m.query_advice(a, Rotation(i)))
+                    .collect::<Vec<_>>()
+            });
+            let data = Assembly::new(4, &cs).unwrap().finish(cs);
+            Relation::compile(&data, None).unwrap()
+        };
+        let longer = compile(1);
+        let shorter = compile(6);
+        let column = vec![Fp::ZERO; longer.usable_rows_end];
+        assert!(longer.accepts_instance(&[&column]));
+        assert!(!shorter.accepts_instance(&[&column]));
+        assert_ne!(relation_digest(&longer), relation_digest(&shorter));
     }
 
     #[test]
@@ -1447,6 +1643,13 @@ mod tests {
             );
         }
         let unshaped = Key::from_circuit(4, &circuit, b"test circuit", profile).unwrap();
+        // A declared column may fill the usable rows but not the rows after them.
+        let usable = unshaped.relation.usable_rows_end;
+        for (len, accepted) in [(usable, true), (usable + 1, false)] {
+            let shape = InstanceShape::new([vec![Field; len]]);
+            let key = Key::from_circuit_with_shape(4, &circuit, b"test circuit", shape, profile);
+            assert_eq!(key.is_ok(), accepted);
+        }
         let field = Key::from_circuit_with_shape(
             4,
             &circuit,
