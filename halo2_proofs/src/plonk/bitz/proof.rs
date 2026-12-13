@@ -67,7 +67,8 @@ pub struct OpeningProfile<'a> {
     /// `beep-mask-folds:` also masks the exact integer-fold sums.
     /// `beep-mask-pallas-bits:` also masks the Pallas bit sumcheck and its
     /// witness evaluation. `beep-mask-pallas:` adds masking to the Pallas
-    /// gate and lookup reductions.
+    /// gate and lookup reductions. `beep-mask-pallas-compact:` uses the
+    /// experimental lane-aware mask for the BEEP commitment.
     pub ladder: &'a str,
     /// Base-two logarithm of the witness grid's row count.
     pub row_log: Option<usize>,
@@ -157,10 +158,40 @@ impl Key {
         binary: BinaryCircuit,
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
+        Self::compile_binary_circuit(k, circuit, domain, instance_shape, binary, false, profile)
+    }
+
+    /// Compile a shared witness, eliminating eligible linear advice definitions.
+    ///
+    /// Private full-width cells that can be reconstructed by a linear equation
+    /// can be substituted into other gates. Lookups, public cells, and binary
+    /// bindings retain their original cells. Both parties must use the same
+    /// compilation mode because this changes the relation and its digest.
+    pub fn from_circuit_with_linear_advice_elimination<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        Self::compile_binary_circuit(k, circuit, domain, instance_shape, binary, true, profile)
+    }
+
+    fn compile_binary_circuit<C: Circuit<Fp>>(
+        k: u32,
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
-        let relation = Relation::compile_with_binary(&data, instance_shape, binary)?;
+        let relation =
+            Relation::compile_with_binary(&data, instance_shape, binary, eliminate_linear_advice)?;
         Self::from_relation(relation, domain, profile)
     }
 
@@ -252,10 +283,10 @@ impl Key {
         relation: &Relation,
         profile: OpeningProfile<'_>,
     ) -> Result<(Shape, Policy, Option<BinaryMasks>), String> {
-        let pallas_arithmetic = profile
-            .ladder
-            .starts_with("beep-mask-pallas:")
-            .then(|| masked_pallas::Layout::new(relation));
+        let compact_rates = profile.ladder.strip_prefix("beep-mask-pallas-compact:");
+        let pallas_arithmetic = (compact_rates.is_some()
+            || profile.ladder.starts_with("beep-mask-pallas:"))
+        .then(|| masked_pallas::Layout::new(relation));
         let pallas_bits =
             pallas_arithmetic.is_some() || profile.ladder.starts_with("beep-mask-pallas-bits:");
         let private_folds = pallas_bits || profile.ladder.starts_with("beep-mask-folds:");
@@ -275,9 +306,8 @@ impl Key {
         } else {
             None
         };
-        let (rates, active_words, binary_masks) = if let Some(rates) = profile
-            .ladder
-            .strip_prefix("beep-mask-pallas:")
+        let (rates, active_words, binary_masks) = if let Some(rates) = compact_rates
+            .or_else(|| profile.ladder.strip_prefix("beep-mask-pallas:"))
             .or_else(|| profile.ladder.strip_prefix("beep-mask-pallas-bits:"))
             .or_else(|| profile.ladder.strip_prefix("beep-mask-folds:"))
             .or_else(|| profile.ladder.strip_prefix("beep-mask-gkr:"))
@@ -316,13 +346,24 @@ impl Key {
             .map_or(shape, private_folds::Layout::opening_shape)
             .log_packed_len();
         let second_fold_log = profile.recursive_k;
-        let policy = Policy::new(
-            packed_log,
-            [first, second],
-            profile.query_grinding,
-            second_fold_log,
-            active_words,
-        )
+        let rates = [first, second];
+        let policy = if compact_rates.is_some() {
+            Policy::new_compact(
+                packed_log,
+                rates,
+                profile.query_grinding,
+                second_fold_log,
+                active_words.ok_or("missing compact mask layout")?,
+            )
+        } else {
+            Policy::new(
+                packed_log,
+                rates,
+                profile.query_grinding,
+                second_fold_log,
+                active_words,
+            )
+        }
         .ok_or("invalid BEEP parameters")?;
         if profile.final_log != 0 && policy.final_log() != profile.final_log {
             return Err("invalid BEEP final message length".into());
@@ -470,11 +511,14 @@ impl Key {
             let (proof, claim) = self.prove_clear_pallas(&values, &mut batch, &mut transcript)?;
             (PallasProof::Clear(proof), claim, claim, Vec::new())
         };
-        let weights = self.chunks.word_weights(&batch.words);
+        drop(values);
+        let bit_weights = self.chunks.word_weights(&batch.words);
+        drop(batch);
         let bit_masks = padded.as_ref().map_or(&[][..], |p| p.bit_masks());
         let (bits, point, [weight, evaluation]) =
             self.chunks
-                .prove(&weights, &witness, claim, &mut transcript, bit_masks)?;
+                .prove(&bit_weights, &witness, claim, &mut transcript, bit_masks)?;
+        drop(bit_weights);
         stage("bit sumcheck");
         let (value, scale, pallas_masks, evaluation) = if self.masks_pallas_bits() {
             let (value, mut masks) = bit_sumcheck::masked_claim(&bits, &point, initial);
@@ -788,7 +832,7 @@ impl Key {
         if self.masks_pallas_arithmetic().is_some() {
             transcript.absorb_slice(b"masked Pallas gate and lookup reductions v1");
         }
-        transcript.absorb_slice(binding);
+        binding.absorb(&mut transcript);
         transcript
     }
 
@@ -1226,6 +1270,27 @@ mod tests {
         };
         fields[0] ^= 1;
         assert!(!key.verify(instance, &decoded));
+    }
+
+    #[test]
+    fn compact_beep_round_trips_and_binds_the_mixer_seed() {
+        let circuit = StaticCircuit;
+        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
+        let instance: &[&[Fp]] = &[&column];
+        let profile = OpeningProfile {
+            ladder: "beep-mask-pallas-compact:6-7",
+            row_log: Some(16),
+            recursive_k: 4,
+            query_grinding: 0,
+            final_log: 0,
+        };
+        let key = Key::from_circuit(4, &circuit, b"compact BEEP test", profile).unwrap();
+        let bytes = key.prove_circuit(&circuit, instance).unwrap().to_bytes();
+        let mut proof = Proof::from_bytes(&key, &bytes).unwrap();
+        assert_eq!(proof.to_bytes(), bytes);
+        assert!(key.verify(instance, &proof));
+        proof.witness_binding.mixer_seed.as_mut().unwrap()[0] ^= 1;
+        assert!(!key.verify(instance, &proof));
     }
 
     #[test]

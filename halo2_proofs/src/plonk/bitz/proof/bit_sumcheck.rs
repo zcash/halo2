@@ -116,6 +116,21 @@ impl BitChunks {
             .into_par_iter()
             .zip(coefficients)
             .map(|(&(word, _, _), &weight)| {
+                if word.width == 1 {
+                    let bit = witness.bit(word.bit);
+                    let adjacent = witness.bit(word.bit ^ 1);
+                    let constant = if word.bit.is_multiple_of(2) && bit {
+                        weight
+                    } else {
+                        Fp::ZERO
+                    };
+                    let quadratic = match (bit, adjacent) {
+                        (true, false) => weight,
+                        (false, true) => -weight,
+                        _ => Fp::ZERO,
+                    };
+                    return [constant, quadratic];
+                }
                 let value = witness.read(word);
                 let adjacent = swapped.read(word);
                 let even = if word.bit.is_multiple_of(2) {
@@ -144,6 +159,20 @@ impl BitChunks {
             .into_par_iter()
             .zip(coefficients)
             .map(|(&(word, _, _), &coefficient)| {
+                if word.width == 1 {
+                    let bits = witness.read(WordShape {
+                        bit: word.bit & !(pair_width - 1),
+                        width: pair_width as u8,
+                    });
+                    let left = fold.value(bits & ((1 << width) - 1));
+                    let right = fold.value(bits >> width);
+                    let weight = coefficient * fold.interval[word.bit & (width - 1)][1];
+                    return if word.bit & width == 0 {
+                        [weight * left, weight * (left - right)]
+                    } else {
+                        [Fp::ZERO, weight * (right - left)]
+                    };
+                }
                 let end = word.bit + usize::from(word.width);
                 let first = word.bit / pair_width;
                 let last = (end - 1) / pair_width;

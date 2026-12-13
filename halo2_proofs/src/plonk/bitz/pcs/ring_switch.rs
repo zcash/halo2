@@ -130,14 +130,31 @@ fn bit_sumcheck(
         terms, mut target, ..
     } = claim;
     let (mut rows, columns): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
-    let mut combined = witness.map(|witness| {
+    let initial = witness.map(|witness| {
         columns
             .iter()
-            .map(|weights| combine_columns(shape, weights, witness))
+            .map(|weights| RowWitness::new(shape, weights, witness))
             .collect::<Vec<_>>()
     });
+    let coefficients = initial.as_ref().map(|tables| {
+        tables
+            .iter()
+            .zip(&rows)
+            .map(|(table, weights)| table.round(weights))
+            .fold([F::ZERO; 2], sum_pair)
+    });
     let mut point = Vec::with_capacity(shape.log_bits());
-
+    let challenge = message_round(exchange, coefficients, masks, 0, &mut target)?;
+    point.push(challenge);
+    for weights in &mut rows {
+        bind(weights, challenge);
+    }
+    let mut combined = initial.map(|tables| {
+        tables
+            .into_iter()
+            .map(|table| table.fold(challenge))
+            .collect::<Vec<_>>()
+    });
     while rows[0].len() > 1 {
         let coefficients = combined.as_ref().map(|tables| {
             tables
@@ -223,6 +240,74 @@ fn bind(values: &mut Vec<F>, x: F) {
     values.truncate(values.len() / 2);
 }
 
+/// A term with a single nonzero column weight can evaluate the first row
+/// round on witness bits and allocate only the folded column.
+enum RowWitness<'a> {
+    Packed { words: &'a [u64], coefficient: F },
+    Dense(Vec<F>),
+}
+
+impl<'a> RowWitness<'a> {
+    fn new(shape: Shape, weights: &[F], witness: &'a Packed) -> Self {
+        let mut columns = weights.iter().enumerate().filter(|&(_, &w)| w != F::ZERO);
+        if let Some((column, &coefficient)) = columns.next() {
+            if columns.next().is_none() {
+                let words = shape.rows() / u64::BITS as usize;
+                return Self::Packed {
+                    words: &witness.words[column * words..(column + 1) * words],
+                    coefficient,
+                };
+            }
+        }
+        Self::Dense(combine_columns(shape, weights, witness))
+    }
+
+    fn round(&self, weights: &[F]) -> [F; 2] {
+        match self {
+            Self::Dense(values) => round(values, weights),
+            Self::Packed { words, coefficient } => {
+                let select = |weight: F, bits: u64| {
+                    F::from_bits(weight.bits() & 0u128.wrapping_sub(u128::from(bits & 1)))
+                };
+                let mut endpoint = F::ZERO;
+                let mut quadratic = F::ZERO;
+                for (&bits, weights) in words.iter().zip(weights.chunks_exact(u64::BITS as usize)) {
+                    let mut bits = bits;
+                    for pair in weights.chunks_exact(2) {
+                        endpoint += select(pair[0], bits);
+                        quadratic += select(pair[0] + pair[1], bits ^ (bits >> 1));
+                        bits >>= 2;
+                    }
+                }
+                [endpoint * *coefficient, quadratic * *coefficient]
+            }
+        }
+    }
+
+    fn fold(self, at: F) -> Vec<F> {
+        match self {
+            Self::Dense(mut values) => {
+                bind(&mut values, at);
+                values
+            }
+            Self::Packed { words, coefficient } => {
+                let high = at * coefficient;
+                let table = [F::ZERO, coefficient + high, high, coefficient];
+                let pairs = u64::BITS as usize / 2;
+                let mut values = Vec::with_capacity(words.len() * pairs);
+                for &word in words {
+                    let mut bits = word;
+                    for _ in 0..pairs {
+                        values.push(table[(bits & 3) as usize]);
+                        bits >>= 2;
+                    }
+                }
+                values
+            }
+        }
+    }
+}
+
 fn combine_columns(shape: Shape, weights: &[F], witness: &Packed) -> Vec<F> {
     let mut values = vec![F::ZERO; shape.rows()];
     let words = shape.rows() / 64;
@@ -303,6 +388,29 @@ fn set_bits(mut bits: u128) -> impl Iterator<Item = usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_column_round_matches_dense() {
+        let shape = Shape::new(7, 2).unwrap();
+        let mut witness = Packed::new(1 << shape.log_bits());
+        for (i, word) in witness.words.iter_mut().enumerate() {
+            *word = (i as u64 + 17).wrapping_mul(0xa2b6_0434_7e5a_a946);
+        }
+        let weights: Vec<_> = (0..shape.rows())
+            .map(|i| F::from_bits((i as u128 + 1) * 0x8185_c027))
+            .collect();
+        for col in 0..shape.columns() {
+            let mut columns = vec![F::ZERO; shape.columns()];
+            columns[col] = F::from_bits((col as u128 + 1) * 0x2a7b);
+            let mut dense = combine_columns(shape, &columns, &witness);
+            let packed = RowWitness::new(shape, &columns, &witness);
+            assert!(matches!(packed, RowWitness::Packed { .. }));
+            assert_eq!(packed.round(&weights), round(&dense, &weights));
+            let challenge = F::from_bits(0x7753_39ea);
+            bind(&mut dense, challenge);
+            assert_eq!(packed.fold(challenge), dense);
+        }
+    }
 
     #[test]
     fn mask_rounds_match_the_sum_over_the_boolean_tail() {
