@@ -13,6 +13,9 @@ sequenceDiagram
     Note over P,V: Derive circuit challenges with Fiat-Shamir
     P->>V: Pallas gate, lookup, and bit sumcheck messages
     Note right of V: Check claimed Pallas evaluation
+    opt Key includes a binary circuit
+        P->>V: Binary gate sumcheck messages
+    end
     P->>V: Integer folds and GKR product checks
     P->>V: Binary sumcheck and ring-switch slice claims
     P->>V: BEEP fold messages, authenticated rows, final message
@@ -52,6 +55,20 @@ when both the complete tuple sets and declared key positions match. Unkeyed
 lookups, other declarations, and other tables keep their existing membership checks.
 
 [Circuit proof and verifier](proof.rs) · [Bit sumcheck](proof/bit_sumcheck.rs) · [Indexed lookup reduction](proof/lookup.rs)
+
+</details>
+
+<details>
+<summary>Optional binary circuit</summary>
+
+At key generation the application specifies binary gates and binds groups of bits to
+Halo2 cells. The prover supplies the private binary inputs, not the gates or bindings.
+A Pallas equality checks each binding against a view of the committed bits. A separate
+sumcheck checks the binary gates and reduces their terminal evaluations to a claim on
+those same bits. The verifier combines that claim with the GKR claim in the shared
+opening; it does not accept an independently committed binary witness.
+
+[Binary circuit](circuit/binary.rs) · [Binary sumcheck](proof/binary.rs)
 
 </details>
 

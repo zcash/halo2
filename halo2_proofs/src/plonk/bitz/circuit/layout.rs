@@ -198,6 +198,7 @@ pub struct Layout {
     pub rows: usize,
     pub active: usize,
     pub advice_len: usize,
+    aliases: Vec<Atom>,
 }
 
 impl Layout {
@@ -212,8 +213,19 @@ impl Layout {
         if instance.is_some_and(|shape| !shape.fits(cs.num_instance_columns, rows)) {
             return Err("unexpected instance layout");
         }
-        let advice_len = cs.num_advice_columns * rows;
-        let cell_count = advice_len + cs.num_instance_columns * rows;
+        if rows == 0 || active > rows {
+            return Err("invalid layout rows");
+        }
+        let advice_len = cs
+            .num_advice_columns
+            .checked_mul(rows)
+            .ok_or("layout too large")?;
+        let cell_count = cs
+            .num_instance_columns
+            .checked_mul(rows)
+            .and_then(|count| advice_len.checked_add(count))
+            .filter(|&count| count <= Cell::MAX as usize)
+            .ok_or("layout too large")?;
         let field = |kind: Any, index: usize, row: usize| match kind {
             Any::Advice => Atom::Cell((index * rows + row) as Cell),
             Any::Instance => Atom::Cell((advice_len + index * rows + row) as Cell),
@@ -221,7 +233,27 @@ impl Layout {
         };
         let mut aliases: Vec<_> = (0..cell_count).map(|i| Atom::Cell(i as Cell)).collect();
         let copy_columns = cs.permutation.get_columns();
-        let mut seen = vec![false; copy_columns.len() * rows];
+        if perm.len() != copy_columns.len()
+            || perm.iter().any(|mapping| mapping.len() != rows)
+            || copy_columns.iter().any(|column| {
+                column.index()
+                    >= match column.column_type() {
+                        Any::Advice => cs.num_advice_columns,
+                        Any::Instance => cs.num_instance_columns,
+                        Any::Fixed => data.fixed.len(),
+                    }
+            })
+            || data.fixed.iter().any(|column| column.len() != rows)
+        {
+            return Err("invalid copy layout");
+        }
+        let mut seen = vec![
+            false;
+            copy_columns
+                .len()
+                .checked_mul(rows)
+                .ok_or("layout too large")?
+        ];
         let mut gates = Vec::new();
         for (column, mapping) in perm.iter().enumerate() {
             for (row, &target) in mapping.iter().enumerate() {
@@ -235,7 +267,10 @@ impl Layout {
                 let mut constant = None;
                 loop {
                     let (column, row) = current;
-                    if std::mem::replace(&mut seen[column * rows + row], true) || row >= active {
+                    if column >= copy_columns.len()
+                        || row >= active
+                        || std::mem::replace(&mut seen[column * rows + row], true)
+                    {
                         return Err("invalid active copy cycle");
                     }
                     let copy_column = copy_columns[column];
@@ -383,7 +418,6 @@ impl Layout {
                 }
             }
         }
-        propagate_narrow_words(&gates, &mut widths);
         Ok(Self {
             gates,
             lookups,
@@ -391,7 +425,39 @@ impl Layout {
             rows,
             active,
             advice_len,
+            aliases,
         })
+    }
+
+    /// Resolve an active advice address through the same aliases as gate queries.
+    pub(crate) fn resolve(&self, (column, row): CellAddress) -> Result<Atom, &'static str> {
+        if column >= self.advice_len / self.rows || row >= self.active {
+            return Err("binary binding outside active advice");
+        }
+        self.aliases
+            .get(column * self.rows + row)
+            .copied()
+            .ok_or("invalid binary binding")
+    }
+
+    pub(crate) fn bound(&mut self, atom: Atom, width: usize) -> Result<(), &'static str> {
+        if width == 0 || width > Fp::NUM_BITS as usize {
+            return Err("invalid binary binding width");
+        }
+        match atom {
+            Atom::Cell(cell) => {
+                self.widths[cell as usize] = self.widths[cell as usize].min(width as u8)
+            }
+            Atom::Const(value) if usize::from(bits(value)) > width => {
+                return Err("binary binding constant exceeds its width");
+            }
+            Atom::Const(_) => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn propagate_widths(&mut self) {
+        propagate_narrow_words(&self.gates, &mut self.widths);
     }
 }
 
