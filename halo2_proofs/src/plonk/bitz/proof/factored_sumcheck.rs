@@ -6,21 +6,15 @@ mod lookup_selection;
 
 use std::ops::Range;
 
-use ff::{Field, PrimeField};
+use ff::Field;
 use pasta_curves::pallas::Base as Fp;
 
 use super::{
     masked_pallas::{Affine, Exchange},
-    proof_encoding::take,
-    sumcheck::{
-        absorb, arity, check_work, dot_round, eq_table, fold, grind, sample, SumcheckField,
-    },
+    sumcheck::{arity, dot_round, eq_table, fold},
     Batch,
 };
-use crate::plonk::bitz::{
-    circuit::relation::{linear_value, BitProduct, Relation, SELECTION_LOG},
-    transcript::Blake3Transcript,
-};
+use crate::plonk::bitz::circuit::relation::{linear_value, BitProduct, Relation, SELECTION_LOG};
 
 struct Group {
     terms: Range<usize>,
@@ -34,11 +28,6 @@ pub(super) struct Layout {
     pub(super) rounds: usize,
     pub(super) terminals: usize,
     selections: usize,
-}
-
-pub(super) struct Proof {
-    rounds: Vec<(Vec<Fp>, u64)>,
-    values: Vec<Fp>,
 }
 
 fn bit_product_groups(products: &[BitProduct]) -> impl Iterator<Item = &[BitProduct]> {
@@ -193,37 +182,6 @@ impl Layout {
         ProverTables { gates, selections }
     }
 
-    pub(super) fn prove(
-        &self,
-        relation: &Relation,
-        batch: &Batch,
-        witness: &[Fp],
-        mut claim: Fp,
-        transcript: &mut Blake3Transcript,
-    ) -> Result<(Proof, Vec<Fp>), &'static str> {
-        let mut groups = self.tables(relation, batch, witness);
-
-        let mut rounds = Vec::with_capacity(self.rounds);
-        let mut point = Vec::with_capacity(self.rounds);
-        for _ in 0..self.rounds {
-            let coefficients = groups.coefficients(self.degree);
-            coefficients.iter().for_each(|&c| absorb(transcript, c));
-            let nonce = grind(transcript);
-            let at = sample(transcript);
-            claim = eval_round(claim, &coefficients, at);
-            rounds.push((coefficients, nonce));
-            point.push(at);
-            groups.fold(at);
-        }
-
-        let values = groups.values();
-        let proof = Proof { rounds, values };
-        if self.terminal(&proof, transcript) != claim {
-            return Err("batched Pallas gate constraints fail");
-        }
-        Ok((proof, point))
-    }
-
     pub(super) fn reduce_masked(
         &self,
         relation: &Relation,
@@ -274,62 +232,6 @@ impl Layout {
         terminal.add_scaled(&claim, -Fp::ONE);
         exchange.constrain(terminal);
         Some((point, factors))
-    }
-
-    pub(super) fn verify(
-        &self,
-        proof: &Proof,
-        mut claim: Fp,
-        transcript: &mut Blake3Transcript,
-    ) -> Option<Vec<Fp>> {
-        if proof.rounds.len() != self.rounds || proof.values.len() != self.terminals {
-            return None;
-        }
-        let mut point = Vec::with_capacity(self.rounds);
-        for (coefficients, nonce) in &proof.rounds {
-            if coefficients.len() != self.degree {
-                return None;
-            }
-            coefficients.iter().for_each(|&c| absorb(transcript, c));
-            check_work(transcript, *nonce)?;
-            let at = sample(transcript);
-            claim = eval_round(claim, coefficients, at);
-            point.push(at);
-        }
-        (self.terminal(proof, transcript) == claim).then_some(point)
-    }
-
-    fn terminal(&self, proof: &Proof, transcript: &mut Blake3Transcript) -> Fp {
-        let mut claim = Fp::ZERO;
-        let mut values = proof.values.as_slice();
-        for degree in self.degrees() {
-            let (factors, rest) = values.split_at(degree);
-            let mut product = Fp::ONE;
-            for &factor in factors {
-                absorb(transcript, factor);
-                product *= factor;
-            }
-            claim += product;
-            values = rest;
-        }
-        claim
-    }
-
-    /// Each group's factors are linear in the same committed witness.
-    /// Batch their terminal evaluations into the existing bit sumcheck.
-    pub(super) fn project(
-        &self,
-        proof: &Proof,
-        relation: &Relation,
-        point: &[Fp],
-        eta: Fp,
-        batch: &mut Batch,
-    ) -> Fp {
-        let mut claim = Fp::ZERO;
-        self.project_factors(relation, point, eta, batch, |i, weight| {
-            claim += proof.values[i] * weight
-        });
-        claim
     }
 
     pub(super) fn project_factors(
@@ -390,35 +292,6 @@ impl Layout {
             .map(|group| group.degree)
             .chain(std::iter::repeat_n(3, self.selections))
     }
-
-    pub(super) fn read(&self, bytes: &mut &[u8]) -> Option<Proof> {
-        let rounds = (0..self.rounds)
-            .map(|_| {
-                let coefficients = (0..self.degree)
-                    .map(|_| Fp::decode(bytes))
-                    .collect::<Option<_>>()?;
-                Some((coefficients, u64::from_le_bytes(take(bytes)?)))
-            })
-            .collect::<Option<_>>()?;
-        let values = (0..self.terminals)
-            .map(|_| Fp::decode(bytes))
-            .collect::<Option<_>>()?;
-        Some(Proof { rounds, values })
-    }
-}
-
-impl Proof {
-    pub(super) fn write(&self, bytes: &mut Vec<u8>) {
-        for (coefficients, nonce) in &self.rounds {
-            for coefficient in coefficients {
-                bytes.extend_from_slice(&coefficient.to_repr());
-            }
-            bytes.extend_from_slice(&nonce.to_le_bytes());
-        }
-        for value in &self.values {
-            bytes.extend_from_slice(&value.to_repr());
-        }
-    }
 }
 
 /// Add the coefficients of sum_i product_j (a_ji + (b_ji-a_ji) X).
@@ -452,6 +325,7 @@ fn add_coefficients(tables: &[Vec<Fp>], coefficients: &mut [Fp]) {
 }
 
 /// Recover the linear coefficient from h(0) + h(1) = claim.
+#[cfg(test)]
 fn eval_round(claim: Fp, coefficients: &[Fp], at: Fp) -> Fp {
     let (constant, higher) = coefficients.split_first().unwrap();
     let linear = claim - *constant - constant - higher.iter().sum::<Fp>();

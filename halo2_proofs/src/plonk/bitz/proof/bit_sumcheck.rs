@@ -1,16 +1,16 @@
-//! Packed witness bit sumcheck kernels for the Pallas and fp64 proofs.
+//! Packed witness bit sumcheck kernels for the fp64 proof.
 
-use ff::{Field, PrimeField};
+#[cfg(test)]
+use ff::PrimeField;
 use maybe_rayon::prelude::*;
+#[cfg(test)]
 use pasta_curves::pallas::Base as Fp;
 
-use super::sumcheck::{
-    eq_table, eval_round, prove_dot_with, prove_round, Round, Sumcheck, SumcheckField,
-};
+use super::sumcheck::{eq_table, eval_round, prove_dot_with, prove_round, Sumcheck, SumcheckField};
 use crate::{
     multicore::TheBestReduce,
     plonk::bitz::{
-        circuit::relation::{Packed, Relation, WordShape},
+        circuit::relation::{Packed, WordShape},
         fp64_field::Fq2,
         transcript::Blake3Transcript,
     },
@@ -25,42 +25,13 @@ const MAX_PACKED_ROUNDS: usize = 5;
 /// folded tables in independent chunks.
 pub(super) struct BitChunks {
     words: Vec<WordShape>,
-    pallas_bases: Vec<(usize, Fp)>,
     order: Vec<u32>,
     offsets: Vec<std::ops::Range<usize>>,
     log: usize,
 }
 
 impl BitChunks {
-    pub(super) fn new(relation: &Relation, log: usize) -> Self {
-        let radix = Fp::from_u128(1u128 << u64::BITS);
-        let mut words = Vec::new();
-        let mut pallas_bases = Vec::new();
-        for (slot, span) in relation.slots.iter().enumerate() {
-            let mut basis = Fp::ONE;
-            for word in span.words() {
-                words.push(word);
-                pallas_bases.push((slot, basis));
-                basis *= radix;
-            }
-        }
-        Self::from_words(words, pallas_bases, relation.bits, log)
-    }
-
     pub(super) fn from_intervals(words: Vec<WordShape>, bits: usize, log: usize) -> Self {
-        Self::from_words(words, Vec::new(), bits, log)
-    }
-
-    pub(super) fn intervals(&self) -> &[WordShape] {
-        &self.words
-    }
-
-    fn from_words(
-        words: Vec<WordShape>,
-        pallas_bases: Vec<(usize, Fp)>,
-        bits: usize,
-        log: usize,
-    ) -> Self {
         let live = bits.max(1 + (1 << (log - 1)));
         let mut order: Vec<_> = (0..words.len() as u32).collect();
         #[cfg(feature = "multicore")]
@@ -79,51 +50,14 @@ impl BitChunks {
             .collect();
         Self {
             words,
-            pallas_bases,
             order,
             offsets,
             log,
         }
     }
 
-    pub(super) fn word_weights(&self, slots: &[Fp]) -> Vec<Fp> {
-        debug_assert_eq!(self.pallas_bases.len(), self.words.len());
-        (&self.pallas_bases)
-            .into_par_iter()
-            .map(|&(slot, basis)| slots[slot] * basis)
-            .collect()
-    }
-
-    pub(super) fn evaluate(&self, coefficients: &[Fp], point: &[Fp]) -> Fp {
-        let (low, high) = point.split_at(CHUNK_LOG);
-        let low = eq_table(low);
-        let high = eq_table(high);
-        // A word is a geometric sum of adjacent equality weights. One
-        // suffix table evaluates every such interval in the low coordinates.
-        let mut suffix = vec![Fp::ZERO; CHUNK_BITS + 1];
-        for (i, &weight) in low.iter().enumerate().rev() {
-            let tail = suffix[i + 1];
-            suffix[i] = weight + tail + tail;
-        }
-        (&self.words)
-            .into_par_iter()
-            .zip(coefficients)
-            .map(|(&word, &coefficient)| {
-                let chunk = word.bit >> CHUNK_LOG;
-                let start = word.bit & (CHUNK_BITS - 1);
-                let width = usize::from(word.width);
-                let inside = width.min(CHUNK_BITS - start);
-                let mut value =
-                    high[chunk] * (suffix[start] - scale(suffix[start + inside], 1i128 << inside));
-                if inside < width {
-                    let rest = width - inside;
-                    let tail = suffix[0] - scale(suffix[rest], 1i128 << rest);
-                    value += scale(high[chunk + 1] * tail, 1i128 << inside);
-                }
-                coefficient * value
-            })
-            .the_best_reduce(|| Fp::ZERO, |a, b| a + b)
-            .unwrap_or(Fp::ZERO)
+    pub(super) fn intervals(&self) -> &[WordShape] {
+        &self.words
     }
 
     fn first_round<S: PackedField>(&self, coefficients: &[S], witness: &Packed) -> [S; 2] {
@@ -352,22 +286,6 @@ impl BitChunks {
 /// Evaluate the announced claim and the coefficients of its secret round
 /// pads. The incoming claim at each round is multiplied by the challenge,
 /// so the later challenges scale the contribution of each earlier pad.
-pub(super) fn masked_claim(rounds: &[Round], point: &[Fp], initial: Fp) -> (Fp, Vec<Fp>) {
-    let announced = rounds
-        .iter()
-        .zip(point)
-        .fold(initial, |value, (round, &at)| {
-            eval_round(value, round.coefficients, at)
-        });
-    let mut weights = vec![Fp::ZERO; 2 * point.len()];
-    let mut suffix = Fp::ONE;
-    for (&at, pair) in point.iter().zip(weights.chunks_exact_mut(2)).rev() {
-        pair[0] = suffix * (Fp::ONE - at.double());
-        pair[1] = suffix * at * (at - Fp::ONE);
-        suffix *= at;
-    }
-    (announced, weights)
-}
 
 /// With the low coordinates fixed, a packed group is evaluated
 /// directly from its bits and each word interval from its geometric weights.
@@ -553,6 +471,7 @@ pub(super) trait PackedField: SumcheckField {
     fn scale_integer(self, factor: i128) -> Self;
 }
 
+#[cfg(test)]
 impl PackedField for Fp {
     const DENSE_LOG: usize = 17;
     const SKIP_ZERO: bool = false;
@@ -631,7 +550,6 @@ mod tests {
         }
         let chunks = BitChunks {
             words,
-            pallas_bases: Vec::new(),
             order: Vec::new(),
             offsets: Vec::new(),
             log: 7,

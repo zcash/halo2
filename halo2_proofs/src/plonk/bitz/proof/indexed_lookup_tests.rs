@@ -1,4 +1,5 @@
-use super::{assemble, BinaryCircuit, Key, OpeningProfile, Proof, Relation};
+use super::{HinokiKey, HinokiProof, OpeningProfile, Relation};
+use crate::plonk::{bitz::BinaryCircuit, keygen::assembly::assemble};
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Expression, Selector, TableColumn},
@@ -162,21 +163,16 @@ impl Circuit<Fp> for MixedLookups {
 }
 
 #[test]
-fn ordinary_keygen_round_trip_with_mixed_indexed_lookups() {
-    check_mixed_lookups("beep:6-8", false);
-}
-
-#[test]
 fn masked_round_trip_with_mixed_indexed_lookups() {
-    check_mixed_lookups("beep-mask-pallas:6-8", false);
+    check_mixed_lookups(false);
 }
 
 #[test]
 fn split_indexed_tables_round_trip_with_masked_gates() {
-    check_mixed_lookups("beep-mask-pallas:6-8", true);
+    check_mixed_lookups(true);
 }
 
-fn check_mixed_lookups(ladder: &str, shared: bool) {
+fn check_mixed_lookups(shared: bool) {
     let circuit = MixedLookups {
         plain: [0, 23, 23, 1023].map(plain).to_vec(),
         tagged: vec![[Fp::ZERO; 4], tagged(0), tagged(23), tagged(1023)],
@@ -184,24 +180,25 @@ fn check_mixed_lookups(ladder: &str, shared: bool) {
         short: plain(23),
     };
     let profile = OpeningProfile {
-        ladder,
-        row_log: None,
+        ladder: "beep-mask-pallas-compact:6-8",
+        row_log: Some(16),
         recursive_k: 3,
         query_grinding: 0,
         final_log: 0,
     };
     let keygen = |circuit: &MixedLookups| {
-        if shared {
-            let mut cs = ConstraintSystem::default();
-            let config = MixedLookups::configure(&mut cs);
-            let data = assemble(11, cs, config, circuit).unwrap();
-            let relation =
-                Relation::compile_binary(&data, None, BinaryCircuit::default(), false, Some(128))
-                    .unwrap();
-            Key::from_relation(relation, b"test circuit", profile, None).unwrap()
-        } else {
-            Key::from_circuit(11, circuit, b"test circuit", profile).unwrap()
-        }
+        let mut cs = ConstraintSystem::default();
+        let config = MixedLookups::configure(&mut cs);
+        let data = assemble(11, cs, config, circuit).unwrap();
+        let relation = Relation::compile_binary(
+            &data,
+            None,
+            BinaryCircuit::default(),
+            false,
+            shared.then_some(128),
+        )
+        .unwrap();
+        HinokiKey::from_relation(relation, b"test circuit", profile).unwrap()
     };
     let key = keygen(&circuit.without_witnesses());
     if shared {
@@ -219,9 +216,9 @@ fn check_mixed_lookups(ladder: &str, shared: bool) {
         assert!(key.relation.lookups.iter().any(|l| l.kind.columns() == 4));
     }
 
-    let proof = key.prove_circuit(&circuit, &[]).unwrap();
+    let proof = key.prove_circuit_with_binary(&circuit, &[], &[]).unwrap();
     assert!(key.verify(&[], &proof));
-    let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
+    let decoded = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(&[], &decoded));
 
     let mut changed_table = circuit.clone();
@@ -231,7 +228,7 @@ fn check_mixed_lookups(ladder: &str, shared: bool) {
     assert!(!other_key.verify(&[], &proof));
 
     let check_rejected = |candidate: &MixedLookups| {
-        let proof = key.prove_circuit(candidate, &[]);
+        let proof = key.prove_circuit_with_binary(candidate, &[], &[]);
         if shared {
             assert!(!proof.is_ok_and(|proof| key.verify(&[], &proof)));
         } else {
