@@ -83,13 +83,13 @@ impl Layout {
 }
 
 #[derive(Clone)]
-pub(in crate::plonk::hinoki::proof) struct Affine {
+pub(super) struct Affine {
     announced: Fp,
     terms: Vec<(usize, Fp)>,
 }
 
 impl Affine {
-    pub(in crate::plonk::hinoki::proof) fn public(announced: Fp) -> Self {
+    pub(super) fn public(announced: Fp) -> Self {
         Self {
             announced,
             terms: Vec::new(),
@@ -103,14 +103,14 @@ impl Affine {
         }
     }
 
-    pub(in crate::plonk::hinoki::proof) fn scale(&self, weight: Fp) -> Self {
+    pub(super) fn scale(&self, weight: Fp) -> Self {
         Self {
             announced: self.announced * weight,
             terms: self.terms.iter().map(|&(i, a)| (i, a * weight)).collect(),
         }
     }
 
-    pub(in crate::plonk::hinoki::proof) fn add_scaled(&mut self, value: &Self, weight: Fp) {
+    pub(super) fn add_scaled(&mut self, value: &Self, weight: Fp) {
         self.announced += value.announced * weight;
         self.terms
             .extend(value.terms.iter().map(|&(i, a)| (i, a * weight)));
@@ -122,8 +122,9 @@ pub(in crate::plonk::hinoki::proof) struct Claim {
     pub(in crate::plonk::hinoki::proof) weights: Vec<Fp>,
 }
 
+#[cfg(test)]
 impl Claim {
-    pub(in crate::plonk::hinoki::proof) fn evaluate(&self, pads: &[Fp]) -> Fp {
+    pub(super) fn evaluate(&self, pads: &[Fp]) -> Fp {
         assert_eq!(self.weights.len(), pads.len());
         self.announced
             + self
@@ -140,7 +141,7 @@ enum Wire<'a> {
     Verify(&'a [u8]),
 }
 
-pub(in crate::plonk::hinoki::proof) struct Exchange<'a> {
+pub(super) struct Exchange<'a> {
     transcript: &'a mut Blake3Transcript,
     wire: Wire<'a>,
     layout: Layout,
@@ -182,7 +183,7 @@ impl<'a> Exchange<'a> {
         Some(field)
     }
 
-    pub(in crate::plonk::hinoki::proof) fn private(&mut self, clear: Option<Fp>) -> Option<Affine> {
+    pub(super) fn private(&mut self, clear: Option<Fp>) -> Option<Affine> {
         let index = self.messages;
         if index == self.layout.messages {
             return None;
@@ -198,11 +199,11 @@ impl<'a> Exchange<'a> {
         ))
     }
 
-    pub(in crate::plonk::hinoki::proof) fn challenge(&mut self) -> Fp {
+    pub(super) fn challenge(&mut self) -> Fp {
         sample(self.transcript)
     }
 
-    pub(in crate::plonk::hinoki::proof) fn grind(&mut self) -> Option<Fp> {
+    pub(super) fn grind(&mut self) -> Option<Fp> {
         match &mut self.wire {
             Wire::Prove(bytes) => {
                 let nonce = grind(self.transcript);
@@ -215,15 +216,11 @@ impl<'a> Exchange<'a> {
         Some(self.challenge())
     }
 
-    pub(in crate::plonk::hinoki::proof) fn constrain(&mut self, value: Affine) {
+    pub(super) fn constrain(&mut self, value: Affine) {
         self.checks.push(value);
     }
 
-    pub(in crate::plonk::hinoki::proof) fn mul(
-        &mut self,
-        left: &Affine,
-        right: &Affine,
-    ) -> Option<Affine> {
+    pub(super) fn mul(&mut self, left: &Affine, right: &Affine) -> Option<Affine> {
         if self.products == self.layout.products {
             return None;
         }
@@ -435,6 +432,58 @@ pub(in crate::plonk::hinoki::proof) fn verify(
     let mut exchange = Exchange::new(transcript, layout, Wire::Verify(bytes), None);
     let claim = reduce(relation, None, batch, &mut exchange)?;
     matches!(exchange.wire, Wire::Verify([])).then_some(claim)
+}
+
+#[cfg(test)]
+pub(super) fn lookup_matches_witness(
+    lookup: &crate::plonk::hinoki::circuit::relation::IndexedLookup,
+    values: &[Fp],
+) -> bool {
+    let (messages, products) = indexed_lookup::masked_counts(lookup);
+    let layout = Layout { messages, products };
+    let mut pads = (0..layout.words())
+        .map(|i| Fp::from(i as u64 + 1))
+        .collect::<Vec<_>>();
+    layout.prepare(&mut pads);
+    let reduce = |exchange: &mut Exchange<'_>, values_for_prover| {
+        let mut batch = Batch {
+            coordinate_mix: Fp::ZERO,
+            words: vec![Fp::ZERO; values.len()],
+            equations: Vec::new(),
+            constant: Fp::ZERO,
+        };
+        let lookup_claim = indexed_lookup::reduce_masked(lookup, values_for_prover, exchange)?;
+        let mut claim = Affine::public(Fp::ZERO);
+        indexed_lookup::project_masked(
+            std::slice::from_ref(lookup),
+            &[lookup_claim],
+            exchange,
+            &mut batch,
+            &mut claim,
+        )?;
+        Some((batch.words, exchange.finish(claim)?))
+    };
+    let transcript = || Blake3Transcript::with_domain("indexed lookup projection test");
+    let mut prover_transcript = transcript();
+    let mut prover = Exchange::new(
+        &mut prover_transcript,
+        layout,
+        Wire::Prove(Vec::new()),
+        Some(&pads),
+    );
+    let (prover_weights, prover_claim) = reduce(&mut prover, Some(values)).unwrap();
+    let Wire::Prove(bytes) = prover.wire else {
+        unreachable!();
+    };
+    let mut verifier_transcript = transcript();
+    let mut verifier = Exchange::new(&mut verifier_transcript, layout, Wire::Verify(&bytes), None);
+    let (weights, claim) = reduce(&mut verifier, None).unwrap();
+    assert!(matches!(verifier.wire, Wire::Verify([])));
+    assert_eq!(prover_weights, weights);
+    assert_eq!(prover_claim.announced, claim.announced);
+    assert_eq!(prover_claim.weights, claim.weights);
+    let computed: Fp = weights.iter().zip(values).map(|(w, v)| w * v).sum();
+    computed == claim.evaluate(&pads)
 }
 
 #[cfg(test)]

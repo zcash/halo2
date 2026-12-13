@@ -69,14 +69,14 @@ impl TraceBasis {
 
 /// The claim is a tensor-weighted sum of the witness bits plus an ordinary
 /// field-linear form in the auxiliary sumcheck masks.
-pub(in crate::plonk::hinoki::pcs) struct Claim<'a> {
-    pub(in crate::plonk::hinoki::pcs) target: F,
-    pub(in crate::plonk::hinoki::pcs) word_weights: &'a [F],
-    pub(in crate::plonk::hinoki::pcs) lane_weights: &'a [F; LANES],
-    pub(in crate::plonk::hinoki::pcs) sumcheck_weights: &'a [F],
+pub(super) struct Claim<'a> {
+    pub(super) target: F,
+    pub(super) word_weights: &'a [F],
+    pub(super) lane_weights: &'a [F; LANES],
+    pub(super) sumcheck_weights: &'a [F],
 }
 
-pub(in crate::plonk::hinoki::pcs) fn reduce(
+pub(super) fn reduce(
     exchange: &mut Exchange<'_>,
     claim: Claim<'_>,
     prover: Option<(&[F; LANES], &[F])>,

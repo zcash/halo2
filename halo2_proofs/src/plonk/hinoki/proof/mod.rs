@@ -1,77 +1,54 @@
-//! The Pallas PIOP checks the compiled circuit relation and opens its packed witness.
+//! Hinoki key generation, proof construction, verification, and encoding.
+//! The Pallas gate and lookup reductions feed a digit bridge with private
+//! column sums. A shared masked GKR and BEEP opening authenticates the
+//! bridge, the prime fingerprints, and the binary hash constraints.
 
-pub(super) mod fp64_proof;
 mod proof_encoding;
 pub(super) mod reductions;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
-use crate::plonk::{assigned::evaluate_columns_vartime, Circuit, ConstraintSystem};
 use ff::{Field, PrimeField};
-use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
-use crate::multicore::TheBestReduce;
+use crate::plonk::{
+    assigned::evaluate_columns_vartime,
+    hinoki::{
+        circuit::{
+            layouter::{collect, witness, SegmentSlots},
+            relation::{Packed, Relation, Value},
+        },
+        fp64_field::Fq2,
+        pcs::{
+            bitz::{self, COLUMNS},
+            BinaryMasks, Binding, CommittedWitness, MaskedCircuit, Opening, PairedProof, Policy,
+            Root, Shape,
+        },
+        transcript::Blake3Transcript,
+        InstanceShape,
+    },
+    Circuit, ConstraintSystem,
+};
 
-use self::reductions::{
-    binary_sumcheck::BinaryProof,
-    bit_sumcheck::{self, BitChunks},
-    indexed_lookup, masked_pallas, pallas_gate_sumcheck,
-    sumcheck::{
-        absorb, arity, check_work, combine, eq_table, grind, prove_dot, replay, sample, sample_eq,
-        Round,
+use self::{
+    proof_encoding::{read_stream, take, write_stream},
+    reductions::{
+        fp64_bit_sumcheck, masked_pallas,
+        sumcheck::{arity, check_work, eq_table, grind, sample_eq},
     },
 };
 
-use crate::plonk::hinoki::{
-    circuit::{
-        layouter::{collect, witness, SegmentSlots},
-        relation::{linear_value, Product, Relation, Value},
-    },
-    pcs::{
-        bitz::{self, integer_folds::digits, masked_pallas_folds},
-        ArithmeticClaim, BinaryMasks, Binding, CommittedWitness, MaskedCircuit, Opening,
-        PairedProof, Policy, Root, RowExponents, Shape,
-    },
-    transcript::Blake3Transcript,
-    InstanceShape,
-};
-
-/// A compiled circuit relation and opening profile.
-pub struct Key {
-    relation: Relation,
-    /// The segments of the binary circuit, in the order in which the circuit
-    /// opens them.
-    segments: Vec<SegmentSlots>,
-    /// The number of advice cells that the circuit assigns.
-    assigned_advice: usize,
-    domain: &'static [u8],
-    factored: Option<pallas_gate_sumcheck::Layout>,
-    // The fp64 proof uses its own layout for the limb weights.
-    chunks: Option<BitChunks>,
-    digest: [u8; 32],
-    shape: Shape,
-    beep: Policy,
-    // Conversion to fp64 can change the opening grid and BEEP message length.
-    requested_final_log: usize,
-    binary_masks: Option<BinaryMasks>,
-}
+// This tag is part of the transcript of existing fp64 proofs.
+const TRANSCRIPT_TAG: &[u8] = b"Halo2 BitZ masked Akita bridge v1";
 
 /// Parameters for the witness commitment and its opening.
 #[derive(Clone, Copy, Debug)]
 pub struct OpeningProfile<'a> {
-    /// Opening profile, such as `beep:6` for initial inverse rate 64.
-    /// The `beep-mask:` prefix enables opening-only masking.
-    /// `beep-mask-binary:` also masks the binary opening's reduction.
-    /// `beep-mask-gkr:` also masks the GKR product checks and binary gate proof.
-    ///
-    /// `beep-mask-folds:` also masks the exact integer-fold sums.
-    /// `beep-mask-pallas-bits:` also masks the Pallas bit sumcheck and its
-    /// witness evaluation. `beep-mask-pallas:` adds masking to the Pallas
-    /// gate and lookup reductions. `beep-mask-pallas-compact:` uses the
-    /// lane-aware mask for the BEEP commitment.
-    /// Compact profiles can append `~p-q` to use Johnson slacks `2^-p`
-    /// and `2^-q` with the finite list and distinct-query bounds.
+    /// Compact masked BEEP schedule, such as `beep-mask-pallas-compact:6-8`
+    /// for inverse rates 64 and 256. Append `~p-q` to set Johnson slacks
+    /// `2^-p` and `2^-q` for the finite list and distinct-query bounds.
     pub ladder: &'a str,
     /// Base-two logarithm of the witness grid's row count.
     pub row_log: Option<usize>,
@@ -83,113 +60,69 @@ pub struct OpeningProfile<'a> {
     pub final_log: usize,
 }
 
-/// The circuit checks and packed-witness opening for one proof.
-pub struct Proof {
+/// Key for masked fp64 proofs with prime fingerprints.
+pub struct HinokiKey {
+    relation: Relation,
+    /// The segments of the binary circuit, in the order in which the circuit
+    /// opens them.
+    segments: Vec<SegmentSlots>,
+    /// The number of advice cells that the circuit assigns.
+    assigned_advice: usize,
+    domain: &'static [u8],
+    digest: [u8; 32],
+    shape: Shape,
+    beep: Policy,
+    binary_masks: BinaryMasks,
+    pallas: masked_pallas::Layout,
+    bits: fp64_bit_sumcheck::Layout,
+    opening: bitz::Layout,
+}
+
+/// Masked fp64 proof, including the shared packed witness opening.
+pub struct HinokiProof {
     root: Root,
-    witness_binding: Binding,
-    batch_nonce: u64,
-    pallas: PallasProof,
-    bits: Vec<Round>,
-    evaluation: Option<Fp>,
-    binary: Option<BinaryProof>,
+    binding: Binding,
+    nonce: u64,
+    pallas: Vec<u8>,
+    bits: fp64_bit_sumcheck::Proof,
     opening: PairedProof,
 }
 
-enum PallasProof {
-    Clear(ClearPallasProof),
-    Masked(Vec<u8>),
-}
-
-struct ClearPallasProof {
-    linear: Fp,
-    products: ProductProof,
-    lookups: Vec<indexed_lookup::Proof>,
-    combine_nonce: u64,
-}
-
-enum ProductProof {
-    Quadratic { rounds: Vec<Round>, values: [Fp; 2] },
-    Factored(pallas_gate_sumcheck::Proof),
-}
-
-impl fmt::Debug for Key {
+impl fmt::Debug for HinokiKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Key")
-            .field("digest", &self.digest)
+            .debug_struct("HinokiKey")
+            .field("packed_words", &self.packed_words())
             .finish_non_exhaustive()
     }
 }
 
-impl fmt::Debug for Proof {
+impl fmt::Debug for HinokiProof {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Proof")
-            .field("root", &self.root.0)
+            .debug_struct("HinokiProof")
             .finish_non_exhaustive()
     }
 }
 
-impl Key {
-    /// Compile a circuit from native static synthesis.
+impl HinokiKey {
+    /// Compile a compact masked proof of `circuit`, with the columns that only
+    /// the binary circuit reads outside the arithmetic opening.
+    ///
+    /// The circuit is synthesized without its floor planner: Hinoki gives a
+    /// circuit no rows. The binary circuit is the one that the segments of the
+    /// circuit build.
     pub fn from_circuit<C: Circuit<Fp>>(
         circuit: &C,
         domain: &'static [u8],
-        profile: OpeningProfile<'_>,
-    ) -> Result<Self, String> {
-        Self::compile_circuit(circuit, domain, None, profile)
-    }
-
-    /// Compile a circuit with declared public-input lengths and value bounds.
-    pub fn from_circuit_with_shape<C: Circuit<Fp>>(
-        circuit: &C,
-        domain: &'static [u8],
-        instance_shape: InstanceShape,
-        profile: OpeningProfile<'_>,
-    ) -> Result<Self, String> {
-        Self::compile_circuit(circuit, domain, Some(instance_shape), profile)
-    }
-
-    /// Compile a circuit and binary gates that share one committed witness.
-    pub fn from_circuit_with_binary<C: Circuit<Fp>>(
-        circuit: &C,
-        domain: &'static [u8],
         instance_shape: Option<InstanceShape>,
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
-        Self::compile_binary_circuit(circuit, domain, instance_shape, false, profile)
-    }
-
-    /// Compile a shared witness, eliminating eligible linear advice definitions.
-    ///
-    /// Private full-width cells that can be reconstructed by a linear equation
-    /// can be substituted into other gates. Lookups, public cells, and binary
-    /// bindings retain their original cells. Both parties must use the same
-    /// compilation mode because this changes the relation and its digest.
-    pub fn from_circuit_with_linear_advice_elimination<C: Circuit<Fp>>(
-        circuit: &C,
-        domain: &'static [u8],
-        instance_shape: Option<InstanceShape>,
-        profile: OpeningProfile<'_>,
-    ) -> Result<Self, String> {
-        Self::compile_binary_circuit(circuit, domain, instance_shape, true, profile)
-    }
-
-    fn compile_binary_circuit<C: Circuit<Fp>>(
-        circuit: &C,
-        domain: &'static [u8],
-        instance_shape: Option<InstanceShape>,
-        eliminate_linear_advice: bool,
-        profile: OpeningProfile<'_>,
-    ) -> Result<Self, String> {
-        Self::compile(
-            circuit,
-            domain,
-            instance_shape,
-            profile,
-            eliminate_linear_advice,
-            None,
-        )
+        let rows = profile
+            .row_log
+            .and_then(|log| 1usize.checked_shl(log.try_into().ok()?))
+            .ok_or("separated binary layout requires an explicit opening row log")?;
+        Self::compile(circuit, domain, instance_shape, profile, true, Some(rows))
     }
 
     /// Compile a proof of `circuit`, substituting linear definitions of advice
@@ -203,8 +136,14 @@ impl Key {
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
     ) -> Result<Self, String> {
-        let (relation, segments, assigned_advice) = compile_relation(
-            circuit,
+        let mut cs = ConstraintSystem::default();
+        let config = C::configure(&mut cs);
+        let collected = collect(circuit, config).map_err(debug_error)?;
+        let segments = collected.segments.clone();
+        let assigned_advice = collected.advice_cells;
+        let relation = Relation::compile_collected(
+            &cs,
+            collected,
             instance_shape,
             eliminate_linear_advice,
             separate_at,
@@ -212,100 +151,40 @@ impl Key {
         Ok(Self {
             segments,
             assigned_advice,
-            ..Self::from_relation(relation, domain, profile, None)?
+            ..Self::from_relation(relation, domain, profile)?
         })
     }
 
-    fn compile_circuit<C: Circuit<Fp>>(
-        circuit: &C,
-        domain: &'static [u8],
-        instance_shape: Option<InstanceShape>,
-        profile: OpeningProfile<'_>,
-    ) -> Result<Self, String> {
-        Self::compile_binary_circuit(circuit, domain, instance_shape, false, profile)
-    }
-
-    /// Return the digest of the compiled circuit relation, including the
-    /// accepted public input lengths and any declared value bounds.
-    pub fn circuit_digest(&self) -> [u8; 32] {
-        self.digest
-    }
-
-    /// Check the shape and encoding of the public inputs for this circuit.
-    pub fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
-        self.relation.accepts_instance(instance)
-    }
-
-    pub(super) fn from_relation(
+    fn from_relation(
         relation: Relation,
         domain: &'static [u8],
         profile: OpeningProfile<'_>,
-        fp64: Option<bitz::Layout>,
     ) -> Result<Self, String> {
-        let (shape, beep, binary_masks) = Self::opening_profile(&relation, profile, fp64)?;
-        Self::check_final_log(profile.final_log, &beep)?;
-        let digest = relation_digest(&relation);
-        let factored = relation
-            .factored
-            .then(|| pallas_gate_sumcheck::Layout::new(&relation));
-        let chunks = fp64
-            .is_none()
-            .then(|| BitChunks::new(&relation, shape.log_bits()));
-        if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
-            println!(
-                "native relation equations={} linear_terms={} products={} slots={} packed_bits={} padded_bits={}",
-                relation.equations.len(),
-                relation
-                    .equations
-                    .iter()
-                    .map(|e| e.linear.len())
-                    .sum::<usize>(),
-                relation.products.len(),
-                relation.slots.len(),
-                relation.bits,
-                1usize << shape.log_bits(),
-            );
-            if let Some(layout) = &factored {
-                println!(
-                    "Pallas factored sumcheck degree={} rounds={} terminal_values={}",
-                    layout.degree, layout.rounds, layout.terminals,
-                );
-            }
+        let shape = Self::witness_shape(relation.bits, profile)?;
+        let pallas = masked_pallas::Layout::new(&relation);
+        let (bits, opening) = fp64_bit_sumcheck::Layout::with_opening(&relation, shape, pallas)?;
+        let shape = opening.shape;
+        let binary_arity =
+            (relation.binary.bits != 0).then(|| arity(relation.binary.products.len()));
+        let binary_masks = BinaryMasks::new(opening, binary_arity);
+        let beep = Self::opening_policy(profile, shape, binary_masks.committed_words())?;
+        if profile.final_log != 0 && beep.final_log() != profile.final_log {
+            return Err("invalid BEEP final message length".into());
         }
+        let digest = relation_digest(&relation);
         Ok(Self {
             relation,
             segments: vec![],
             assigned_advice: 0,
             domain,
-            factored,
-            chunks,
             digest,
             shape,
             beep,
-            requested_final_log: profile.final_log,
             binary_masks,
+            pallas,
+            bits,
+            opening,
         })
-    }
-
-    /// Select a new opening profile for the compiled relation.
-    pub fn select_opening_profile(&mut self, profile: OpeningProfile<'_>) -> Result<(), String> {
-        let (shape, beep, binary_masks) = Self::opening_profile(&self.relation, profile, None)?;
-        Self::check_final_log(profile.final_log, &beep)?;
-        if shape.log_bits() != self.shape.log_bits() {
-            self.chunks = Some(BitChunks::new(&self.relation, shape.log_bits()));
-        }
-        self.shape = shape;
-        self.beep = beep;
-        self.requested_final_log = profile.final_log;
-        self.binary_masks = binary_masks;
-        Ok(())
-    }
-
-    fn check_final_log(requested: usize, policy: &Policy) -> Result<(), &'static str> {
-        if requested != 0 && policy.final_log() != requested {
-            return Err("invalid BEEP final message length");
-        }
-        Ok(())
     }
 
     fn witness_shape(bits: usize, profile: OpeningProfile<'_>) -> Result<Shape, &'static str> {
@@ -319,74 +198,17 @@ impl Key {
         Shape::new(log_rows, log_columns).ok_or("invalid BitZ witness shape")
     }
 
-    fn opening_profile(
-        relation: &Relation,
+    fn opening_policy(
         profile: OpeningProfile<'_>,
-        fp64: Option<bitz::Layout>,
-    ) -> Result<(Shape, Policy, Option<BinaryMasks>), String> {
-        let compact_rates = profile.ladder.strip_prefix("beep-mask-pallas-compact:");
-        let witness_bits = relation.bits;
-        // The fp64 bridge already sized its pads and may have widened the grid.
-        // Only the arithmetic prefix needs the bridge's private column sums.
-        let (shape, private) = if let Some(opening) = fp64 {
-            if compact_rates.is_none() {
-                return Err("fp64 requires the compact masked BEEP schedule".into());
-            }
-            (opening.shape, None)
-        } else {
-            let shape = Self::witness_shape(witness_bits, profile)?;
-            let pallas_arithmetic = (compact_rates.is_some()
-                || profile.ladder.starts_with("beep-mask-pallas:"))
-            .then(|| masked_pallas::Layout::new(relation));
-            let pallas_bits =
-                pallas_arithmetic.is_some() || profile.ladder.starts_with("beep-mask-pallas-bits:");
-            let private = if pallas_bits || profile.ladder.starts_with("beep-mask-folds:") {
-                Some(
-                    masked_pallas_folds::Layout::new(
-                        shape,
-                        witness_bits,
-                        pallas_bits,
-                        pallas_arithmetic,
-                    )
-                    .ok_or("invalid padded BitZ opening shape")?,
-                )
-            } else {
-                None
-            };
-            (shape, private)
-        };
-        let (rates, active_words, binary_masks) = if let Some(rates) = compact_rates
-            .or_else(|| profile.ladder.strip_prefix("beep-mask-pallas:"))
-            .or_else(|| profile.ladder.strip_prefix("beep-mask-pallas-bits:"))
-            .or_else(|| profile.ladder.strip_prefix("beep-mask-folds:"))
-            .or_else(|| profile.ladder.strip_prefix("beep-mask-gkr:"))
-        {
-            let circuit_arity =
-                (relation.binary.bits != 0).then(|| arity(relation.binary.products.len()));
-            let mut layout = BinaryMasks::new(witness_bits, shape, true, circuit_arity);
-            if let Some(opening) = fp64 {
-                layout = layout.with_fp64(opening);
-            } else if let Some(private) = private {
-                layout = layout.with_private_folds(private, shape);
-            }
-            (rates, Some(layout.committed_words()), Some(layout))
-        } else if let Some(rates) = profile.ladder.strip_prefix("beep-mask-binary:") {
-            let layout = BinaryMasks::new(witness_bits, shape, false, None);
-            (rates, Some(layout.committed_words()), Some(layout))
-        } else if let Some(rates) = profile.ladder.strip_prefix("beep-mask:") {
-            (rates, Some(witness_bits.div_ceil(128)), None)
-        } else {
-            (
-                profile
-                    .ladder
-                    .strip_prefix("beep:")
-                    .ok_or("expected a BEEP profile")?,
-                None,
-                None,
-            )
-        };
+        shape: Shape,
+        active_words: usize,
+    ) -> Result<Policy, String> {
+        let rates = profile
+            .ladder
+            .strip_prefix("beep-mask-pallas-compact:")
+            .ok_or("fp64 requires the compact masked BEEP schedule")?;
         let (rates, slack_logs) = match rates.split_once('~') {
-            Some((rates, logs)) if compact_rates.is_some() => {
+            Some((rates, logs)) => {
                 let (first, second) = logs.split_once('-').ok_or("expected two Johnson slacks")?;
                 (
                     rates,
@@ -396,7 +218,6 @@ impl Key {
                     ]),
                 )
             }
-            Some(_) => return Err("explicit Johnson slack requires compact BEEP masking".into()),
             None => (rates, None),
         };
         let (first, second) = rates
@@ -407,87 +228,45 @@ impl Key {
             Some(second) => second.parse().map_err(debug_error)?,
             None => first.checked_add(1).ok_or("invalid BEEP parameters")?,
         };
-        let packed_log = private
-            .map_or(shape, masked_pallas_folds::Layout::opening_shape)
-            .log_packed_len();
-        let second_fold_log = profile.recursive_k;
-        let rates = [first, second];
-        let policy = if compact_rates.is_some() {
-            Policy::new_compact(
-                packed_log,
-                rates,
-                profile.query_grinding,
-                second_fold_log,
-                active_words.ok_or("missing compact mask layout")?,
-                slack_logs,
-            )
-        } else {
-            Policy::new(
-                packed_log,
-                rates,
-                profile.query_grinding,
-                second_fold_log,
-                active_words,
-            )
-        }
-        .ok_or("invalid BEEP parameters")?;
-        // Only the masked binary sumcheck applies the separated addresses and
-        // checks the cell bindings as bit equalities in the opening.
-        if relation.separated_binary.is_some()
-            && !binary_masks.is_some_and(BinaryMasks::masks_circuit)
-        {
-            return Err("separated binary layout requires a masked binary circuit".into());
-        }
-        Ok((shape, policy, binary_masks))
+        Policy::new_compact(
+            shape.log_packed_len(),
+            [first, second],
+            profile.query_grinding,
+            profile.recursive_k,
+            active_words,
+            slack_logs,
+        )
+        .ok_or_else(|| "invalid BEEP parameters".into())
     }
 
-    fn masks_pallas_bits(&self) -> bool {
-        self.binary_masks
-            .and_then(BinaryMasks::private_folds)
-            .is_some_and(masked_pallas_folds::Layout::masks_pallas_bits)
+    /// The digest of the compiled relation, which every proof's transcript binds.
+    pub fn circuit_digest(&self) -> [u8; 32] {
+        self.digest
     }
 
-    fn masks_pallas_arithmetic(&self) -> Option<masked_pallas::Layout> {
-        self.binary_masks
-            .and_then(BinaryMasks::private_folds)
-            .and_then(masked_pallas_folds::Layout::pallas_arithmetic)
+    /// Check the shape and encoding of the public inputs for this circuit.
+    pub fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
+        self.relation.accepts_instance(instance)
     }
 
-    fn ordinary_binary_proof(&self) -> bool {
-        self.relation.binary.bits != 0 && !self.binary_masks.is_some_and(BinaryMasks::masks_circuit)
+    /// Number of packed words in the masked BEEP commitment domain.
+    pub fn packed_words(&self) -> usize {
+        self.beep.packed_words()
     }
 
-    fn masked_circuit<'a>(
-        &'a self,
-        operands: Option<&'a [[bool; 2]]>,
-    ) -> Option<MaskedCircuit<'a>> {
-        self.binary_masks
-            .is_some_and(BinaryMasks::masks_circuit)
-            .then_some(MaskedCircuit {
-                relation: &self.relation.binary,
-                start: self.relation.binary_start,
-                separated: self.relation.separated_binary.as_ref(),
-                operands,
-            })
+    /// Arithmetic opening columns and the total columns in the commitment grid.
+    pub fn opening_columns(&self) -> (usize, usize) {
+        (self.opening.active_columns(), self.shape.columns())
     }
 
-    /// Synthesize `circuit` and prove it, for a key made of the same circuit.
+    /// Synthesize `circuit` and prove it, for a key that
+    /// [`Self::from_circuit`] made of the same circuit.
     pub fn prove_circuit<C: Circuit<Fp>>(
         &self,
         circuit: &C,
         instance: &[&[Fp]],
-    ) -> Result<Proof, String> {
-        let (advice, inputs) = self.circuit_advice(circuit, instance)?;
-        self.prove_inner(advice, instance, &inputs)
-    }
-
-    /// Synthesize `circuit`, for the values of its advice cells and of the
-    /// inputs to its binary circuit.
-    fn circuit_advice<C: Circuit<Fp>>(
-        &self,
-        circuit: &C,
-        instance: &[&[Fp]],
-    ) -> Result<(Vec<Fp>, Vec<bool>), String> {
+    ) -> Result<HinokiProof, String> {
+        stage("fp64 synthesis start");
         if !self.accepts_instance(instance) {
             return Err("wrong instance or advice shape".into());
         }
@@ -506,362 +285,141 @@ impl Key {
         let [advice] = evaluate_columns_vartime(vec![witness.advice])
             .try_into()
             .expect("one column of advice");
-        Ok((advice, witness.inputs))
+        stage("fp64 synthesis");
+        // A cell that the circuit does not assign has a free value.
+        self.prove_witness(instance, &witness.inputs, |cell| {
+            advice.get(cell).copied().unwrap_or(Fp::ZERO)
+        })
     }
 
-    fn prove_inner(
+    fn prove_witness(
         &self,
-        advice: Vec<Fp>,
         instance: &[&[Fp]],
         inputs: &[bool],
-    ) -> Result<Proof, String> {
-        let (mut witness, values, binary_operands) =
-            self.relation
-                .witness_from_advice(instance, inputs, |cell| {
-                    // A cell that the circuit does not assign has a free value.
-                    advice.get(cell).copied().unwrap_or(Fp::ZERO)
-                })?;
-        drop(advice);
-        stage("witness");
+        advice: impl Fn(usize) -> Fp,
+    ) -> Result<HinokiProof, String> {
+        let (mut witness, values, operands) = self
+            .relation
+            .witness_from_advice(instance, inputs, advice)?;
+        stage("fp64 witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
-        let padded = match self.binary_masks.and_then(BinaryMasks::private_folds) {
-            Some(layout) => Some(
-                layout
-                    .pad(&witness)
-                    .ok_or("could not pad the integer folds")?,
-            ),
-            None => None,
-        };
-        let opening_witness = padded.as_ref().map(|p| &p.witness);
-        let commitment = CommittedWitness::new(
-            &self.beep,
-            opening_witness.unwrap_or(&witness),
-            self.binary_masks,
-        )
-        .ok_or("BEEP randomness unavailable")?;
+        let padding = self
+            .opening
+            .pad(&witness)
+            .ok_or("could not allocate fp64 bridge pads")?;
+        let commitment = CommittedWitness::new(&self.beep, &padding.witness, self.binary_masks)
+            .ok_or("could not commit to the masked fp64 witness")?;
         let root = commitment.root();
-        let witness_binding = commitment.binding(&self.beep);
-        stage("commit");
-        let mut transcript = self.transcript(instance, root, &witness_binding);
-        let batch_nonce = grind(&mut transcript);
+        let binding = commitment.binding(&self.beep);
+        stage("fp64 commit");
+        let mut transcript = self.transcript(instance, root, &binding);
+        transcript.absorb_slice(TRANSCRIPT_TAG);
+        let nonce = grind(&mut transcript);
         let mut batch = self.batch(instance, &mut transcript);
-        let (pallas, initial, claim, initial_masks) = if let Some(layout) =
-            self.masks_pallas_arithmetic()
-        {
-            let pads = padded
-                .as_ref()
-                .ok_or("missing Pallas masks")?
-                .arithmetic_masks();
-            let (bytes, claim) = masked_pallas::prove(
-                layout,
-                &self.relation,
-                &values,
-                &mut batch,
-                pads,
-                &mut transcript,
-            )
-            .ok_or("masked Pallas reduction failed")?;
-            let clear = claim.evaluate(pads);
-            (
-                PallasProof::Masked(bytes),
-                claim.announced,
-                clear,
-                claim.weights,
-            )
-        } else {
-            let (proof, claim) = self.prove_clear_pallas(&values, &mut batch, &mut transcript)?;
-            (PallasProof::Clear(proof), claim, claim, Vec::new())
-        };
-        drop(values);
-        let chunks = self.chunks.as_ref().ok_or("missing Pallas bit layout")?;
-        let bit_weights = chunks.word_weights(&batch.words);
-        drop(batch);
-        let bit_masks = padded.as_ref().map_or(&[][..], |p| p.bit_masks());
-        let (bits, point, [weight, evaluation]) =
-            chunks.prove(&bit_weights, &witness, claim, &mut transcript, bit_masks)?;
-        drop(bit_weights);
-        stage("bit sumcheck");
-        let (value, scale, pallas_masks, evaluation) = if self.masks_pallas_bits() {
-            let (value, mut masks) = bit_sumcheck::masked_claim(&bits, &point, initial);
-            append_initial_masks(&point, initial_masks, &mut masks);
-            (value, weight, masks, None)
-        } else {
-            absorb(&mut transcript, evaluation);
-            (evaluation, Fp::ONE, Vec::new(), Some(evaluation))
-        };
-        let mut binary_operands = Some(binary_operands);
-        let (binary, binary_claim) = if self.ordinary_binary_proof() {
-            let (proof, claim) = BinaryProof::prove(
-                &self.relation.binary,
-                self.relation.binary_start,
-                binary_operands.take().expect("binary witness operands"),
-                &self.shape,
-                &mut transcript,
-            )?;
-            stage("binary sumcheck");
-            (Some(proof), Some(claim))
-        } else {
-            (None, None)
-        };
-        let (weights, columns, context) = self.opening(&point, scale, &mut transcript);
-        let arithmetic = ArithmeticClaim {
-            rows: &weights,
-            columns: &columns,
-            value,
-            pallas_masks: &pallas_masks,
-        };
-        let opening = Opening {
-            shape: self.shape,
-            policy: &self.beep,
-            root,
-            binding: &witness_binding,
-            context,
-            compact_work: self.relation.compact_opening_work(),
-            binary_masks: self.binary_masks,
-            binary_circuit: self.masked_circuit(binary_operands.as_deref()),
-        }
-        .prove(
-            &arithmetic,
-            binary_claim,
-            &witness,
-            opening_witness,
-            &commitment,
+        let (pallas, bridge) = masked_pallas::prove(
+            self.pallas,
+            &self.relation,
+            &values,
+            &mut batch,
+            &padding.arithmetic,
+            &mut transcript,
         )
-        .ok_or("BitZ witness opening failed")?;
-        stage("opening");
-        Ok(Proof {
+        .ok_or("masked Pallas gate and lookup checks failed")?;
+        drop(values);
+        stage("fp64 Pallas reductions");
+        let column_start = self.opening.column_start() / 64;
+        let arithmetic_witness =
+            (self.opening.active_columns() < self.shape.columns()).then(|| {
+                let mut words = witness.words.clone();
+                words[self.opening.active_columns() * self.shape.rows() / 64..].fill(0);
+                Packed { words }
+            });
+        let (bits, terminal) = self
+            .bits
+            .prove(
+                &batch.words,
+                arithmetic_witness.as_ref().unwrap_or(&witness),
+                &padding.witness.words[column_start..column_start + COLUMNS],
+                &padding.rounds,
+                &mut transcript,
+            )
+            .ok_or("masked fp64 bit sumcheck failed")?;
+        drop(batch);
+        drop(arithmetic_witness);
+        stage("fp64 bit sumcheck");
+        let mut context = [0; 32];
+        transcript.fill_sampling_bytes(&mut context);
+        let (rows, columns) = opening_weights(self, &terminal);
+        let claim = open_claim(&bits, &terminal, &bridge, &rows, &columns);
+        let opening = self
+            .opening(root, &binding, context, Some(&operands))
+            .prove(
+                self.opening,
+                &claim,
+                &witness,
+                &padding.witness,
+                &commitment,
+            )
+            .ok_or("masked fp64 bridge or packed witness opening failed")?;
+        stage("fp64 opening");
+        Ok(HinokiProof {
             root,
-            witness_binding,
-            batch_nonce,
+            binding,
+            nonce,
             pallas,
             bits,
-            evaluation,
-            binary,
             opening,
         })
     }
 
-    /// Verify a proof against the circuit's public inputs.
-    pub fn verify(&self, instance: &[&[Fp]], proof: &Proof) -> bool {
+    /// Verify all bridge constraints together with the masked witness opening.
+    pub fn verify(&self, instance: &[&[Fp]], proof: &HinokiProof) -> bool {
         self.verify_inner(instance, proof).is_some()
     }
 
-    fn verify_inner(&self, instance: &[&[Fp]], proof: &Proof) -> Option<()> {
-        if !self.accepts_instance(instance)
-            || self.ordinary_binary_proof() != proof.binary.is_some()
-        {
-            return None;
-        }
-        let mut transcript = self.transcript(instance, proof.root, &proof.witness_binding);
-        check_work(&mut transcript, proof.batch_nonce)?;
+    fn verify_inner(&self, instance: &[&[Fp]], proof: &HinokiProof) -> Option<()> {
+        self.accepts_instance(instance).then_some(())?;
+        let mut transcript = self.transcript(instance, proof.root, &proof.binding);
+        transcript.absorb_slice(TRANSCRIPT_TAG);
+        check_work(&mut transcript, proof.nonce)?;
         let mut batch = self.batch(instance, &mut transcript);
-        let (initial, initial_masks) = match (self.masks_pallas_arithmetic(), &proof.pallas) {
-            (Some(layout), PallasProof::Masked(bytes)) => {
-                let claim = masked_pallas::verify(
-                    layout,
-                    &self.relation,
-                    &mut batch,
-                    bytes,
-                    &mut transcript,
-                )?;
-                (claim.announced, claim.weights)
-            }
-            (None, PallasProof::Clear(clear)) => (
-                self.verify_clear_pallas(clear, &mut batch, &mut transcript)?,
-                Vec::new(),
-            ),
-            _ => return None,
-        };
-        let (claim, point) = replay(&proof.bits, self.shape.log_bits(), initial, &mut transcript)?;
-        let chunks = self.chunks.as_ref()?;
-        let weights = chunks.word_weights(&batch.words);
-        let weight = chunks.evaluate(&weights, &point);
-        let (value, scale, pallas_masks) = match (self.masks_pallas_bits(), proof.evaluation) {
-            (true, None) => {
-                let (_, mut masks) = bit_sumcheck::masked_claim(&proof.bits, &point, initial);
-                append_initial_masks(&point, initial_masks, &mut masks);
-                (claim, weight, masks)
-            }
-            (false, Some(evaluation)) if weight * evaluation == claim => {
-                absorb(&mut transcript, evaluation);
-                (evaluation, Fp::ONE, Vec::new())
-            }
-            _ => return None,
-        };
-        let binary_claim = match &proof.binary {
-            Some(binary) => Some(binary.verify(
-                &self.relation.binary,
-                self.relation.binary_start,
-                &self.shape,
-                &mut transcript,
-            )?),
-            None => None,
-        };
-        let (weights, columns, context) = self.opening(&point, scale, &mut transcript);
-        let arithmetic = ArithmeticClaim {
-            rows: &weights,
-            columns: &columns,
-            value,
-            pallas_masks: &pallas_masks,
-        };
+        let bridge = masked_pallas::verify(
+            self.pallas,
+            &self.relation,
+            &mut batch,
+            &proof.pallas,
+            &mut transcript,
+        )?;
+        let terminal = self.bits.verify(
+            &batch.words,
+            self.shape.log_bits(),
+            &proof.bits,
+            &mut transcript,
+        )?;
+        let mut context = [0; 32];
+        transcript.fill_sampling_bytes(&mut context);
+        let (rows, columns) = opening_weights(self, &terminal);
+        let claim = open_claim(&proof.bits, &terminal, &bridge, &rows, &columns);
+        self.opening(proof.root, &proof.binding, context, None)
+            .verify(self.opening, &claim, &proof.opening)
+    }
+
+    fn opening<'a>(
+        &'a self,
+        root: Root,
+        binding: &'a Binding,
+        context: [u8; 32],
+        operands: Option<&'a [[bool; 2]]>,
+    ) -> Opening<'a> {
         Opening {
             shape: self.shape,
             policy: &self.beep,
-            root: proof.root,
-            binding: &proof.witness_binding,
+            root,
+            binding,
             context,
             compact_work: self.relation.compact_opening_work(),
             binary_masks: self.binary_masks,
-            binary_circuit: self.masked_circuit(None),
-        }
-        .verify(&arithmetic, binary_claim, &proof.opening)
-    }
-
-    fn prove_clear_pallas(
-        &self,
-        values: &[Fp],
-        batch: &mut Batch,
-        transcript: &mut Blake3Transcript,
-    ) -> Result<(ClearPallasProof, Fp), String> {
-        let linear = (&batch.words)
-            .into_par_iter()
-            .zip(values)
-            .map(|(&weight, &value)| weight * value)
-            .the_best_reduce(|| Fp::ZERO, |a, b| a + b)
-            .unwrap_or(Fp::ZERO);
-        absorb(transcript, linear);
-
-        let terms = &self.relation.products;
-        let initial = Fp::ZERO - batch.constant - linear;
-        let (products, product_point) = if let Some(layout) = &self.factored {
-            let (proof, point) =
-                layout.prove(&self.relation, batch, values, initial, transcript)?;
-            (ProductProof::Factored(proof), point)
-        } else {
-            let mut left = vec![Fp::ZERO; terms.len().max(1)];
-            let mut right = vec![Fp::ZERO; terms.len().max(1)];
-            left.par_iter_mut()
-                .zip(&mut right)
-                .zip(terms)
-                .for_each(|((a, b), term)| {
-                    *a = linear_value(&term.factors.left, values);
-                    *b = batch.equations[term.equation]
-                        * term.factors.coefficient
-                        * linear_value(&term.factors.right, values);
-                });
-            let (rounds, point, terminal) = prove_dot(left, right, initial, transcript)?;
-            for value in terminal {
-                absorb(transcript, value);
-            }
-            (
-                ProductProof::Quadratic {
-                    rounds,
-                    values: terminal,
-                },
-                point,
-            )
-        };
-        stage("product sumcheck");
-        let (lookups, lookup_claims): (Vec<_>, Vec<_>) = self
-            .relation
-            .lookups
-            .iter()
-            .map(|lookup| indexed_lookup::Proof::prove(lookup, values, transcript))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("indexed lookup reduction failed")?
-            .into_iter()
-            .unzip();
-        if !lookups.is_empty() {
-            stage("lookup reduction");
-        }
-
-        let combine_nonce = grind(transcript);
-        let eta = sample(transcript);
-        let claim = self
-            .project_products(linear, &products, &product_point, eta, batch)
-            .ok_or("wrong Pallas sumcheck mode")?;
-        let claim = claim
-            + indexed_lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)
-                .ok_or("invalid indexed lookup claim")?;
-        Ok((
-            ClearPallasProof {
-                linear,
-                products,
-                lookups,
-                combine_nonce,
-            },
-            claim,
-        ))
-    }
-
-    fn verify_clear_pallas(
-        &self,
-        proof: &ClearPallasProof,
-        batch: &mut Batch,
-        transcript: &mut Blake3Transcript,
-    ) -> Option<Fp> {
-        if self.relation.lookups.len() != proof.lookups.len() {
-            return None;
-        }
-        absorb(transcript, proof.linear);
-        let initial = Fp::ZERO - batch.constant - proof.linear;
-        let product_point = match (&self.factored, &proof.products) {
-            (Some(layout), ProductProof::Factored(proof)) => {
-                layout.verify(proof, initial, transcript)?
-            }
-            (None, ProductProof::Quadratic { rounds, values }) => {
-                let (claim, point) = replay(
-                    rounds,
-                    arity(self.relation.products.len()),
-                    initial,
-                    transcript,
-                )?;
-                if values[0] * values[1] != claim
-                    || (self.relation.products.is_empty() && *values != [Fp::ZERO; 2])
-                {
-                    return None;
-                }
-                for &value in values {
-                    absorb(transcript, value);
-                }
-                point
-            }
-            _ => return None,
-        };
-        let lookup_claims = self
-            .relation
-            .lookups
-            .iter()
-            .zip(&proof.lookups)
-            .map(|(lookup, proof)| proof.verify(lookup, transcript))
-            .collect::<Option<Vec<_>>>()?;
-        check_work(transcript, proof.combine_nonce)?;
-        let eta = sample(transcript);
-        let initial =
-            self.project_products(proof.linear, &proof.products, &product_point, eta, batch)?;
-        let initial = initial
-            + indexed_lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)?;
-        Some(initial)
-    }
-
-    fn project_products(
-        &self,
-        linear: Fp,
-        proof: &ProductProof,
-        point: &[Fp],
-        eta: Fp,
-        batch: &mut Batch,
-    ) -> Option<Fp> {
-        let terms = &self.relation.products;
-        match (&self.factored, proof) {
-            (Some(layout), ProductProof::Factored(proof)) => {
-                Some(linear + layout.project(proof, &self.relation, point, eta, batch))
-            }
-            (None, ProductProof::Quadratic { values, .. }) => {
-                batch.project(terms, point, eta);
-                Some(combine(linear, *values, eta))
-            }
-            _ => None,
+            binary_circuit: self.masked_circuit(operands),
         }
     }
 
@@ -878,22 +436,7 @@ impl Key {
         }
         transcript.absorb_slice(&root.0);
         transcript.absorb_slice(&self.beep.frame());
-        if self.binary_masks.is_some() {
-            transcript.absorb_slice(b"masked binary reduction v1");
-        }
-        if self
-            .binary_masks
-            .and_then(BinaryMasks::private_folds)
-            .is_some()
-        {
-            transcript.absorb_slice(b"private integer folds v1");
-        }
-        if self.masks_pallas_bits() {
-            transcript.absorb_slice(b"masked Pallas bit sumcheck v1");
-        }
-        if self.masks_pallas_arithmetic().is_some() {
-            transcript.absorb_slice(b"masked Pallas gate and lookup reductions v1");
-        }
+        transcript.absorb_slice(b"masked binary reduction v1");
         binding.absorb(&mut transcript);
         transcript
     }
@@ -931,34 +474,86 @@ impl Key {
         }
     }
 
-    fn opening(
-        &self,
-        point: &[Fp],
-        scale: Fp,
-        transcript: &mut Blake3Transcript,
-    ) -> (RowExponents, Vec<Fp>, [u8; 32]) {
-        let (r, c) = point.split_at(self.shape.log_rows());
-        let rows = eq_table(r);
-        let columns = eq_table(c);
-        let mut context = [0; 32];
-        transcript.fill_sampling_bytes(&mut context);
-        let digits: Vec<_> = (&rows)
-            .into_par_iter()
-            .map(|&value| digits(value * scale))
-            .collect();
-        let weights = std::array::from_fn(|coordinate| {
-            digits.iter().map(|digits| digits[coordinate]).collect()
-        });
-        (weights, columns, context)
+    fn masked_circuit<'a>(
+        &'a self,
+        operands: Option<&'a [[bool; 2]]>,
+    ) -> Option<MaskedCircuit<'a>> {
+        (self.relation.binary.bits != 0).then_some(MaskedCircuit {
+            relation: &self.relation.binary,
+            start: self.relation.binary_start,
+            separated: self.relation.separated_binary.as_ref(),
+            operands,
+        })
     }
 }
 
-/// The mask on the initial claim is multiplied by every bit-sumcheck
-/// challenge. Move it to the witness side of the final linear equation.
-fn append_initial_masks(point: &[Fp], initial: Vec<Fp>, masks: &mut Vec<Fp>) {
-    if !initial.is_empty() {
-        let scale = -point.iter().copied().product::<Fp>();
-        masks.extend(initial.into_iter().map(|weight| weight * scale));
+fn opening_weights(
+    key: &HinokiKey,
+    terminal: &fp64_bit_sumcheck::Terminal,
+) -> ([Vec<u128>; 2], Vec<Fq2>) {
+    let (row, col) = terminal.point.split_at(key.shape.log_rows());
+    let row = eq_table(row);
+    let columns = eq_table(col)
+        .into_iter()
+        .map(|w| w * terminal.weight)
+        .collect();
+    let rows = [
+        row.iter().map(|w| w.coordinates()[0]).collect(),
+        row.iter().map(|w| w.coordinates()[1]).collect(),
+    ];
+    (rows, columns)
+}
+
+fn open_claim<'a>(
+    bits: &'a fp64_bit_sumcheck::Proof,
+    terminal: &'a fp64_bit_sumcheck::Terminal,
+    pallas: &'a masked_pallas::Claim,
+    rows: &'a [Vec<u128>; 2],
+    columns: &'a [Fq2],
+) -> bitz::Claim<'a> {
+    bitz::Claim {
+        rows,
+        columns,
+        terminal: terminal.value,
+        round_weights: &terminal.round_weights,
+        bridge_weights: &terminal.bridge_weights,
+        announced_columns: &bits.columns,
+        pallas_target: pallas.announced,
+        pallas_weights: &pallas.weights,
+    }
+}
+
+impl HinokiProof {
+    /// Serialize the masked proof.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.root.0.to_vec();
+        bytes.extend_from_slice(&self.binding.mixer_seed.expect("compact BEEP mixer seed"));
+        bytes.extend_from_slice(&self.binding.values);
+        bytes.extend_from_slice(&self.nonce.to_le_bytes());
+        write_stream(&mut bytes, &self.pallas);
+        self.bits.write(&mut bytes);
+        write_stream(&mut bytes, &self.opening.reduction);
+        write_stream(&mut bytes, &self.opening.opening);
+        bytes
+    }
+
+    /// Decode the proof according to the key's witness geometry.
+    pub fn from_bytes(key: &HinokiKey, mut bytes: &[u8]) -> Option<Self> {
+        let proof = Self {
+            root: Root(take(&mut bytes)?),
+            binding: Binding {
+                mixer_seed: Some(take(&mut bytes)?),
+                values: take(&mut bytes)?,
+            },
+            nonce: u64::from_le_bytes(take(&mut bytes)?),
+            pallas: read_stream(&mut bytes)?,
+            bits: fp64_bit_sumcheck::Proof::read(&mut bytes, key.shape.log_bits())?,
+            opening: PairedProof {
+                reduction: read_stream(&mut bytes)?,
+                opening: read_stream(&mut bytes)?,
+            },
+        };
+        bytes.is_empty().then_some(proof)
     }
 }
 
@@ -969,22 +564,6 @@ struct Batch {
     constant: Fp,
 }
 
-impl Batch {
-    fn project(&mut self, products: &[Product], point: &[Fp], eta: Fp) {
-        let eta2 = eta * eta;
-        for (term, w) in products.iter().zip(eq_table(point)) {
-            let left = eta * w;
-            let right = eta2 * w * self.equations[term.equation] * term.factors.coefficient;
-            for &(slot, coefficient) in &term.factors.left {
-                self.words[slot as usize] += left * coefficient;
-            }
-            for &(slot, coefficient) in &term.factors.right {
-                self.words[slot as usize] += right * coefficient;
-            }
-        }
-    }
-}
-
 pub(super) fn stage(name: &str) {
     if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
         let ns = std::time::SystemTime::now()
@@ -993,32 +572,6 @@ pub(super) fn stage(name: &str) {
             .as_nanos();
         eprintln!("full_bitz completed {name} ns={ns}");
     }
-}
-
-/// Collect `circuit` and compile its relation, substituting linear definitions
-/// of advice if `eliminate_linear_advice` is set, and with the binary circuit
-/// in columns of `separate_at` rows of its own if that is given. Return with
-/// it the segments of the binary circuit and the number of advice cells that
-/// the circuit assigns.
-fn compile_relation<C: Circuit<Fp>>(
-    circuit: &C,
-    instance_shape: Option<InstanceShape>,
-    eliminate_linear_advice: bool,
-    separate_at: Option<usize>,
-) -> Result<(Relation, Vec<SegmentSlots>, usize), String> {
-    let mut cs = ConstraintSystem::default();
-    let config = C::configure(&mut cs);
-    let collected = collect(circuit, config).map_err(debug_error)?;
-    let segments = collected.segments.clone();
-    let assigned_advice = collected.advice_cells;
-    let relation = Relation::compile_collected(
-        &cs,
-        collected,
-        instance_shape,
-        eliminate_linear_advice,
-        separate_at,
-    )?;
-    Ok((relation, segments, assigned_advice))
 }
 
 fn debug_error(error: impl std::fmt::Debug) -> String {
@@ -1132,510 +685,4 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
         }
     }
     *h.finalize().as_bytes()
-}
-
-#[cfg(test)]
-mod tests {
-    mod binary_circuit;
-    mod indexed_lookup;
-    mod segments;
-
-    use super::*;
-    use crate::{
-        circuit::{Layouter, SimpleFloorPlanner, Value as CircuitValue},
-        plonk::{
-            Advice, Assigned, Column, ConstraintSystem, Error, Expression, Instance, Selector,
-        },
-        poly::Rotation,
-    };
-
-    #[derive(Clone)]
-    struct StaticConfig {
-        advice: Column<Advice>,
-        public: Column<Instance>,
-        selector: Selector,
-        fixed: Column<crate::plonk::Fixed>,
-    }
-
-    struct StaticCircuit;
-
-    impl Circuit<Fp> for StaticCircuit {
-        type Config = StaticConfig;
-        type FloorPlanner = SimpleFloorPlanner;
-
-        fn without_witnesses(&self) -> Self {
-            Self
-        }
-
-        fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
-            let config = StaticConfig {
-                advice: cs.advice_column(),
-                public: cs.instance_column(),
-                selector: cs.selector(),
-                fixed: cs.fixed_column(),
-            };
-            cs.enable_equality(config.advice);
-            cs.enable_equality(config.public);
-            cs.enable_equality(config.fixed);
-            cs.enable_constant(config.fixed);
-            cs.create_gate("fixed sum", |meta| {
-                let q = meta.query_selector(config.selector);
-                let a = meta.query_advice(config.advice, Rotation::cur());
-                let f = meta.query_fixed(config.fixed);
-                let witness = meta.query_advice(config.advice, Rotation::next());
-                [
-                    q.clone() * (a - f),
-                    q * (witness.clone() * witness - Expression::Constant(Fp::from(4))),
-                ]
-            });
-            config
-        }
-
-        fn synthesize(
-            &self,
-            config: StaticConfig,
-            mut layouter: impl Layouter<Fp>,
-        ) -> Result<(), Error> {
-            let cell = layouter.assign_region(
-                || "static rows",
-                |mut region| {
-                    config.selector.enable(&mut region, 0)?;
-                    let fixed = region.assign_fixed(
-                        || "rational fixed",
-                        config.fixed,
-                        0,
-                        || CircuitValue::known(Assigned::Rational(Fp::from(6), Fp::from(2))),
-                    )?;
-                    let advice = region.assign_advice_from_constant(
-                        || "constant advice",
-                        config.advice,
-                        0,
-                        Fp::from(3),
-                    )?;
-                    region.assign_advice(
-                        || "square root",
-                        config.advice,
-                        1,
-                        || CircuitValue::known(Fp::from(2)),
-                    )?;
-                    region.constrain_equal(fixed.cell(), advice.cell())?;
-                    Ok(advice)
-                },
-            )?;
-            layouter.constrain_instance(cell.cell(), config.public, 2)
-        }
-    }
-
-    struct PublicIncrementCircuit(Fp);
-
-    impl Circuit<Fp> for PublicIncrementCircuit {
-        type Config = (Column<Advice>, Column<Instance>, Selector);
-        type FloorPlanner = SimpleFloorPlanner;
-
-        fn without_witnesses(&self) -> Self {
-            Self(Fp::ZERO)
-        }
-
-        fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
-            let advice = cs.advice_column();
-            let public = cs.instance_column();
-            let selector = cs.selector();
-            cs.enable_equality(advice);
-            cs.enable_equality(public);
-            cs.create_gate("public increment", |meta| {
-                let q = meta.query_selector(selector);
-                let a = meta.query_advice(advice, Rotation::cur());
-                let p = meta.query_advice(advice, Rotation::next());
-                [
-                    q.clone() * (a.clone() - p.clone() - Expression::Constant(Fp::ONE)),
-                    q * (a * p - Expression::Constant(Fp::from(6))),
-                ]
-            });
-            (advice, public, selector)
-        }
-
-        fn synthesize(
-            &self,
-            (advice, public, selector): Self::Config,
-            mut layouter: impl Layouter<Fp>,
-        ) -> Result<(), Error> {
-            layouter.assign_region(
-                || "public increment",
-                |mut region| {
-                    selector.enable(&mut region, 0)?;
-                    region.assign_advice(
-                        || "incremented input",
-                        advice,
-                        0,
-                        || CircuitValue::known(self.0),
-                    )?;
-                    region.assign_advice_from_instance(|| "public input", public, 1, advice, 1)?;
-                    Ok(())
-                },
-            )
-        }
-    }
-
-    /// Each public cell is constrained only by a range check that the packed
-    /// witness discharges through its slot width.
-    struct PublicRangeCircuit(Fp);
-
-    #[derive(Clone)]
-    struct PublicRangeConfig {
-        advice: Column<Advice>,
-        public: Column<Instance>,
-        table: crate::plonk::TableColumn,
-        bit: Selector,
-        lookup: Selector,
-    }
-
-    impl Circuit<Fp> for PublicRangeCircuit {
-        type Config = PublicRangeConfig;
-        type FloorPlanner = SimpleFloorPlanner;
-
-        fn without_witnesses(&self) -> Self {
-            Self(Fp::ZERO)
-        }
-
-        fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
-            let config = PublicRangeConfig {
-                advice: cs.advice_column(),
-                public: cs.instance_column(),
-                table: cs.lookup_table_column(),
-                bit: cs.selector(),
-                lookup: cs.complex_selector(),
-            };
-            cs.enable_equality(config.advice);
-            cs.enable_equality(config.public);
-            cs.create_gate("public bit", |meta| {
-                let q = meta.query_selector(config.bit);
-                let p = meta.query_advice(config.advice, Rotation::cur());
-                [q * p.clone() * (Expression::Constant(Fp::ONE) - p)]
-            });
-            cs.lookup(|meta| {
-                let q = meta.query_selector(config.lookup);
-                let a = meta.query_advice(config.advice, Rotation::cur());
-                vec![(q * a, config.table)]
-            });
-            config
-        }
-
-        fn synthesize(
-            &self,
-            config: PublicRangeConfig,
-            mut layouter: impl Layouter<Fp>,
-        ) -> Result<(), Error> {
-            layouter.assign_table(
-                || "two-bit range",
-                |mut table| {
-                    for value in 0..4 {
-                        table.assign_cell(
-                            || "range value",
-                            config.table,
-                            value,
-                            || CircuitValue::known(Fp::from(value as u64)),
-                        )?;
-                    }
-                    Ok(())
-                },
-            )?;
-            let copied = layouter.assign_region(
-                || "public range checks",
-                |mut region| {
-                    config.bit.enable(&mut region, 0)?;
-                    config.lookup.enable(&mut region, 1)?;
-                    region.assign_advice_from_instance(
-                        || "public bit",
-                        config.public,
-                        0,
-                        config.advice,
-                        0,
-                    )?;
-                    region.assign_advice(
-                        || "copied public input",
-                        config.advice,
-                        1,
-                        || CircuitValue::known(self.0),
-                    )
-                },
-            )?;
-            layouter.constrain_instance(copied.cell(), config.public, 1)
-        }
-    }
-
-    #[test]
-    fn direct_circuit_proof_round_trip_and_invalid_input() {
-        let circuit = StaticCircuit;
-        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
-        let instance: &[&[Fp]] = &[&column];
-        let profile = OpeningProfile {
-            ladder: "beep:6-8",
-            row_log: None,
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        };
-        let key = Key::from_circuit(&circuit, b"test circuit", profile).unwrap();
-        let other_domain_key = Key::from_circuit(&circuit, b"other test circuit", profile).unwrap();
-        assert_eq!(key.circuit_digest(), other_domain_key.circuit_digest());
-        let proof = key.prove_circuit(&circuit, instance).unwrap();
-        assert!(!other_domain_key.verify(instance, &proof));
-        assert!(key.verify(instance, &proof));
-        let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
-        assert!(key.verify(instance, &decoded));
-
-        let invalid = [Fp::ZERO, Fp::ZERO, Fp::from(4)];
-        assert!(!key.verify(&[&invalid], &proof));
-        assert!(key.prove_circuit(&circuit, &[&[Fp::from(3)]]).is_err());
-
-        let mut builder = crate::plonk::hinoki::BinaryCircuitBuilder::new();
-        builder.input().unwrap();
-        let mut extra = decoded;
-        extra.binary = BinaryProof::read(&mut &[0u8; 64][..], &builder.build());
-        assert!(extra.binary.is_some());
-        assert!(!key.verify(instance, &extra));
-        assert!(Proof::from_bytes(&key, &extra.to_bytes()).is_none());
-    }
-
-    #[test]
-    fn masked_bit_sumcheck_opens_without_a_clear_witness_evaluation() {
-        let circuit = StaticCircuit;
-        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
-        let instance: &[&[Fp]] = &[&column];
-        let profile = OpeningProfile {
-            ladder: "beep-mask-pallas-bits:6-8",
-            row_log: Some(16),
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        };
-        let key = Key::from_circuit(&circuit, b"masked-bit-sumcheck test", profile).unwrap();
-        let proof = key.prove_circuit(&circuit, instance).unwrap();
-        assert!(proof.evaluation.is_none());
-        let bytes = proof.to_bytes();
-        let mut decoded = Proof::from_bytes(&key, &bytes).unwrap();
-        assert_eq!(decoded.to_bytes(), bytes);
-        assert!(key.verify(instance, &decoded));
-        assert_ne!(
-            key.prove_circuit(&circuit, instance).unwrap().to_bytes(),
-            bytes
-        );
-        assert!(!key.verify(&[&[Fp::ZERO, Fp::ZERO, Fp::from(4)]], &decoded));
-        decoded.evaluation = Some(Fp::ZERO);
-        assert!(!key.verify(instance, &decoded));
-        decoded.evaluation = None;
-        decoded.bits[0].coefficients[0] += Fp::ONE;
-        assert!(!key.verify(instance, &decoded));
-    }
-
-    #[test]
-    fn masked_pallas_round_trip_and_rejects_changed_messages() {
-        let circuit = StaticCircuit;
-        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
-        let instance: &[&[Fp]] = &[&column];
-        let profile = OpeningProfile {
-            ladder: "beep-mask-pallas:6-8",
-            row_log: Some(16),
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        };
-        let key = Key::from_circuit(&circuit, b"masked-pallas test", profile).unwrap();
-        let proof = key.prove_circuit(&circuit, instance).unwrap();
-        let bytes = proof.to_bytes();
-        let mut decoded = Proof::from_bytes(&key, &bytes).unwrap();
-        assert_eq!(decoded.to_bytes(), bytes);
-        assert!(key.verify(instance, &decoded));
-        assert!(decoded.evaluation.is_none());
-        assert!(!key.verify(&[&[Fp::ZERO, Fp::ZERO, Fp::from(4)]], &decoded));
-        let PallasProof::Masked(fields) = &mut decoded.pallas else {
-            panic!("the profile must mask its circuit messages");
-        };
-        fields[0] ^= 1;
-        assert!(!key.verify(instance, &decoded));
-    }
-
-    #[test]
-    fn compact_beep_round_trips_and_binds_the_mixer_seed() {
-        let circuit = StaticCircuit;
-        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
-        let instance: &[&[Fp]] = &[&column];
-        let profile = OpeningProfile {
-            ladder: "beep-mask-pallas-compact:6-7",
-            row_log: Some(16),
-            recursive_k: 4,
-            query_grinding: 0,
-            final_log: 0,
-        };
-        let key = Key::from_circuit(&circuit, b"compact BEEP test", profile).unwrap();
-        let bytes = key.prove_circuit(&circuit, instance).unwrap().to_bytes();
-        let mut proof = Proof::from_bytes(&key, &bytes).unwrap();
-        assert_eq!(proof.to_bytes(), bytes);
-        assert!(key.verify(instance, &proof));
-        proof.witness_binding.mixer_seed.as_mut().unwrap()[0] ^= 1;
-        assert!(!key.verify(instance, &proof));
-    }
-
-    #[test]
-    fn instance_shape_reduces_widths_and_rejects_invalid_inputs() {
-        use crate::plonk::hinoki::InstanceValue::{Field, Signed, Unsigned};
-
-        let circuit = PublicIncrementCircuit(Fp::from(3));
-        let profile = OpeningProfile {
-            ladder: "beep:6-8",
-            row_log: None,
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        };
-        let unshaped = Key::from_circuit(&circuit, b"test circuit", profile).unwrap();
-        let key = Key::from_circuit_with_shape(
-            &circuit,
-            b"test circuit",
-            InstanceShape::new([[Unsigned(0), Unsigned(2), Field, Signed(64)]]),
-            profile,
-        )
-        .unwrap();
-        let widths = |key: &Key| {
-            key.relation
-                .slots
-                .iter()
-                .map(|slot| slot.width)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(widths(&unshaped), [Fp::NUM_BITS as usize; 2]);
-        let mut narrow = widths(&key);
-        narrow.sort_unstable();
-        assert_eq!(narrow, [2, 3]);
-        assert_eq!(key.relation.bits, 5);
-        assert!(key.relation.bits < unshaped.relation.bits);
-        assert_eq!(key.relation.products.len(), 1);
-
-        let column = [Fp::ZERO, Fp::from(2), -Fp::ONE, -Fp::ONE];
-        let instance: &[&[Fp]] = &[&column];
-        let proof = key.prove_circuit(&circuit, instance).unwrap();
-        assert!(key.verify(instance, &proof));
-        let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
-        assert!(key.verify(instance, &decoded));
-
-        let invalid = [
-            [Fp::ONE, column[1], column[2], column[3]],
-            [column[0], Fp::from(4), column[2], column[3]],
-            [column[0], -Fp::ONE, column[2], column[3]],
-            [column[0], column[1], column[2], Fp::from(1u64 << 63)],
-        ];
-        for column in &invalid {
-            let instance: &[&[Fp]] = &[column];
-            assert!(!key.accepts_instance(instance));
-            assert!(key.prove_circuit(&circuit, instance).is_err());
-            assert!(!key.verify(instance, &proof));
-        }
-        let longer = [column[0], column[1], column[2], column[3], Fp::ZERO];
-        // Without a shape, a column is as long as the circuit reaches into it.
-        assert!(unshaped.accepts_instance(&[&column[..2]]));
-        assert!(unshaped.accepts_instance(&[&column[..1]]));
-        assert!(!unshaped.accepts_instance(&[&column[..3]]));
-        for instance in [&[&column[..3]][..], &[&longer[..]][..], &[][..]] {
-            assert!(!key.accepts_instance(instance));
-            assert!(key.prove_circuit(&circuit, instance).is_err());
-            assert!(!key.verify(instance, &proof));
-        }
-    }
-
-    #[test]
-    fn range_checks_bind_public_cells_without_other_readers() {
-        let circuit = PublicRangeCircuit(Fp::from(3));
-        let profile = OpeningProfile {
-            ladder: "beep:6-8",
-            row_log: None,
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        };
-        let keys = [
-            Key::from_circuit(&circuit, b"test circuit", profile).unwrap(),
-            Key::from_circuit_with_linear_advice_elimination(
-                &circuit,
-                b"test circuit",
-                None,
-                profile,
-            )
-            .unwrap(),
-        ];
-        let column = [Fp::ONE, Fp::from(3)];
-        let instance: &[&[Fp]] = &[&column];
-        for key in &keys {
-            // The gate and the lookup each leave one public cell with no other
-            // reader. Both still need a slot and an instance equation.
-            assert_eq!(key.relation.public.len(), 2);
-            let proof = key.prove_circuit(&circuit, instance).unwrap();
-            assert!(key.verify(instance, &proof));
-
-            for invalid in [[Fp::from(2), column[1]], [column[0], Fp::from(4)]] {
-                let instance: &[&[Fp]] = &[&invalid];
-                assert!(key
-                    .prove_circuit(&PublicRangeCircuit(invalid[1]), instance)
-                    .is_err());
-                assert!(!key.verify(instance, &proof));
-            }
-        }
-    }
-
-    #[test]
-    fn instance_shape_dimensions_and_descriptor_are_bound_to_key() {
-        use crate::plonk::hinoki::InstanceValue::{Field, Signed};
-
-        let circuit = PublicIncrementCircuit(Fp::ONE);
-        let profile = OpeningProfile {
-            ladder: "beep:6-8",
-            row_log: None,
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        };
-        for shape in [
-            InstanceShape::new(Vec::<Vec<_>>::new()),
-            InstanceShape::new([[Field], [Field]]),
-        ] {
-            assert!(
-                Key::from_circuit_with_shape(&circuit, b"test circuit", shape, profile).is_err()
-            );
-        }
-        let unshaped = Key::from_circuit(&circuit, b"test circuit", profile).unwrap();
-        let field = Key::from_circuit_with_shape(
-            &circuit,
-            b"test circuit",
-            InstanceShape::new([[Field, Field]]),
-            profile,
-        )
-        .unwrap();
-        let signed = Key::from_circuit_with_shape(
-            &circuit,
-            b"test circuit",
-            InstanceShape::new([[Field, Signed(64)]]),
-            profile,
-        )
-        .unwrap();
-        assert_eq!(field.relation.bits, unshaped.relation.bits);
-        assert_eq!(signed.relation.bits, unshaped.relation.bits);
-        assert_ne!(field.circuit_digest(), unshaped.circuit_digest());
-        assert_ne!(field.circuit_digest(), signed.circuit_digest());
-    }
-
-    #[test]
-    fn opening_digits_reconstruct_the_pallas_residue() {
-        use crate::plonk::hinoki::pcs::OPENING_RADIX;
-        let radix = Fp::from_u128(OPENING_RADIX);
-        assert_eq!(digits(radix), [0, 1, 0]);
-        assert_eq!(digits(radix.square()), [0, 0, 1]);
-        for value in [Fp::ZERO, Fp::ONE, -Fp::ONE, Fp::from_u128(u128::MAX)] {
-            let limbs = digits(value);
-            assert!(limbs.iter().all(|&limb| limb < OPENING_RADIX));
-            let reconstructed = limbs
-                .into_iter()
-                .rev()
-                .fold(Fp::ZERO, |sum, limb| sum * radix + Fp::from_u128(limb));
-            assert_eq!(reconstructed, value);
-        }
-    }
 }

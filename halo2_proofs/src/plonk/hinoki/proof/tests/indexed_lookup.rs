@@ -1,4 +1,4 @@
-use super::{Key, OpeningProfile, Proof};
+use super::super::{HinokiKey, HinokiProof, OpeningProfile};
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Expression, Selector, TableColumn},
@@ -162,21 +162,16 @@ impl Circuit<Fp> for MixedLookups {
 }
 
 #[test]
-fn ordinary_keygen_round_trip_with_mixed_indexed_lookups() {
-    check_mixed_lookups("beep:6-8", false);
-}
-
-#[test]
 fn masked_round_trip_with_mixed_indexed_lookups() {
-    check_mixed_lookups("beep-mask-pallas:6-8", false);
+    check_mixed_lookups(false);
 }
 
 #[test]
 fn split_indexed_tables_round_trip_with_masked_gates() {
-    check_mixed_lookups("beep-mask-pallas:6-8", true);
+    check_mixed_lookups(true);
 }
 
-fn check_mixed_lookups(ladder: &str, shared: bool) {
+fn check_mixed_lookups(shared: bool) {
     let circuit = MixedLookups {
         plain: [0, 23, 23, 1023].map(plain).to_vec(),
         tagged: vec![[Fp::ZERO; 4], tagged(0), tagged(23), tagged(1023)],
@@ -184,14 +179,14 @@ fn check_mixed_lookups(ladder: &str, shared: bool) {
         short: plain(23),
     };
     let profile = OpeningProfile {
-        ladder,
-        row_log: None,
+        ladder: "beep-mask-pallas-compact:6-8",
+        row_log: Some(16),
         recursive_k: 3,
         query_grinding: 0,
         final_log: 0,
     };
     let keygen = |circuit: &MixedLookups| {
-        Key::compile(
+        HinokiKey::compile(
             circuit,
             b"test circuit",
             None,
@@ -219,7 +214,7 @@ fn check_mixed_lookups(ladder: &str, shared: bool) {
 
     let proof = key.prove_circuit(&circuit, &[]).unwrap();
     assert!(key.verify(&[], &proof));
-    let decoded = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
+    let decoded = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(&[], &decoded));
 
     let mut changed_table = circuit.clone();

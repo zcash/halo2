@@ -1,86 +1,12 @@
 //! Integer row folds and their product encoding in the binary field.
 
-use std::{sync::LazyLock, time::Instant};
+use std::sync::LazyLock;
 
-use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
-use pasta_curves::pallas::Base as Fp;
 
-use super::super::{
-    dot, equality_table, gkr, Exchange, Packed, RowExponents, Shape, SumClaimGf, ARITHMETIC_FOLDS,
-    F, FOLD_LANES, FOLD_LOG, OPENING_RADIX,
-};
+use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG, OPENING_RADIX};
 
-pub(in crate::plonk::hinoki::pcs) fn recompose(
-    folds: &[Vec<u128>; ARITHMETIC_FOLDS],
-    columns: &[Fp],
-) -> Fp {
-    let radix = Fp::from_u128(OPENING_RADIX);
-    columns
-        .iter()
-        .enumerate()
-        .fold(Fp::ZERO, |sum, (i, &weight)| {
-            let value = folds
-                .iter()
-                .rev()
-                .fold(Fp::ZERO, |sum, f| sum * radix + Fp::from_u128(f[i]));
-            sum + weight * value
-        })
-}
-
-pub(in crate::plonk::hinoki::pcs) fn integer_reduction(
-    exchange: &mut Exchange<'_>,
-    shape: Shape,
-    weights: &RowExponents,
-    witness: Option<&Packed>,
-    gkr_masks: Option<(gkr::MaskLayout, Option<&[F]>)>,
-) -> Option<(SumClaimGf, [Vec<u128>; ARITHMETIC_FOLDS])> {
-    let start = Instant::now();
-    let exp = Powers::new();
-    let column_sums = witness.map(|witness| integer_folds(witness, shape, weights));
-    let folds: [Vec<u128>; ARITHMETIC_FOLDS] = weights
-        .iter()
-        .enumerate()
-        .map(|(fold, rows)| {
-            let bound = rows.iter().sum::<u128>();
-            (0..shape.columns())
-                .map(|column| {
-                    let value = exchange
-                        .message(|| column_sums.as_ref().unwrap()[column][fold].to_le_bytes())?;
-                    let value = u128::from_le_bytes(value);
-                    (value <= bound).then_some(value)
-                })
-                .collect::<Option<Vec<_>>>()
-        })
-        .collect::<Option<Vec<_>>>()?
-        .try_into()
-        .ok()?;
-    let point = exchange.challenge(shape.columns_log + FOLD_LOG)?;
-    let mut roots: Vec<_> = folds.iter().flatten().map(|&value| exp.at(value)).collect();
-    // The padded fourth lane is the constant-one product tree.
-    roots.resize(FOLD_LANES * shape.columns(), F::ONE);
-    let target = dot(&roots, &equality_table(&point));
-    let images = row_images(&exp, weights);
-    let folds_done = Instant::now();
-    let (point, target, mask_weights) =
-        gkr::reduce(exchange, shape, &images, witness, point, target, gkr_masks)?;
-    if witness.is_some() && std::env::var_os("HALO2_BITZ_OPENING_TIMINGS").is_some() {
-        eprintln!(
-            "bitz_integer folds_ms={:.3} product_reduction_ms={:.3}",
-            (folds_done - start).as_secs_f64() * 1e3,
-            folds_done.elapsed().as_secs_f64() * 1e3
-        );
-    }
-
-    let mut claim = row_claim(shape, &images, &point, target)?;
-    claim.mask_weights = mask_weights;
-    Some((claim, folds))
-}
-
-pub(in crate::plonk::hinoki::pcs) fn row_images<const N: usize>(
-    powers: &Powers,
-    weights: &[Vec<u128>; N],
-) -> [Vec<F>; N] {
+pub(super) fn row_images<const N: usize>(powers: &Powers, weights: &[Vec<u128>; N]) -> [Vec<F>; N] {
     weights.each_ref().map(|rows| {
         rows.into_par_iter()
             .map(|&value| {
@@ -94,7 +20,7 @@ pub(in crate::plonk::hinoki::pcs) fn row_images<const N: usize>(
     })
 }
 
-pub(in crate::plonk::hinoki::pcs) fn row_claim(
+pub(super) fn row_claim(
     shape: Shape,
     images: &[Vec<F>],
     point: &[F],
@@ -124,15 +50,7 @@ pub(in crate::plonk::hinoki::pcs) fn row_claim(
 
 /// Sum the row exponents for each column, visiting the witness bits once for
 /// all of the integer lifts.
-pub(in crate::plonk::hinoki::pcs) fn integer_folds<const N: usize>(
-    witness: &Packed,
-    shape: Shape,
-    weights: &[Vec<u128>; N],
-) -> Vec<[u128; N]> {
-    integer_folds_prefix(witness, shape, weights, shape.columns())
-}
-
-pub(in crate::plonk::hinoki::pcs) fn integer_folds_prefix<const N: usize>(
+pub(super) fn integer_folds_prefix<const N: usize>(
     witness: &Packed,
     shape: Shape,
     weights: &[Vec<u128>; N],
@@ -191,20 +109,7 @@ pub(in crate::plonk::hinoki::pcs) fn integer_folds_prefix<const N: usize>(
 
 /// Decompose a Pallas residue in the radix used by the integer BitZ folds.
 /// Their exact integer row sums can be recombined with these radix powers.
-pub(in crate::plonk::hinoki) fn digits(value: Fp) -> [u128; ARITHMETIC_FOLDS] {
-    let repr = value.to_repr();
-    let lo = u128::from_le_bytes(repr[..16].try_into().unwrap());
-    let hi = u128::from_le_bytes(repr[16..].try_into().unwrap());
-    let bits = OPENING_RADIX.trailing_zeros();
-    let mask = OPENING_RADIX - 1;
-    [
-        lo & mask,
-        ((lo >> bits) | (hi << (128 - bits))) & mask,
-        hi >> (2 * bits - 128),
-    ]
-}
-
-pub(in crate::plonk::hinoki::pcs) struct Powers([[F; 256]; 16]);
+pub(super) struct Powers([[F; 256]; 16]);
 
 const ROW_POWER_WINDOW: usize = 12;
 const ROW_IMAGE_BITS: usize = OPENING_RADIX.trailing_zeros() as usize;
@@ -230,7 +135,7 @@ static ROW_POWERS: LazyLock<[Vec<F>; ROW_POWER_WINDOWS]> = LazyLock::new(|| {
 });
 
 impl Powers {
-    pub(in crate::plonk::hinoki::pcs) fn new() -> Self {
+    pub(super) fn new() -> Self {
         // X generates the multiplicative group of this polynomial field.
         // The test below checks all nine prime factors of its order.
         let mut power = F::from_bits(2);
@@ -247,7 +152,7 @@ impl Powers {
         }))
     }
 
-    pub(in crate::plonk::hinoki::pcs) fn row_image(&self, exponent: u128) -> F {
+    pub(super) fn row_image(&self, exponent: u128) -> F {
         if exponent >= OPENING_RADIX {
             return self.at(exponent);
         }
@@ -259,7 +164,7 @@ impl Powers {
         ((a * b) * (c * d)) * ((e * f) * (g * h))
     }
 
-    pub(in crate::plonk::hinoki::pcs) fn word_image(&self, exponent: u64) -> F {
+    pub(super) fn word_image(&self, exponent: u64) -> F {
         let tables = &*ROW_POWERS;
         let mask = (1 << ROW_POWER_WINDOW) - 1;
         let [a, b, c, d, e, f] = std::array::from_fn(|i| {
@@ -268,7 +173,7 @@ impl Powers {
         ((a * b) * (c * d)) * (e * f)
     }
 
-    pub(in crate::plonk::hinoki::pcs) fn at(&self, exponent: u128) -> F {
+    pub(super) fn at(&self, exponent: u128) -> F {
         exponent
             .to_le_bytes()
             .iter()

@@ -24,11 +24,6 @@ impl Layout {
         }
     }
 
-    pub(in crate::plonk::hinoki::pcs) fn with_root_mask(mut self) -> Self {
-        self.round_words += 1;
-        self
-    }
-
     pub(in crate::plonk::hinoki::pcs) fn with_tree(
         mut self,
         lane_log: usize,

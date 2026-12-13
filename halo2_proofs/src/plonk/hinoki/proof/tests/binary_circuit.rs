@@ -1,8 +1,4 @@
-use super::{
-    compile_relation,
-    fp64_proof::{Fp64Key, Fp64Proof},
-    Key, OpeningProfile, Proof,
-};
+use super::super::{HinokiKey, HinokiProof, OpeningProfile};
 use crate::{
     circuit::{
         binary::{BinaryWire, SegmentInput, SegmentOutput, WordAdditions},
@@ -79,18 +75,8 @@ impl Circuit<Fp> for And {
 }
 
 #[test]
-fn binary_and_is_bound_to_halo2_cells_and_the_instance() {
-    check_binary_binding("beep:6-8");
-}
-
-#[test]
-fn masked_binary_and_is_bound_to_halo2_cells_and_the_instance() {
-    check_binary_binding("beep-mask-gkr:6-8");
-}
-
-#[test]
 fn separated_binary_claim_binds_halo2_cells() {
-    let key = Fp64Key::from_circuit_with_separated_binary(
+    let key = HinokiKey::from_circuit(
         &And::default(),
         b"test separated binary bindings",
         None,
@@ -101,7 +87,7 @@ fn separated_binary_claim_binds_halo2_cells() {
     let circuit = And([Value::known(true); 2]);
     let public = [Fp::from(1)];
     let proof = key.prove_circuit(&circuit, &[&public]).unwrap();
-    let proof = Fp64Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
+    let proof = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(&[&public], &proof));
 
     let zero = [Fp::from(0)];
@@ -165,33 +151,6 @@ impl Circuit<Fp> for TwoAnd {
         )?;
         layouter.constrain_instance(output.cell(), instance, 0)
     }
-}
-
-fn check_binary_binding(ladder: &str) {
-    let key = Key::from_circuit_with_binary(
-        &And::default(),
-        b"test circuit",
-        None,
-        OpeningProfile {
-            ladder,
-            row_log: None,
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        },
-    )
-    .unwrap();
-    let one = [Fp::from(1)];
-    let zero = [Fp::from(0)];
-    let circuit = And([Value::known(true); 2]);
-    let proof = key.prove_circuit(&circuit, &[&one]).unwrap();
-    let proof = Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
-    assert!(key.verify(&[&one], &proof));
-    assert!(!key.verify(&[&zero], &proof));
-
-    // The output cell is the AND of the operands, so no witness has it equal a
-    // public input of zero, and the prover stops.
-    assert!(key.prove_circuit(&circuit, &[&zero]).is_err());
 }
 
 const BYTE: usize = 8;
@@ -285,11 +244,23 @@ fn word_profile(ladder: &str, row_log: Option<usize>) -> OpeningProfile<'_> {
     }
 }
 
-/// Exercise one key with several batched gates and cells of several bits.
-fn check_words(
-    prove: impl Fn(&Words, &[Fp]) -> Option<Vec<u8>>,
-    verify: impl Fn(&[Fp], &[u8]) -> bool,
-) {
+#[test]
+fn separated_binary_gates_bind_words_and_reject_tampering() {
+    let key = HinokiKey::from_circuit(
+        &Words::default(),
+        b"test separated words",
+        None,
+        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
+    )
+    .unwrap();
+    let prove = |cells: &Words, public: &[Fp]| {
+        let proof = key.prove_circuit(cells, &[public]);
+        proof.ok().map(|proof| proof.to_bytes())
+    };
+    let verify = |public: &[Fp], bytes: &[u8]| {
+        HinokiProof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
+    };
+
     let (x, y) = (0xb5, 0x6e);
     let z = mix(x, y);
     // A full-width cell is bound to all of its bits.
@@ -327,48 +298,6 @@ fn check_words(
         ..cells
     };
     assert!(prove(&small, &public).is_some_and(|bytes| verify(&public, &bytes)));
-}
-
-#[test]
-fn batched_binary_gates_bind_words_and_reject_tampering() {
-    for ladder in ["beep:6-8", "beep-mask-gkr:6-8"] {
-        let key = Key::from_circuit_with_binary(
-            &Words::default(),
-            b"test words",
-            None,
-            word_profile(ladder, None),
-        )
-        .unwrap();
-        check_words(
-            |cells, public| {
-                let proof = key.prove_circuit(cells, &[public]);
-                proof.ok().map(|proof| proof.to_bytes())
-            },
-            |public, bytes| {
-                Proof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
-            },
-        );
-    }
-}
-
-#[test]
-fn separated_binary_gates_bind_words_and_reject_tampering() {
-    let key = Fp64Key::from_circuit_with_separated_binary(
-        &Words::default(),
-        b"test separated words",
-        None,
-        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
-    )
-    .unwrap();
-    check_words(
-        |cells, public| {
-            let proof = key.prove_circuit(cells, &[public]);
-            proof.ok().map(|proof| proof.to_bytes())
-        },
-        |public, bytes| {
-            Fp64Proof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
-        },
-    );
 }
 
 /// A public bit cell that is the last of `inputs` input bits of the binary
@@ -445,16 +374,16 @@ fn fp64_reserves_bridge_pads_when_the_witness_fills_the_grid() {
             bit: Value::known(true),
         };
         let key = if separated {
-            Fp64Key::from_circuit_with_separated_binary(&circuit, b"grid", None, profile).unwrap()
+            HinokiKey::from_circuit(&circuit, b"grid", None, profile).unwrap()
         } else {
-            let native = Key::from_circuit_with_binary(&circuit, b"grid", None, profile).unwrap();
-            assert_eq!(native.relation.bits, 1 << 20);
-            Fp64Key::from_hinoki(native).unwrap()
+            let key = HinokiKey::compile(&circuit, b"grid", None, profile, false, None).unwrap();
+            assert_eq!(key.relation.bits, 1 << 20);
+            key
         };
         assert_eq!(key.opening_columns(), (if separated { 1 } else { 32 }, 32));
         let public = [Fp::ONE];
         let proof = key.prove_circuit(&circuit, &[&public]).unwrap();
-        let proof = Fp64Proof::from_bytes(&key, &proof.to_bytes()).unwrap();
+        let proof = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
         assert!(key.verify(&[&public], &proof));
         assert!(!key.verify(&[&[Fp::ZERO]], &proof));
     }
@@ -472,7 +401,7 @@ fn separated_fp64_sizes_only_the_actual_bridge() {
             inputs: bits - (1 << 16),
             bit: Value::unknown(),
         };
-        Fp64Key::from_circuit_with_separated_binary(&circuit, b"grid", None, profile)
+        HinokiKey::from_circuit(&circuit, b"grid", None, profile)
     };
     // Sizing all columns as Pallas folds rejected even the first of these.
     for bits in [1_710_337, 1_725_824] {
@@ -492,29 +421,30 @@ fn fp64_checks_the_final_message_length_after_sizing() {
         inputs: 0,
         bit: Value::unknown(),
     };
-    let compile =
-        |profile| Fp64Key::from_circuit_with_separated_binary(&circuit, b"grid", None, profile);
-    let mut native = Key::from_circuit(&circuit, b"grid", profile).unwrap();
-    profile.final_log = native.beep.final_log();
-    native.select_opening_profile(profile).unwrap();
-    let error = "invalid BEEP final message length";
-    assert_eq!(Fp64Key::from_hinoki(native).unwrap_err(), error);
-    assert_eq!(compile(profile).unwrap_err(), error);
+    let compile = |profile| HinokiKey::from_circuit(&circuit, b"grid", None, profile);
+    // Use the final length for the grid before widening.
+    let expected = compile(profile).unwrap();
+    profile.final_log = expected.beep.final_log() - 1;
+    assert_eq!(
+        compile(profile).unwrap_err(),
+        "invalid BEEP final message length"
+    );
     profile.final_log += 1;
     assert_eq!(compile(profile).unwrap().opening_columns(), (8, 8));
 }
 
 #[test]
-fn separated_layout_requires_the_masked_binary_sumcheck() {
-    let compile = || {
-        compile_relation(&Words::default(), None, true, Some(1 << 16))
-            .map(|(relation, _, _)| relation)
-    };
-    // Only the masked binary sumcheck checks the separated cell bindings.
-    for ladder in ["beep:6-8", "beep-mask:6-8", "beep-mask-binary:6-8"] {
+fn fp64_rejects_retired_opening_schedules() {
+    for ladder in [
+        "beep:6-8",
+        "beep-mask:6-8",
+        "beep-mask-binary:6-8",
+        "beep-mask-gkr:6-8",
+    ] {
         let profile = word_profile(ladder, Some(16));
-        assert!(Key::from_relation(compile().unwrap(), b"test words", profile, None).is_err());
+        assert_eq!(
+            HinokiKey::from_circuit(&Words::default(), b"test words", None, profile).unwrap_err(),
+            "fp64 requires the compact masked BEEP schedule",
+        );
     }
-    let profile = word_profile("beep-mask-gkr:6-8", Some(16));
-    assert!(Key::from_relation(compile().unwrap(), b"test words", profile, None).is_ok());
 }

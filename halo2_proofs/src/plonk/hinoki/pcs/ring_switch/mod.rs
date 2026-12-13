@@ -8,53 +8,13 @@ use maybe_rayon::prelude::*;
 use crate::multicore::TheBestReduce;
 
 use super::{
-    super::binary_field::{dot, equality_table, interpolate, ProductSum},
+    super::binary_field::{equality_table, interpolate, ProductSum},
     BinaryMasks, BitLinearMap, Exchange, Packed, Shape, SumClaimGf, F, PACKING_LOG,
 };
 
 pub(super) use self::trace_packing::MASK_WORDS;
 
 const LANES: usize = 1 << PACKING_LOG;
-
-pub(super) fn reduce(
-    exchange: &mut Exchange<'_>,
-    shape: Shape,
-    claim: SumClaimGf,
-    witness: Option<&Packed>,
-) -> Option<(Vec<F>, F)> {
-    let terminal = bit_sumcheck(exchange, shape, claim, witness, None)?;
-    let evaluation = exchange.field(|| terminal.witness_value.unwrap())?;
-    if terminal.target != evaluation * terminal.weight {
-        return None;
-    }
-    let point = terminal.point;
-    let (lane_point, packed_point) = point.split_at(PACKING_LOG);
-    let packed_eq = equality_table(packed_point);
-    let transposed = witness.map(|witness| tensor_slices(&packed_eq, witness));
-    let slices: Vec<_> = (0..LANES)
-        .map(|i| exchange.field(|| transposed.as_ref().unwrap()[i]))
-        .collect::<Option<_>>()?;
-
-    // If W_h is the packed word and e_h the equality weight of that
-    // word's index, slice k claims the sum of W_h for which bit k of e_h
-    // is set. Transposing their coefficients gives the bit lane sums.
-    let low = equality_table(lane_point);
-    let evaluate_lane = BitLinearMap::new(&low);
-    let reconstructed = (0..LANES).zip(&slices).fold(F::ZERO, |value, (k, &slice)| {
-        value + F::from_bits(1 << k) * evaluate_lane.at(0, &slice.to_bytes())
-    });
-    if evaluation != reconstructed {
-        return None;
-    }
-    // A fresh seven-coordinate equality vector batches all 128 slice claims.
-    let batch = equality_table(&exchange.challenge(PACKING_LOG)?);
-    let weights = BitLinearMap::new(&batch);
-    let weights = packed_eq
-        .into_par_iter()
-        .map(|value| weights.at(0, &value.to_bytes()))
-        .collect();
-    Some((weights, dot(&slices, &batch)))
-}
 
 pub(super) fn reduce_masked(
     exchange: &mut Exchange<'_>,
@@ -120,7 +80,6 @@ struct Terminal {
     point: Vec<F>,
     target: F,
     weight: F,
-    witness_value: Option<F>,
 }
 
 fn bit_sumcheck(
@@ -193,7 +152,6 @@ fn bit_sumcheck(
         point,
         target,
         weight: weights[0],
-        witness_value: columns.map(|table| table[0]),
     })
 }
 
@@ -419,6 +377,7 @@ fn set_bits(mut bits: u128) -> impl Iterator<Item = usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::binary_field::dot;
     use super::*;
 
     #[test]
