@@ -7,9 +7,9 @@ use std::{
 
 use ff::Field;
 
-use crate::plonk::{Assigned, Assignment, Error, TableColumn, TableError};
+use crate::plonk::{Assigned, Assignment, Error, TableCell, TableColumn, TableError};
 
-use super::Value;
+use super::{Table, Value};
 
 /// Helper trait for implementing a custom [`Layouter`].
 ///
@@ -38,11 +38,11 @@ pub trait TableLayouter<F: Field>: std::fmt::Debug {
 ///   witnesses or not.
 type DefaultTableValue<F> = Option<Value<Assigned<F>>>;
 
-pub(crate) struct SimpleTableLayouter<'r, 'a, F: Field, CS: Assignment<F> + 'a> {
+struct SimpleTableLayouter<'r, 'a, F: Field, CS: Assignment<F> + 'a> {
     cs: &'a mut CS,
     used_columns: &'r [TableColumn],
     // maps from a fixed column to a pair (default value, vector saying which rows are assigned)
-    pub(crate) default_and_assigned: HashMap<TableColumn, (DefaultTableValue<F>, Vec<bool>)>,
+    default_and_assigned: HashMap<TableColumn, (DefaultTableValue<F>, Vec<bool>)>,
 }
 
 impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> fmt::Debug for SimpleTableLayouter<'r, 'a, F, CS> {
@@ -54,14 +54,39 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> fmt::Debug for SimpleTableLayoute
     }
 }
 
-impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> SimpleTableLayouter<'r, 'a, F, CS> {
-    pub(crate) fn new(cs: &'a mut CS, used_columns: &'r [TableColumn]) -> Self {
-        SimpleTableLayouter {
-            cs,
-            used_columns,
-            default_and_assigned: HashMap::default(),
-        }
+/// Load a complete table, then pad each column with its first value.
+pub(super) fn assign_table<F: Field, CS: Assignment<F>, N, NR, A>(
+    cs: &mut CS,
+    used_columns: &mut Vec<TableColumn>,
+    name: N,
+    mut assignment: A,
+) -> Result<(), Error>
+where
+    N: Fn() -> NR,
+    NR: Into<String>,
+    A: FnMut(Table<'_, F>) -> Result<(), Error>,
+{
+    cs.enter_region(name);
+    let mut table = SimpleTableLayouter {
+        cs,
+        used_columns,
+        default_and_assigned: HashMap::new(),
+    };
+    let result = {
+        let table: &mut dyn TableLayouter<F> = &mut table;
+        assignment(table.into())
+    };
+    let columns = table.default_and_assigned;
+    cs.exit_region();
+    result?;
+
+    let row = compute_table_lengths(&columns)?;
+    used_columns.extend(columns.keys().copied());
+    for (column, (default, _)) in columns {
+        // The length check ensures that every column has a default.
+        cs.fill_table_column(TableCell { column, row }, default.unwrap())?;
     }
+    Ok(())
 }
 
 impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> TableLayouter<F>
@@ -78,44 +103,59 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> TableLayouter<F>
             return Err(Error::TableError(TableError::UsedColumn(column)));
         }
 
-        let entry = self.default_and_assigned.entry(column).or_default();
+        // Check before writing. A caller may handle the error and finish loading
+        // the table, in which case both the row and the default must be intact.
+        if let Some((default, _)) = self
+            .default_and_assigned
+            .get(&column)
+            .filter(|(_, assigned)| assigned.get(offset) == Some(&true))
+        {
+            if offset == 0 {
+                let previous = default.expect("row zero is assigned");
+                // Preserve the diagnostic without invoking a value callback
+                // in backends that skipped it for the original assignment.
+                let attempted = previous.and_then(|_| to());
+                return Err(Error::TableError(TableError::OverwriteDefault(
+                    column,
+                    format!("{previous:?}"),
+                    format!("{attempted:?}"),
+                )));
+            }
+            return Err(Error::FixedCellAlreadyAssigned {
+                column: column.inner().index(),
+                row: offset,
+            });
+        }
+        let end = offset.checked_add(1).ok_or(Error::BoundsFailure)?;
 
         let mut value = Value::unknown();
-        self.cs.assign_fixed(
+        self.cs.assign_table_cell(
             annotation,
-            column.inner(),
-            offset, // tables are always assigned starting at row 0
-            || {
+            TableCell {
+                column,
+                row: offset,
+            },
+            &mut || {
                 let res = to();
                 value = res;
                 res
             },
         )?;
 
-        match (entry.0.is_none(), offset) {
-            // Use the value at offset 0 as the default value for this table column.
-            (true, 0) => entry.0 = Some(value),
-            // Since there is already an existing default value for this table column,
-            // the caller should not be attempting to assign another value at offset 0.
-            (false, 0) => {
-                return Err(Error::TableError(TableError::OverwriteDefault(
-                    column,
-                    format!("{:?}", entry.0.unwrap()),
-                    format!("{value:?}"),
-                )))
-            }
-            _ => (),
+        let (default, assigned) = self.default_and_assigned.entry(column).or_default();
+        if offset == 0 {
+            *default = Some(value);
         }
-        if entry.1.len() <= offset {
-            entry.1.resize(offset + 1, false);
+        if assigned.len() < end {
+            assigned.resize(end, false);
         }
-        entry.1[offset] = true;
+        assigned[offset] = true;
 
         Ok(())
     }
 }
 
-pub(crate) fn compute_table_lengths<F: Debug>(
+fn compute_table_lengths<F: Debug>(
     default_and_assigned: &HashMap<TableColumn, (DefaultTableValue<F>, Vec<bool>)>,
 ) -> Result<usize, Error> {
     let column_lengths: Result<Vec<_>, Error> = default_and_assigned
@@ -282,6 +322,75 @@ mod tests {
             format!("{}", prover.unwrap_err()),
             "Attempted to overwrite default value Value { inner: Some(Trivial(0x0000000000000000000000000000000000000000000000000000000000000000)) } with Value { inner: Some(Trivial(0x0000000000000000000000000000000000000000000000000000000000000000)) } in TableColumn { inner: Column { index: 0, column_type: Fixed } }"
         );
+    }
+
+    #[test]
+    fn rejected_writes_leave_the_original_tuples_intact() {
+        struct Pairs;
+
+        impl Circuit<Fp> for Pairs {
+            type Config = [TableColumn; 2];
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Pairs
+            }
+
+            fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let columns = [cs.lookup_table_column(), cs.lookup_table_column()];
+                let public = [cs.instance_column(), cs.instance_column()];
+                cs.lookup(|m| {
+                    public
+                        .into_iter()
+                        .zip(columns)
+                        .map(|(p, t)| (m.query_instance(p, Rotation::cur()), t))
+                        .collect()
+                });
+                columns
+            }
+
+            fn synthesize(
+                &self,
+                columns: Self::Config,
+                mut l: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                l.assign_table(
+                    || "diagonal",
+                    |mut t| {
+                        for column in columns {
+                            for row in [1, 0] {
+                                t.assign_cell(
+                                    || "",
+                                    column,
+                                    row,
+                                    || Value::known(Fp::from(row as u64)),
+                                )?;
+                            }
+                        }
+                        // Either write would add (0, 1) to the table if the error
+                        // were returned only after committing the new value.
+                        assert!(matches!(
+                            t.assign_cell(|| "", columns[0], 1, || Value::known(Fp::zero())),
+                            Err(Error::FixedCellAlreadyAssigned { row: 1, .. })
+                        ));
+                        assert!(matches!(
+                            t.assign_cell(|| "", columns[1], 0, || Value::known(Fp::one())),
+                            Err(Error::TableError(TableError::OverwriteDefault(..)))
+                        ));
+                        Ok(())
+                    },
+                )
+            }
+        }
+
+        let verify = |x, y| {
+            MockProver::run(4, &Pairs, vec![vec![x], vec![y]])
+                .unwrap()
+                .verify()
+        };
+        assert!(verify(Fp::zero(), Fp::zero()).is_ok());
+        assert!(verify(Fp::one(), Fp::one()).is_ok());
+        assert!(verify(Fp::zero(), Fp::one()).is_err());
     }
 
     #[test]
