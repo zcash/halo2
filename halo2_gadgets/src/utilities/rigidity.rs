@@ -247,6 +247,99 @@ mod lies {
     }
 }
 
+/// The lies that [`sweep`] tells about each site, at most.
+#[cfg(all(test, feature = "test-dependencies"))]
+pub(crate) const LIES_PER_SITE: usize = 24;
+
+/// Each site of a circuit, and whether the constraints accepted a lie about it.
+#[cfg(all(test, feature = "test-dependencies"))]
+pub(crate) type Sweep = std::collections::BTreeMap<std::string::String, bool>;
+
+/// The sweep that a test expects, from each site and whether a lie about it is accepted.
+#[cfg(all(test, feature = "test-dependencies"))]
+pub(crate) fn expected(sites: &[(&str, bool)]) -> Sweep {
+    use std::string::ToString;
+    sites
+        .iter()
+        .map(|&(site, accepted)| (site.to_string(), accepted))
+        .collect()
+}
+
+/// Lie about assignments of every site of a circuit, and return each site with
+/// whether the constraints accepted a lie about it.
+///
+/// A site is the set of assignments that share an annotation. The lies replace the
+/// first and the last assignment of each site, and others between them that follow
+/// no period of a gadget's rows, up to `lies_per_site`. A lie that leaves the
+/// witness generator unable to continue counts as rejected: no prover who follows
+/// the rules from the lie can complete the witness.
+///
+/// A circuit under this test should expose nothing, so that a lie about one of its
+/// private inputs is accepted, and a lie about a computed value can only be rejected
+/// by a constraint, never by a public input that no longer follows it.
+#[cfg(all(test, feature = "test-dependencies"))]
+pub(crate) fn sweep<C: halo2_proofs::plonk::Circuit<pallas::Base> + Sync>(
+    row_log: u32,
+    circuit: &C,
+    instances: &[std::vec::Vec<pallas::Base>],
+    lies_per_site: usize,
+) -> Sweep {
+    use halo2_proofs::dev::MockProver;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        string::ToString,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
+        vec::Vec,
+    };
+
+    let run = || MockProver::run(row_log, circuit, instances.to_vec());
+    let (honest, sites) = sites(run);
+    honest.unwrap().assert_satisfied();
+
+    let mut assignments = BTreeMap::<&str, Vec<usize>>::new();
+    for (assignment, site) in sites.iter().enumerate() {
+        assignments.entry(site).or_default().push(assignment);
+    }
+    let mut lies = Vec::new();
+    for (&site, assignments) in &assignments {
+        let mut picked = BTreeSet::from([0, assignments.len() - 1]);
+        let mut state = assignments.len() as u64;
+        while picked.len() < lies_per_site.min(assignments.len()) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            picked.insert((state >> 33) as usize % assignments.len());
+        }
+        lies.extend(picked.into_iter().map(|index| (site, assignments[index])));
+    }
+
+    let next = AtomicUsize::new(0);
+    let accepted = Mutex::new(BTreeSet::new());
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(&(site, assignment)) = lies.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    let (prover, lie) = lie(assignment, run);
+                    assert!(lie.is_some(), "{site} was not assigned");
+                    if prover.is_ok_and(|prover| prover.verify().is_ok()) {
+                        accepted.lock().unwrap().insert(site.to_string());
+                    }
+                }
+            });
+        }
+    });
+    let accepted = accepted.into_inner().unwrap();
+    assignments
+        .into_keys()
+        .map(|site| (site.to_string(), accepted.contains(site)))
+        .collect()
+}
+
 #[cfg(all(test, feature = "test-dependencies"))]
 mod tests {
     use halo2_proofs::{
@@ -258,15 +351,21 @@ mod tests {
 
     use super::*;
 
-    /// A gate that doubles a private input.
-    struct Doubling;
+    /// A gate that doubles a private input, if the gadget enables its selector.
+    struct Doubling {
+        enabled: bool,
+    }
+
+    const DOUBLING: Doubling = Doubling { enabled: true };
 
     impl Circuit<pallas::Base> for Doubling {
         type Config = (Column<Advice>, Column<Advice>, Selector);
         type FloorPlanner = SimpleFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
-            Doubling
+            Doubling {
+                enabled: self.enabled,
+            }
         }
 
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
@@ -289,7 +388,9 @@ mod tests {
             layouter.assign_region(
                 || "doubling",
                 |mut region| {
-                    selector.enable(&mut region, 0)?;
+                    if self.enabled {
+                        selector.enable(&mut region, 0)?;
+                    }
                     let three = Value::known(pallas::Base::from(3));
                     let input = region.witness(|| "input", input, 0, || three)?;
                     let twice = input.value().map(|value| value.double());
@@ -303,12 +404,22 @@ mod tests {
     #[test]
     fn a_lie_changes_one_assignment() {
         let row_log = 4;
-        let (prover, sites) = sites(|| MockProver::run(row_log, &Doubling, vec![]).unwrap());
+        let (prover, sites) = sites(|| MockProver::run(row_log, &DOUBLING, vec![]).unwrap());
         assert_eq!(sites, ["input", "double"]);
         assert_eq!(prover.verify(), Ok(()));
 
-        let (prover, lie) = lie(1, || MockProver::run(row_log, &Doubling, vec![]).unwrap());
+        let (prover, lie) = lie(1, || MockProver::run(row_log, &DOUBLING, vec![]).unwrap());
         assert!(matches!(lie, Some(Lie::Cell { offset: 0, .. })));
         assert!(prover.verify().is_err());
+    }
+
+    /// The sweep finds a gadget that does not enable its selector. A check of the
+    /// honest witness does not, because that witness still satisfies the circuit.
+    #[test]
+    fn the_sweep_finds_a_selector_that_is_not_enabled() {
+        let sweep = |enabled| sweep(4, &Doubling { enabled }, &[], 1);
+        // The input is private and nothing is exposed, so a lie about it is accepted.
+        assert_eq!(sweep(true), expected(&[("double", false), ("input", true)]));
+        assert_eq!(sweep(false), expected(&[("double", true), ("input", true)]));
     }
 }
