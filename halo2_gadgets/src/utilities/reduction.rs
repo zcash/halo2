@@ -8,15 +8,15 @@
 
 use std::{borrow::Borrow, marker::PhantomData};
 
-use num_bigint::BigUint;
-
 use super::rigidity::{self, Witness};
-use ff::{Field, PrimeField};
+use bitvec::view::BitViewSized;
+use ff::{Field, FieldBits, PrimeField, PrimeFieldBits};
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, Region, Value},
     plonk::{Advice, Column, ConstraintSystem, Error, Expression, Fixed, Selector},
     poly::Rotation,
 };
+use num_bigint::BigUint;
 use pasta_curves::pallas;
 
 type Cell = AssignedCell<pallas::Base, pallas::Base>;
@@ -113,6 +113,22 @@ const CARRY_BITS: usize = WORD_BITS + 3;
 
 fn radix() -> pallas::Base {
     pallas::Base::from_u128(1 << WORD_BITS)
+}
+
+/// Read the characteristic in little-endian bit order. The format of
+/// `PrimeField::MODULUS` is implementation-specific.
+fn modulus(bits: FieldBits<impl BitViewSized>) -> Result<BigUint, Error> {
+    // Four words hold the modulus. Its highest word must be nonzero
+    // so that every 512-bit input gives a quotient below 2^320.
+    let highest_bit = bits.last_one().ok_or(Error::Synthesis)?;
+    if highest_bit / WORD_BITS != FIELD_WORDS - 1 {
+        return Err(Error::Synthesis);
+    }
+    let mut modulus = BigUint::default();
+    for bit in bits.iter_ones() {
+        modulus.set_bit(bit as u64, true);
+    }
+    Ok(modulus)
 }
 
 /// Configuration of the reduction chip.
@@ -228,13 +244,14 @@ impl ReductionConfig {
 
     /// Reduce a 512-bit integer, given as limbs, modulo the modulus of `P`, and return
     /// the canonical limbs of the result.
-    pub fn reduce<P: PrimeField>(
+    ///
+    /// Returns [`Error::Synthesis`] unless the modulus has 193 to 256 bits.
+    pub fn reduce<P: PrimeFieldBits>(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         digest: &[CheckedWord; WIDE_WORDS],
     ) -> Result<CanonicalWords<P>, Error> {
-        let modulus =
-            BigUint::parse_bytes(P::MODULUS.trim_start_matches("0x").as_bytes(), 16).unwrap();
+        let modulus = modulus(P::char_le_bits())?;
         let max = &modulus - 1u8;
         let number = digest
             .iter()
@@ -407,12 +424,7 @@ impl ReductionConfig {
                 Ok(())
             },
         )?;
-        let modulus = BigUint::parse_bytes(
-            pallas::Base::MODULUS.trim_start_matches("0x").as_bytes(),
-            16,
-        )
-        .unwrap();
-        let max = modulus - 1u8;
+        let max = modulus(pallas::Base::char_le_bits())? - 1u8;
         let number = limbs
             .iter()
             .rev()
@@ -713,6 +725,28 @@ mod tests {
     }
 
     #[test]
+    fn modulus_must_span_exactly_four_words() {
+        // Use a padded representation so that only the significant bits count.
+        let with_high_bit = |index| {
+            let mut bits = FieldBits::new([0u8; FIELD_BYTES + 1]);
+            bits.set(0, true);
+            bits.set(index, true);
+            modulus(bits)
+        };
+        let min = (WIDE_WORDS - QUOTIENT_WORDS) * WORD_BITS;
+        let end = FIELD_WORDS * WORD_BITS;
+        for index in [min, end - 1] {
+            assert_eq!(
+                with_high_bit(index).unwrap(),
+                (BigUint::from(1u8) << index) + 1u8
+            );
+        }
+        for index in [min - 1, end] {
+            assert!(matches!(with_high_bit(index), Err(Error::Synthesis)));
+        }
+    }
+
+    #[test]
     fn reduces_like_to_base_and_to_scalar() {
         let patterned: [u8; 2 * FIELD_BYTES] = std::array::from_fn(|i| (i * 73 + 5) as u8);
         let wide_bytes = |number: &BigUint| {
@@ -721,16 +755,8 @@ mod tests {
             bytes[..encoding.len()].copy_from_slice(&encoding);
             bytes
         };
-        let base_modulus = BigUint::parse_bytes(
-            pallas::Base::MODULUS.trim_start_matches("0x").as_bytes(),
-            16,
-        )
-        .unwrap();
-        let scalar_modulus = BigUint::parse_bytes(
-            pallas::Scalar::MODULUS.trim_start_matches("0x").as_bytes(),
-            16,
-        )
-        .unwrap();
+        let base_modulus = BigUint::from_bytes_le(&(-pallas::Base::ONE).to_repr()) + 1u8;
+        let scalar_modulus = BigUint::from_bytes_le(&(-pallas::Scalar::ONE).to_repr()) + 1u8;
         for bytes in [
             [0; 2 * FIELD_BYTES],
             wide_bytes(&(&base_modulus - 1u8)),
@@ -830,11 +856,7 @@ mod tests {
 
     #[test]
     fn requires_canonical_base_words() {
-        let modulus = BigUint::parse_bytes(
-            pallas::Base::MODULUS.trim_start_matches("0x").as_bytes(),
-            16,
-        )
-        .unwrap();
+        let modulus = BigUint::from_bytes_le(&(-pallas::Base::ONE).to_repr()) + 1u8;
         let encoded = |number: &BigUint| words::<FIELD_WORDS>(number).map(pallas::Base::from);
         for (limbs, valid) in [
             (encoded(&BigUint::default()), true),
