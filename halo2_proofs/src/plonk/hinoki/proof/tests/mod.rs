@@ -265,6 +265,40 @@ fn direct_circuit_proof_round_trip_and_invalid_input() {
 }
 
 #[test]
+fn decoding_and_verification_check_framed_stream_lengths() {
+    let profile = OpeningProfile {
+        ladder: "beep-mask-pallas-compact:6-8~14-10",
+        row_log: Some(16),
+        recursive_k: 3,
+        query_grinding: 0,
+        final_log: 0,
+    };
+    let key = keygen(&StaticCircuit, b"proof framing", None, profile).unwrap();
+    let instance: &[&[Fp]] = &[&[Fp::ZERO, Fp::ZERO, Fp::from(3)]];
+    let proof = key.prove_circuit(&StaticCircuit, instance).unwrap();
+    let bytes = proof.to_bytes();
+    assert!(key.verify(instance, &proof));
+    let check = |stream: fn(&mut HinokiProof) -> &mut Vec<u8>| {
+        let mut proof = HinokiProof::from_bytes(&key, &bytes).unwrap();
+        let len = stream(&mut proof).len();
+        // An extra hash preserves the opening's alignment. Verification
+        // must consume every stream exactly, even after decoding.
+        stream(&mut proof).extend_from_slice(&[0; 32]);
+        assert!(!key.verify(instance, &proof));
+
+        // Re-encode the length with the payload, so the framing and EOF
+        // checks alone would accept every case.
+        for bad_len in [len - 1, len + 1, 0, len + (1 << 20)] {
+            stream(&mut proof).resize(bad_len, 0);
+            assert!(HinokiProof::from_bytes(&key, &proof.to_bytes()).is_none());
+        }
+    };
+    check(|proof| &mut proof.pallas);
+    check(|proof| &mut proof.opening.reduction);
+    check(|proof| &mut proof.opening.opening);
+}
+
+#[test]
 fn compact_beep_round_trips_and_binds_the_mixer_seed() {
     let circuit = StaticCircuit;
     let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
