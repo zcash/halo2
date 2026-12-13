@@ -2,6 +2,8 @@
 //! Grouping terms by degree avoids evaluating padded factors for the
 //! quadratic terms.
 
+mod selection;
+
 use std::ops::Range;
 
 use ff::{Field, PrimeField};
@@ -16,13 +18,14 @@ use super::{
     Batch,
 };
 use crate::plonk::bitz::{
-    circuit::relation::{linear_value, Product},
+    circuit::relation::{linear_value, BitProduct, Relation, SELECTION_LOG},
     transcript::Blake3Transcript,
 };
 
 struct Group {
     terms: Range<usize>,
     degree: usize,
+    bit_groups: usize,
 }
 
 pub(super) struct Layout {
@@ -30,6 +33,7 @@ pub(super) struct Layout {
     pub(super) degree: usize,
     pub(super) rounds: usize,
     pub(super) terminals: usize,
+    selections: usize,
 }
 
 pub(super) struct Proof {
@@ -37,8 +41,62 @@ pub(super) struct Proof {
     values: Vec<Fp>,
 }
 
+fn bit_product_groups(products: &[BitProduct]) -> impl Iterator<Item = &[BitProduct]> {
+    products.chunk_by(|a, b| a.right == b.right)
+}
+
+fn weighted_bit_sum<F: Field>(products: &[BitProduct], weights: &[F], values: &[F]) -> F {
+    products
+        .iter()
+        .map(|product| {
+            F::conditional_select(
+                &F::ZERO,
+                &weights[product.equation],
+                !values[product.left as usize].is_zero(),
+            )
+        })
+        .sum()
+}
+
+struct ProverTables {
+    gates: Vec<Vec<Vec<Fp>>>,
+    selections: Vec<selection::Prover>,
+}
+
+impl ProverTables {
+    fn coefficients(&self, degree: usize) -> Vec<Fp> {
+        let mut coefficients = vec![Fp::ZERO; degree];
+        for group in &self.gates {
+            add_coefficients(group, &mut coefficients);
+        }
+        for selection in &self.selections {
+            selection.add_coefficients(&mut coefficients);
+        }
+        coefficients
+    }
+
+    fn fold(&mut self, at: Fp) {
+        for table in self.gates.iter_mut().flatten() {
+            *table = fold(std::mem::take(table), at);
+        }
+        for selection in &mut self.selections {
+            selection.fold(at);
+        }
+    }
+
+    fn values(&self) -> Vec<Fp> {
+        self.gates
+            .iter()
+            .flatten()
+            .map(|table| table[0])
+            .chain(self.selections.iter().flat_map(selection::Prover::values))
+            .collect()
+    }
+}
+
 impl Layout {
-    pub(super) fn new(terms: &[Product]) -> Self {
+    pub(super) fn new(relation: &Relation) -> Self {
+        let terms = &relation.products;
         let mut groups = Vec::new();
         let mut start = 0;
         for terms in terms.chunk_by(|a, b| a.factors.len() == b.factors.len()) {
@@ -46,30 +104,65 @@ impl Layout {
             groups.push(Group {
                 terms: start..end,
                 degree: terms[0].factors.len(),
+                bit_groups: 0,
             });
             start = end;
         }
+        let bit_groups = bit_product_groups(&relation.bit_products).count();
+        if bit_groups != 0 {
+            match groups.first_mut() {
+                Some(group) if group.degree == 2 => group.bit_groups = bit_groups,
+                _ => groups.insert(
+                    0,
+                    Group {
+                        terms: 0..0,
+                        degree: 2,
+                        bit_groups,
+                    },
+                ),
+            }
+        }
+        let selections = relation.selections.len();
+        let degree = groups.iter().map(|g| g.degree).max().unwrap_or(2);
+        let rounds = arity(
+            groups
+                .iter()
+                .map(|g| g.terms.len() + g.bit_groups)
+                .max()
+                .unwrap_or(1),
+        );
+        let selection_rounds = relation
+            .selections
+            .iter()
+            .map(|selection| SELECTION_LOG + arity(selection.rows.len()))
+            .max();
         Self {
-            degree: groups.iter().map(|g| g.degree).max().unwrap_or(2),
-            rounds: arity(groups.iter().map(|g| g.terms.len()).max().unwrap_or(1)),
-            terminals: groups.iter().map(|g| g.degree).sum(),
+            degree: if selections == 0 {
+                degree
+            } else {
+                degree.max(3)
+            },
+            rounds: rounds.max(selection_rounds.unwrap_or(0)),
+            terminals: groups.iter().map(|g| g.degree).sum::<usize>() + 3 * selections,
             groups,
+            selections,
         }
     }
 
     pub(super) fn terminal_products(&self) -> usize {
-        self.terminals - self.groups.len()
+        self.terminals - self.groups.len() - self.selections
     }
 
-    fn tables(&self, terms: &[Product], equations: &[Fp], witness: &[Fp]) -> Vec<Vec<Vec<Fp>>> {
-        self.groups
+    fn tables(&self, relation: &Relation, batch: &Batch, witness: &[Fp]) -> ProverTables {
+        let gates = self
+            .groups
             .iter()
             .map(|group| {
                 let mut factors: Vec<_> = (0..group.degree)
-                    .map(|_| Vec::with_capacity(group.terms.len()))
+                    .map(|_| Vec::with_capacity(group.terms.len() + group.bit_groups))
                     .collect();
-                for term in &terms[group.terms.clone()] {
-                    let weight = equations[term.equation] * term.factors.coefficient;
+                for term in &relation.products[group.terms.clone()] {
+                    let weight = batch.equations[term.equation] * term.factors.coefficient;
                     for (i, (form, table)) in term.factors.forms().zip(&mut factors).enumerate() {
                         let value = linear_value(form, witness);
                         table.push(if i + 1 == group.degree {
@@ -79,40 +172,47 @@ impl Layout {
                         });
                     }
                 }
+                if group.bit_groups != 0 {
+                    for bits in bit_product_groups(&relation.bit_products) {
+                        factors[0].push(witness[bits[0].right as usize]);
+                        factors[1].push(weighted_bit_sum(bits, &batch.equations, witness));
+                    }
+                }
                 factors
             })
-            .collect()
+            .collect();
+        let selections = relation
+            .selections
+            .iter()
+            .map(|selected| selection::Prover::new(selected, batch, witness))
+            .collect();
+        ProverTables { gates, selections }
     }
 
     pub(super) fn prove(
         &self,
-        terms: &[Product],
-        equations: &[Fp],
+        relation: &Relation,
+        batch: &Batch,
         witness: &[Fp],
         mut claim: Fp,
         transcript: &mut Blake3Transcript,
     ) -> Result<(Proof, Vec<Fp>), &'static str> {
-        let mut groups = self.tables(terms, equations, witness);
+        let mut groups = self.tables(relation, batch, witness);
 
         let mut rounds = Vec::with_capacity(self.rounds);
         let mut point = Vec::with_capacity(self.rounds);
         for _ in 0..self.rounds {
-            let mut coefficients = vec![Fp::ZERO; self.degree];
-            for factors in &groups {
-                add_coefficients(factors, &mut coefficients);
-            }
+            let coefficients = groups.coefficients(self.degree);
             coefficients.iter().for_each(|&c| absorb(transcript, c));
             let nonce = grind(transcript);
             let at = sample(transcript);
             claim = eval_round(claim, &coefficients, at);
             rounds.push((coefficients, nonce));
             point.push(at);
-            for table in groups.iter_mut().flatten() {
-                *table = fold(std::mem::take(table), at);
-            }
+            groups.fold(at);
         }
 
-        let values = groups.iter().flatten().map(|table| table[0]).collect();
+        let values = groups.values();
         let proof = Proof { rounds, values };
         if self.terminal(&proof, transcript) != claim {
             return Err("batched Pallas gate constraints fail");
@@ -122,22 +222,18 @@ impl Layout {
 
     pub(super) fn reduce_masked(
         &self,
-        terms: &[Product],
-        equations: &[Fp],
+        relation: &Relation,
+        batch: &Batch,
         witness: Option<&[Fp]>,
         mut claim: Affine,
         exchange: &mut Exchange<'_>,
     ) -> Option<(Vec<Fp>, Vec<Affine>)> {
-        let mut tables = witness.map(|witness| self.tables(terms, equations, witness));
+        let mut tables = witness.map(|witness| self.tables(relation, batch, witness));
         let mut point = Vec::with_capacity(self.rounds);
         for _ in 0..self.rounds {
-            let coefficients = tables.as_ref().map(|groups| {
-                let mut coefficients = vec![Fp::ZERO; self.degree];
-                for group in groups {
-                    add_coefficients(group, &mut coefficients);
-                }
-                coefficients
-            });
+            let coefficients = tables
+                .as_ref()
+                .map(|groups| groups.coefficients(self.degree));
             let masked = (0..self.degree)
                 .map(|i| exchange.private(coefficients.as_ref().map(|c| c[i])))
                 .collect::<Option<Vec<_>>>()?;
@@ -150,18 +246,22 @@ impl Layout {
                 power *= at;
             }
             point.push(at);
-            for table in tables.iter_mut().flatten().flatten() {
-                *table = fold(std::mem::take(table), at);
+            if let Some(tables) = &mut tables {
+                tables.fold(at);
             }
         }
 
+        let values = tables.as_ref().map(ProverTables::values);
+        let mut next = 0;
         let mut factors = Vec::with_capacity(self.terminals);
         let mut terminal = Affine::public(Fp::ZERO);
-        for (i, group) in self.groups.iter().enumerate() {
-            let mut product = exchange.private(tables.as_ref().map(|g| g[i][0][0]))?;
+        for degree in self.degrees() {
+            let mut product = exchange.private(values.as_ref().map(|values| values[next]))?;
             factors.push(product.clone());
-            for j in 1..group.degree {
-                let factor = exchange.private(tables.as_ref().map(|g| g[i][j][0]))?;
+            next += 1;
+            for _ in 1..degree {
+                let factor = exchange.private(values.as_ref().map(|values| values[next]))?;
+                next += 1;
                 product = exchange.mul(&product, &factor)?;
                 factors.push(factor);
             }
@@ -198,8 +298,8 @@ impl Layout {
     fn terminal(&self, proof: &Proof, transcript: &mut Blake3Transcript) -> Fp {
         let mut claim = Fp::ZERO;
         let mut values = proof.values.as_slice();
-        for group in &self.groups {
-            let (factors, rest) = values.split_at(group.degree);
+        for degree in self.degrees() {
+            let (factors, rest) = values.split_at(degree);
             let mut product = Fp::ONE;
             for &factor in factors {
                 absorb(transcript, factor);
@@ -216,13 +316,13 @@ impl Layout {
     pub(super) fn project(
         &self,
         proof: &Proof,
-        terms: &[Product],
+        relation: &Relation,
         point: &[Fp],
         eta: Fp,
         batch: &mut Batch,
     ) -> Fp {
         let mut claim = Fp::ZERO;
-        self.project_factors(terms, point, eta, batch, |i, weight| {
+        self.project_factors(relation, point, eta, batch, |i, weight| {
             claim += proof.values[i] * weight
         });
         claim
@@ -230,7 +330,7 @@ impl Layout {
 
     pub(super) fn project_factors(
         &self,
-        terms: &[Product],
+        relation: &Relation,
         point: &[Fp],
         eta: Fp,
         batch: &mut Batch,
@@ -247,7 +347,7 @@ impl Layout {
                 project(next, power);
                 next += 1;
             }
-            for (term, &w) in terms[group.terms.clone()].iter().zip(&eq) {
+            for (term, &w) in relation.products[group.terms.clone()].iter().zip(&eq) {
                 let last = w * batch.equations[term.equation] * term.factors.coefficient;
                 for (i, (form, &weight)) in term.factors.forms().zip(&weights).enumerate() {
                     let coefficient = weight * if i + 1 == group.degree { last } else { w };
@@ -256,7 +356,35 @@ impl Layout {
                     }
                 }
             }
+            if group.bit_groups != 0 {
+                let remaining_weights = eq.iter().skip(group.terms.len());
+                for (bits, &w) in bit_product_groups(&relation.bit_products).zip(remaining_weights)
+                {
+                    batch.words[bits[0].right as usize] += weights[0] * w;
+                    let w = weights[1] * w;
+                    for product in bits {
+                        batch.words[product.left as usize] += w * batch.equations[product.equation];
+                    }
+                }
+            }
         }
+        for selected in &relation.selections {
+            let weights = std::array::from_fn(|_| {
+                power *= eta;
+                project(next, power);
+                next += 1;
+                power
+            });
+            selection::project(selected, point, weights, batch);
+        }
+        debug_assert_eq!(next, self.terminals);
+    }
+
+    fn degrees(&self) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .iter()
+            .map(|group| group.degree)
+            .chain(std::iter::repeat_n(3, self.selections))
     }
 
     pub(super) fn read(&self, bytes: &mut &[u8]) -> Option<Proof> {

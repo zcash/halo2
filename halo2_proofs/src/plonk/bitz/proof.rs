@@ -50,7 +50,8 @@ pub struct Key {
     advice_selection: AdviceSelection,
     domain: &'static [u8],
     factored: Option<factored_sumcheck::Layout>,
-    chunks: BitChunks,
+    // The fp64 proof uses its own layout for the limb weights.
+    chunks: Option<BitChunks>,
     digest: [u8; 32],
     shape: Shape,
     beep: Policy,
@@ -195,7 +196,7 @@ impl Key {
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
         let relation =
             Relation::compile_with_binary(&data, instance_shape, binary, eliminate_linear_advice)?;
-        Self::from_relation(relation, domain, profile)
+        Self::from_relation(relation, domain, profile, true)
     }
 
     fn compile_circuit<C: Circuit<Fp>>(
@@ -209,7 +210,7 @@ impl Key {
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
         let relation = Relation::compile(&data, instance_shape)?;
-        Self::from_relation(relation, domain, profile)
+        Self::from_relation(relation, domain, profile, true)
     }
 
     /// Return the digest of the compiled circuit relation.
@@ -226,14 +227,15 @@ impl Key {
         relation: Relation,
         domain: &'static [u8],
         profile: OpeningProfile<'_>,
+        build_pallas_chunks: bool,
     ) -> Result<Self, String> {
         let log = arity(relation.bits).max(20);
         let (shape, beep, binary_masks) = Self::opening_profile(log, &relation, profile)?;
         let digest = relation_digest(&relation);
         let factored = relation
             .factored
-            .then(|| factored_sumcheck::Layout::new(&relation.products));
-        let chunks = BitChunks::new(&relation, shape.log_bits());
+            .then(|| factored_sumcheck::Layout::new(&relation));
+        let chunks = build_pallas_chunks.then(|| BitChunks::new(&relation, shape.log_bits()));
         let advice_selection =
             AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
         println!(
@@ -273,7 +275,7 @@ impl Key {
         let log = arity(self.relation.bits).max(20);
         let (shape, beep, binary_masks) = Self::opening_profile(log, &self.relation, profile)?;
         if shape.log_bits() != self.shape.log_bits() {
-            self.chunks = BitChunks::new(&self.relation, shape.log_bits());
+            self.chunks = Some(BitChunks::new(&self.relation, shape.log_bits()));
         }
         self.shape = shape;
         self.beep = beep;
@@ -531,12 +533,12 @@ impl Key {
             (PallasProof::Clear(proof), claim, claim, Vec::new())
         };
         drop(values);
-        let bit_weights = self.chunks.word_weights(&batch.words);
+        let chunks = self.chunks.as_ref().ok_or("missing Pallas bit layout")?;
+        let bit_weights = chunks.word_weights(&batch.words);
         drop(batch);
         let bit_masks = padded.as_ref().map_or(&[][..], |p| p.bit_masks());
         let (bits, point, [weight, evaluation]) =
-            self.chunks
-                .prove(&bit_weights, &witness, claim, &mut transcript, bit_masks)?;
+            chunks.prove(&bit_weights, &witness, claim, &mut transcript, bit_masks)?;
         drop(bit_weights);
         stage("bit sumcheck");
         let (value, scale, pallas_masks, evaluation) = if self.masks_pallas_bits() {
@@ -574,7 +576,7 @@ impl Key {
             root,
             binding: &witness_binding,
             context,
-            compact_work: !self.relation.lookups.is_empty(),
+            compact_work: self.relation.compact_opening_work(),
             binary_masks: self.binary_masks,
             binary_circuit: self.masked_circuit(binary_operands.as_deref()),
         }
@@ -631,8 +633,9 @@ impl Key {
             _ => return None,
         };
         let (claim, point) = replay(&proof.bits, self.shape.log_bits(), initial, &mut transcript)?;
-        let weights = self.chunks.word_weights(&batch.words);
-        let weight = self.chunks.evaluate(&weights, &point);
+        let chunks = self.chunks.as_ref()?;
+        let weights = chunks.word_weights(&batch.words);
+        let weight = chunks.evaluate(&weights, &point);
         let (value, scale, pallas_masks) = match (self.masks_pallas_bits(), proof.evaluation) {
             (true, None) => {
                 let (_, mut masks) = bit_sumcheck::masked_claim(&proof.bits, &point, initial);
@@ -667,7 +670,7 @@ impl Key {
             root: proof.root,
             binding: &proof.witness_binding,
             context,
-            compact_work: !self.relation.lookups.is_empty(),
+            compact_work: self.relation.compact_opening_work(),
             binary_masks: self.binary_masks,
             binary_circuit: self.masked_circuit(None),
         }
@@ -692,7 +695,7 @@ impl Key {
         let initial = Fp::ZERO - batch.constant - linear;
         let (products, product_point) = if let Some(layout) = &self.factored {
             let (proof, point) =
-                layout.prove(terms, &batch.equations, values, initial, transcript)?;
+                layout.prove(&self.relation, batch, values, initial, transcript)?;
             (ProductProof::Factored(proof), point)
         } else {
             let mut left = vec![Fp::ZERO; terms.len().max(1)];
@@ -812,7 +815,7 @@ impl Key {
         let terms = &self.relation.products;
         match (&self.factored, proof) {
             (Some(layout), ProductProof::Factored(proof)) => {
-                Some(linear + layout.project(proof, terms, point, eta, batch))
+                Some(linear + layout.project(proof, &self.relation, point, eta, batch))
             }
             (None, ProductProof::Quadratic { values, .. }) => {
                 batch.project(terms, point, eta);
@@ -857,7 +860,7 @@ impl Key {
 
     fn batch(&self, instance: &[&[Fp]], transcript: &mut Blake3Transcript) -> Batch {
         let relation = &self.relation;
-        let equations = sample_eq(transcript, arity(relation.equations.len()));
+        let (equations, coordinate_mix) = sample_eq(transcript, arity(relation.equations.len()));
         let mut words = vec![Fp::ZERO; relation.slots.len()];
         let mut constant = Fp::ZERO;
         for (equation, &weight) in relation.equations.iter().zip(&equations) {
@@ -874,11 +877,15 @@ impl Key {
                 }
             }
         }
+        for product in &relation.bit_products {
+            words[product.output as usize] -= equations[product.equation];
+        }
         for &(equation, cell) in &relation.public {
             constant -= equations[equation] * relation.public_cell(instance, cell);
         }
         Batch {
             equations,
+            coordinate_mix,
             words,
             constant,
         }
@@ -917,6 +924,7 @@ fn append_initial_masks(point: &[Fp], initial: Vec<Fp>, masks: &mut Vec<Fp>) {
 
 struct Batch {
     equations: Vec<Fp>,
+    coordinate_mix: Fp,
     words: Vec<Fp>,
     constant: Fp,
 }
@@ -1038,6 +1046,23 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
         relation.binary.absorb(&mut h);
         if let Some(placement) = &relation.separated_binary {
             placement.absorb(&mut h);
+        }
+    }
+    if !relation.bit_products.is_empty() {
+        h.update(b"batched Pallas bit products v1");
+        number(&mut h, relation.bit_products.len());
+        for product in &relation.bit_products {
+            number(&mut h, product.equation);
+            for slot in [product.output, product.left, product.right] {
+                h.update(&slot.to_le_bytes());
+            }
+        }
+    }
+    if !relation.selections.is_empty() {
+        h.update(b"shared Pallas point selection v2");
+        number(&mut h, relation.selections.len());
+        for selection in &relation.selections {
+            selection.absorb(&mut h);
         }
     }
     *h.finalize().as_bytes()
