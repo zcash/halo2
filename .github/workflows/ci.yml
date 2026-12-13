@@ -126,7 +126,7 @@ jobs:
           ${{ matrix.extra_flags }}
           --features unstable-hinoki
           --lib
-          plonk::bitz
+          plonk::hinoki
 
   build:
     name: Build target ${{ matrix.target }}
