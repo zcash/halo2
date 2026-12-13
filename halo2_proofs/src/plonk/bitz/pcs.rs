@@ -4,13 +4,18 @@
 mod beep;
 mod commitment;
 mod gkr;
+pub(super) mod private_folds;
 mod ring_switch;
+mod trace;
 
 use std::time::Instant;
 
+use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
+use pasta_curves::pallas::Base as Fp;
 
-pub(super) use self::beep::{Binding, Policy, FIRST_FOLD_LOG};
+pub(super) use self::beep::{Binding, Policy};
+pub(super) use self::gkr::masking::{Layout as CircuitMasks, State as MaskState};
 use self::{
     beep::PackedClaim,
     commitment::{Hash, Oracle},
@@ -78,9 +83,31 @@ pub(super) struct Root(pub(super) Hash);
 type Weights = (Vec<F>, Vec<F>);
 pub(super) type RowExponents = [Vec<u128>; ARITHMETIC_FOLDS];
 
+pub(super) struct ArithmeticClaim<'a> {
+    pub(super) rows: &'a RowExponents,
+    pub(super) columns: &'a [Fp],
+    pub(super) value: Fp,
+    pub(super) pallas_masks: &'a [Fp],
+}
+
+fn recompose(folds: &[Vec<u128>; ARITHMETIC_FOLDS], columns: &[Fp]) -> Fp {
+    let radix = Fp::from_u128(OPENING_RADIX);
+    columns
+        .iter()
+        .enumerate()
+        .fold(Fp::ZERO, |sum, (i, &weight)| {
+            let value = folds
+                .iter()
+                .rev()
+                .fold(Fp::ZERO, |sum, f| sum * radix + Fp::from_u128(f[i]));
+            sum + weight * value
+        })
+}
+
 pub(super) struct SumClaimGf {
     terms: Vec<Weights>,
     target: F,
+    pub(super) mask_weights: Vec<F>,
 }
 
 impl SumClaimGf {
@@ -89,7 +116,11 @@ impl SumClaimGf {
             && terms
                 .iter()
                 .all(|(rows, cols)| rows.len() == shape.rows() && cols.len() == shape.columns()))
-        .then_some(Self { terms, target })
+        .then_some(Self {
+            terms,
+            target,
+            mask_weights: Vec::new(),
+        })
     }
 }
 
@@ -98,20 +129,116 @@ pub(super) struct PairedProof {
     pub(super) opening: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BinaryMasks {
+    witness_words: usize,
+    rounds: usize,
+    gkr: Option<gkr::MaskLayout>,
+    circuit: Option<CircuitMasks>,
+    private_folds: Option<private_folds::Layout>,
+}
+
+impl BinaryMasks {
+    pub(super) fn new(
+        witness_bits: usize,
+        shape: Shape,
+        mask_gkr: bool,
+        binary_arity: Option<usize>,
+    ) -> Self {
+        Self {
+            witness_words: witness_bits.div_ceil(1 << PACKING_LOG),
+            rounds: shape.log_bits(),
+            gkr: mask_gkr.then(|| gkr::MaskLayout::new(shape)),
+            circuit: binary_arity.map(CircuitMasks::for_circuit),
+            private_folds: None,
+        }
+    }
+
+    pub(super) fn with_private_folds(
+        mut self,
+        layout: private_folds::Layout,
+        shape: Shape,
+    ) -> Self {
+        self.witness_words = layout.end_word();
+        self.rounds = layout.opening_shape().log_bits();
+        self.gkr = Some(layout.gkr_layout(shape));
+        self.private_folds = Some(layout);
+        self
+    }
+
+    pub(super) fn private_folds(self) -> Option<private_folds::Layout> {
+        self.private_folds
+    }
+
+    pub(super) fn committed_words(self) -> usize {
+        self.witness_words + self.affine_words() + 2 * self.rounds + trace::MASK_WORDS
+    }
+
+    fn gkr_words(self) -> usize {
+        self.gkr.map_or(0, gkr::MaskLayout::words)
+    }
+
+    fn affine_words(self) -> usize {
+        self.gkr_words() + self.circuit.map_or(0, CircuitMasks::words)
+    }
+
+    pub(super) fn masks_circuit(self) -> bool {
+        self.circuit.is_some()
+    }
+
+    fn sample(self) -> Option<Vec<F>> {
+        let mut masks = beep::random_fields(self.committed_words() - self.witness_words - 1)?;
+        if let Some(layout) = self.gkr {
+            layout.prepare(&mut masks);
+        }
+        if let Some(layout) = self.circuit {
+            layout.prepare(&mut masks[self.gkr_words()..]);
+        }
+        let &blind = masks.last()?;
+        masks.push(blind * blind);
+        Some(masks)
+    }
+}
+
 pub(super) struct CommittedWitness {
     message: Vec<F>,
     oracle: Oracle,
+    binary_masks: Option<Vec<F>>,
 }
 
 impl CommittedWitness {
-    pub(super) fn new(policy: &Policy, witness: &Packed) -> Self {
-        let message: Vec<_> = witness
+    pub(super) fn new(
+        policy: &Policy,
+        witness: &Packed,
+        mask_layout: Option<BinaryMasks>,
+    ) -> Option<Self> {
+        let mut message: Vec<_> = witness
             .words
             .chunks_exact(2)
             .map(|w| F::from_bits(u128::from(w[0]) | (u128::from(w[1]) << 64)))
             .collect();
-        let oracle = policy.initial_params().commit(&message);
-        Self { message, oracle }
+        let binary_masks = if let Some(layout) = mask_layout {
+            if message
+                .get(layout.witness_words..)?
+                .iter()
+                .any(|&w| w != F::ZERO)
+            {
+                return None;
+            }
+            let masks = layout.sample()?;
+            message.truncate(layout.witness_words);
+            message.extend_from_slice(&masks);
+            Some(masks)
+        } else {
+            None
+        };
+        let message = policy.prepare_message(message)?;
+        let oracle = policy.commit(policy.initial_params(), &message)?;
+        Some(Self {
+            message,
+            oracle,
+            binary_masks,
+        })
     }
 
     pub(super) fn root(&self) -> Root {
@@ -130,9 +257,49 @@ pub(super) struct Opening<'a> {
     pub(super) binding: &'a Binding,
     pub(super) context: [u8; 32],
     pub(super) compact_work: bool,
+    pub(super) binary_masks: Option<BinaryMasks>,
+    pub(super) binary_circuit: Option<MaskedCircuit<'a>>,
+}
+
+pub(super) struct MaskedCircuit<'a> {
+    pub(super) relation: &'a super::BinaryCircuit,
+    pub(super) start: usize,
+    pub(super) operands: Option<&'a [[bool; 2]]>,
 }
 
 impl Opening<'_> {
+    fn opening_shape(&self) -> Shape {
+        self.binary_masks
+            .and_then(BinaryMasks::private_folds)
+            .map_or(self.shape, private_folds::Layout::opening_shape)
+    }
+
+    fn masked_binary_claim(
+        &self,
+        exchange: &mut Exchange<'_>,
+        masks: Option<&[F]>,
+    ) -> Option<Option<SumClaimGf>> {
+        let Some(circuit) = &self.binary_circuit else {
+            return Some(None);
+        };
+        let layout = self.binary_masks?;
+        let prover = circuit
+            .operands
+            .zip(masks.map(|masks| &masks[layout.gkr_words()..layout.affine_words()]));
+        let mut claim = super::proof::binary::masked_circuit(
+            exchange,
+            circuit.relation,
+            circuit.start,
+            &self.opening_shape(),
+            layout.circuit?,
+            prover,
+        )?;
+        let mut coefficients = vec![F::ZERO; layout.gkr_words()];
+        coefficients.append(&mut claim.mask_weights);
+        claim.mask_weights = coefficients;
+        Some(Some(claim))
+    }
+
     fn exchange<'a>(&self, domain: &str, wire: Wire<'a>) -> Exchange<'a> {
         let mut transcript = Blake3Transcript::with_domain(domain);
         transcript.absorb_slice(&self.context);
@@ -143,6 +310,19 @@ impl Opening<'_> {
         if self.compact_work {
             transcript.absorb_slice(b"compact opening work v1");
         }
+        if self.binary_masks.is_some() {
+            transcript.absorb_slice(b"masked binary reduction v1");
+        }
+        if self.binary_masks.and_then(|masks| masks.gkr).is_some() {
+            transcript.absorb_slice(b"masked GKR products v1");
+        }
+        if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
+            transcript.absorb_slice(b"private integer folds v2");
+            transcript.absorb_slice(&layout.opening_shape().frame());
+            if layout.joins_trees(self.shape) {
+                transcript.absorb_slice(b"joint private fold products v1");
+            }
+        }
         Exchange {
             transcript,
             wire,
@@ -152,20 +332,60 @@ impl Opening<'_> {
 
     pub(super) fn prove(
         &self,
-        weights: &RowExponents,
+        arithmetic: &ArithmeticClaim<'_>,
         binary: Option<SumClaimGf>,
         witness: &Packed,
+        padded: Option<&Packed>,
         committed: &CommittedWitness,
     ) -> Option<PairedProof> {
         let mut reduction = self.exchange("Halo2 BitZ product reduction v2", Wire::new());
-        let (arithmetic, _) =
-            integer_reduction(&mut reduction, self.shape, weights, Some(witness))?;
+        let gkr = self
+            .binary_masks
+            .and_then(|masks| masks.gkr)
+            .map(|layout| (layout, committed.binary_masks.as_deref()));
+        let arithmetic =
+            if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
+                private_folds::reduce(
+                    &mut reduction,
+                    layout,
+                    self.shape,
+                    arithmetic,
+                    Some(private_folds::Prover {
+                        data: witness,
+                        padded: padded?,
+                        masks: committed.binary_masks.as_deref()?,
+                    }),
+                )?
+            } else {
+                integer_reduction(
+                    &mut reduction,
+                    self.shape,
+                    arithmetic.rows,
+                    Some(witness),
+                    gkr,
+                )?
+                .0
+            };
         let reduction = reduction.into_bytes();
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::new());
         opening.transcript.absorb_slice(&reduction);
+        let binary = self
+            .masked_binary_claim(&mut opening, committed.binary_masks.as_deref())?
+            .or(binary);
         let claim = batch(&mut opening, arithmetic, binary);
-        let (weights, target) =
-            ring_switch::reduce(&mut opening, self.shape, claim, Some(witness))?;
+        let (weights, target) = match self.binary_masks {
+            Some(layout) => ring_switch::reduce_masked(
+                &mut opening,
+                self.opening_shape(),
+                claim,
+                layout,
+                Some((
+                    padded.unwrap_or(witness),
+                    committed.binary_masks.as_deref()?,
+                )),
+            )?,
+            None => ring_switch::reduce(&mut opening, self.shape, claim, Some(witness))?,
+        };
         let claim = PackedClaim {
             root: self.root.0,
             binding: self.binding,
@@ -181,22 +401,42 @@ impl Opening<'_> {
 
     pub(super) fn verify(
         &self,
-        weights: &RowExponents,
+        arithmetic: &ArithmeticClaim<'_>,
         binary: Option<SumClaimGf>,
         proof: &PairedProof,
-    ) -> Option<[Vec<u128>; ARITHMETIC_FOLDS]> {
+    ) -> Option<()> {
         let mut reduction = self.exchange(
             "Halo2 BitZ product reduction v2",
             Wire::Verify(&proof.reduction),
         );
-        let (arithmetic, folds) = integer_reduction(&mut reduction, self.shape, weights, None)?;
+        let gkr = self
+            .binary_masks
+            .and_then(|masks| masks.gkr)
+            .map(|layout| (layout, None));
+        let arithmetic =
+            if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
+                private_folds::reduce(&mut reduction, layout, self.shape, arithmetic, None)?
+            } else {
+                let (claim, folds) =
+                    integer_reduction(&mut reduction, self.shape, arithmetic.rows, None, gkr)?;
+                if recompose(&folds, arithmetic.columns) != arithmetic.value {
+                    return None;
+                }
+                claim
+            };
         if !reduction.remaining().is_empty() {
             return None;
         }
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
         opening.transcript.absorb_slice(&proof.reduction);
+        let binary = self.masked_binary_claim(&mut opening, None)?.or(binary);
         let claim = batch(&mut opening, arithmetic, binary);
-        let (weights, target) = ring_switch::reduce(&mut opening, self.shape, claim, None)?;
+        let (weights, target) = match self.binary_masks {
+            Some(layout) => {
+                ring_switch::reduce_masked(&mut opening, self.opening_shape(), claim, layout, None)?
+            }
+            None => ring_switch::reduce(&mut opening, self.shape, claim, None)?,
+        };
         let claim = PackedClaim {
             root: self.root.0,
             binding: self.binding,
@@ -204,7 +444,7 @@ impl Opening<'_> {
             weights,
             target,
         };
-        beep::verify(self.policy, claim, opening.remaining()).then_some(folds)
+        beep::verify(self.policy, claim, opening.remaining()).then_some(())
     }
 }
 
@@ -222,6 +462,13 @@ fn batch(
         exchange.transcript.absorb_slice(&binary.target.to_bytes());
         let beta = exchange.transcript.field();
         arithmetic.target += beta * binary.target;
+        arithmetic.mask_weights.resize(
+            arithmetic.mask_weights.len().max(binary.mask_weights.len()),
+            F::ZERO,
+        );
+        for (weight, coefficient) in arithmetic.mask_weights.iter_mut().zip(binary.mask_weights) {
+            *weight += beta * coefficient;
+        }
         for (_, columns) in &mut binary.terms {
             columns.iter_mut().for_each(|col| *col *= beta);
         }
@@ -235,6 +482,7 @@ fn integer_reduction(
     shape: Shape,
     weights: &RowExponents,
     witness: Option<&Packed>,
+    gkr_masks: Option<(gkr::MaskLayout, Option<&[F]>)>,
 ) -> Option<(SumClaimGf, [Vec<u128>; ARITHMETIC_FOLDS])> {
     let start = Instant::now();
     let exp = Powers::new();
@@ -261,13 +509,10 @@ fn integer_reduction(
     // The padded fourth lane is the constant-one product tree.
     roots.resize(FOLD_LANES * shape.columns(), F::ONE);
     let target = dot(&roots, &equality_table(&point));
-    let images: [Vec<F>; ARITHMETIC_FOLDS] = weights.each_ref().map(|rows| {
-        rows.into_par_iter()
-            .map(|&value| exp.row_image(value))
-            .collect()
-    });
+    let images = row_images(&exp, weights);
     let folds_done = Instant::now();
-    let (point, target) = gkr::reduce(exchange, shape, &images, witness, point, target)?;
+    let (point, target, mask_weights) =
+        gkr::reduce(exchange, shape, &images, witness, point, target, gkr_masks)?;
     if witness.is_some() && std::env::var_os("HALO2_BITZ_OPENING_TIMINGS").is_some() {
         eprintln!(
             "bitz_integer folds_ms={:.3} product_reduction_ms={:.3}",
@@ -276,6 +521,25 @@ fn integer_reduction(
         );
     }
 
+    let mut claim = row_claim(shape, &images, &point, target)?;
+    claim.mask_weights = mask_weights;
+    Some((claim, folds))
+}
+
+fn row_images(powers: &Powers, weights: &RowExponents) -> [Vec<F>; ARITHMETIC_FOLDS] {
+    weights.each_ref().map(|rows| {
+        rows.into_par_iter()
+            .map(|&value| powers.row_image(value))
+            .collect()
+    })
+}
+
+fn row_claim(
+    shape: Shape,
+    images: &[Vec<F>; ARITHMETIC_FOLDS],
+    point: &[F],
+    target: F,
+) -> Option<SumClaimGf> {
     // The terminal leaf is 1 + (g^u - 1) b. The same bit appears in all
     // three folds, so the fold coordinates join the public row weights.
     let (column_point, rest) = point.split_at(shape.columns_log);
@@ -295,8 +559,7 @@ fn integer_reduction(
         })
         .collect();
     let cols = equality_table(column_point);
-    let claim = SumClaimGf::new(shape, vec![(rows, cols)], target + F::ONE)?;
-    Some((claim, folds))
+    SumClaimGf::new(shape, vec![(rows, cols)], target + F::ONE)
 }
 
 /// Sum the row exponents for each column, visiting the witness bits once for
@@ -325,6 +588,21 @@ fn integer_folds(
             sums
         })
         .collect()
+}
+
+/// Decompose a Pallas residue in the radix used by the integer BitZ folds.
+/// Their exact integer row sums can be recombined with these radix powers.
+pub(super) fn digits(value: Fp) -> [u128; ARITHMETIC_FOLDS] {
+    let repr = value.to_repr();
+    let lo = u128::from_le_bytes(repr[..16].try_into().unwrap());
+    let hi = u128::from_le_bytes(repr[16..].try_into().unwrap());
+    let bits = OPENING_RADIX.trailing_zeros();
+    let mask = OPENING_RADIX - 1;
+    [
+        lo & mask,
+        ((lo >> bits) | (hi << (128 - bits))) & mask,
+        hi >> (2 * bits - 128),
+    ]
 }
 
 struct Powers([[F; 256]; 16]);
@@ -382,8 +660,8 @@ impl Wire<'_> {
     }
 }
 
-struct Exchange<'a> {
-    transcript: Blake3Transcript,
+pub(super) struct Exchange<'a> {
+    pub(super) transcript: Blake3Transcript,
     wire: Wire<'a>,
     compact_work: bool,
 }
@@ -413,7 +691,27 @@ impl Exchange<'_> {
         self.message(|| produce().to_bytes()).map(F::from_bytes)
     }
 
-    fn challenge(&mut self, coordinates: usize) -> Option<Vec<F>> {
+    fn integer(&mut self, width: usize, produce: impl FnOnce() -> u128) -> Option<u128> {
+        let mut bytes = [0; size_of::<u128>()];
+        match &mut self.wire {
+            Wire::Prove(proof) => {
+                bytes = produce().to_le_bytes();
+                if bytes[width..].iter().any(|&byte| byte != 0) {
+                    return None;
+                }
+                proof.extend_from_slice(&bytes[..width]);
+            }
+            Wire::Verify(proof) => {
+                let (message, rest) = proof.split_at_checked(width)?;
+                bytes[..width].copy_from_slice(message);
+                *proof = rest;
+            }
+        }
+        self.transcript.absorb_slice(&bytes[..width]);
+        Some(u128::from_le_bytes(bytes))
+    }
+
+    pub(super) fn challenge(&mut self, coordinates: usize) -> Option<Vec<F>> {
         // Match the previous opening's local work for a challenge block.
         // The optimistic algebraic term is bounded by 3k / 2^128.
         let bits = (3 * coordinates - 1).ilog2() + 1;
@@ -421,7 +719,7 @@ impl Exchange<'_> {
             Wire::Prove(bytes) => {
                 let nonce = self.transcript.grind(bits);
                 if self.compact_work {
-                    // These local challenges require at most six bits of work.
+                    // The local challenge work is small enough for a u16 nonce.
                     // The transcript still absorbs the nonce as a u64.
                     bytes.extend_from_slice(&u16::try_from(nonce).ok()?.to_le_bytes());
                 } else {
@@ -444,7 +742,7 @@ impl Exchange<'_> {
         Some(self.transcript.fields(coordinates))
     }
 
-    fn scalar(&mut self) -> Option<F> {
+    pub(super) fn scalar(&mut self) -> Option<F> {
         Some(self.challenge(1)?[0])
     }
 
@@ -526,13 +824,84 @@ mod opening_tests {
 
     #[test]
     fn opens_integer_and_binary_claims_against_one_commitment() {
-        let shape = Shape::new(7, 10).unwrap();
-        let policy = Policy::new(shape.log_packed_len(), [4, 5], 0, 4).unwrap();
+        check_paired_opening(None, false, false, false);
+    }
+
+    #[test]
+    fn opens_integer_and_binary_claims_with_opening_masks() {
+        check_paired_opening(Some(256), false, false, false);
+        check_paired_opening(Some(1024), false, false, false);
+    }
+
+    #[test]
+    fn opens_with_a_masked_sumcheck_and_trace_packing() {
+        check_paired_opening(Some(256), true, false, false);
+    }
+
+    #[test]
+    fn opens_with_masked_gkr_products() {
+        check_paired_opening(Some(256), true, true, false);
+    }
+
+    #[test]
+    fn opens_with_private_integer_folds_and_recomposition() {
+        check_paired_opening(Some(256), true, true, true);
+        // The mask words spill into an extra opening column here.
+        check_paired_opening(Some(1000), true, true, true);
+    }
+
+    fn check_paired_opening(
+        active_words: Option<usize>,
+        mask_binary: bool,
+        mask_gkr: bool,
+        private: bool,
+    ) {
+        let shape = if private {
+            Shape::new(13, 4).unwrap()
+        } else {
+            Shape::new(7, 10).unwrap()
+        };
+        let binary_masks = mask_binary.then(|| {
+            let bits = active_words.unwrap() << PACKING_LOG;
+            let layout = BinaryMasks::new(bits, shape, mask_gkr, None);
+            if private {
+                layout.with_private_folds(
+                    private_folds::Layout::new(shape, bits, false, None).unwrap(),
+                    shape,
+                )
+            } else {
+                layout
+            }
+        });
+        let committed_words = binary_masks
+            .map(BinaryMasks::committed_words)
+            .or(active_words);
+        let opening_shape = binary_masks
+            .and_then(BinaryMasks::private_folds)
+            .map_or(shape, private_folds::Layout::opening_shape);
+        let policy = Policy::new(
+            opening_shape.log_packed_len(),
+            [4, 5],
+            0,
+            4,
+            committed_words,
+        )
+        .unwrap();
         let mut witness = Packed::new(1 << shape.log_bits());
-        for (i, word) in witness.words.iter_mut().enumerate() {
+        let words = active_words.map_or(witness.words.len(), |n| 2 * n);
+        for (i, word) in witness.words[..words].iter_mut().enumerate() {
             *word = (i as u64).wrapping_mul(0xc32b_ad02_da66_7dcd);
         }
-        let committed = CommittedWitness::new(&policy, &witness);
+        let padded = binary_masks
+            .and_then(BinaryMasks::private_folds)
+            .map(|layout| layout.pad(&witness).unwrap().witness);
+        let active_witness = padded.as_ref().unwrap_or(&witness);
+        let committed = CommittedWitness::new(&policy, active_witness, binary_masks).unwrap();
+        if active_words.is_some() {
+            let rerandomized =
+                CommittedWitness::new(&policy, active_witness, binary_masks).unwrap();
+            assert_ne!(committed.root().0, rerandomized.root().0);
+        }
         let binding = committed.binding(&policy);
         let statement = Opening {
             shape,
@@ -541,6 +910,8 @@ mod opening_tests {
             binding: &binding,
             context: [37; 32],
             compact_work: false,
+            binary_masks,
+            binary_circuit: None,
         };
         let weights: RowExponents = std::array::from_fn(|fold| {
             (0..shape.rows())
@@ -551,13 +922,12 @@ mod opening_tests {
             let rows: Vec<_> = (0..shape.rows())
                 .map(|row| F::from_bits((3 * row + 1) as u128))
                 .collect();
-            let mut columns = vec![F::ZERO; shape.columns()];
+            let mut columns = vec![F::ZERO; opening_shape.columns()];
             columns[9] = F::from_bits(57);
-            columns[71] = F::from_bits(17);
-            let expected = columns
-                .iter()
-                .enumerate()
-                .fold(F::ZERO, |sum, (col, &value)| {
+            columns[11] = F::from_bits(17);
+            let expected = columns.iter().take(shape.columns()).enumerate().fold(
+                F::ZERO,
+                |sum, (col, &value)| {
                     sum + rows
                         .iter()
                         .enumerate()
@@ -568,12 +938,10 @@ mod opening_tests {
                                 acc
                             }
                         })
-                });
-            SumClaimGf::new(shape, vec![(rows, columns)], expected).unwrap()
+                },
+            );
+            SumClaimGf::new(opening_shape, vec![(rows, columns)], expected).unwrap()
         };
-        let mut proof = statement
-            .prove(&weights, Some(binary()), &witness, &committed)
-            .unwrap();
         let expected = weights.each_ref().map(|rows| {
             (0..shape.columns())
                 .map(|col| {
@@ -585,16 +953,61 @@ mod opening_tests {
                 })
                 .collect::<Vec<_>>()
         });
-        assert_eq!(
-            statement.verify(&weights, Some(binary()), &proof).unwrap(),
-            expected
-        );
-        assert!(statement.verify(&weights, None, &proof).is_none());
+        let columns: Vec<_> = (0..shape.columns())
+            .map(|i| Fp::from(i as u64 + 1))
+            .collect();
+        let arithmetic = ArithmeticClaim {
+            rows: &weights,
+            columns: &columns,
+            value: recompose(&expected, &columns),
+            pallas_masks: &[],
+        };
+        let mut proof = statement
+            .prove(
+                &arithmetic,
+                Some(binary()),
+                &witness,
+                padded.as_ref(),
+                &committed,
+            )
+            .unwrap();
+        assert!(statement
+            .verify(&arithmetic, Some(binary()), &proof)
+            .is_some());
+        assert!(statement.verify(&arithmetic, None, &proof).is_none());
+        let wrong = ArithmeticClaim {
+            value: arithmetic.value + Fp::ONE,
+            ..arithmetic
+        };
+        assert!(statement.verify(&wrong, Some(binary()), &proof).is_none());
+        let other = active_words
+            .is_none()
+            .then_some(1 << shape.log_packed_len());
+        let other_policy =
+            Policy::new(opening_shape.log_packed_len(), [4, 5], 0, 4, other).unwrap();
+        let other = Opening {
+            policy: &other_policy,
+            binary_circuit: None,
+            ..statement
+        };
+        assert!(other.verify(&arithmetic, Some(binary()), &proof).is_none());
 
         proof.reduction[0] ^= 1;
-        assert!(statement.verify(&weights, Some(binary()), &proof).is_none());
+        assert!(statement
+            .verify(&arithmetic, Some(binary()), &proof)
+            .is_none());
         proof.reduction[0] ^= 1;
+        if private {
+            let carries = ARITHMETIC_FOLDS * shape.columns() * size_of::<u128>();
+            proof.reduction[carries] ^= 1;
+            assert!(statement
+                .verify(&arithmetic, Some(binary()), &proof)
+                .is_none());
+            proof.reduction[carries] ^= 1;
+        }
         *proof.opening.last_mut().unwrap() ^= 1;
-        assert!(statement.verify(&weights, Some(binary()), &proof).is_none());
+        assert!(statement
+            .verify(&arithmetic, Some(binary()), &proof)
+            .is_none());
     }
 }

@@ -163,6 +163,15 @@ impl Circuit<Fp> for MixedLookups {
 
 #[test]
 fn ordinary_keygen_round_trip_with_mixed_indexed_lookups() {
+    check_mixed_lookups("beep:6-8");
+}
+
+#[test]
+fn masked_round_trip_with_mixed_indexed_lookups() {
+    check_mixed_lookups("beep-mask-pallas:6-8");
+}
+
+fn check_mixed_lookups(ladder: &str) {
     let circuit = MixedLookups {
         plain: [0, 23, 23, 1023].map(plain).to_vec(),
         tagged: vec![[Fp::ZERO; 4], tagged(0), tagged(23), tagged(1023)],
@@ -170,7 +179,7 @@ fn ordinary_keygen_round_trip_with_mixed_indexed_lookups() {
         short: plain(23),
     };
     let profile = OpeningProfile {
-        ladder: "beep:6-8",
+        ladder,
         row_log: None,
         recursive_k: 3,
         query_grinding: 0,
