@@ -124,6 +124,16 @@ impl Fp64Key {
         })
     }
 
+    /// The digest of the compiled relation, which every proof's transcript binds.
+    pub fn circuit_digest(&self) -> [u8; 32] {
+        self.native.circuit_digest()
+    }
+
+    /// Check the shape and encoding of the public inputs for this circuit.
+    pub fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
+        self.native.accepts_instance(instance)
+    }
+
     /// Number of packed words in the masked BEEP commitment domain.
     pub fn packed_words(&self) -> usize {
         self.native.beep.packed_words()
