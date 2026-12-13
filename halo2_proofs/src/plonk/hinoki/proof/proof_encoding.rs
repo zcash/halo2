@@ -14,7 +14,7 @@ impl HinokiProof {
     /// Serialize the masked proof.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = self.root.0.to_vec();
-        bytes.extend_from_slice(&self.binding.mixer_seed.expect("compact BEEP mixer seed"));
+        bytes.extend_from_slice(&self.binding.mixer_seed);
         bytes.extend_from_slice(&self.binding.values);
         bytes.extend_from_slice(&self.nonce.to_le_bytes());
         write_stream(&mut bytes, &self.pallas);
@@ -29,7 +29,7 @@ impl HinokiProof {
         let proof = Self {
             root: Root(take(&mut bytes)?),
             binding: Binding {
-                mixer_seed: Some(take(&mut bytes)?),
+                mixer_seed: take(&mut bytes)?,
                 values: take(&mut bytes)?,
             },
             nonce: u64::from_le_bytes(take(&mut bytes)?),

@@ -117,7 +117,7 @@ impl HinokiKey {
             Some(second) => second.parse().map_err(debug_error)?,
             None => first.checked_add(1).ok_or("invalid BEEP parameters")?,
         };
-        Policy::new_compact(
+        Policy::new(
             shape.log_packed_len(),
             [first, second],
             profile.query_grinding,

@@ -25,7 +25,8 @@ impl Code {
         1 << self.lanes_log
     }
 
-    pub(super) fn commit(self, message: &[F]) -> Oracle {
+    #[cfg(test)]
+    fn commit(self, message: &[F]) -> Oracle {
         assert_eq!(message.len(), 1 << self.message_log);
         let log = self.message_log - self.lanes_log;
         let basis = NovelBasis::new(log);
@@ -277,15 +278,18 @@ impl NovelBasis {
 }
 
 const NODE_DOMAIN: &str = "Halo2 BitZ codeword Merkle node v1";
+#[cfg(test)]
 const LEAF_DOMAIN: &str = "Halo2 BitZ codeword Merkle leaf v1";
 const SALTED_LEAF_DOMAIN: &str = "Halo2 BitZ salted codeword Merkle leaf v1";
 static NODE_HASHER: LazyLock<blake3::Hasher> =
     LazyLock::new(|| blake3::Hasher::new_derive_key(NODE_DOMAIN));
+#[cfg(test)]
 static LEAF_HASHER: LazyLock<blake3::Hasher> =
     LazyLock::new(|| blake3::Hasher::new_derive_key(LEAF_DOMAIN));
 static SALTED_LEAF_HASHER: LazyLock<blake3::Hasher> =
     LazyLock::new(|| blake3::Hasher::new_derive_key(SALTED_LEAF_DOMAIN));
 
+#[cfg(test)]
 fn hash_leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
     #[cfg(all(
         target_arch = "aarch64",
@@ -336,15 +340,19 @@ fn hash_parents(children: &[Hash]) -> Vec<Hash> {
     target_endian = "little"
 ))]
 mod batch {
-    use super::{Hash, LazyLock, F, LEAF_DOMAIN, NODE_DOMAIN, SALTED_LEAF_DOMAIN};
+    #[cfg(test)]
+    use super::LEAF_DOMAIN;
+    use super::{Hash, LazyLock, F, NODE_DOMAIN, SALTED_LEAF_DOMAIN};
     use crate::plonk::hinoki::transcript::blake3_neon::DerivedKey;
     use maybe_rayon::prelude::*;
 
     static NODE_KEY: LazyLock<DerivedKey> = LazyLock::new(|| DerivedKey::new(NODE_DOMAIN));
+    #[cfg(test)]
     static LEAF_KEY: LazyLock<DerivedKey> = LazyLock::new(|| DerivedKey::new(LEAF_DOMAIN));
     static SALTED_LEAF_KEY: LazyLock<DerivedKey> =
         LazyLock::new(|| DerivedKey::new(SALTED_LEAF_DOMAIN));
 
+    #[cfg(test)]
     pub(super) fn leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
         let batches: Vec<_> = codeword
             .par_chunks_exact(4 * lanes)
@@ -400,7 +408,8 @@ fn hash_node(left: &Hash, right: &Hash) -> Hash {
     *NODE_HASHER.clone().update(&block).finalize().as_bytes()
 }
 
-pub(super) fn hash_leaf(row: &[F]) -> Hash {
+#[cfg(test)]
+fn hash_leaf(row: &[F]) -> Hash {
     hash_row(LEAF_HASHER.clone(), row)
 }
 
@@ -422,8 +431,12 @@ fn hash_row(mut hash: blake3::Hasher, row: &[F]) -> Hash {
 }
 
 enum RowSource {
+    #[cfg(test)]
     Encoded(Vec<F>),
-    Salted { message: Vec<F>, seed: Hash },
+    Salted {
+        message: Vec<F>,
+        seed: Hash,
+    },
 }
 
 pub(super) struct Oracle {
@@ -447,6 +460,7 @@ impl Oracle {
 
     pub(super) fn rows(&self, positions: &[usize]) -> Vec<F> {
         match &self.source {
+            #[cfg(test)]
             RowSource::Encoded(codeword) => {
                 let lanes = self.code.lanes();
                 positions
@@ -463,8 +477,10 @@ impl Oracle {
     }
 
     pub(super) fn salts(&self, positions: &[usize]) -> Vec<Hash> {
-        let RowSource::Salted { seed, .. } = &self.source else {
-            unreachable!("salted commitment");
+        let seed = match &self.source {
+            RowSource::Salted { seed, .. } => seed,
+            #[cfg(test)]
+            RowSource::Encoded(_) => unreachable!("salted commitment"),
         };
         let mut stream = blake3::Hasher::new_keyed(seed).finalize_xof();
         positions

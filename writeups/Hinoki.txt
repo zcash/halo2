@@ -358,7 +358,7 @@ https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/p
 https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/ring_switch/mod.rs
 https://github.com/zcash/orchard/blob/ironwood-recovery/src/circuit/recovery/proof.rs
 https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/proof/reductions/masked_pallas.rs
-https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/beep/witness_masking.rs
+https://github.com/zcash/halo2/blob/d20f91d31bdc543a8ca401cc7d1267b104ff257a/halo2_proofs/src/plonk/bitz/pcs/beep/witness_masking.rs
 https://github.com/zcash/halo2/blob/bitz-backend/halo2_proofs/src/plonk/hinoki/pcs/beep/compact_mask.rs
 
 Paper links

@@ -10,7 +10,7 @@
 //! pad of every lane. A data word alone in its block would rest on a single
 //! pad, so the words below the first data word in its block are mixed too.
 
-use super::{witness_masking, Hash, F};
+use super::{random_fields, Hash, F};
 
 pub(super) const PAD_WORDS: usize = 2048;
 
@@ -62,7 +62,7 @@ impl Layout {
         if unused.iter().any(|&word| word != F::ZERO) {
             return None;
         }
-        let mut message = witness_masking::fields(PAD_WORDS)?;
+        let mut message = random_fields(PAD_WORDS)?;
         message.resize(self.words, F::ZERO);
         let start = self.words - self.active;
         self.visit(seed, |pos, pad, scale| {
