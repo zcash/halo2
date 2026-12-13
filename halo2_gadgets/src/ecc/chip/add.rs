@@ -74,28 +74,32 @@ impl Config {
         config
     }
 
+    /// Configures the homogeneous gate over two coordinate pairs and three identity
+    /// indicators.
     pub(super) fn configure_compact(
         meta: &mut ConstraintSystem<pallas::Base>,
-        advices: [Column<Advice>; 9],
+        advices: [Column<Advice>; 7],
     ) -> Self {
-        let [x_p, y_p, x_qr, y_qr, lambda, alpha, beta, gamma, delta] = advices;
+        let [x_p, y_p, x_qr, y_qr, p_identity, q_identity, r_identity] = advices;
         let compact = compact::CompactAddition::configure(
             meta,
             [x_p, y_p],
             [x_qr, y_qr],
-            [lambda, alpha, beta],
+            [p_identity, q_identity, r_identity],
         );
+        // The compact gate has no inverse hints. `assign_region` dispatches to it
+        // before it reads any hint column, so these fields are never used.
         Self {
             q_add: compact.enabled,
             x_p,
             y_p,
             x_qr,
             y_qr,
-            lambda,
-            alpha,
-            beta,
-            gamma,
-            delta,
+            lambda: p_identity,
+            alpha: q_identity,
+            beta: r_identity,
+            gamma: r_identity,
+            delta: r_identity,
             compact: Some(compact),
         }
     }

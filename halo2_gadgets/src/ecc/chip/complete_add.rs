@@ -41,10 +41,10 @@ impl CompleteAddChip {
     /// Configures point witnessing and complete addition.
     ///
     /// The first four advice columns carry point coordinates and become
-    /// equality-enabled. The next three carry the identity indicators.
+    /// equality-enabled. The last three carry the identity indicators.
     pub fn configure(
         meta: &mut ConstraintSystem<pallas::Base>,
-        advices: [Column<Advice>; 9],
+        advices: [Column<Advice>; 7],
     ) -> CompleteAddConfig {
         let point = witness_point::PointConfig::configure(meta, advices[0], advices[1]);
         let add = add::Config::configure_compact(meta, advices);
