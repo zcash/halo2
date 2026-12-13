@@ -179,6 +179,7 @@ impl Expr {
 
 pub struct Lookup {
     pub table: Vec<Vec<Fp>>,
+    pub key_positions: Vec<usize>,
     pub inputs: Vec<Vec<Expr>>,
 }
 
@@ -305,7 +306,7 @@ impl Layout {
                 }
             }
         }
-        let mut groups: BTreeMap<Vec<Vec<[u8; 32]>>, Vec<Vec<Expr>>> = BTreeMap::new();
+        let mut groups = BTreeMap::new();
         for lookup in &cs.lookups {
             let mut table = BTreeSet::new();
             for row in 0..active {
@@ -317,8 +318,10 @@ impl Layout {
                     .ok_or("private table")?;
                 table.insert(values);
             }
-            let key: Vec<_> = table.iter().cloned().collect();
-            let inputs = groups.entry(key).or_default();
+            let tuples: Vec<_> = table.iter().cloned().collect();
+            let inputs = groups
+                .entry((tuples, lookup.key_positions.clone()))
+                .or_insert_with(Vec::new);
             for row in 0..active {
                 let values = lookup
                     .input_expressions
@@ -341,7 +344,8 @@ impl Layout {
         let lookups: Vec<_> = groups
             .into_iter()
             .filter(|(_, inputs)| !inputs.is_empty())
-            .map(|(table, inputs)| Lookup {
+            .map(|((table, key_positions), inputs)| Lookup {
+                key_positions,
                 table: table
                     .into_iter()
                     .map(|row| {
