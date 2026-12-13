@@ -12,6 +12,10 @@ pub use annotation::{
     CellAnnotation, ComponentId, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
 };
 
+#[cfg(feature = "unstable-binary-circuits")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+pub mod binary;
+
 mod value;
 pub use value::Value;
 

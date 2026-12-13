@@ -109,6 +109,8 @@ nightly = [
 unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
+# Binary circuits bound to the advice cells of a Halo 2 circuit.
+unstable-binary-circuits = []
 # Add flags for in-development features above this line.
 
 [lib]
