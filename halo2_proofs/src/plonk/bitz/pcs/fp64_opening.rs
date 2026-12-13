@@ -47,33 +47,41 @@ pub(in crate::plonk::bitz) struct Layout {
 
 impl Layout {
     pub(in crate::plonk::bitz) fn new(
-        shape: Shape,
+        mut shape: Shape,
         witness_bits: usize,
         pallas: masked_pallas::Layout,
         column_bits: usize,
-        active_columns: usize,
+        arithmetic_bits: Option<usize>,
     ) -> Option<Self> {
-        let layout = Self {
-            shape,
-            first_bit: witness_bits.next_multiple_of(WORD_BITS),
-            pallas,
-            active_columns,
-            column_bits,
+        // Keep the row count used for binary placement. A full witness grid
+        // can leave too little space for the bridge pads. Widen it until the
+        // pads and auxiliary lanes fit, recomputing the fold and round counts.
+        let layout = loop {
+            let active_columns =
+                arithmetic_bits.map_or(shape.columns(), |bits| bits.div_ceil(shape.rows()).max(1));
+            let layout = Self {
+                shape,
+                first_bit: witness_bits.next_multiple_of(WORD_BITS),
+                pallas,
+                active_columns,
+                column_bits,
+            };
+            if shape.columns() >= CONGRUENCES && layout.end_word() <= 1 << shape.log_packed_len() {
+                break layout;
+            }
+            shape = Shape::new(shape.log_rows(), shape.columns_log + 1)?;
         };
         let pallas_terms = COLUMNS * column_bits + pallas.words() * 256 + QUOTIENT_BITS;
         let fp64_terms = layout.folds() * layout.fold_bits()
             + layout.shape.log_bits() * 2 * WORD_BITS
             + COLUMNS * column_bits;
         let max_leaves = pallas_terms.max(fp64_terms) + QUOTIENT_BITS + 1;
-        (active_columns > 0
-            && active_columns <= shape.columns()
+        (layout.active_columns <= shape.columns()
             && column_bits > 0
             && column_bits <= 63
-            && shape.columns() >= CONGRUENCES
             && max_leaves <= 2 * shape.rows()
-            && max_leaves < QUOTIENT_LIMIT as usize
-            && layout.end_word() <= 1 << shape.log_packed_len())
-        .then_some(layout)
+            && max_leaves < QUOTIENT_LIMIT as usize)
+            .then_some(layout)
     }
 
     fn folds(self) -> usize {
