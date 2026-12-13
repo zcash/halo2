@@ -185,8 +185,9 @@ impl Blake2bConfig {
     /// [`binary::CapturedHash::bind`] adds each call's BLAKE2b to a
     /// [`BinaryCircuitBuilder`], bound to the call's preimage nibbles and to all eight
     /// of its digest words. Pass the resulting binary circuit to
-    /// [`Key::from_circuit_with_binary`] at keygen. The binding of 64 output bits to
-    /// each digest word is what makes the word a [`CheckedWord`].
+    /// [`HinokiKey::from_circuit_with_separated_binary`] at keygen. The binding
+    /// of 64 output bits to each digest word is what makes the word a
+    /// [`CheckedWord`].
     ///
     /// Key generation enforces that every captured cell is bound, through
     /// [`ConstraintSystem::require_binary_binding`]: a key without the binary
@@ -194,8 +195,8 @@ impl Blake2bConfig {
     /// [`MockProver`] checks only this relation, so it accepts any digest.
     ///
     /// [`BinaryCircuitBuilder`]: halo2_proofs::plonk::hinoki::BinaryCircuitBuilder
-    /// [`Key::from_circuit_with_binary`]:
-    ///     halo2_proofs::plonk::hinoki::Key::from_circuit_with_binary
+    /// [`HinokiKey::from_circuit_with_separated_binary`]:
+    ///     halo2_proofs::plonk::hinoki::HinokiKey::from_circuit_with_separated_binary
     /// [`MockProver`]: halo2_proofs::dev::MockProver
     #[cfg(feature = "unstable-hinoki")]
     pub fn with_binary_capture(
@@ -855,7 +856,7 @@ mod tests {
     #[cfg(feature = "test-dependencies")]
     #[test]
     fn rejects_lies_about_hash_intermediates() {
-        use crate::utilities::rigidity::{self, Lie};
+        use crate::utilities::rigidity;
 
         let circuit = HashCircuit {
             preimage: (0..ONE_BLOCK)
@@ -863,17 +864,19 @@ mod tests {
                 .collect(),
             expose_digest: false,
         };
-        let (honest, sites) =
-            rigidity::sites(|| MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap());
-        honest.assert_satisfied();
-        for site in ["sum nibble", "XOR", "rotated nibble", "packed word"] {
-            let index = sites.iter().position(|name| name == site).unwrap();
-            let (prover, lie) = rigidity::lie(index, || {
-                MockProver::run(ROW_LOG, &circuit, vec![vec![]]).unwrap()
-            });
-            assert!(matches!(lie, Some(Lie::Cell { .. })), "{site}");
-            assert!(prover.verify().is_err(), "{site} accepted a changed value");
-        }
+        // Only the preimage, the circuit's private input, may change; every computed value is pinned.
+        assert_eq!(
+            rigidity::sweep(ROW_LOG, &circuit, &[vec![]], rigidity::LIES_PER_SITE),
+            rigidity::expected(&[
+                ("XOR", false),
+                ("high bit", false),
+                ("next carry", false),
+                ("packed word", false),
+                ("preimage nibble", true),
+                ("rotated nibble", false),
+                ("sum nibble", false),
+            ]),
+        );
     }
 
     /// Re-encodes range-checked words as nibbles, and packs the nibbles back into

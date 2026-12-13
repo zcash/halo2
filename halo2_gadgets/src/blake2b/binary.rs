@@ -252,7 +252,7 @@ mod capture_tests {
         circuit::{Layouter, SimpleFloorPlanner, Value},
         dev::MockProver,
         plonk::{
-            hinoki::{BinaryCircuit, Fp64Key, Fp64Proof, Key, OpeningProfile, Proof},
+            hinoki::{BinaryCircuit, HinokiKey, OpeningProfile},
             keygen_vk, Column, ConstraintSystem, Error, Instance,
         },
         poly::commitment::Params,
@@ -266,14 +266,6 @@ mod capture_tests {
     const DOMAIN: &[u8] = b"halo2_gadgets captured BLAKE2b test";
     const ROW_LOG: u32 = 9;
     const PROFILE: OpeningProfile<'static> = OpeningProfile {
-        ladder: "beep:6-8",
-        row_log: None,
-        recursive_k: 3,
-        query_grinding: 0,
-        final_log: 0,
-    };
-    /// The separated layout requires a masked profile.
-    const SEPARATED_PROFILE: OpeningProfile<'static> = OpeningProfile {
         ladder: "beep-mask-pallas-compact:6-8",
         row_log: Some(16),
         recursive_k: 3,
@@ -500,107 +492,36 @@ mod capture_tests {
         CapturedHashes::from_circuit(ROW_LOG, circuit, capture).unwrap()
     }
 
-    /// The ways that a key can compile the bindings of the binary circuit.
-    #[derive(Clone, Copy, Debug)]
-    enum Layout {
-        /// A field equation for each binding, over the binary trace.
-        Native,
-        /// As `Native`, after eliminating linear advice.
-        Reduced,
-        /// Bit equalities in the binary opening of a masked fp64 key.
-        Separated,
-    }
-
-    const LAYOUTS: [Layout; 3] = [Layout::Native, Layout::Reduced, Layout::Separated];
-
-    /// Bind the hashes in a plain binary circuit for the native layout, and in one
-    /// that folds constants and checks additions as words for the others.
-    fn bind(layout: Layout, hashes: &[CapturedHash]) -> BinaryCircuit {
-        let mut builder = match layout {
-            Layout::Native => BinaryCircuitBuilder::new(),
-            Layout::Reduced | Layout::Separated => BinaryCircuitBuilder::new()
-                .with_constant_folding()
-                .with_word_additions(usize::MAX, usize::MAX),
-        };
+    fn bind(hashes: &[CapturedHash]) -> BinaryCircuit {
+        let mut builder = BinaryCircuitBuilder::new()
+            .with_constant_folding()
+            .with_word_additions(usize::MAX, usize::MAX);
         for hash in hashes {
             hash.bind(&mut builder).unwrap();
         }
         builder.build()
     }
 
-    enum AnyKey {
-        Plain(Box<Key>),
-        Separated(Box<Fp64Key>),
-    }
-
-    enum AnyProof {
-        Plain(Proof),
-        Separated(Fp64Proof),
-    }
-
     fn key(
-        layout: Layout,
         circuit: &impl Circuit<pallas::Base>,
         hashes: &[CapturedHash],
-    ) -> Result<AnyKey, String> {
-        let binary = bind(layout, hashes);
-        match layout {
-            Layout::Native => {
-                Key::from_circuit_with_binary(ROW_LOG, circuit, DOMAIN, None, binary, PROFILE)
-                    .map(|key| AnyKey::Plain(Box::new(key)))
-            }
-            Layout::Reduced => Key::from_circuit_with_linear_advice_elimination(
-                ROW_LOG, circuit, DOMAIN, None, binary, PROFILE,
-            )
-            .map(|key| AnyKey::Plain(Box::new(key))),
-            Layout::Separated => Fp64Key::from_circuit_with_separated_binary(
-                ROW_LOG,
-                circuit,
-                DOMAIN,
-                None,
-                binary,
-                SEPARATED_PROFILE,
-            )
-            .map(|key| AnyKey::Separated(Box::new(key))),
-        }
-    }
-
-    impl AnyKey {
-        fn prove(
-            &self,
-            circuit: &impl Circuit<pallas::Base>,
-            instance: &[pallas::Base],
-            inputs: &[bool],
-        ) -> Option<AnyProof> {
-            match self {
-                Self::Plain(key) => key
-                    .prove_circuit_with_binary(circuit, &[instance], inputs)
-                    .ok()
-                    .map(AnyProof::Plain),
-                Self::Separated(key) => key
-                    .prove_circuit_with_binary(circuit, &[instance], inputs)
-                    .ok()
-                    .map(AnyProof::Separated),
-            }
-        }
-
-        fn verify(&self, instance: &[pallas::Base], proof: &AnyProof) -> bool {
-            match (self, proof) {
-                (Self::Plain(key), AnyProof::Plain(proof)) => key.verify(&[instance], proof),
-                (Self::Separated(key), AnyProof::Separated(proof)) => {
-                    key.verify(&[instance], proof)
-                }
-                _ => unreachable!("a proof from the same key"),
-            }
-        }
+    ) -> Result<HinokiKey, String> {
+        HinokiKey::from_circuit_with_separated_binary(
+            ROW_LOG,
+            circuit,
+            DOMAIN,
+            None,
+            bind(hashes),
+            PROFILE,
+        )
     }
 
     /// Whether a prover with these binary inputs convinces the verifier of the
     /// digests that the circuit claims.
-    fn accepts(key: &AnyKey, circuit: &impl Claims, inputs: &[bool]) -> bool {
+    fn accepts(key: &HinokiKey, circuit: &impl Claims, inputs: &[bool]) -> bool {
         let instance = circuit.instance();
-        key.prove(circuit, &instance, inputs)
-            .is_some_and(|proof| key.verify(&instance, &proof))
+        key.prove_circuit_with_binary(circuit, &[&instance], inputs)
+            .is_ok_and(|proof| key.verify(&[&instance], &proof))
     }
 
     #[test]
@@ -624,18 +545,18 @@ mod capture_tests {
 
         let inputs = circuit.inputs();
         let instance = circuit.instance();
-        for layout in LAYOUTS {
-            // Every input of the binary circuit is a bit of a captured preimage.
-            assert_eq!(bind(layout, &hashes).input_count(), inputs.len());
-            let key = key(layout, &circuit, &hashes).unwrap();
-            let proof = key.prove(&circuit, &instance, &inputs).unwrap();
-            assert!(key.verify(&instance, &proof), "{layout:?}");
-            // The proof is of these digests, and of no other for any call.
-            for call in 0..hashes.len() {
-                let mut other = instance.clone();
-                other[call * DIGEST_WORDS + call] += pallas::Base::ONE;
-                assert!(!key.verify(&other, &proof), "{layout:?} call {call}");
-            }
+        // Every input of the binary circuit is a bit of a captured preimage.
+        assert_eq!(bind(&hashes).input_count(), inputs.len());
+        let key = key(&circuit, &hashes).unwrap();
+        let proof = key
+            .prove_circuit_with_binary(&circuit, &[&instance], &inputs)
+            .unwrap();
+        assert!(key.verify(&[&instance], &proof));
+        // The proof is of these digests, and of no other for any call.
+        for call in 0..hashes.len() {
+            let mut other = instance.clone();
+            other[call * DIGEST_WORDS + call] += pallas::Base::ONE;
+            assert!(!key.verify(&[&other], &proof), "call {call}");
         }
     }
 
@@ -652,20 +573,15 @@ mod capture_tests {
             keygen_vk(&params, &circuit),
             Err(Error::BinaryBindingRequired)
         ));
-        assert!(Key::from_circuit(ROW_LOG, &circuit, DOMAIN, PROFILE).is_err());
+        assert!(key(&circuit, &[]).is_err());
 
         let hashes = captured(&circuit);
-        for layout in LAYOUTS {
-            for omitted in 0..hashes.len() {
-                let mut bound = hashes.clone();
-                bound.remove(omitted);
-                assert!(
-                    key(layout, &circuit, &bound).is_err(),
-                    "{layout:?} without {omitted}"
-                );
-            }
-            assert!(key(layout, &circuit, &hashes).is_ok(), "{layout:?}");
+        for omitted in 0..hashes.len() {
+            let mut bound = hashes.clone();
+            bound.remove(omitted);
+            assert!(key(&circuit, &bound).is_err(), "without {omitted}");
         }
+        assert!(key(&circuit, &hashes).is_ok());
     }
 
     #[test]
@@ -701,29 +617,18 @@ mod capture_tests {
             })
             .collect();
 
-        for layout in LAYOUTS {
-            let key = key(layout, &honest, &captured(&honest)).unwrap();
-            assert!(accepts(&key, &honest, &honest.inputs()), "{layout:?}");
-            for (word, forged) in words.iter().enumerate() {
-                assert!(
-                    !accepts(&key, forged, &honest.inputs()),
-                    "{layout:?} word {word}"
-                );
+        let key = key(&honest, &captured(&honest)).unwrap();
+        assert!(accepts(&key, &honest, &honest.inputs()));
+        for (word, forged) in words.iter().enumerate() {
+            assert!(!accepts(&key, forged, &honest.inputs()), "word {word}");
+        }
+        for (nibble, (forged, other)) in nibbles.iter().enumerate() {
+            // The prover may give the binary circuit either preimage.
+            for inputs in [honest.inputs(), other.inputs()] {
+                assert!(!accepts(&key, forged, &inputs), "nibble {nibble}");
             }
-            for (nibble, (forged, other)) in nibbles.iter().enumerate() {
-                // The prover may give the binary circuit either preimage.
-                for inputs in [honest.inputs(), other.inputs()] {
-                    assert!(
-                        !accepts(&key, forged, &inputs),
-                        "{layout:?} nibble {nibble}"
-                    );
-                }
-                // The key does accept that digest for the preimage that it hashes.
-                assert!(
-                    accepts(&key, other, &other.inputs()),
-                    "{layout:?} nibble {nibble}"
-                );
-            }
+            // The key does accept that digest for the preimage that it hashes.
+            assert!(accepts(&key, other, &other.inputs()), "nibble {nibble}");
         }
     }
 
@@ -735,13 +640,11 @@ mod capture_tests {
             |hash| hash.digest.swap(0, 1),
             |hash| hash.preimage.swap(0, 1),
         ];
-        for layout in LAYOUTS {
-            for misbind in misbind {
-                let mut misbound = hashes.clone();
-                misbind(&mut misbound[0]);
-                let key = key(layout, &circuit, &misbound).unwrap();
-                assert!(!accepts(&key, &circuit, &circuit.inputs()), "{layout:?}");
-            }
+        for misbind in misbind {
+            let mut misbound = hashes.clone();
+            misbind(&mut misbound[0]);
+            let key = key(&circuit, &misbound).unwrap();
+            assert!(!accepts(&key, &circuit, &circuit.inputs()));
         }
     }
 
@@ -788,15 +691,10 @@ mod capture_tests {
             }
         }
 
-        for layout in LAYOUTS {
-            let key = key(layout, &honest, &captured(&honest)).unwrap();
-            assert!(
-                accepts(&key, &honest, &binary_inputs(&preimages)),
-                "{layout:?}"
-            );
-            for (name, (forged, inputs)) in &forgeries {
-                assert!(!accepts(&key, forged, inputs), "{layout:?} accepts {name}");
-            }
+        let key = key(&honest, &captured(&honest)).unwrap();
+        assert!(accepts(&key, &honest, &binary_inputs(&preimages)));
+        for (name, (forged, inputs)) in &forgeries {
+            assert!(!accepts(&key, forged, inputs), "accepts {name}");
         }
     }
 
