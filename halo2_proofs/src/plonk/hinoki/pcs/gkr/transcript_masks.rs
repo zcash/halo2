@@ -38,6 +38,16 @@ impl Layout {
         self.round_words + TRIPLE_WORDS * self.layers
     }
 
+    pub(in crate::plonk::hinoki::pcs) fn proof_len(self, work_bytes: usize) -> usize {
+        // Each layer sends two children and two sacrifice differences.
+        // Each pair of round fields costs one nonce. The circuit's initial
+        // linear term has no nonce. Each layer also samples the sacrifice
+        // and interpolation challenges, then finish batches all checks.
+        let fields = self.round_words + 4 * self.layers;
+        let nonces = self.round_words / 2 + 2 * self.layers + 1;
+        fields * size_of::<F>() + nonces * work_bytes
+    }
+
     pub(in crate::plonk::hinoki) fn for_circuit(arity: usize) -> Self {
         Self {
             round_words: 1 + 2 * arity,
