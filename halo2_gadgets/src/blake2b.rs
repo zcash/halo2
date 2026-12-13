@@ -5,7 +5,7 @@
 //! the one-bit rotations and the packing of nibbles into words. A hash takes its
 //! personalization as a parameter, and no key.
 
-use crate::utilities::{range_check, rigidity::Witness};
+use crate::utilities::{range_check, reduction::CheckedWord, rigidity::Witness};
 use ff::PrimeField;
 #[cfg(feature = "unstable-binary-circuits")]
 use halo2_proofs::circuit::binary::{
@@ -174,8 +174,8 @@ impl Blake2bConfig {
     /// backend. The segment takes the four bits of each preimage nibble, and
     /// its gates are those of [`binary::hash`]. The digest words are cells that
     /// the backend makes of the output bits, so each holds the 64 bits that the
-    /// gates computed. At most `word_additions` of the additions of each hash
-    /// are word additions.
+    /// gates computed, which is what makes it a [`CheckedWord`]. At most
+    /// `word_additions` of the additions of each hash are word additions.
     ///
     /// The lane has its arithmetic gates as well: [`Blake2bHasher`] assigns and
     /// packs nibbles in either mode, and its own `hash` is the arithmetic one.
@@ -221,7 +221,7 @@ impl Blake2bConfig {
         layouter: &mut impl Layouter<pallas::Base>,
         personalization: &[u8; PERSONALIZATION_BYTES],
         preimage: &[CheckedNibble],
-    ) -> Result<Vec<Cell>, Error> {
+    ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
         if preimage.is_empty() || preimage.len() % NIBBLES_PER_BYTE != 0 {
             return Err(Error::Synthesis);
         }
@@ -245,7 +245,7 @@ impl Blake2bConfig {
         }: BinaryHash,
         personalization: &[u8; PERSONALIZATION_BYTES],
         preimage: &[CheckedNibble],
-    ) -> Result<Vec<Cell>, Error> {
+    ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
         let names: Vec<_> = (0..preimage.len())
             .map(|nibble| move || format!("preimage nibble {nibble}"))
             .collect();
@@ -274,21 +274,28 @@ impl Blake2bConfig {
                 }))
             },
         )?;
-        layouter.assign_region(
+        let words = layouter.assign_region(
             || "BLAKE2b-512 digest",
             |mut region| {
                 let mut cells = vec![];
                 for (word, bits) in words.iter().enumerate() {
-                    cells.extend(region.assign_advice_from_words(
-                        || format!("digest word {word}"),
-                        digest,
-                        word,
-                        bits,
-                    )?);
+                    // The cell holds the 64 bits of the output.
+                    cells.extend(
+                        region
+                            .assign_advice_from_words(
+                                || format!("digest word {word}"),
+                                digest,
+                                word,
+                                bits,
+                            )?
+                            .into_iter()
+                            .map(CheckedWord),
+                    );
                 }
                 Ok(cells)
             },
-        )
+        )?;
+        Ok(words.try_into().expect("a digest has eight words"))
     }
 
     fn configure_lane(
@@ -373,7 +380,8 @@ impl Blake2bConfig {
         }
     }
 
-    /// Load the table of nibble XORs and high bits, once for every lane.
+    /// Load the table of nibble XORs and high bits. Lanes share the table, so a
+    /// circuit loads it once, through any lane.
     pub fn load_table(&self, layouter: &mut impl Layouter<pallas::Base>) -> Result<(), Error> {
         layouter.assign_table(
             || "nibble XOR and high bit",
@@ -438,13 +446,21 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
     }
 
     pub(crate) fn constant_word<const N: usize>(&self, word: u64) -> Word<N> {
+        const { assert!(N <= NIBBLES, "a 64-bit word has sixteen nibbles") };
+        let width = (N * NIBBLE_BITS) as u32;
+        assert!(
+            word.checked_shr(width).unwrap_or(0) == 0,
+            "the constant {word:#x} does not fit in {N} nibbles"
+        );
         core::array::from_fn(|i| {
             let digit = (word >> (i * NIBBLE_BITS)) % RADIX;
             self.constants[digit as usize].clone()
         })
     }
 
-    /// The checked nibbles of a constant word, least significant first.
+    /// The `N` checked nibbles of a constant word, least significant first.
+    ///
+    /// `N` is at most sixteen, and `word` must fit in `N` nibbles.
     pub fn constant<const N: usize>(&self, word: u64) -> [CheckedNibble; N] {
         self.constant_word(word).map(CheckedNibble)
     }
@@ -489,10 +505,10 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         Ok(nibbles)
     }
 
-    /// Re-encode constrained radix-2^64 words as little-endian hash nibbles.
+    /// Re-encode radix-2^64 words as little-endian hash nibbles.
     pub fn encode_words<'w>(
         &mut self,
-        words: impl Iterator<Item = &'w Cell>,
+        words: impl IntoIterator<Item = &'w CheckedWord>,
     ) -> Result<Vec<CheckedNibble>, Error> {
         let mut encoding = Vec::new();
         for word in words {
@@ -652,9 +668,16 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         Ok(())
     }
 
-    /// Pack little-endian nibbles into the word that they encode.
-    pub fn pack<const N: usize>(&mut self, word: &[CheckedNibble; N]) -> Result<Cell, Error> {
+    /// Pack at most sixteen little-endian nibbles into the word that they encode.
+    pub fn pack<const N: usize>(
+        &mut self,
+        word: &[CheckedNibble; N],
+    ) -> Result<CheckedWord, Error> {
+        // Sixteen nibbles keep the packed integer below 2^64, so it neither wraps
+        // modulo the field nor exceeds a word.
+        const { assert!(N <= NIBBLES, "a 64-bit word has sixteen nibbles") };
         self.pack_word(&word.clone().map(|nibble| nibble.0))
+            .map(CheckedWord)
     }
 
     fn pack_word<const N: usize>(&mut self, word: &Word<N>) -> Result<Cell, Error> {
@@ -693,7 +716,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         &mut self,
         personalization: &[u8; PERSONALIZATION_BYTES],
         preimage: &[CheckedNibble],
-    ) -> Result<Vec<Cell>, Error> {
+    ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
         if preimage.is_empty() || preimage.len() % NIBBLES_PER_BYTE != 0 {
             return Err(Error::Synthesis);
         }
@@ -713,7 +736,12 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
                 index == last,
             )?;
         }
-        h.iter().map(|word| self.pack_word(word)).collect()
+        // Each word packs sixteen nibbles from the XOR lookup.
+        let words = h
+            .iter()
+            .map(|word| self.pack_word(word).map(CheckedWord))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(words.try_into().unwrap())
     }
 }
 
@@ -731,6 +759,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::utilities::reduction::ReductionConfig;
 
     const PERSONALIZATION: &[u8; PERSONALIZATION_BYTES] = b"halo2:BLAKE2b-ok";
     // A partial block, an exact full block, and two blocks with a partial tail.
@@ -838,5 +867,128 @@ mod tests {
             assert!(matches!(lie, Some(Lie::Cell { .. })), "{site}");
             assert!(prover.verify().is_err(), "{site} accepted a changed value");
         }
+    }
+
+    /// Re-encodes range-checked words as nibbles, and packs the nibbles back into
+    /// words that must equal the originals.
+    struct EncodeCircuit {
+        words: [u64; 2],
+    }
+
+    impl Circuit<pallas::Base> for EncodeCircuit {
+        type Config = (Blake2bConfig, ReductionConfig, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self { words: [0; 2] }
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let nibbles = meta.instance_column();
+            meta.enable_equality(nibbles);
+            (
+                Blake2bConfig::configure(meta),
+                ReductionConfig::configure(meta),
+                nibbles,
+            )
+        }
+
+        fn synthesize(
+            &self,
+            (config, reduction, nibbles): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            config.load_table(&mut layouter)?;
+            let words = reduction.witness_words(&mut layouter, "word", Value::known(self.words))?;
+            let (encoded, packed) = layouter.assign_region(
+                || "encode and repack",
+                |mut region| {
+                    let mut hasher = Blake2bHasher::new(&config, &mut region)?;
+                    let encoded = hasher.encode_words(&words)?;
+                    let packed = encoded
+                        .as_chunks::<NIBBLES>()
+                        .0
+                        .iter()
+                        .map(|word| hasher.pack(word))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((encoded, packed))
+                },
+            )?;
+            layouter.assign_region(
+                || "repacked words",
+                |mut region| {
+                    for (word, packed) in words.iter().zip(&packed) {
+                        region.constrain_equal(word.cell(), packed.cell())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            for (row, nibble) in encoded.iter().enumerate() {
+                layouter.constrain_instance(nibble.cell().cell(), nibbles, row)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encodes_words_as_nibbles_and_packs_them_back() {
+        for words in [[0, u64::MAX], [0x0123_4567_89ab_cdef, 1 << 63]] {
+            let mut expected: Vec<_> = words
+                .iter()
+                .flat_map(|word| (0..NIBBLES).map(move |i| (word >> (i * NIBBLE_BITS)) % RADIX))
+                .map(pallas::Base::from)
+                .collect();
+            let circuit = EncodeCircuit { words };
+            MockProver::run(ROW_LOG, &circuit, vec![expected.clone()])
+                .unwrap()
+                .assert_satisfied();
+
+            expected[NIBBLES + 1] += pallas::Base::ONE;
+            assert!(MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .verify()
+                .is_err());
+        }
+    }
+
+    /// Takes the nibbles of a constant that needs more nibbles than it asks for.
+    struct WideConstant;
+
+    impl Circuit<pallas::Base> for WideConstant {
+        type Config = Blake2bConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            Blake2bConfig::configure(meta)
+        }
+
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            layouter.assign_region(
+                || "constant",
+                |mut region| {
+                    let hasher = Blake2bHasher::new(&config, &mut region)?;
+                    hasher.constant::<NIBBLES_PER_BYTE>(0x100);
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in 2 nibbles")]
+    fn rejects_a_constant_wider_than_its_nibbles() {
+        let _ = MockProver::run(ROW_LOG, &WideConstant, vec![]);
     }
 }
