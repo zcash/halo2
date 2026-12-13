@@ -162,7 +162,7 @@ impl BinaryMasks {
 pub(super) struct CommittedWitness {
     message: Vec<F>,
     oracle: Oracle,
-    mixer_seed: Option<Hash>,
+    mixer_seed: Hash,
     binary_masks: Vec<F>,
 }
 
@@ -183,8 +183,8 @@ impl CommittedWitness {
         let binary_masks = mask_layout.sample()?;
         message.truncate(mask_layout.witness_words);
         message.extend_from_slice(&binary_masks);
-        let (message, mixer_seed) = policy.prepare_message(message)?;
-        let oracle = policy.commit(policy.initial_params(), &message)?;
+        let (message, mixer_seed) = policy.prepare_message(&message)?;
+        let oracle = beep::commit(policy.initial_params(), &message)?;
         Some(Self {
             message,
             oracle,

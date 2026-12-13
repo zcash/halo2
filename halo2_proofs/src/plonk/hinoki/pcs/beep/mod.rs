@@ -4,6 +4,8 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use rand::{rngs::SysRng, TryRng};
+
 use super::commitment::{self, Code, Hash, NovelBasis, Oracle};
 use crate::plonk::hinoki::{
     binary_field::{dot, equality_table, interpolate, ProductSum, F128 as F},
@@ -11,7 +13,6 @@ use crate::plonk::hinoki::{
 };
 
 mod compact_mask;
-mod witness_masking;
 
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
@@ -19,18 +20,18 @@ const JOHNSON_SLACK: f64 = 1.0 / 256.0;
 const MIN_SLACK_LOG: u8 = 8;
 const MAX_SLACK_LOG: u8 = 14;
 const FIRST_FOLD_LOG: usize = 4;
+// The transcript frame binds both the masked and compact profile flags.
+const COMPACT_MASK_FLAGS: u8 = 0b1100_0000;
 const BINDING_SAMPLES: usize = 2;
 const BINDING_BYTES: usize = BINDING_SAMPLES * size_of::<F>();
 pub(in crate::plonk::hinoki) struct Binding {
-    pub(in crate::plonk::hinoki) mixer_seed: Option<Hash>,
+    pub(in crate::plonk::hinoki) mixer_seed: Hash,
     pub(in crate::plonk::hinoki) values: [u8; BINDING_BYTES],
 }
 
 impl Binding {
     pub(in crate::plonk::hinoki) fn absorb(&self, transcript: &mut Blake3Transcript) {
-        if let Some(seed) = &self.mixer_seed {
-            transcript.absorb_slice(seed);
-        }
+        transcript.absorb_slice(&self.mixer_seed);
         transcript.absorb_slice(&self.values);
     }
 }
@@ -47,14 +48,11 @@ pub(in crate::plonk::hinoki) struct Policy {
     levels: [Level; 2],
     query_work: usize,
     slack_logs: Option<[u8; 2]>,
-    active_words: Option<usize>,
-    compact_mask: bool,
-    first_masked_samples: Option<usize>,
+    data_words: usize,
 }
 
 struct Security {
     positions: usize,
-    bad_positions: usize,
     list: usize,
     fold_work: usize,
     batch_work: usize,
@@ -67,77 +65,59 @@ fn ceil_log2(x: usize) -> usize {
 }
 
 impl Policy {
-    #[cfg(test)]
-    fn new(
-        packed_log: usize,
-        inverse_rate_logs: [usize; 2],
-        query_work: usize,
-        second_fold_log: usize,
-        active_words: Option<usize>,
-    ) -> Option<Self> {
-        if active_words.is_some() {
-            // Try to fit the low-degree masks in the old padding. With
-            // fewer lanes each one gets a larger share of those coefficients.
-            [
-                (1, FIRST_FOLD_LOG),
-                (1, FIRST_FOLD_LOG - 1),
-                (1, FIRST_FOLD_LOG - 2),
-                (2, FIRST_FOLD_LOG),
-            ]
-            .into_iter()
-            .find_map(|(extra_log, first_fold_log)| {
-                Self::at_geometry(
-                    packed_log + extra_log,
-                    inverse_rate_logs,
-                    query_work,
-                    first_fold_log,
-                    second_fold_log,
-                    active_words,
-                    false,
-                    None,
-                )
-            })
-        } else {
-            Self::at_geometry(
-                packed_log,
-                inverse_rate_logs,
-                query_work,
-                FIRST_FOLD_LOG,
-                second_fold_log,
-                None,
-                false,
-                None,
-            )
-        }
-    }
-
     /// Select the compact masking profile and check that its mask
     /// budget covers the number of disclosed linear functions.
-    pub(in crate::plonk::hinoki) fn new_compact(
+    pub(in crate::plonk::hinoki) fn new(
         packed_log: usize,
         inverse_rate_logs: [usize; 2],
         query_work: usize,
         second_fold_log: usize,
-        active_words: usize,
+        data_words: usize,
         slack_logs: Option<[u8; 2]>,
     ) -> Option<Self> {
-        let log = packed_log.max(ceil_log2(
-            active_words.checked_add(compact_mask::PAD_WORDS)?,
-        ));
-        let policy = Self::at_geometry(
-            log,
-            inverse_rate_logs,
+        let packed_log =
+            packed_log.max(ceil_log2(data_words.checked_add(compact_mask::PAD_WORDS)?));
+        let [first, second] = inverse_rate_logs;
+        if !(10..=18).contains(&packed_log)
+            || !(4..=7).contains(&first)
+            || !(5..=8).contains(&second)
+            || !(3..=4).contains(&second_fold_log)
+            || query_work > 24
+            || slack_logs.is_some_and(|logs| {
+                logs.iter()
+                    .any(|log| !(MIN_SLACK_LOG..=MAX_SLACK_LOG).contains(log))
+            })
+        {
+            return None;
+        }
+        let policy = Self {
+            packed_log,
+            levels: [
+                Level {
+                    lanes_log: FIRST_FOLD_LOG,
+                    inverse_rate_log: first,
+                },
+                Level {
+                    lanes_log: second_fold_log,
+                    inverse_rate_log: second,
+                },
+            ],
             query_work,
-            FIRST_FOLD_LOG,
-            second_fold_log,
-            Some(active_words),
-            true,
             slack_logs,
-        )?;
-        let layout = policy.compact_layout()?;
+            data_words,
+        };
+        let initial = policy.security(&policy.initial_params(), 0);
+        let next = policy.security(&policy.params(1, packed_log - FIRST_FOLD_LOG), 1);
+        if initial.binding_samples(packed_log) > BINDING_SAMPLES
+            || initial.queries > initial.positions
+            || next.queries > next.positions
+        {
+            return None;
+        }
+        let layout = policy.mask_layout();
         let hidden_pads_per_lane =
             compact_mask::PAD_WORDS - compact_mask::PAD_WORDS.div_ceil(layout.final_lanes);
-        if active_words.div_ceil(layout.final_lanes) > hidden_pads_per_lane
+        if data_words.div_ceil(layout.final_lanes) > hidden_pads_per_lane
             || policy.view_count() > compact_mask::PAD_WORDS
         {
             return None;
@@ -147,19 +127,6 @@ impl Policy {
 
     pub(in crate::plonk::hinoki) fn packed_words(&self) -> usize {
         1 << self.packed_log
-    }
-
-    #[cfg(test)]
-    fn with_compact_active_words(&self, packed_log: usize, active_words: usize) -> Option<Self> {
-        self.uses_compact_mask().then_some(())?;
-        Self::new_compact(
-            packed_log,
-            self.levels.map(|level| level.inverse_rate_log),
-            self.query_work,
-            self.levels[1].lanes_log,
-            active_words,
-            self.slack_logs,
-        )
     }
 
     fn view_count(&self) -> usize {
@@ -184,86 +151,12 @@ impl Policy {
         views
     }
 
-    pub(in crate::plonk::hinoki) fn uses_compact_mask(&self) -> bool {
-        self.compact_mask
-    }
-
-    fn compact_layout(&self) -> Option<compact_mask::Layout> {
-        self.compact_mask.then(|| compact_mask::Layout {
+    fn mask_layout(&self) -> compact_mask::Layout {
+        compact_mask::Layout {
             words: 1 << self.packed_log,
-            active: self
-                .active_words
-                .expect("compact masking occupies data words"),
+            active: self.data_words,
             final_lanes: 1 << (self.packed_log - self.final_log()),
-        })
-    }
-
-    fn at_geometry(
-        packed_log: usize,
-        inverse_rate_logs: [usize; 2],
-        query_work: usize,
-        first_fold_log: usize,
-        second_fold_log: usize,
-        active_words: Option<usize>,
-        compact_mask: bool,
-        slack_logs: Option<[u8; 2]>,
-    ) -> Option<Self> {
-        let [first, second] = inverse_rate_logs;
-        if !(10..=18).contains(&packed_log)
-            || !(4..=7).contains(&first)
-            || !(5..=8).contains(&second)
-            || !(3..=4).contains(&second_fold_log)
-            || query_work > 24
-            || slack_logs.is_some_and(|logs| {
-                logs.iter()
-                    .any(|log| !(MIN_SLACK_LOG..=MAX_SLACK_LOG).contains(log))
-            })
-        {
-            return None;
         }
-        let mut policy = Self {
-            packed_log,
-            levels: [
-                Level {
-                    lanes_log: first_fold_log,
-                    inverse_rate_log: first,
-                },
-                Level {
-                    lanes_log: second_fold_log,
-                    inverse_rate_log: second,
-                },
-            ],
-            query_work,
-            slack_logs,
-            active_words,
-            compact_mask,
-            first_masked_samples: None,
-        };
-        let initial = policy.security(&policy.initial_params(), 0);
-        let next = policy.security(&policy.params(1, packed_log - first_fold_log), 1);
-        if initial.binding_samples(packed_log) > BINDING_SAMPLES
-            || initial.queries > initial.positions
-            || next.queries > next.positions
-        {
-            return None;
-        }
-        // The initial evaluations, the first DEEP round, and the first row
-        // queries each use one point per even lane. Its random low-degree
-        // coefficients must cover all of these points jointly.
-        if let Some(active) = active_words.filter(|_| !compact_mask) {
-            let padding = (1usize << (packed_log - 1)).checked_sub(active)?;
-            let masks_per_lane = padding >> (first_fold_log - 1);
-            let available = masks_per_lane.checked_sub(initial.queries + BINDING_SAMPLES)?;
-            let half_log = packed_log - 1;
-            if initial.fold_samples(half_log) > available {
-                let minimum = initial.masked_fold_samples(half_log);
-                if minimum > available {
-                    return None;
-                }
-                policy.first_masked_samples = Some(minimum);
-            }
-        }
-        Some(policy)
     }
 
     pub(super) fn initial_params(&self) -> Code {
@@ -279,26 +172,9 @@ impl Policy {
                 .sum::<usize>()
     }
 
-    pub(super) fn prepare_message(&self, words: Vec<F>) -> Option<(Vec<F>, Option<Hash>)> {
-        if let Some(layout) = self.compact_layout() {
-            let seed = witness_masking::random_seed()?;
-            Some((layout.mask(&words, &seed)?, Some(seed)))
-        } else if let Some(active) = self.active_words {
-            Some((
-                witness_masking::pad(words, active, 1 << (self.packed_log - 1))?,
-                None,
-            ))
-        } else {
-            Some((words, None))
-        }
-    }
-
-    pub(super) fn commit(&self, params: Code, message: &[F]) -> Option<Oracle> {
-        if self.active_words.is_some() {
-            Some(params.commit_salted(message, witness_masking::random_seed()?))
-        } else {
-            Some(params.commit(message))
-        }
+    pub(super) fn prepare_message(&self, words: &[F]) -> Option<(Vec<F>, Hash)> {
+        let seed = random_seed()?;
+        Some((self.mask_layout().mask(words, &seed)?, seed))
     }
 
     pub(in crate::plonk::hinoki) fn frame(&self) -> [u8; 6] {
@@ -311,9 +187,7 @@ impl Policy {
             }
         }
         [
-            self.packed_log as u8
-                | (u8::from(self.active_words.is_some()) << 7)
-                | (u8::from(self.compact_mask) << 6),
+            self.packed_log as u8 | COMPACT_MASK_FLAGS,
             self.query_work as u8,
             self.levels[0].lanes_log as u8,
             rates[0],
@@ -322,39 +196,31 @@ impl Policy {
         ]
     }
 
-    fn bind_policy(&self, challenger: &mut Blake3Transcript, root: Hash, seed: Option<&Hash>) {
+    fn bind_policy(&self, challenger: &mut Blake3Transcript, root: Hash, seed: &Hash) {
         challenger.absorb_slice(&root);
         challenger.absorb_slice(&self.frame());
-        if let Some(active) = self.active_words {
-            challenger.absorb_slice(&(active as u64).to_le_bytes());
-        }
-        if let Some(seed) = seed {
-            challenger.absorb_slice(seed);
-        }
+        challenger.absorb_slice(&(self.data_words as u64).to_le_bytes());
+        challenger.absorb_slice(seed);
     }
 
-    fn binding_rows(&self, root: Hash, basis: &NovelBasis, seed: Option<&Hash>) -> Vec<Vec<F>> {
+    fn binding_weights(&self, root: Hash, basis: &NovelBasis, seed: &Hash) -> Vec<Vec<F>> {
         let mut challenger = Blake3Transcript::with_domain("Halo2 BEEP witness binding v1");
         self.bind_policy(&mut challenger, root, seed);
         challenger
             .fields(BINDING_SAMPLES)
             .into_iter()
             .map(|z| {
-                if self.active_words.is_some() {
-                    witness_masking::evaluation(basis, self.packed_log, self.levels[0].lanes_log, z)
-                } else {
-                    basis.at(self.packed_log, z)
-                }
+                interleaved_evaluation_weights(basis, self.packed_log, self.levels[0].lanes_log, z)
             })
             .collect()
     }
 
     /// Openings must authenticate these samples. Absorb them before the
     /// first circuit challenge so that the circuit uses one list candidate.
-    pub(super) fn bind(&self, root: Hash, message: &[F], mixer_seed: Option<Hash>) -> Binding {
-        let rows = self.binding_rows(root, &NovelBasis::new(self.packed_log), mixer_seed.as_ref());
+    pub(super) fn bind(&self, root: Hash, message: &[F], mixer_seed: Hash) -> Binding {
+        let weights = self.binding_weights(root, &NovelBasis::new(self.packed_log), &mixer_seed);
         let mut values = [0; BINDING_BYTES];
-        for (dst, row) in values.chunks_exact_mut(16).zip(rows) {
+        for (dst, row) in values.chunks_exact_mut(16).zip(weights) {
             dst.copy_from_slice(&dot(message, &row).to_bytes());
         }
         Binding { mixer_seed, values }
@@ -372,22 +238,22 @@ impl Policy {
         let positions = params.positions();
         let rate = 2.0f64.powi(-(params.log_inv_rate as i32));
         let agreement = rate.sqrt() + JOHNSON_SLACK;
-        let legacy_bad_positions = ((1.0 - agreement) * positions as f64).floor() as usize;
-        let legacy_list = (1.0 / (agreement * agreement - rate)).ceil() as usize;
+        let default_bad_positions = ((1.0 - agreement) * positions as f64).floor() as usize;
+        let default_list = (1.0 / (agreement * agreement - rate)).ceil() as usize;
         let (bad_positions, list) = self
             .slack_logs
-            .map_or((legacy_bad_positions, legacy_list), |logs| {
+            .map_or((default_bad_positions, default_list), |logs| {
                 johnson(params, logs[level])
             });
         // Retain the conservative DEEP schedule when it covers the new
         // list. Each sample contributes at least FIELD_BITS - half_log bits.
-        let legacy_sample_bits = TARGET
-            + 3 * (FIELD_BITS + ceil_log2(legacy_list))
-            + 2 * ceil_log2(legacy_bad_positions + 1);
+        let default_sample_bits = TARGET
+            + 3 * (FIELD_BITS + ceil_log2(default_list))
+            + 2 * ceil_log2(default_bad_positions + 1);
         let fold_sample_bits = if self.slack_logs.is_some() {
-            legacy_sample_bits.max(Security::minimum_fold_sample_bits(bad_positions, list))
+            default_sample_bits.max(Security::minimum_fold_sample_bits(bad_positions, list))
         } else {
-            legacy_sample_bits
+            default_sample_bits
         };
         let work = self.query_work;
         let queries = if self.slack_logs.is_some() {
@@ -400,7 +266,6 @@ impl Policy {
         };
         Security {
             positions,
-            bad_positions,
             list,
             queries,
             fold_work: ceil_log2(bad_positions + 1 + 2 * list),
@@ -449,8 +314,54 @@ fn distinct_queries(positions: usize, agreement: usize, required_bits: usize) ->
     agreement + 1
 }
 
+pub(super) fn commit(params: Code, message: &[F]) -> Option<Oracle> {
+    Some(params.commit_salted(message, random_seed()?))
+}
+
+fn random_seed() -> Option<Hash> {
+    let mut seed = [0; 32];
+    SysRng.try_fill_bytes(&mut seed).ok()?;
+    Some(seed)
+}
+
+fn random_stream() -> Option<blake3::OutputReader> {
+    Some(blake3::Hasher::new_keyed(&random_seed()?).finalize_xof())
+}
+
+fn random_field(stream: &mut blake3::OutputReader) -> F {
+    let mut bytes = [0; size_of::<F>()];
+    stream.fill(&mut bytes);
+    F::from_bytes(bytes)
+}
+
 pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
-    witness_masking::fields(count)
+    let mut stream = random_stream()?;
+    Some((0..count).map(|_| random_field(&mut stream)).collect())
+}
+
+/// Evaluate sum_l z^l P_l(z^lanes), where P_l is the code's lane polynomial.
+/// The terms from distinct lanes have distinct degrees modulo the lane count,
+/// so a nonzero message gives a nonzero polynomial of degree below 2^log.
+/// Each evaluation reads one point per lane polynomial.
+fn interleaved_evaluation_weights(
+    basis: &NovelBasis,
+    log: usize,
+    lanes_log: usize,
+    z: F,
+) -> Vec<F> {
+    let lanes = 1 << lanes_log;
+    let lane_point = (0..lanes_log).fold(z, |value, _| value * value);
+    let mut powers = Vec::with_capacity(lanes);
+    let mut power = F::ONE;
+    for _ in 0..lanes {
+        powers.push(power);
+        power *= z;
+    }
+    basis
+        .at(log - lanes_log, lane_point)
+        .into_iter()
+        .flat_map(|weight| powers.iter().map(move |&power| weight * power))
+        .collect()
 }
 
 impl Security {
@@ -459,11 +370,6 @@ impl Security {
         // (|F| L)^3 * epsilon / (b+1)^2. Round the numerator's
         // logarithms up and the denominator's logarithm down.
         TARGET + 3 * (FIELD_BITS + ceil_log2(list)) - 2 * (bad_positions + 1).ilog2() as usize
-    }
-
-    fn masked_fold_samples(&self, half_log: usize) -> usize {
-        Self::minimum_fold_sample_bits(self.bad_positions, self.list)
-            .div_ceil(FIELD_BITS - half_log)
     }
 
     fn fold_samples(&self, half_log: usize) -> usize {
@@ -680,14 +586,9 @@ fn prove_or_verify(
         mut weights,
         target,
     } = statement;
-    if binding.mixer_seed.is_some() != policy.uses_compact_mask() {
-        return None;
-    }
-    if let Some(layout) = policy.compact_layout() {
-        weights = layout.extend_weights(&weights, binding.mixer_seed.as_ref()?)?;
-    } else if let Some(active) = policy.active_words {
-        weights = witness_masking::extend_weights(&weights, active, 1 << (policy.packed_log - 1));
-    }
+    weights = policy
+        .mask_layout()
+        .extend_weights(&weights, &binding.mixer_seed)?;
     if weights.len() != 1 << policy.packed_log {
         return None;
     }
@@ -695,18 +596,14 @@ fn prove_or_verify(
     let mut log = policy.packed_log;
     let mut params = policy.params(0, log);
     let initial = policy.security(&params, 0);
-    policy.bind_policy(
-        &mut transcript.challenger,
-        root,
-        binding.mixer_seed.as_ref(),
-    );
+    policy.bind_policy(&mut transcript.challenger, root, &binding.mixer_seed);
     transcript.challenger.absorb_slice(&binding.values);
     transcript.challenger.absorb_slice(&context);
     for &weight in &weights {
         transcript.challenger.absorb_slice(&weight.to_bytes());
     }
     transcript.challenger.absorb_slice(&target.to_bytes());
-    let pins = policy.binding_rows(root, &basis, binding.mixer_seed.as_ref());
+    let pins = policy.binding_weights(root, &basis, &binding.mixer_seed);
     let pin_claims: Vec<_> = binding
         .values
         .chunks_exact(16)
@@ -722,32 +619,25 @@ fn prove_or_verify(
         let mut fold_point = Vec::with_capacity(geometry.lanes_log);
         for fold in 0..geometry.lanes_log {
             log -= 1;
-            let first_masked_fold = policy.active_words.is_some() && level == 0 && fold == 0;
-            let samples = if first_masked_fold {
-                policy
-                    .first_masked_samples
-                    .unwrap_or_else(|| security.fold_samples(log))
-            } else {
-                security.fold_samples(log)
-            };
-            let evaders: Vec<_> = transcript
-                .points(samples)
+            let initial_fold = level == 0 && fold == 0;
+            let deep_weights: Vec<_> = transcript
+                .points(security.fold_samples(log))
                 .into_iter()
                 .map(|z| {
-                    if first_masked_fold {
-                        witness_masking::evaluation(&basis, log, geometry.lanes_log - 1, z)
+                    if initial_fold {
+                        interleaved_evaluation_weights(&basis, log, geometry.lanes_log - 1, z)
                     } else {
                         basis.at(log, z)
                     }
                 })
                 .collect();
-            let answers = transcript.fields(2 * evaders.len(), || {
+            let deep_evaluations = transcript.fields(2 * deep_weights.len(), || {
                 let message = &witness.as_ref().unwrap().message;
-                evaders
+                deep_weights
                     .iter()
-                    .flat_map(|evader| {
+                    .flat_map(|weights_at_point| {
                         let mut sums: [ProductSum; 2] = Default::default();
-                        for (pair, &b) in message.chunks_exact(2).zip(evader) {
+                        for (pair, &b) in message.chunks_exact(2).zip(weights_at_point) {
                             sums[0].add(pair[0], b);
                             sums[1].add(pair[1], b);
                         }
@@ -766,7 +656,7 @@ fn prove_or_verify(
             })?;
             transcript.work(security.fold_work, Work::Fold)?;
             let x = transcript.challenger.field();
-            if first_masked_fold && x == F::ZERO {
+            if initial_fold && x == F::ZERO {
                 return None;
             }
             fold_point.push(x);
@@ -779,12 +669,12 @@ fn prove_or_verify(
             }
 
             transcript.work(security.batch_work, Work::Batch)?;
-            let gamma = transcript.points(evaders.len() + 1);
+            let gamma = transcript.points(deep_weights.len() + 1);
             claim *= gamma[0];
-            for (pair, &coeff) in answers.chunks_exact(2).zip(&gamma[1..]) {
+            for (pair, &coeff) in deep_evaluations.chunks_exact(2).zip(&gamma[1..]) {
                 claim += coeff * interpolate(pair[0], pair[1], x);
             }
-            batch_weights(&mut weights, &gamma, &evaders);
+            batch_weights(&mut weights, &gamma, &deep_weights);
         }
 
         let (next, final_message) = if level + 1 == policy.levels.len() {
@@ -798,7 +688,7 @@ fn prove_or_verify(
             let new_params = policy.params(level + 1, log);
             let new_security = policy.security(&new_params, level + 1);
             let new_oracle = match &witness {
-                Some(state) => Some(policy.commit(new_params, &state.message)?),
+                Some(state) => Some(commit(new_params, &state.message)?),
                 None => None,
             };
             let new_root = transcript.hashes(1, || vec![new_oracle.as_ref().unwrap().root()])?[0];
@@ -840,21 +730,14 @@ fn prove_or_verify(
         let siblings = transcript.hashes(hash_count, || {
             witness.as_ref().unwrap().oracle().open(&indices)
         })?;
-        let leaf_hashes: Vec<_> = if policy.active_words.is_some() {
-            let salts = transcript.hashes(indices.len(), || {
-                witness.as_ref().unwrap().oracle().salts(&indices)
-            })?;
-            opened
-                .chunks_exact(width)
-                .zip(&salts)
-                .map(|(row, salt)| commitment::hash_salted_leaf(row, salt))
-                .collect()
-        } else {
-            opened
-                .chunks_exact(width)
-                .map(commitment::hash_leaf)
-                .collect()
-        };
+        let salts = transcript.hashes(indices.len(), || {
+            witness.as_ref().unwrap().oracle().salts(&indices)
+        })?;
+        let leaf_hashes: Vec<_> = opened
+            .chunks_exact(width)
+            .zip(&salts)
+            .map(|(row, salt)| commitment::hash_salted_leaf(row, salt))
+            .collect();
         if !commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings) {
             return None;
         }
@@ -945,7 +828,7 @@ mod tests {
 
     #[test]
     fn compact_recovery_geometry_matches_the_size_model() {
-        let policy = Policy::new_compact(16, [6, 7], 18, 4, 33_427, None).unwrap();
+        let policy = Policy::new(16, [6, 7], 18, 4, 33_427, None).unwrap();
         let first = policy.initial_params();
         let second = policy.params(1, 12);
         assert_eq!(first.message_log, 16);
@@ -957,16 +840,13 @@ mod tests {
 
     #[test]
     fn smaller_compact_profile_counts_distinct_queries_and_mask_views() {
-        let legacy = Policy::new_compact(15, [6, 8], 18, 3, 30_000, None).unwrap();
-        let smaller = Policy::new_compact(15, [6, 8], 18, 3, 30_000, Some([14, 10]))
-            .unwrap()
-            .with_compact_active_words(15, 30_100)
-            .unwrap();
-        assert_eq!(legacy.frame(), [0xcf, 18, 4, 6, 3, 8]);
+        let default = Policy::new(15, [6, 8], 18, 3, 30_000, None).unwrap();
+        let smaller = Policy::new(15, [6, 8], 18, 3, 30_100, Some([14, 10])).unwrap();
+        assert_eq!(default.frame(), [0xcf, 18, 4, 6, 3, 8]);
         assert_eq!(smaller.frame(), [0xcf, 18, 4, 0x76, 3, 0x38]);
-        assert_eq!(smaller.packed_words(), legacy.packed_words());
-        assert_eq!(smaller.final_log(), legacy.final_log());
-        assert_eq!(legacy.view_count(), 1182);
+        assert_eq!(smaller.packed_words(), default.packed_words());
+        assert_eq!(smaller.final_log(), default.final_log());
+        assert_eq!(default.view_count(), 1182);
         assert_eq!(smaller.view_count(), 1136);
 
         let first = smaller.security(&smaller.initial_params(), 0);
@@ -980,7 +860,7 @@ mod tests {
             [6, 6, 5, 5]
         );
         assert_eq!([10, 9, 8].map(|log| second.fold_samples(log)), [5, 5, 5]);
-        assert!(Policy::new_compact(15, [6, 8], 18, 3, 30_000, Some([15, 10])).is_none());
+        assert!(Policy::new(15, [6, 8], 18, 3, 30_000, Some([15, 10])).is_none());
     }
 
     #[test]
@@ -988,14 +868,6 @@ mod tests {
         assert_eq!(distinct_queries(16, 8, 1), 1);
         assert_eq!(distinct_queries(16, 8, 2), 2);
         assert_eq!(distinct_queries(16, 1, 10), 2);
-    }
-
-    #[test]
-    fn masked_geometry_uses_the_proven_deep_budget_when_padding_is_tight() {
-        let policy = Policy::new(15, [6, 7], 16, 4, Some((1 << 15) - 4 * 46)).unwrap();
-        assert_eq!(policy.packed_log, 16);
-        assert_eq!(policy.levels[0].lanes_log, 3);
-        assert_eq!(policy.first_masked_samples, Some(5));
     }
 
     #[test]
