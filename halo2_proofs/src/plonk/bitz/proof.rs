@@ -68,7 +68,7 @@ pub struct Key {
 #[derive(Clone, Copy, Debug)]
 pub struct OpeningProfile<'a> {
     /// Opening profile, such as `beep:6` for initial inverse rate 64.
-    /// The experimental `beep-mask:` prefix enables opening-only masking.
+    /// The `beep-mask:` prefix enables opening-only masking.
     /// `beep-mask-binary:` also masks the binary opening's reduction.
     /// `beep-mask-gkr:` also masks the GKR product checks and binary gate proof.
     ///
@@ -76,7 +76,7 @@ pub struct OpeningProfile<'a> {
     /// `beep-mask-pallas-bits:` also masks the Pallas bit sumcheck and its
     /// witness evaluation. `beep-mask-pallas:` adds masking to the Pallas
     /// gate and lookup reductions. `beep-mask-pallas-compact:` uses the
-    /// experimental lane-aware mask for the BEEP commitment.
+    /// lane-aware mask for the BEEP commitment.
     /// Compact profiles can append `~p-q` to use Johnson slacks `2^-p`
     /// and `2^-q` with the finite list and distinct-query bounds.
     pub ladder: &'a str,

@@ -31,7 +31,7 @@ use super::{
 // This tag is part of the transcript of existing fp64 proofs.
 const TRANSCRIPT_TAG: &[u8] = b"Halo2 BitZ masked Akita bridge v1";
 
-/// Experimental key for a masked fp64 bit sumcheck and prime fingerprints.
+/// Key for masked fp64 proofs with prime fingerprints.
 pub struct Fp64Key {
     native: Key,
     pallas: masked_pallas::Layout,
@@ -39,7 +39,7 @@ pub struct Fp64Key {
     opening: fp64_opening::Layout,
 }
 
-/// Experimental fp64 proof, including the shared packed witness opening.
+/// Masked fp64 proof, including the shared packed witness opening.
 pub struct Fp64Proof {
     root: Root,
     binding: Binding,
