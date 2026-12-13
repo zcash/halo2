@@ -4,8 +4,8 @@ use ff::PrimeField;
 use pasta_curves::pallas::Base as Fp;
 
 use super::{
-    binary::BinaryProof,
-    lookup,
+    binary_sumcheck::BinaryProof,
+    indexed_lookup,
     sumcheck::{arity, Round, SumcheckField},
     ClearPallasProof, Key, PallasProof, ProductProof, Proof,
 };
@@ -91,7 +91,7 @@ impl Proof {
                 .relation
                 .lookups
                 .iter()
-                .map(|lookup| lookup::Proof::read(lookup, &mut bytes))
+                .map(|lookup| indexed_lookup::Proof::read(lookup, &mut bytes))
                 .collect::<Option<_>>()?;
             let combine_nonce = u64::from_le_bytes(take(&mut bytes)?);
             PallasProof::Clear(ClearPallasProof {

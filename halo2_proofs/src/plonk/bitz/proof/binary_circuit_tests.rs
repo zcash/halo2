@@ -1,5 +1,5 @@
 use super::{
-    fp64::{Fp64Key, Fp64Proof},
+    fp64_proof::{Fp64Key, Fp64Proof},
     Key, OpeningProfile, Proof,
 };
 use crate::{

@@ -13,7 +13,7 @@ use crate::plonk::bitz::{
 };
 
 use super::{
-    codec::{read_rounds, take, write_rounds},
+    proof_encoding::{read_rounds, take, write_rounds},
     sumcheck::{
         absorb, arity, check_work, combine, dot_round, fold_dot_round, grind, prove_dot, replay,
         Round, SumcheckField,

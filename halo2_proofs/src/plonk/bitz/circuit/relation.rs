@@ -1,9 +1,9 @@
 //! Lift the Halo2 layout to equations over Pallas itself.
 
-mod separated;
+mod separated_binary;
 mod split_lookup;
 
-pub(in crate::plonk::bitz) use separated::{BoundBits, SeparatedBinary};
+pub(in crate::plonk::bitz) use separated_binary::{BoundBits, SeparatedBinary};
 
 use std::{collections::BTreeMap, sync::Arc};
 
