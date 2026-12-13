@@ -1,5 +1,9 @@
 //! Lift the Halo2 layout to equations over Pallas itself.
 
+mod separated;
+
+pub(in crate::plonk::bitz) use separated::{BoundBits, SeparatedBinary};
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::plonk::keygen::assembly::Assembled;
@@ -345,6 +349,7 @@ pub(crate) struct Relation {
     pub(crate) bits: usize,
     pub(crate) binary_start: usize,
     pub(crate) binary: BinaryCircuit,
+    pub(in crate::plonk::bitz) separated_binary: Option<SeparatedBinary>,
     pub(crate) instance_shape: Option<InstanceShape>,
     pub(crate) instance_columns: usize,
     pub(crate) rows: usize,
@@ -374,6 +379,16 @@ impl Relation {
         instance_shape: Option<InstanceShape>,
         binary: BinaryCircuit,
         eliminate_linear_advice: bool,
+    ) -> Result<Self, &'static str> {
+        Self::compile_binary(data, instance_shape, binary, eliminate_linear_advice, None)
+    }
+
+    pub(in crate::plonk::bitz) fn compile_binary(
+        data: &Assembled<Fp>,
+        instance_shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+        separate_at: Option<usize>,
     ) -> Result<Self, &'static str> {
         let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref())?;
         let bindings = binary
@@ -411,6 +426,7 @@ impl Relation {
                 bits: 0,
                 binary_start: 0,
                 binary,
+                separated_binary: None,
                 instance_shape,
                 instance_columns: data.cs.num_instance_columns,
                 rows: layout.rows,
@@ -458,7 +474,10 @@ impl Relation {
         for (lookup, table) in layout.lookups.into_iter().zip(tables) {
             c.lookup(lookup, table)?;
         }
-        c.bind_binary(bindings)?;
+        match separate_at.filter(|_| c.relation.binary.bits != 0) {
+            Some(rows) => c.bind_separated_binary(bindings, rows)?,
+            None => c.bind_binary(bindings)?,
+        }
         if c.relation.factored {
             c.relation.products.sort_by_key(|term| term.factors.len());
         }
@@ -533,7 +552,12 @@ impl Relation {
         for (index, bit) in binary_bits.into_iter().enumerate() {
             packed.write(
                 WordShape {
-                    bit: self.binary_start + index,
+                    bit: self
+                        .separated_binary
+                        .as_ref()
+                        .map_or(self.binary_start + index, |placement| {
+                            placement.address(index)
+                        }),
                     width: 1,
                 },
                 u64::from(bit),
@@ -606,13 +630,7 @@ impl Compiler {
         self.relation.bits = offset
             .checked_add(self.relation.binary.bits)
             .ok_or("binary witness too large")?;
-        // Word outputs and their inputs share the preceding binary allocation.
-        let additions = std::mem::take(&mut self.relation.binary.additions);
-        let mut words = BTreeMap::new();
-        for add in &additions {
-            self.emit_word_addition(offset, add, &mut words)?;
-        }
-        self.relation.binary.additions = additions;
+        self.bind_word_additions(offset)?;
         for (start, width, atom) in bindings {
             if start
                 .checked_add(width)
@@ -628,6 +646,17 @@ impl Compiler {
             let value = self.read(atom)?;
             self.emit(Poly::value(Value::Var(view)).add(Poly::value(value).scale(-Fp::ONE)))?;
         }
+        Ok(())
+    }
+
+    fn bind_word_additions(&mut self, offset: usize) -> Result<(), &'static str> {
+        // Word outputs and their inputs share the preceding binary allocation.
+        let additions = std::mem::take(&mut self.relation.binary.additions);
+        let mut words = BTreeMap::new();
+        for add in &additions {
+            self.emit_word_addition(offset, add, &mut words)?;
+        }
+        self.relation.binary.additions = additions;
         Ok(())
     }
 
@@ -1090,6 +1119,7 @@ mod tests {
     fn whole_word_overflow_is_checked() {
         const WORD_BITS: usize = u64::BITS as usize;
         let mut builder = BinaryCircuit::builder();
+        let _binary_only = builder.input().unwrap();
         let inputs = [u64::MAX, u64::MAX, 2];
         let words: [[crate::plonk::bitz::BinaryWire; WORD_BITS]; 3] =
             std::array::from_fn(|_| std::array::from_fn(|_| builder.input().unwrap()));
@@ -1098,36 +1128,54 @@ mod tests {
             .unwrap();
         let binary = builder.build();
         let overflow = binary.additions[0].carry();
-        let relation =
-            Relation::compile_with_binary(&binary_data(false), None, binary, false).unwrap();
-        let bits: Vec<_> = inputs
-            .into_iter()
-            .flat_map(|word| (0..WORD_BITS).map(move |i| (word >> i) & 1 != 0))
+        let bits: Vec<_> = std::iter::once(true)
+            .chain(
+                inputs
+                    .into_iter()
+                    .flat_map(|word| (0..WORD_BITS).map(move |i| (word >> i) & 1 != 0)),
+            )
             .collect();
-        let (mut packed, values, _) = relation
-            .witness_from_advice(&[], &bits, |_| Fp::ZERO)
-            .unwrap();
-
-        assert_eq!(relation.equations.len(), 1);
-        let carry = relation.binary_start + overflow;
-        assert!(!packed.bit(carry));
-        assert!(packed.bit(carry + 1));
-        assert!(satisfied(&relation, &values, &[]));
-        packed
-            .write(
-                WordShape {
-                    bit: carry,
-                    width: 1,
-                },
-                1,
+        for separate_at in [None, Some(128)] {
+            let relation = Relation::compile_binary(
+                &binary_data(false),
+                None,
+                binary.clone(),
+                false,
+                separate_at,
             )
             .unwrap();
-        let values: Vec<_> = relation
-            .slots
-            .iter()
-            .map(|slot| slot.read(&packed))
-            .collect();
-        assert!(!satisfied(&relation, &values, &[]));
+            let (mut packed, values, _) = relation
+                .witness_from_advice(&[], &bits, |_| Fp::ZERO)
+                .unwrap();
+
+            let carry = if let Some(placement) = &relation.separated_binary {
+                assert!(placement.address(0) >= placement.arithmetic_bits);
+                let carry = placement.address(overflow);
+                assert!(carry + 1 < placement.arithmetic_bits);
+                carry
+            } else {
+                relation.binary_start + overflow
+            };
+            assert_eq!(relation.equations.len(), 1);
+            assert!(!packed.bit(carry));
+            assert!(packed.bit(carry + 1));
+            assert!(satisfied(&relation, &values, &[]));
+            packed
+                .write(
+                    WordShape {
+                        bit: carry,
+                        width: 1,
+                    },
+                    1,
+                )
+                .unwrap();
+            let values: Vec<_> = relation
+                .slots
+                .iter()
+                .map(|slot| slot.read(&packed))
+                .collect();
+            assert!(!satisfied(&relation, &values, &[]));
+        }
     }
 
     #[test]

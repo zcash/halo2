@@ -159,12 +159,12 @@ pub(super) fn read_rounds<S: SumcheckField>(
         .collect()
 }
 
-fn write_stream(bytes: &mut Vec<u8>, stream: &[u8]) {
+pub(super) fn write_stream(bytes: &mut Vec<u8>, stream: &[u8]) {
     bytes.extend_from_slice(&u32::try_from(stream.len()).unwrap().to_le_bytes());
     bytes.extend_from_slice(stream);
 }
 
-fn read_stream(bytes: &mut &[u8]) -> Option<Vec<u8>> {
+pub(super) fn read_stream(bytes: &mut &[u8]) -> Option<Vec<u8>> {
     let length = u32::from_le_bytes(take(bytes)?) as usize;
     let (first, last) = bytes.split_at_checked(length)?;
     *bytes = last;

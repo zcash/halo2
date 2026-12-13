@@ -5,8 +5,11 @@ use maybe_rayon::prelude::*;
 use crate::multicore::TheBestReduce;
 use crate::plonk::bitz::{
     binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
-    circuit::binary::Affine,
-    pcs::{CircuitMasks, Exchange, MaskState, Shape, SumClaimGf},
+    circuit::{
+        binary::Affine,
+        relation::{BoundBits, SeparatedBinary},
+    },
+    pcs::{CircuitMasks, Exchange, MaskState, MaskedCircuit, Shape, SumClaimGf},
     transcript::Blake3Transcript,
     BinaryCircuit,
 };
@@ -67,7 +70,7 @@ impl BinaryProof {
         let eta = Gf::challenge(transcript);
         let target = combine(linear, product_values, eta);
         let weights = GateWeights::Dense(weights);
-        let claim = project(relation, start, shape, &weights, &point, eta, target)
+        let claim = project(relation, start, shape, &weights, &point, eta, target, None)
             .ok_or("binary opening shape mismatch")?;
 
         Ok((
@@ -111,7 +114,7 @@ impl BinaryProof {
         let eta = Gf::challenge(transcript);
         let target = combine(self.linear, self.product_values, eta);
         let weights = GateWeights::Dense(weights);
-        project(relation, start, shape, &weights, &point, eta, target)
+        project(relation, start, shape, &weights, &point, eta, target, None)
     }
 
     pub(super) fn write(&self, bytes: &mut Vec<u8>) {
@@ -167,12 +170,12 @@ fn product_sum(left: &[Gf], right: &[Gf]) -> Gf {
 
 pub(in crate::plonk::bitz) fn masked_circuit(
     exchange: &mut Exchange<'_>,
-    relation: &BinaryCircuit,
-    start: usize,
+    circuit: &MaskedCircuit<'_>,
     shape: &Shape,
     layout: CircuitMasks,
     prover: Option<(&[[bool; 2]], &[Gf])>,
 ) -> Option<SumClaimGf> {
+    let relation = circuit.relation;
     exchange
         .transcript
         .absorb_slice(b"masked binary gate sumcheck v1");
@@ -230,7 +233,18 @@ pub(in crate::plonk::bitz) fn masked_circuit(
     linear.add_scaled(&left, eta);
     linear.add_scaled(&right, eta * eta);
     let (target, mask_weights) = masks.finish(exchange, linear)?;
-    let mut claim = project(relation, start, shape, &weights, &point, eta, target)?;
+    let mut claim = project(
+        relation,
+        circuit.start,
+        shape,
+        &weights,
+        &point,
+        eta,
+        target,
+        circuit
+            .separated
+            .map(|placement| (placement, &mut exchange.transcript)),
+    )?;
     claim.mask_weights = mask_weights;
     Some(claim)
 }
@@ -416,15 +430,27 @@ fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) ->
     eq_table(&point)
 }
 
-struct Projection {
+struct Projection<'a> {
     rows: Vec<Vec<Gf>>,
     row_log: usize,
-    offset: usize,
+    first_bit: usize,
+    binary_start: usize,
+    placement: Option<&'a SeparatedBinary>,
 }
 
-impl Projection {
+impl Projection<'_> {
     fn add(&mut self, slot: u32, coefficient: Gf) {
-        let i = self.offset + slot as usize;
+        let slot = slot as usize;
+        let bit = self
+            .placement
+            .map_or(self.binary_start + slot, |placement| {
+                placement.address(slot)
+            });
+        self.add_bit(bit, coefficient);
+    }
+
+    fn add_bit(&mut self, bit: usize, coefficient: Gf) {
+        let i = bit - self.first_bit;
         let column = i >> self.row_log;
         let row = i & ((1 << self.row_log) - 1);
         self.rows[column][row] += coefficient;
@@ -433,7 +459,7 @@ impl Projection {
 
 fn accumulate(
     relation: &BinaryCircuit,
-    coefficients: &mut Projection,
+    coefficients: &mut Projection<'_>,
     affine: &Affine,
     weight: Gf,
 ) -> Gf {
@@ -455,17 +481,23 @@ fn project(
     point: &[Gf],
     eta: Gf,
     mut target: Gf,
+    separated: Option<(&SeparatedBinary, &mut Blake3Transcript)>,
 ) -> Option<SumClaimGf> {
     let rows = shape.rows();
-    let end = start.checked_add(relation.bits)?;
+    let placement = separated.as_ref().map(|&(placement, _)| placement);
+    let (first, end) = placement.map_or((start, start.checked_add(relation.bits)?), |placement| {
+        (placement.projection_start, placement.end)
+    });
     if end > (1usize << shape.log_bits()) {
         return None;
     }
-    let columns = start / rows..end.div_ceil(rows);
+    let columns = first / rows..end.div_ceil(rows);
     let mut coefficients = Projection {
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
         row_log: shape.log_rows(),
-        offset: start % rows,
+        first_bit: columns.start * rows,
+        binary_start: start,
+        placement,
     };
     let eta_squared = eta * eta;
     let product_weights = match weights {
@@ -490,6 +522,33 @@ fn project(
             product += 1;
         }
     }
+    if let Some((placement, transcript)) = separated {
+        // Draw independent coefficients after the witness commitment. The
+        // bitwise equalities have a public zero target, so no additional
+        // witness values are disclosed by this batch.
+        transcript.absorb_slice(b"Halo2 BitZ binary cell bindings v1");
+        let mut seed = [0; 32];
+        transcript.fill_sampling_bytes(&mut seed);
+        let mut weights = blake3::Hasher::new_keyed(&seed).finalize_xof();
+        for binding in &placement.bindings {
+            for i in 0..binding.width {
+                let mut weight = [0; 16];
+                weights.fill(&mut weight);
+                let weight = Gf::from_bytes(weight);
+                coefficients.add_bit(placement.address(binding.start + i), weight);
+                match &binding.bits {
+                    BoundBits::Cell(slot) if i < slot.width => {
+                        coefficients.add_bit(slot.bit + i, weight);
+                    }
+                    BoundBits::Constant(value) if value[i / 8] >> (i % 8) & 1 != 0 => {
+                        target += weight;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // Move the row buffers into the factored opening without copying them.
     let mut terms = Vec::with_capacity(coefficients.rows.len());
     for (column, row_weights) in columns.zip(coefficients.rows) {
