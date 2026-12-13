@@ -7,12 +7,20 @@
 
 use crate::utilities::{range_check, rigidity::Witness};
 use ff::PrimeField;
+#[cfg(feature = "unstable-binary-circuits")]
+use halo2_proofs::circuit::binary::{
+    cell, placed, BinaryWire, BitOrder, ByteString, WordAdditions,
+};
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, Region, Value},
     plonk::{Advice, Column, ConstraintSystem, Error, Selector, TableColumn},
     poly::Rotation,
 };
 use pasta_curves::pallas;
+
+#[cfg(feature = "unstable-binary-circuits")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+pub mod binary;
 
 type Cell = AssignedCell<pallas::Base, pallas::Base>;
 
@@ -75,6 +83,27 @@ const PARAMETER_WORD: u64 = 0x0101_0040; // Fanout 1, depth 1, no key, 64-byte d
 /// The personalization fills the last two words of the parameter block.
 pub const PERSONALIZATION_BYTES: usize = 2 * WORD_BYTES;
 
+fn initial_state(personalization: &[u8; PERSONALIZATION_BYTES]) -> [u64; DIGEST_WORDS] {
+    let mut initial = IV;
+    initial[0] ^= PARAMETER_WORD;
+    for (word, personal) in initial[6..]
+        .iter_mut()
+        .zip(personalization.as_chunks::<WORD_BYTES>().0)
+    {
+        *word ^= u64::from_le_bytes(*personal);
+    }
+    initial
+}
+
+fn compression_iv(bytes: usize, last: bool) -> [u64; DIGEST_WORDS] {
+    let mut iv = IV;
+    iv[4] ^= bytes as u64;
+    if last {
+        iv[6] = !iv[6];
+    }
+    iv
+}
+
 pub(crate) const NIBBLE_BITS: usize = 4;
 const RADIX: u64 = 1 << NIBBLE_BITS;
 /// The number of nibbles in a 64-bit word.
@@ -84,6 +113,16 @@ pub const NIBBLES_PER_BYTE: usize = u8::BITS as usize / NIBBLE_BITS;
 const HIGH_BIT_SHIFT: usize = NIBBLE_BITS - 1;
 
 pub(crate) type Word<const N: usize = NIBBLES> = [Cell; N];
+
+/// How a lane in binary mode has a binary circuit compute its hashes.
+#[cfg(feature = "unstable-binary-circuits")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BinaryHash {
+    // The column that receives the eight digest words of each hash.
+    digest: Column<Advice>,
+    // How many additions of each hash may be word additions.
+    word_additions: WordAdditions,
+}
 
 /// Configuration of one lane of the BLAKE2b chip.
 ///
@@ -100,6 +139,8 @@ pub struct Blake2bConfig {
     carry: Column<Advice>,
     rotated: Column<Advice>,
     packed: Column<Advice>,
+    #[cfg(feature = "unstable-binary-circuits")]
+    binary: Option<BinaryHash>,
     truth_table: [TableColumn; 4],
     range: Selector,
     xor: Selector,
@@ -119,7 +160,135 @@ impl Blake2bConfig {
 
     /// A separate set of advice columns that shares the XOR and range table.
     pub fn second_lane(&self, meta: &mut ConstraintSystem<pallas::Base>) -> Self {
-        Self::configure_lane(meta, self.truth_table)
+        Self {
+            #[cfg(feature = "unstable-binary-circuits")]
+            binary: self.binary,
+            ..Self::configure_lane(meta, self.truth_table)
+        }
+    }
+
+    /// Configure this lane, and the lanes made from it, to have a binary circuit
+    /// compute what [`Self::hash`] hashes.
+    ///
+    /// In binary mode a hash is one segment of the binary circuit of the
+    /// backend. The segment takes the four bits of each preimage nibble, and
+    /// its gates are those of [`binary::hash`]. The digest words are cells that
+    /// the backend makes of the output bits, so each holds the 64 bits that the
+    /// gates computed. At most `word_additions` of the additions of each hash
+    /// are word additions.
+    ///
+    /// The lane has its arithmetic gates as well: [`Blake2bHasher`] assigns and
+    /// packs nibbles in either mode, and its own `hash` is the arithmetic one.
+    #[cfg(feature = "unstable-binary-circuits")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+    pub fn with_binary_hash(
+        mut self,
+        meta: &mut ConstraintSystem<pallas::Base>,
+        word_additions: WordAdditions,
+    ) -> Self {
+        let digest = meta.advice_column();
+        meta.enable_equality(digest);
+        self.binary = Some(BinaryHash {
+            digest,
+            word_additions,
+        });
+        self
+    }
+
+    /// This lane with `word_additions` in place of the word additions that
+    /// [`Self::with_binary_hash`] gave it, for a circuit that divides one budget
+    /// between its hashes. A lane that is not in binary mode is unchanged.
+    #[cfg(feature = "unstable-binary-circuits")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+    pub fn with_word_additions(&self, word_additions: WordAdditions) -> Self {
+        let mut lane = self.clone();
+        if let Some(binary) = &mut lane.binary {
+            binary.word_additions = word_additions;
+        }
+        lane
+    }
+
+    /// Hash the nibbles of `preimage` under `personalization`, and return the
+    /// digest as eight 64-bit words. The preimage must contain a nonzero, even
+    /// number of checked nibbles, in least-significant-first order within each
+    /// byte.
+    ///
+    /// A lane in binary mode has a binary circuit compute the hash, as
+    /// [`Self::with_binary_hash`] describes. Any other lane hashes in a region
+    /// of its own, with [`Blake2bHasher::hash`].
+    pub fn hash(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        personalization: &[u8; PERSONALIZATION_BYTES],
+        preimage: &[CheckedNibble],
+    ) -> Result<Vec<Cell>, Error> {
+        if preimage.is_empty() || preimage.len() % NIBBLES_PER_BYTE != 0 {
+            return Err(Error::Synthesis);
+        }
+        #[cfg(feature = "unstable-binary-circuits")]
+        if let Some(binary) = self.binary {
+            return self.binary_hash(layouter, binary, personalization, preimage);
+        }
+        layouter.assign_region(
+            || "BLAKE2b-512 hash",
+            |mut region| Blake2bHasher::new(self, &mut region)?.hash(personalization, preimage),
+        )
+    }
+
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn binary_hash(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        BinaryHash {
+            digest,
+            word_additions,
+        }: BinaryHash,
+        personalization: &[u8; PERSONALIZATION_BYTES],
+        preimage: &[CheckedNibble],
+    ) -> Result<Vec<Cell>, Error> {
+        let names: Vec<_> = (0..preimage.len())
+            .map(|nibble| move || format!("preimage nibble {nibble}"))
+            .collect();
+        let inputs: Vec<_> = preimage
+            .iter()
+            .zip(&names)
+            .map(|(nibble, name)| cell::<NIBBLE_BITS, _>(name, nibble.cell()))
+            .collect();
+        let words = layouter.assign_segment(
+            || "BLAKE2b-512 hash",
+            word_additions,
+            &inputs,
+            |mut segment, nibbles| {
+                // The first nibble of a byte is its low one, so the bits of a
+                // byte are those of its nibbles with the least significant
+                // first.
+                let order = BitOrder::LeastSignificantFirst;
+                let message: Vec<BinaryWire> = nibbles
+                    .iter()
+                    .flat_map(|nibble| nibble.to_bits(order).to_vec())
+                    .collect();
+                let message = ByteString::from_bits(&message, order)?;
+                let words = binary::hash(&mut segment, personalization, &message)?;
+                Ok(core::array::from_fn::<_, DIGEST_WORDS, _>(|word| {
+                    placed(move || format!("digest word {word}"), words[word].clone())
+                }))
+            },
+        )?;
+        layouter.assign_region(
+            || "BLAKE2b-512 digest",
+            |mut region| {
+                let mut cells = vec![];
+                for (word, bits) in words.iter().enumerate() {
+                    cells.extend(region.assign_advice_from_words(
+                        || format!("digest word {word}"),
+                        digest,
+                        word,
+                        bits,
+                    )?);
+                }
+                Ok(cells)
+            },
+        )
     }
 
     fn configure_lane(
@@ -193,6 +362,8 @@ impl Blake2bConfig {
             carry,
             rotated,
             packed,
+            #[cfg(feature = "unstable-binary-circuits")]
+            binary: None,
             truth_table,
             range,
             xor,
@@ -460,13 +631,8 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         bytes: usize,
         last: bool,
     ) -> Result<(), Error> {
-        let mut iv = IV;
-        iv[4] ^= bytes as u64;
-        if last {
-            iv[6] = !iv[6];
-        }
         let mut v = Vec::from(&*h);
-        v.extend(iv.map(|word| self.constant_word(word)));
+        v.extend(compression_iv(bytes, last).map(|word| self.constant_word(word)));
         for round in 0..ROUNDS {
             let order = SIGMA[round % SIGMA.len()];
             for (positions, words) in MIX_COLUMNS.into_iter().zip(order.as_chunks::<2>().0) {
@@ -520,6 +686,9 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
     /// Hash the nibbles of `preimage` under `personalization`, and return the digest as
     /// eight 64-bit words. The preimage must contain a nonzero, even number of
     /// checked nibbles, in least-significant-first order within each byte.
+    ///
+    /// The gates of the lane constrain this hash in the region, in either mode
+    /// of the lane.
     pub fn hash(
         &mut self,
         personalization: &[u8; PERSONALIZATION_BYTES],
@@ -533,15 +702,7 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         let mut message: Vec<Cell> = preimage.iter().map(|nibble| nibble.0.clone()).collect();
         message.resize(word_count * NIBBLES, self.constants[0].clone());
         let message = message.as_chunks::<NIBBLES>().0;
-        let mut initial = IV;
-        initial[0] ^= PARAMETER_WORD;
-        for (word, personalization) in initial[6..]
-            .iter_mut()
-            .zip(personalization.as_chunks::<WORD_BYTES>().0)
-        {
-            *word ^= u64::from_le_bytes(*personalization);
-        }
-        let mut h: [Word; DIGEST_WORDS] = initial.map(|word| self.constant_word(word));
+        let mut h = initial_state(personalization).map(|word| self.constant_word(word));
         let blocks = message.as_chunks::<BLOCK_WORDS>().0;
         let last = blocks.len() - 1;
         for (index, block) in blocks.iter().enumerate() {
