@@ -23,27 +23,64 @@ impl Tree {
             levels.push(lo.iter().zip(hi).map(|(&lo, &hi)| lo * hi).collect());
         }
         levels.reverse();
+        for value in levels.iter_mut().flatten() {
+            *value += F::ONE;
+        }
         Self { lane, levels }
     }
 
     pub(super) fn root(&self, values: &mut [F]) {
-        values[self.lane] = self.levels[0][0];
+        values[self.lane] = self.levels[0][0] + F::ONE;
     }
 
-    fn children(&self, depth: usize) -> (&[F], &[F]) {
-        if let Some(values) = self.levels.get(depth + 1) {
-            values.split_at(values.len() / 2)
+    fn take_layer(&mut self, depth: usize, last: bool) -> (Vec<F>, usize) {
+        let leaf = self.levels.len() - 1;
+        let level = (depth + 1).min(leaf);
+        let values = if level < leaf || last {
+            std::mem::take(&mut self.levels[level])
         } else {
-            (self.levels.last().unwrap(), &[])
-        }
+            // The leaf prefix is reused at larger depths with a unit sibling.
+            self.levels[level].clone()
+        };
+        let split = if depth < leaf {
+            values.len() / 2
+        } else {
+            values.len()
+        };
+        (values, split)
     }
 }
 
 struct Lane {
     index: usize,
     weight: F,
-    left: Vec<F>,
-    right: Vec<F>,
+    values: Vec<F>,
+    split: usize,
+    active: usize,
+}
+
+impl Lane {
+    fn children(&self) -> (&[F], &[F]) {
+        let (left, right) = self.values.split_at(self.split);
+        (&left[..self.active], &right[..right.len().min(self.active)])
+    }
+
+    fn bind(&mut self, half: usize, at: F) {
+        let (left, right) = self.values.split_at_mut(self.split);
+        for values in [left, right] {
+            let len = values.len().min(self.active);
+            let split = half.min(len);
+            let (lo, hi) = values[..len].split_at_mut(split);
+            let paired = hi.len();
+            for (lo, hi) in lo.iter_mut().zip(hi) {
+                *lo = interpolate(*lo, *hi, at);
+            }
+            for value in &mut lo[paired..] {
+                *value *= F::ONE + at;
+            }
+        }
+        self.active = self.active.min(half);
+    }
 }
 
 /// For a lane whose padded entries are one, prefix entries store the
@@ -53,17 +90,18 @@ pub(super) struct Layer {
 }
 
 impl Layer {
-    pub(super) fn new(trees: &[Tree], depth: usize, point: &[F]) -> Self {
+    pub(super) fn new(trees: &mut [Tree], depth: usize, last: bool, point: &[F]) -> Self {
         let weights = equality_table(point);
         let lanes = trees
-            .iter()
+            .iter_mut()
             .map(|tree| {
-                let (left, right) = tree.children(depth);
+                let (values, split) = tree.take_layer(depth, last);
                 Lane {
                     index: tree.lane,
                     weight: weights[tree.lane],
-                    left: left.iter().map(|&v| v + F::ONE).collect(),
-                    right: right.iter().map(|&v| v + F::ONE).collect(),
+                    values,
+                    split,
+                    active: split,
                 }
             })
             .collect();
@@ -78,10 +116,11 @@ impl Layer {
         let half = row_weights.len();
         let mut total = [ProductSum::default(), ProductSum::default()];
         for lane in &self.lanes {
-            let (lo_l, hi_l) = lane.left.split_at(half.min(lane.left.len()));
-            let (lo_r, hi_r) = lane.right.split_at(half.min(lane.right.len()));
+            let (left, right) = lane.children();
+            let (lo_l, hi_l) = left.split_at(half.min(left.len()));
+            let (lo_r, hi_r) = right.split_at(half.min(right.len()));
             let mut terms = [ProductSum::default(), ProductSum::default()];
-            if lane.right.is_empty() {
+            if right.is_empty() {
                 // A unit child leaves a linear polynomial.
                 let endpoint = if send_one { hi_l } else { lo_l };
                 for (&w, &a) in row_weights.iter().zip(endpoint) {
@@ -111,25 +150,15 @@ impl Layer {
     pub(super) fn bind(&mut self, row_bits: usize, at: F) {
         let half = 1 << row_bits;
         for lane in &mut self.lanes {
-            for values in [&mut lane.left, &mut lane.right] {
-                let split = half.min(values.len());
-                let (lo, hi) = values.split_at_mut(split);
-                let split = hi.len();
-                for (lo, hi) in lo.iter_mut().zip(hi) {
-                    *lo = interpolate(*lo, *hi, at);
-                }
-                for v in &mut lo[split..] {
-                    *v *= F::ONE + at;
-                }
-                values.truncate(half);
-            }
+            lane.bind(half, at);
         }
     }
 
     pub(super) fn add_to_children(self, left: &mut [F], right: &mut [F]) {
         for lane in self.lanes {
-            left[lane.index] += lane.left.first().copied().unwrap_or(F::ZERO);
-            right[lane.index] += lane.right.first().copied().unwrap_or(F::ZERO);
+            let (lo, hi) = lane.children();
+            left[lane.index] += lo.first().copied().unwrap_or(F::ZERO);
+            right[lane.index] += hi.first().copied().unwrap_or(F::ZERO);
         }
     }
 }

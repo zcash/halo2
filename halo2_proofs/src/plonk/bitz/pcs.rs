@@ -8,7 +8,7 @@ pub(super) mod private_folds;
 mod ring_switch;
 mod trace;
 
-use std::time::Instant;
+use std::{sync::LazyLock, time::Instant};
 
 use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
@@ -203,6 +203,7 @@ impl BinaryMasks {
 pub(super) struct CommittedWitness {
     message: Vec<F>,
     oracle: Oracle,
+    mixer_seed: Option<Hash>,
     binary_masks: Option<Vec<F>>,
 }
 
@@ -232,11 +233,12 @@ impl CommittedWitness {
         } else {
             None
         };
-        let message = policy.prepare_message(message)?;
+        let (message, mixer_seed) = policy.prepare_message(message)?;
         let oracle = policy.commit(policy.initial_params(), &message)?;
         Some(Self {
             message,
             oracle,
+            mixer_seed,
             binary_masks,
         })
     }
@@ -246,7 +248,7 @@ impl CommittedWitness {
     }
 
     pub(super) fn binding(&self, policy: &Policy) -> Binding {
-        policy.bind(self.root().0, &self.message)
+        policy.bind(self.root().0, &self.message, self.mixer_seed)
     }
 }
 
@@ -304,7 +306,7 @@ impl Opening<'_> {
         let mut transcript = Blake3Transcript::with_domain(domain);
         transcript.absorb_slice(&self.context);
         transcript.absorb_slice(&self.root.0);
-        transcript.absorb_slice(self.binding);
+        self.binding.absorb(&mut transcript);
         transcript.absorb_slice(&self.shape.frame());
         transcript.absorb_slice(&self.policy.frame());
         if self.compact_work {
@@ -570,6 +572,36 @@ fn integer_folds(
     weights: &RowExponents,
 ) -> Vec<[u128; ARITHMETIC_FOLDS]> {
     let words = shape.rows() / 64;
+    if crate::multicore::current_num_threads() == 1 && shape.columns() >= 16 {
+        const NIBBLE_BITS: usize = 4;
+        const NIBBLES: usize = u64::BITS as usize / NIBBLE_BITS;
+        const ENTRIES: usize = 1 << NIBBLE_BITS;
+        let mut sums = vec![[0; ARITHMETIC_FOLDS]; shape.columns()];
+        let mut tables = [[[0; ARITHMETIC_FOLDS]; ENTRIES]; NIBBLES];
+        for word in 0..words {
+            for (nibble, table) in tables.iter_mut().enumerate() {
+                let first_row = word * u64::BITS as usize + nibble * NIBBLE_BITS;
+                for i in 0..NIBBLE_BITS {
+                    let addend = weights.each_ref().map(|v| v[first_row + i]);
+                    for mask in 0..1 << i {
+                        table[mask | (1 << i)] =
+                            std::array::from_fn(|fold| table[mask][fold] + addend[fold]);
+                    }
+                }
+            }
+            for (column, sum) in sums.iter_mut().enumerate() {
+                let mut selected = witness.words[column * words + word];
+                for table in &tables {
+                    let mask = selected as usize & (ENTRIES - 1);
+                    for (sum, &addend) in sum.iter_mut().zip(&table[mask]) {
+                        *sum += addend;
+                    }
+                    selected >>= NIBBLE_BITS;
+                }
+            }
+        }
+        return sums;
+    }
     (0..shape.columns())
         .into_par_iter()
         .map(|column| {
@@ -607,6 +639,29 @@ pub(super) fn digits(value: Fp) -> [u128; ARITHMETIC_FOLDS] {
 
 struct Powers([[F; 256]; 16]);
 
+const ROW_POWER_WINDOW: usize = 12;
+const ROW_IMAGE_BITS: usize = OPENING_RADIX.trailing_zeros() as usize;
+const ROW_POWER_WINDOWS: usize = ROW_IMAGE_BITS.div_ceil(ROW_POWER_WINDOW);
+
+// A row exponent is a single limb. Use wider windows for these frequent
+// powers and keep the byte table for full-width exponents.
+static ROW_POWERS: LazyLock<[Vec<F>; ROW_POWER_WINDOWS]> = LazyLock::new(|| {
+    let mut base = F::from_bits(2);
+    std::array::from_fn(|window| {
+        let width = (ROW_IMAGE_BITS - window * ROW_POWER_WINDOW).min(ROW_POWER_WINDOW);
+        let mut value = F::ONE;
+        let table = (0..1 << width)
+            .map(|_| {
+                let entry = value;
+                value *= base;
+                entry
+            })
+            .collect();
+        base = value;
+        table
+    })
+});
+
 impl Powers {
     fn new() -> Self {
         // X generates the multiplicative group of this polynomial field.
@@ -626,16 +681,15 @@ impl Powers {
     }
 
     fn row_image(&self, exponent: u128) -> F {
-        const ROW_BYTES: usize = (OPENING_RADIX.trailing_zeros() as usize).div_ceil(8);
         if exponent >= OPENING_RADIX {
             return self.at(exponent);
         }
-        let bytes = exponent.to_le_bytes();
-        let powers: [F; ROW_BYTES] = std::array::from_fn(|i| self.0[i][bytes[i] as usize]);
-        // The independent halves shorten the multiplication dependency chain.
-        let (low, high) = powers.split_at(ROW_BYTES / 2);
-        let product = |powers: &[F]| powers.iter().copied().reduce(|a, b| a * b).unwrap();
-        product(low) * product(high)
+        let tables = &*ROW_POWERS;
+        let mask = (1 << ROW_POWER_WINDOW) - 1;
+        let [a, b, c, d, e, f, g, h] = std::array::from_fn(|i| {
+            tables[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
+        });
+        ((a * b) * (c * d)) * ((e * f) * (g * h))
     }
 
     fn at(&self, exponent: u128) -> F {
@@ -812,6 +866,15 @@ mod tests {
             let x = u128::MAX / prime;
             assert_ne!(generator.pow(x), F::ONE);
             assert_eq!(powers.at(x), generator.pow(x));
+        }
+        for exponent in [
+            0,
+            1,
+            1 << ROW_POWER_WINDOW,
+            OPENING_RADIX - 1,
+            OPENING_RADIX,
+        ] {
+            assert_eq!(powers.row_image(exponent), generator.pow(exponent));
         }
         assert_eq!(powers.at(0), F::ONE);
         assert_eq!(powers.at(u128::MAX), F::ONE);
