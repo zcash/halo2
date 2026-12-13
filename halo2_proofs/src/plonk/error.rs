@@ -55,6 +55,14 @@ pub enum Error {
     TableError(TableError),
     /// Try to hash from a private point when allow_init_from_private_point is not set.
     IllegalHashFromPrivatePoint,
+    /// The circuit requires a binary circuit to bind cells of a column, and this key
+    /// generation cannot check that binding.
+    ///
+    /// See [`ConstraintSystem::require_binary_binding`].
+    ///
+    /// [`ConstraintSystem::require_binary_binding`]: crate::plonk::ConstraintSystem::require_binary_binding
+    #[cfg(feature = "unstable-hinoki")]
+    BinaryBindingRequired,
 }
 
 impl From<io::Error> for Error {
@@ -104,7 +112,12 @@ impl fmt::Display for Error {
             Error::IllegalHashFromPrivatePoint =>  write!(
                 f,
                 "Hashing from private point is disabled"
-            )
+            ),
+            #[cfg(feature = "unstable-hinoki")]
+            Error::BinaryBindingRequired => write!(
+                f,
+                "The circuit requires a binary circuit to bind cells, which this key generation cannot check"
+            ),
         }
     }
 }
