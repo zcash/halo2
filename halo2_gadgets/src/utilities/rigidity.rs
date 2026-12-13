@@ -168,12 +168,15 @@ mod lies {
     /// replace.
     fn replaces(site: impl FnOnce() -> String) -> bool {
         SYNTHESIS.with_borrow_mut(|state| {
-            let assignment = state.count;
-            state.count += 1;
             if let Some(sites) = &mut state.sites {
                 sites.push(site());
             }
-            state.target == Some(assignment)
+            let Some(target) = state.target else {
+                return false;
+            };
+            let assignment = state.count;
+            state.count += 1;
+            assignment == target
         })
     }
 
@@ -399,6 +402,18 @@ mod tests {
             )?;
             Ok(())
         }
+    }
+
+    #[test]
+    fn unrelated_assignments_do_not_shift_the_target() {
+        let assign = || limbs("pair", Value::known([42, 60]));
+        let (_, sites) = sites(assign);
+        assert_eq!(sites, ["pair", "pair"]);
+
+        let _ = limbs("unrelated", Value::known([0]));
+        let (pair, lie) = lie(1, assign);
+        assert!(matches!(lie, Some(Lie::Gadget)));
+        pair.assert_if_known(|pair| *pair == [42, 61]);
     }
 
     #[test]
