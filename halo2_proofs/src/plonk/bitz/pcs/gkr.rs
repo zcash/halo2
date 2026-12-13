@@ -1,0 +1,909 @@
+//! Batched GKR for the product trees of the integer folds. Tree tables are
+//! indexed by column, fold, then row, from least to most significant.
+
+use std::ops::Range;
+
+use maybe_rayon::prelude::*;
+
+use crate::multicore::TheBestReduce;
+
+use super::{
+    super::binary_field::{equality_table, interpolate, ProductSum},
+    BitLinearMap, Exchange, Packed, Shape, ARITHMETIC_FOLDS, F, FOLD_LANES, FOLD_LOG,
+};
+
+struct Forest<'a> {
+    shape: Shape,
+    images: &'a [Vec<F>; ARITHMETIC_FOLDS],
+    witness: &'a Packed,
+    columns: Vec<Vec<u64>>,
+    internal: Vec<Vec<F>>,
+}
+
+impl<'a> Forest<'a> {
+    fn new(shape: Shape, images: &'a [Vec<F>; ARITHMETIC_FOLDS], witness: &'a Packed) -> Self {
+        // Transpose groups of 64 columns into row masks. Grids with fewer
+        // than eight columns can read the bits directly.
+        let columns = if shape.columns() >= 8 {
+            (0..shape.columns().div_ceil(64))
+                .into_par_iter()
+                .map(|block| {
+                    let mut rows = vec![0u64; shape.rows()];
+                    let start = block * 64;
+                    let end = (start + 64).min(shape.columns());
+                    let words = shape.rows() / 64;
+                    let columns = &witness.words[start * words..end * words];
+                    for (i, chunk) in rows.chunks_exact_mut(64).enumerate() {
+                        for (word, column) in chunk.iter_mut().zip(columns.chunks_exact(words)) {
+                            *word = column[i];
+                        }
+                        transpose(chunk);
+                    }
+                    rows
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut forest = Self {
+            shape,
+            images,
+            witness,
+            columns,
+            internal: Vec::with_capacity(shape.rows_log - 2),
+        };
+        // The two largest layers are regenerated when needed. The first
+        // retained layer contains one product per four leaves.
+        let quarter = shape.rows() / 4;
+        forest.internal.push(forest.leaf_layer::<4, 16>(
+            quarter,
+            [0, quarter, 2 * quarter, 3 * quarter],
+            |row| row,
+            |[a, b, c, d]| {
+                let lo = [F::ONE, a, b, a * b];
+                let hi = [F::ONE, c, d, c * d];
+                std::array::from_fn(|i| match i {
+                    0..=3 => lo[i],
+                    4 | 8 | 12 => hi[i / 4],
+                    _ => lo[i % 4] * hi[i / 4],
+                })
+            },
+        ));
+        for _ in 2..shape.rows_log - 1 {
+            let children = forest.internal.last().unwrap();
+            let (left, right) = children.split_at(children.len() / 2);
+            forest.internal.push(
+                left.into_par_iter()
+                    .zip(right)
+                    .map(|(&a, &b)| a * b)
+                    .collect(),
+            );
+        }
+        forest
+    }
+
+    #[inline]
+    fn mask(&self, row: usize, block: usize) -> u64 {
+        if self.columns.is_empty() {
+            (0..self.shape.columns()).fold(0, |mask, col| {
+                mask | (u64::from(self.witness.bit(col * self.shape.rows() + row)) << col)
+            })
+        } else {
+            self.columns[block][row]
+        }
+    }
+
+    /// At a given row and fold, each binary leaf selects either one or
+    /// the row image. Reuse the field values for each bit pattern across
+    /// all columns.
+    fn leaf_layer<const ROWS: usize, const CASES: usize>(
+        &self,
+        rows: usize,
+        offsets: [usize; ROWS],
+        base_row: impl Fn(usize) -> usize + Sync,
+        cases: impl Fn([F; ROWS]) -> [F; CASES] + Sync,
+    ) -> Vec<F> {
+        debug_assert!(ROWS <= 4 && CASES == 1 << ROWS);
+        let width = self.shape.columns();
+        let row_width = width * ARITHMETIC_FOLDS;
+        let mut products = vec![F::ZERO; rows * row_width];
+        #[cfg(feature = "multicore")]
+        let output = products.par_chunks_exact_mut(row_width);
+        #[cfg(not(feature = "multicore"))]
+        let output = products.chunks_exact_mut(row_width);
+        output.enumerate().for_each(|(i, output)| {
+            let rows = offsets.map(|offset| base_row(i) + offset);
+            let cases = self
+                .images
+                .each_ref()
+                .map(|images| cases(rows.map(|row| images[row])));
+            for block in 0..width.div_ceil(64) {
+                let masks = rows.map(|row| self.mask(row, block));
+                let cols = 64.min(width - 64 * block);
+                for group in (0..cols).step_by(16) {
+                    let mut patterns = 0;
+                    for (bit, mask) in masks.iter().enumerate() {
+                        patterns |= spread_nibbles(mask >> group) << bit;
+                    }
+                    for col in group..cols.min(group + 16) {
+                        let pattern = (patterns & 15) as usize;
+                        let start = block * 64 + col;
+                        for (fold, table) in cases.iter().enumerate() {
+                            output[fold * width + start] = table[pattern];
+                        }
+                        patterns >>= 4;
+                    }
+                }
+            }
+        });
+        products
+    }
+
+    fn pair_round_by_column(&self, tail: &[F], end: usize) -> [F; 2] {
+        let (column_point, rest) = tail.split_at(self.shape.columns_log);
+        let (fold_point, row_point) = rest.split_at(FOLD_LOG);
+        let columns = equality_table(column_point);
+        let folds = equality_table(fold_point);
+        let rows = equality_table(row_point);
+        let octant = self.shape.rows() / 8;
+
+        (&rows)
+            .into_par_iter()
+            .enumerate()
+            .map(|(row, &row_weight)| {
+                let cases = self.images.each_ref().map(|images| {
+                    std::array::from_fn::<_, 4, _>(|i| {
+                        let left = images[row + i * octant];
+                        let right = images[row + (i + 4) * octant];
+                        [F::ONE, left, right, left * right]
+                    })
+                });
+                let mut terms: [[ProductSum; 2]; ARITHMETIC_FOLDS] = Default::default();
+                for (block, weights) in columns.chunks(64).enumerate() {
+                    let masks = std::array::from_fn::<_, 4, _>(|i| {
+                        [
+                            self.mask(row + i * octant, block),
+                            self.mask(row + (i + 4) * octant, block),
+                        ]
+                    });
+                    for (column, &weight) in weights.iter().enumerate() {
+                        let patterns = masks.map(|[low, high]| {
+                            (((low >> column) & 1) | (((high >> column) & 1) << 1)) as usize
+                        });
+                        for (table, [endpoint, quadratic]) in cases.iter().zip(&mut terms) {
+                            let [a, b, c, d] = std::array::from_fn(|i| table[i][patterns[i]]);
+                            let chosen = if end == 0 { a * c } else { b * d };
+                            endpoint.add(weight, chosen);
+                            quadratic.add(weight, (a + b) * (c + d));
+                        }
+                    }
+                }
+                let mut result = [folds[ARITHMETIC_FOLDS], F::ZERO];
+                for (&fold_weight, [endpoint, quadratic]) in folds.iter().zip(terms) {
+                    result[0] += endpoint.sum() * fold_weight;
+                    result[1] += quadratic.sum() * fold_weight;
+                }
+                result.map(|value| value * row_weight)
+            })
+            .the_best_reduce(|| [F::ZERO; 2], add_round)
+            .unwrap()
+    }
+
+    /// Evaluate the first row round on pairs of leaves before allocating
+    /// dense child tables for the penultimate layer.
+    fn pair_round(&self, tail: &[F], end: usize) -> [F; 2] {
+        // On narrow tables, iterating over columns costs less than forming
+        // all the weighted intersections.
+        if self.shape.columns() < 32 {
+            return self.pair_round_by_column(tail, end);
+        }
+        let (column_point, rest) = tail.split_at(self.shape.columns_log);
+        let (fold_point, row_point) = rest.split_at(FOLD_LOG);
+        let column_weights = BitLinearMap::new(&equality_table(column_point));
+        let fold_weights = equality_table(fold_point);
+        let row_weights = equality_table(row_point);
+        let octant = self.shape.rows() / 8;
+
+        (&row_weights)
+            .into_par_iter()
+            .enumerate()
+            .map(|(row, &row_weight)| {
+                // Within each child, order the endpoint pair first.
+                let pairs = [end, 1 - end, 2 + end, 3 - end]
+                    .map(|i| [row + i * octant, row + (i + 4) * octant]);
+                let mut left_endpoint = [F::ZERO; 3];
+                let mut right_endpoint = [F::ZERO; 3];
+                let mut intersections = [[[F::ZERO; 3]; 2]; 6];
+                for block in 0..self.shape.columns().div_ceil(64) {
+                    let [[a, b], [c, d], [e, f], [g, h]] =
+                        pairs.map(|pair| pair.map(|row| self.mask(row, block)));
+                    let left = [a, b, a & b, c, d, c & d];
+                    let right = [[e, f, e & f], [g, h, g & h]];
+                    let weight = |mask: u64| column_weights.at(8 * block, &mask.to_le_bytes());
+                    for i in 0..3 {
+                        left_endpoint[i] += weight(left[i]);
+                        right_endpoint[i] += weight(right[0][i]);
+                    }
+                    for (&mask, sums) in left.iter().zip(&mut intersections) {
+                        for (right, sums) in right.iter().zip(sums) {
+                            for (&other, sum) in right.iter().zip(sums) {
+                                *sum += weight(mask & other);
+                            }
+                        }
+                    }
+                }
+
+                // A pair of leaves expands as 1 + a*x + b*y + a*b*x*y.
+                // The ones cancel in the quadratic term. Both coefficients
+                // use the same weighted intersections for all integer folds.
+                let mut result = [fold_weights[ARITHMETIC_FOLDS], F::ZERO];
+                for (&fold_weight, images) in fold_weights.iter().zip(self.images.iter()) {
+                    let [left, left_other, right, right_other] = pairs.map(|rows| {
+                        let [a, b] = rows.map(|row| images[row] + F::ONE);
+                        [a, b, a * b]
+                    });
+                    let mut endpoint = ProductSum::default();
+                    let mut quadratic = ProductSum::default();
+                    for i in 0..3 {
+                        let [a, b] = intersections[i];
+                        let mut a_sum = ProductSum::default();
+                        let mut b_sum = ProductSum::default();
+                        for j in 0..3 {
+                            a_sum.add(a[j], right[j]);
+                            b_sum.add(b[j], right_other[j]);
+                        }
+                        let a_sum = a_sum.sum();
+                        endpoint.add(left[i], left_endpoint[i] + a_sum);
+                        endpoint.add(right[i], right_endpoint[i]);
+                        quadratic.add(left[i], a_sum + b_sum.sum());
+
+                        let [a, b] = intersections[3 + i];
+                        let mut other = ProductSum::default();
+                        for j in 0..3 {
+                            other.add(a[j], right[j]);
+                            other.add(b[j], right_other[j]);
+                        }
+                        quadratic.add(left_other[i], other.sum());
+                    }
+                    result[0] += fold_weight * (F::ONE + endpoint.sum());
+                    result[1] += fold_weight * quadratic.sum();
+                }
+                result.map(|value| value * row_weight)
+            })
+            .the_best_reduce(|| [F::ZERO; 2], add_round)
+            .unwrap()
+    }
+
+    fn bind_pair_tables(&self, challenge: F) -> Vec<F> {
+        let octant = self.shape.rows() / 8;
+        self.leaf_layer(
+            2 * octant,
+            [0, octant, 4 * octant, 5 * octant],
+            |row| row + (row & octant),
+            |[a, b, c, d]| -> [F; 16] {
+                let even = [F::ONE, a, c, a * c].map(|x| x * (F::ONE + challenge));
+                let odd = [F::ONE, b, d, b * d].map(|x| x * challenge);
+                std::array::from_fn(|i| {
+                    let low = (i & 1) | ((i >> 1) & 2);
+                    let high = ((i >> 1) & 1) | ((i >> 2) & 2);
+                    even[low] + odd[high]
+                })
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn bind_leaf_tables(&self, challenge: F) -> Vec<F> {
+        let quarter = self.shape.rows() / 4;
+        self.leaf_layer(
+            2 * quarter,
+            [0, quarter],
+            |row| row + (row & quarter),
+            |[a, b]| {
+                let left = (F::ONE + challenge) * (F::ONE + a);
+                let right = challenge * (F::ONE + b);
+                [F::ONE, F::ONE + left, F::ONE + right, F::ONE + left + right]
+            },
+        )
+    }
+
+    fn bind_four_leaf_tables(&self, first: F, second: F) -> Vec<F> {
+        let octant = self.shape.rows() / 8;
+        let a = (F::ONE + first) * (F::ONE + second);
+        let b = (F::ONE + first) * second;
+        let c = first * (F::ONE + second);
+        let d = first * second;
+        let weights = [a, b, c, d];
+        self.leaf_layer(
+            2 * octant,
+            [0, octant, 2 * octant, 3 * octant],
+            |row| row + 3 * (row & octant),
+            |images| {
+                let mut cases = [F::ONE; 16];
+                for (bit, (weight, image)) in weights.into_iter().zip(images).enumerate() {
+                    let delta = weight * (image + F::ONE);
+                    let count = 1 << bit;
+                    for i in 0..count {
+                        cases[i + count] = cases[i] + delta;
+                    }
+                }
+                cases
+            },
+        )
+    }
+
+    /// After the first row challenge each leaf is affine in two packed bits.
+    /// Sum products of these forms using intersections of their column masks.
+    fn leaf_second_round(&self, tail: &[F], end: usize, first: F) -> [F; 2] {
+        let (column_point, rest) = tail.split_at(self.shape.columns_log);
+        let (fold_point, row_point) = rest.split_at(FOLD_LOG);
+        let column_weights = BitLinearMap::new(&equality_table(column_point));
+        let fold_weights = equality_table(fold_point);
+        let row_weights = equality_table(row_point);
+        let octant = self.shape.rows() / 8;
+        let first_weights = [F::ONE + first, F::ONE + first, first, first];
+        let active = [end, end + 2];
+
+        (&row_weights)
+            .into_par_iter()
+            .enumerate()
+            .map(|(row, &row_weight)| {
+                let left_rows = std::array::from_fn(|i| row + i * octant);
+                let right_rows = left_rows.map(|r| r + 4 * octant);
+                let mut left_sums = [F::ZERO; 2];
+                let mut right_sums = [F::ZERO; 2];
+                let mut cross = [[F::ZERO; 4]; 4];
+                for block in 0..self.shape.columns().div_ceil(64) {
+                    let left = left_rows.map(|r| self.mask(r, block));
+                    let right = right_rows.map(|r| self.mask(r, block));
+                    let weight = |bits: u64| column_weights.at(8 * block, &bits.to_le_bytes());
+                    for (i, j) in active.into_iter().enumerate() {
+                        left_sums[i] += weight(left[j]);
+                        right_sums[i] += weight(right[j]);
+                    }
+                    for (i, row) in cross.iter_mut().enumerate() {
+                        for (j, term) in row.iter_mut().enumerate() {
+                            *term += weight(left[i] & right[j]);
+                        }
+                    }
+                }
+
+                let mut result = [fold_weights[ARITHMETIC_FOLDS], F::ZERO];
+                for (&fold_weight, images) in fold_weights.iter().zip(self.images.iter()) {
+                    let coefficients = |rows: [usize; 4]| {
+                        std::array::from_fn::<_, 4, _>(|i| {
+                            first_weights[i] * (images[rows[i]] + F::ONE)
+                        })
+                    };
+                    let left = coefficients(left_rows);
+                    let right = coefficients(right_rows);
+                    let mut endpoint = F::ONE;
+                    for (i, j) in active.into_iter().enumerate() {
+                        endpoint += left[j] * left_sums[i] + right[j] * right_sums[i];
+                    }
+                    let mut quadratic = F::ZERO;
+                    for i in 0..4 {
+                        let even = cross[i][0] * right[0] + cross[i][2] * right[2];
+                        let odd = cross[i][1] * right[1] + cross[i][3] * right[3];
+                        quadratic += left[i] * (even + odd);
+                        if i % 2 == end {
+                            endpoint += left[i] * [even, odd][end];
+                        }
+                    }
+                    result[0] += fold_weight * endpoint;
+                    result[1] += fold_weight * quadratic;
+                }
+                result.map(|value| value * row_weight)
+            })
+            .the_best_reduce(|| [F::ZERO; 2], add_round)
+            .unwrap()
+    }
+
+    fn leaf_round(&self, tail: &[F], end: usize) -> [F; 2] {
+        let (column_point, rest) = tail.split_at(self.shape.columns_log);
+        let (fold_point, row_point) = rest.split_at(FOLD_LOG);
+        let column_weights = BitLinearMap::new(&equality_table(column_point));
+        let fold_weights = equality_table(fold_point);
+        let row_weights = equality_table(row_point);
+        let quarter = self.shape.rows() / 4;
+
+        (&row_weights)
+            .into_par_iter()
+            .enumerate()
+            .map(|(row, &row_weight)| {
+                let rows = [row, row + quarter, row + 2 * quarter, row + 3 * quarter];
+                let mut column_sums = [F::ZERO; 6];
+                for block in 0..self.shape.columns().div_ceil(64) {
+                    let [a, b, c, d] = rows.map(|r| self.mask(r, block));
+                    let endpoints = if end == 0 { [a, c] } else { [b, d] };
+                    let masks = [endpoints[0], endpoints[1], a & c, a & d, b & c, b & d];
+                    for (sum, mask) in column_sums.iter_mut().zip(masks) {
+                        *sum += column_weights.at(8 * block, &mask.to_le_bytes());
+                    }
+                }
+                // A leaf has value 1 + delta * bit. Thus the endpoint uses
+                // two marginal sums and one intersection. In a difference of
+                // two leaves the ones cancel, leaving four intersections for
+                // the leading coefficient. The sums are shared by the folds.
+                let [left, right, ac, ad, bc, bd] = column_sums;
+                let endpoint_intersection = if end == 0 { ac } else { bd };
+                let mut result = [fold_weights[ARITHMETIC_FOLDS], F::ZERO];
+                for (&fold_weight, images) in fold_weights.iter().zip(self.images.iter()) {
+                    let [a, b, c, d] = rows.map(|r| images[r] + F::ONE);
+                    let (l, r) = if end == 0 { (a, c) } else { (b, d) };
+                    let endpoint = F::ONE + left * l + right * r + endpoint_intersection * (l * r);
+                    let quadratic = a * (ac * c + ad * d) + b * (bc * c + bd * d);
+                    result[0] += fold_weight * endpoint;
+                    result[1] += fold_weight * quadratic;
+                }
+                result.map(|value| value * row_weight)
+            })
+            .the_best_reduce(|| [F::ZERO; 2], add_round)
+            .unwrap()
+    }
+}
+
+/// Put the low 16 mask bits into the low bits of consecutive nibbles.
+#[inline]
+fn spread_nibbles(mask: u64) -> u64 {
+    let mask = mask & 0xffff;
+    let mask = (mask | (mask << 24)) & 0x0000_00ff_0000_00ff;
+    let mask = (mask | (mask << 12)) & 0x000f_000f_000f_000f;
+    let mask = (mask | (mask << 6)) & 0x0303_0303_0303_0303;
+    (mask | (mask << 3)) & 0x1111_1111_1111_1111
+}
+
+/// Transpose a tile of 64 column words into 64 row masks, with bit zero
+/// denoting the first row or column.
+fn transpose(words: &mut [u64]) {
+    fn swap<const SHIFT: usize>(words: &mut [u64], mask: u64) {
+        for group in words.chunks_exact_mut(2 * SHIFT) {
+            let (lo, hi) = group.split_at_mut(SHIFT);
+            for (lo, hi) in lo.iter_mut().zip(hi) {
+                let exchange = ((*lo >> SHIFT) ^ *hi) & mask;
+                *lo ^= exchange << SHIFT;
+                *hi ^= exchange;
+            }
+        }
+    }
+    swap::<32>(words, 0x0000_0000_ffff_ffff);
+    swap::<16>(words, 0x0000_ffff_0000_ffff);
+    swap::<8>(words, 0x00ff_00ff_00ff_00ff);
+    swap::<4>(words, 0x0f0f_0f0f_0f0f_0f0f);
+    swap::<2>(words, 0x3333_3333_3333_3333);
+    swap::<1>(words, 0x5555_5555_5555_5555);
+}
+
+pub(super) fn reduce(
+    exchange: &mut Exchange<'_>,
+    shape: Shape,
+    images: &[Vec<F>; ARITHMETIC_FOLDS],
+    witness: Option<&Packed>,
+    mut point: Vec<F>,
+    mut claim: F,
+) -> Option<(Vec<F>, F)> {
+    let mut forest = witness.map(|witness| Forest::new(shape, images, witness));
+    for depth in 0..shape.rows_log {
+        let mut rounds = point.len();
+        let mut children = if depth + 1 == shape.rows_log {
+            rounds -= 1;
+            let coefficients = forest.as_ref().map(|forest| {
+                forest.leaf_round(&point[..rounds], usize::from(point[rounds] == F::ZERO))
+            });
+            let challenge = reduce_round(exchange, &mut claim, point[rounds], coefficients)?;
+            point[rounds] = challenge;
+            rounds -= 1;
+            let y = point[rounds];
+            let coefficients = forest.as_ref().map(|forest| {
+                forest.leaf_second_round(&point[..rounds], usize::from(y == F::ZERO), challenge)
+            });
+            let second = reduce_round(exchange, &mut claim, y, coefficients)?;
+            point[rounds] = second;
+            forest
+                .as_ref()
+                .map(|forest| forest.bind_four_leaf_tables(challenge, second))
+        } else if depth + 2 == shape.rows_log {
+            rounds -= 1;
+            let y = point[rounds];
+            let coefficients = forest
+                .as_ref()
+                .map(|forest| forest.pair_round(&point[..rounds], usize::from(y == F::ZERO)));
+            let challenge = reduce_round(exchange, &mut claim, y, coefficients)?;
+            point[rounds] = challenge;
+            forest
+                .as_ref()
+                .map(|forest| forest.bind_pair_tables(challenge))
+        } else {
+            forest
+                .as_mut()
+                .map(|forest| forest.internal.pop().expect("retained product layer"))
+        };
+        let column_and_fold = shape.columns_log + FOLD_LOG;
+        let mut layer = FoldedLayer::new(children.as_deref_mut());
+        layer.reduce(
+            exchange,
+            &mut claim,
+            &mut point,
+            column_and_fold..rounds,
+            shape.columns_log,
+        )?;
+        let mut padded = layer.pad(shape.columns());
+        let mut layer = FoldedLayer::new(padded.as_deref_mut());
+        layer.reduce(
+            exchange,
+            &mut claim,
+            &mut point,
+            0..column_and_fold,
+            shape.columns_log,
+        )?;
+        let [left, right] = layer.finish(exchange)?;
+        if claim != left * right {
+            return None;
+        }
+        let next = exchange.scalar()?;
+        claim = interpolate(left, right, next);
+        point.push(next);
+    }
+    Some((point, claim))
+}
+
+struct FoldedLayer<'a> {
+    children: Option<(&'a mut [F], &'a mut [F])>,
+    pending: Option<F>,
+}
+
+impl<'a> FoldedLayer<'a> {
+    fn new(children: Option<&'a mut [F]>) -> Self {
+        Self {
+            children: children.map(|values| values.split_at_mut(values.len() / 2)),
+            pending: None,
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        exchange: &mut Exchange<'_>,
+        claim: &mut F,
+        point: &mut [F],
+        coordinates: Range<usize>,
+        columns_log: usize,
+    ) -> Option<()> {
+        for i in coordinates.rev() {
+            let y = point[i];
+            let coefficients = self.children.take().map(|(left, right)| {
+                let weights = RoundWeights::new(&point[..i], y == F::ZERO, columns_log);
+                let (round, left, right) = if let Some(at) = self.pending {
+                    weights.fold_round(left, right, at)
+                } else {
+                    (weights.evaluate(left, right), left, right)
+                };
+                self.children = Some((left, right));
+                round
+            });
+            let challenge = reduce_round(exchange, claim, y, coefficients)?;
+            self.pending = Some(challenge);
+            point[i] = challenge;
+        }
+        Some(())
+    }
+
+    /// The fourth fold lane stays implicit until only one row remains.
+    /// Apply the last row challenge and restore the unit entries before
+    /// reducing the fold and column coordinates.
+    fn pad(self, columns: usize) -> Option<Vec<F>> {
+        let (left, right) = self.children?;
+        let active = columns * ARITHMETIC_FOLDS;
+        let width = columns * FOLD_LANES;
+        let mut padded = vec![F::ONE; 2 * width];
+        for (row, child) in padded.chunks_exact_mut(width).zip([left, right]) {
+            let output = &mut row[..active];
+            if let Some(at) = self.pending {
+                let (lo, hi) = child.split_at(active);
+                debug_assert_eq!(hi.len(), active);
+                for ((value, &lo), &hi) in output.iter_mut().zip(lo).zip(hi) {
+                    *value = interpolate(lo, hi, at);
+                }
+            } else {
+                output.copy_from_slice(child);
+            }
+        }
+        Some(padded)
+    }
+
+    fn finish(self, exchange: &mut Exchange<'_>) -> Option<[F; 2]> {
+        let evaluate = |values: &[F]| {
+            self.pending
+                .map_or(values[0], |at| interpolate(values[0], values[1], at))
+        };
+        let left = exchange.field(|| evaluate(self.children.as_ref().unwrap().0))?;
+        let right = exchange.field(|| evaluate(self.children.as_ref().unwrap().1))?;
+        Some([left, right])
+    }
+}
+
+/// For q = sum eq(y_tail, x_tail) L R, the incoming claim is
+/// (1+y) q(0) + y q(1). Send q's leading coefficient and the endpoint
+/// whose complement has nonzero weight.
+fn reduce_round(
+    exchange: &mut Exchange<'_>,
+    claim: &mut F,
+    y: F,
+    coefficients: Option<[F; 2]>,
+) -> Option<F> {
+    let endpoint = exchange.field(|| coefficients.unwrap()[0])?;
+    let high = exchange.field(|| coefficients.unwrap()[1])?;
+    let (at_zero, at_one) = if y == F::ZERO {
+        (*claim, endpoint)
+    } else {
+        (endpoint, (*claim + (F::ONE + y) * endpoint) * y.inverse())
+    };
+    let x = exchange.scalar()?;
+    *claim = at_zero + x * (at_zero + at_one + (F::ONE + x) * high);
+    Some(x)
+}
+
+fn add_round([a, b]: [F; 2], [c, d]: [F; 2]) -> [F; 2] {
+    [a + c, b + d]
+}
+
+struct RoundWeights {
+    low: Vec<F>,
+    high: Vec<F>,
+    send_one: bool,
+    constant: F,
+}
+
+impl RoundWeights {
+    fn new(tail: &[F], send_one: bool, columns_log: usize) -> Self {
+        let row_log = columns_log + FOLD_LOG;
+        let row_round = tail.len() >= row_log;
+        let mut split = tail.len().div_ceil(2);
+        if row_round && split > columns_log && split < row_log {
+            // Keep both fold coordinates on the same side of the split.
+            split = row_log;
+        }
+        let mut low = equality_table(&tail[..split]);
+        let mut high = equality_table(&tail[split..]);
+        let constant = if row_round {
+            // Drop the unit lane from the weights on the side with the
+            // fold coordinates. It contributes only to the endpoint.
+            let (weights, width) = if split >= row_log {
+                (&mut low, 1 << row_log)
+            } else {
+                (&mut high, 1 << (row_log - split))
+            };
+            let active = width / FOLD_LANES * ARITHMETIC_FOLDS;
+            let rows = weights.len() / width;
+            for row in 1..rows {
+                let start = row * width;
+                weights.copy_within(start..start + active, row * active);
+            }
+            weights.truncate(rows * active);
+            tail[columns_log] * tail[columns_log + 1]
+        } else {
+            F::ZERO
+        };
+        Self {
+            low,
+            high,
+            send_one,
+            constant,
+        }
+    }
+
+    fn block(&self, high: F, mut load: impl FnMut(usize) -> [F; 4]) -> [F; 2] {
+        let mut endpoint = ProductSum::default();
+        let mut quadratic = ProductSum::default();
+        for (i, &w) in self.low.iter().enumerate() {
+            let [a0, a1, b0, b1] = load(i);
+            let (a, b) = if self.send_one { (a1, b1) } else { (a0, b0) };
+            endpoint.add(w, a * b);
+            quadratic.add(w, (a0 + a1) * (b0 + b1));
+        }
+        [endpoint.sum() * high, quadratic.sum() * high]
+    }
+
+    fn evaluate(&self, a: &[F], b: &[F]) -> [F; 2] {
+        let half = a.len() / 2;
+        let mut coefficients = (&self.high)
+            .into_par_iter()
+            .enumerate()
+            .map(|(block, &high)| {
+                let start = block * self.low.len();
+                self.block(high, |j| {
+                    let i = start + j;
+                    [a[i], a[i + half], b[i], b[i + half]]
+                })
+            })
+            .the_best_reduce(|| [F::ZERO; 2], add_round)
+            .unwrap();
+        coefficients[0] += self.constant;
+        coefficients
+    }
+
+    /// Apply the previous challenge while accumulating this round's
+    /// coefficients, retaining only the folded halves for the next round.
+    fn fold_round<'a>(
+        &self,
+        left: &'a mut [F],
+        right: &'a mut [F],
+        challenge: F,
+    ) -> ([F; 2], &'a mut [F], &'a mut [F]) {
+        let half = left.len() / 2;
+        let (left, left_hi) = left.split_at_mut(half);
+        let (right, right_hi) = right.split_at_mut(half);
+        let (a0, a1) = left.split_at_mut(half / 2);
+        let (a2, a3) = left_hi.split_at(half / 2);
+        let (b0, b1) = right.split_at_mut(half / 2);
+        let (b2, b3) = right_hi.split_at(half / 2);
+        let size = self.low.len();
+        #[cfg(feature = "multicore")]
+        let blocks = a0
+            .par_chunks_exact_mut(size)
+            .zip(a1.par_chunks_exact_mut(size))
+            .zip(b0.par_chunks_exact_mut(size))
+            .zip(b1.par_chunks_exact_mut(size));
+        #[cfg(not(feature = "multicore"))]
+        let blocks = a0
+            .chunks_exact_mut(size)
+            .zip(a1.chunks_exact_mut(size))
+            .zip(b0.chunks_exact_mut(size))
+            .zip(b1.chunks_exact_mut(size));
+        let mut coefficients = blocks
+            .enumerate()
+            .map(|(block, (((a0, a1), b0), b1))| {
+                let start = block * size;
+                self.block(self.high[block], |i| {
+                    let j = start + i;
+                    a0[i] = interpolate(a0[i], a2[j], challenge);
+                    a1[i] = interpolate(a1[i], a3[j], challenge);
+                    b0[i] = interpolate(b0[i], b2[j], challenge);
+                    b1[i] = interpolate(b1[i], b3[j], challenge);
+                    [a0[i], a1[i], b0[i], b1[i]]
+                })
+            })
+            .the_best_reduce(|| [F::ZERO; 2], add_round)
+            .unwrap();
+        coefficients[0] += self.constant;
+        (coefficients, left, right)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_weights_match_dense_active_lanes() {
+        for columns_log in 0..=8 {
+            let width = 1 << columns_log;
+            for row_log in 0..=4 {
+                let point: Vec<_> = (0..columns_log + FOLD_LOG + row_log)
+                    .map(|i| F::from_bits((i + 1) as u128 * 0x39f2_b4c6_ad72))
+                    .collect();
+                let weights = RoundWeights::new(&point, false, columns_log);
+                let dense = equality_table(&point);
+                let mut active = dense
+                    .chunks_exact(width * FOLD_LANES)
+                    .flat_map(|row| row[..width * ARITHMETIC_FOLDS].iter().copied());
+                for &high in &weights.high {
+                    for &low in &weights.low {
+                        assert_eq!(active.next(), Some(high * low));
+                    }
+                }
+                assert_eq!(active.next(), None);
+                assert_eq!(
+                    weights.constant,
+                    dense
+                        .chunks_exact(width * FOLD_LANES)
+                        .fold(F::ZERO, |sum, row| {
+                            row[width * ARITHMETIC_FOLDS..]
+                                .iter()
+                                .fold(sum, |sum, value| sum + *value)
+                        }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_leaf_round_matches_dense_products() {
+        for columns_log in [0, 2, 3, 4, 5, 6, 7] {
+            let shape = Shape::new(7, columns_log).unwrap();
+            let mut witness = Packed::new(1 << shape.log_bits());
+            for (i, word) in witness.words.iter_mut().enumerate() {
+                *word = (17 + i as u64).wrapping_mul(0xa2b6_0434_7e5a_a946);
+            }
+            let images: [_; ARITHMETIC_FOLDS] = std::array::from_fn(|fold| {
+                (0..shape.rows())
+                    .map(|row| F::from_bits((1 + row + fold * 73) as u128 * 0x1_5566_ee88_ac75))
+                    .collect::<Vec<_>>()
+            });
+            let forest = Forest::new(shape, &images, &witness);
+            let quarter = shape.rows() / 4;
+            let tail: Vec<_> = (0..shape.log_bits() + FOLD_LOG - 2)
+                .map(|i| F::from_bits((1 + i) as u128 * 0x8514_fc42))
+                .collect();
+            let eq = equality_table(&tail);
+            let width = shape.columns();
+            for end in [0, 1] {
+                let mut dense = [F::ZERO; 2];
+                for row in 0..quarter {
+                    for fold in 0..FOLD_LANES {
+                        for col in 0..width {
+                            let [a, b, c, d] = std::array::from_fn(|offset| {
+                                let row = row + offset * quarter;
+                                if witness.bit(col * shape.rows() + row) {
+                                    images.get(fold).map_or(F::ONE, |image| image[row])
+                                } else {
+                                    F::ONE
+                                }
+                            });
+                            let index = (row * FOLD_LANES + fold) * width + col;
+                            let product = if end == 0 { a * c } else { b * d };
+                            dense[0] += product * eq[index];
+                            dense[1] += (a + b) * (c + d) * eq[index];
+                        }
+                    }
+                }
+                assert_eq!(
+                    forest.leaf_round(&tail, end),
+                    dense,
+                    "columns_log={columns_log}"
+                );
+            }
+
+            let tail = &tail[..tail.len() - 1];
+            let first = F::from_bits(0x8713_fa28);
+            let next = F::from_bits(0xa319_a040);
+            let leaf_tables = forest.bind_leaf_tables(first);
+            let check = |tables: &[F], rounds: [[F; 2]; 2]| {
+                let active = width * ARITHMETIC_FOLDS;
+                let dense_width = width * FOLD_LANES;
+                let mut padded = vec![F::ONE; tables.len() / active * dense_width];
+                for (row, input) in padded
+                    .chunks_exact_mut(dense_width)
+                    .zip(tables.chunks_exact(active))
+                {
+                    row[..active].copy_from_slice(input);
+                }
+                let dense_stride = padded.len() / 4;
+                let weights = equality_table(tail);
+                for end in [0, 1] {
+                    let mut expected = [F::ZERO; 2];
+                    for (i, &weight) in weights.iter().enumerate() {
+                        let [a, b, c, d] = std::array::from_fn(|j| padded[j * dense_stride + i]);
+                        let product = if end == 0 { a * c } else { b * d };
+                        expected[0] += weight * product;
+                        expected[1] += weight * (a + b) * (c + d);
+                    }
+                    assert_eq!(rounds[end], expected, "columns_log={columns_log}");
+                }
+                let stride = tables.len() / 4;
+                (0..stride)
+                    .map(|i| interpolate(tables[i], tables[i + stride], next))
+                    .chain(
+                        (2 * stride..3 * stride)
+                            .map(|i| interpolate(tables[i], tables[i + stride], next)),
+                    )
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                forest.bind_four_leaf_tables(first, next),
+                check(
+                    &leaf_tables,
+                    [0, 1].map(|end| forest.leaf_second_round(tail, end, first))
+                ),
+            );
+
+            let half = shape.rows() / 2;
+            let pair_tables =
+                forest.leaf_layer(half, [0, half], |row| row, |[a, b]| [F::ONE, a, b, a * b]);
+            assert_eq!(
+                forest.bind_pair_tables(next),
+                check(&pair_tables, [0, 1].map(|end| forest.pair_round(tail, end))),
+            );
+        }
+    }
+}

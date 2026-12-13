@@ -30,6 +30,10 @@ mod verifier;
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
 pub mod binary_layout;
 
+#[cfg(feature = "unstable-hinoki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki")))]
+pub mod bitz;
+
 #[cfg(feature = "unstable-verifier-fingerprint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-verifier-fingerprint")))]
 pub mod fingerprint;
