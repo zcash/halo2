@@ -161,18 +161,34 @@ impl DerivedKey {
         blocks: usize,
         load: impl Fn(usize) -> [u128; 4],
     ) -> [[u8; 32]; 4] {
-        assert!((1..=16).contains(&blocks));
+        self.hash_four_words(4 * blocks, load)
+    }
+
+    /// Each input consists of the same number of 16-byte words, up to one
+    /// chunk. The final block is zero-padded and uses its actual byte length.
+    pub(in crate::plonk::bitz) fn hash_four_words(
+        &self,
+        words: usize,
+        load: impl Fn(usize) -> [u128; 4],
+    ) -> [[u8; 32]; 4] {
+        assert!((1..=64).contains(&words));
+        let blocks = words.div_ceil(4);
         // SAFETY: NEON is enabled. Each u128 and uint32x4_t contains the same
         // 16 bytes, and the target is little-endian.
         unsafe {
             let mut cv = self.0.map(|word| vdupq_n_u32(word));
             for i in 0..blocks {
-                let words: [[uint32x4_t; 4]; 4] = std::array::from_fn(|j| {
-                    transpose(std::mem::transmute::<[u128; 4], [uint32x4_t; 4]>(load(
-                        4 * i + j,
-                    )))
+                let used = (words - 4 * i).min(4);
+                let lanes: [[uint32x4_t; 4]; 4] = std::array::from_fn(|j| {
+                    if j < used {
+                        transpose(std::mem::transmute::<[u128; 4], [uint32x4_t; 4]>(load(
+                            4 * i + j,
+                        )))
+                    } else {
+                        [vdupq_n_u32(0); 4]
+                    }
                 });
-                let block = std::array::from_fn(|j| words[j / 4][j % 4]);
+                let block = std::array::from_fn(|j| lanes[j / 4][j % 4]);
                 let mut flags = DERIVE_KEY_MATERIAL;
                 if i == 0 {
                     flags |= CHUNK_START;
@@ -180,7 +196,7 @@ impl DerivedKey {
                 if i + 1 == blocks {
                     flags |= CHUNK_END | ROOT;
                 }
-                cv = compress(cv, &block, 64, flags);
+                cv = compress(cv, &block, (16 * used) as u32, flags);
             }
             let low = transpose(cv[..4].try_into().unwrap());
             let high = transpose(cv[4..].try_into().unwrap());

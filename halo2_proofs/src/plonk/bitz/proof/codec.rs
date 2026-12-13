@@ -7,7 +7,7 @@ use super::{
     binary::BinaryProof,
     lookup,
     sumcheck::{arity, Round, SumcheckField},
-    Key, ProductProof, Proof,
+    ClearPallasProof, Key, PallasProof, ProductProof, Proof,
 };
 use crate::plonk::bitz::pcs::{PairedProof, Root};
 
@@ -17,30 +17,36 @@ impl Proof {
         let mut bytes = self.root.0.to_vec();
         bytes.extend_from_slice(&self.witness_binding);
         bytes.extend_from_slice(&self.batch_nonce.to_le_bytes());
-        bytes.extend_from_slice(self.linear.to_repr().as_ref());
-        match &self.products {
-            ProductProof::Quadratic { rounds, values } => {
-                write_rounds(&mut bytes, rounds);
-                for eval in values {
-                    bytes.extend_from_slice(eval.to_repr().as_ref());
+        match &self.pallas {
+            PallasProof::Clear(proof) => {
+                bytes.extend_from_slice(proof.linear.to_repr().as_ref());
+                match &proof.products {
+                    ProductProof::Quadratic { rounds, values } => {
+                        write_rounds(&mut bytes, rounds);
+                        for eval in values {
+                            bytes.extend_from_slice(eval.to_repr().as_ref());
+                        }
+                    }
+                    ProductProof::Factored(proof) => proof.write(&mut bytes),
                 }
+                for lookup in &proof.lookups {
+                    lookup.write(&mut bytes);
+                }
+                bytes.extend_from_slice(&proof.combine_nonce.to_le_bytes());
             }
-            ProductProof::Factored(proof) => proof.write(&mut bytes),
+            PallasProof::Masked(proof) => write_stream(&mut bytes, proof),
         }
-        for proof in &self.lookups {
-            proof.write(&mut bytes);
-        }
-        bytes.extend_from_slice(&self.combine_nonce.to_le_bytes());
         write_rounds(&mut bytes, &self.bits);
-        bytes.extend_from_slice(self.evaluation.to_repr().as_ref());
+        if let Some(evaluation) = self.evaluation {
+            bytes.extend_from_slice(evaluation.to_repr().as_ref());
+        }
         if let Some(binary) = &self.binary {
             binary.write(&mut bytes);
         }
         let checks = bytes.len();
         let stream_bytes = |stream: &[u8]| size_of::<u32>() + stream.len();
         for stream in [&self.opening.reduction, &self.opening.opening] {
-            bytes.extend_from_slice(&(u32::try_from(stream.len()).unwrap()).to_le_bytes());
-            bytes.extend_from_slice(stream);
+            write_stream(&mut bytes, stream);
         }
         if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
             println!(
@@ -58,25 +64,39 @@ impl Proof {
         let root = Root(take(&mut bytes)?);
         let witness_binding = take(&mut bytes)?;
         let batch_nonce = u64::from_le_bytes(take(&mut bytes)?);
-        let linear = Fp::decode(&mut bytes)?;
-        let products = if let Some(layout) = &key.factored {
-            ProductProof::Factored(layout.read(&mut bytes)?)
+        let pallas = if key.masks_pallas_arithmetic().is_some() {
+            PallasProof::Masked(read_stream(&mut bytes)?)
         } else {
-            ProductProof::Quadratic {
-                rounds: read_rounds(&mut bytes, arity(key.relation.products.len()))?,
-                values: [Fp::decode(&mut bytes)?, Fp::decode(&mut bytes)?],
-            }
+            let linear = Fp::decode(&mut bytes)?;
+            let products = if let Some(layout) = &key.factored {
+                ProductProof::Factored(layout.read(&mut bytes)?)
+            } else {
+                ProductProof::Quadratic {
+                    rounds: read_rounds(&mut bytes, arity(key.relation.products.len()))?,
+                    values: [Fp::decode(&mut bytes)?, Fp::decode(&mut bytes)?],
+                }
+            };
+            let lookups = key
+                .relation
+                .lookups
+                .iter()
+                .map(|lookup| lookup::Proof::read(lookup, &mut bytes))
+                .collect::<Option<_>>()?;
+            let combine_nonce = u64::from_le_bytes(take(&mut bytes)?);
+            PallasProof::Clear(ClearPallasProof {
+                linear,
+                products,
+                lookups,
+                combine_nonce,
+            })
         };
-        let lookups = key
-            .relation
-            .lookups
-            .iter()
-            .map(|lookup| lookup::Proof::read(lookup, &mut bytes))
-            .collect::<Option<_>>()?;
-        let combine_nonce = u64::from_le_bytes(take(&mut bytes)?);
         let bits = read_rounds(&mut bytes, key.shape.log_bits())?;
-        let evaluation = Fp::decode(&mut bytes)?;
-        let binary = if key.relation.binary.bits != 0 {
+        let evaluation = if key.masks_pallas_bits() {
+            None
+        } else {
+            Some(Fp::decode(&mut bytes)?)
+        };
+        let binary = if key.ordinary_binary_proof() {
             Some(BinaryProof::read(&mut bytes, &key.relation.binary)?)
         } else {
             None
@@ -89,10 +109,7 @@ impl Proof {
             root,
             witness_binding,
             batch_nonce,
-            linear,
-            products,
-            lookups,
-            combine_nonce,
+            pallas,
             bits,
             evaluation,
             binary,
@@ -129,6 +146,11 @@ pub(super) fn read_rounds<S: SumcheckField>(
             })
         })
         .collect()
+}
+
+fn write_stream(bytes: &mut Vec<u8>, stream: &[u8]) {
+    bytes.extend_from_slice(&u32::try_from(stream.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(stream);
 }
 
 fn read_stream(bytes: &mut &[u8]) -> Option<Vec<u8>> {
