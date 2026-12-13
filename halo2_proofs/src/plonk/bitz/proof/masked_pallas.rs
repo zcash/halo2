@@ -9,7 +9,8 @@ use super::{
     codec::take,
     factored_sumcheck, lookup,
     sumcheck::{
-        absorb, arity, check_work, dot_round, eq_table, fold, grind, sample, SumcheckField,
+        absorb, arity, check_work, dot_round, eq_table, fold_dot_round, grind, sample,
+        SumcheckField,
     },
     Batch, Relation,
 };
@@ -308,8 +309,8 @@ impl<'a> Exchange<'a> {
         });
         let batch_start = self.layout.product_start(self.layout.products);
         let mut point = Vec::with_capacity(rounds);
+        let mut coefficients = tables.as_ref().map(|(a, b)| dot_round(a, b));
         for round in 0..rounds {
-            let coefficients = tables.as_ref().map(|(a, b)| dot_round(a, b));
             let constant = self.mask_at(batch_start + 2 * round, coefficients.map(|c| c[0]))?;
             let quadratic =
                 self.mask_at(batch_start + 2 * round + 1, coefficients.map(|c| c[1]))?;
@@ -317,10 +318,7 @@ impl<'a> Exchange<'a> {
             claim = claim.scale(at);
             claim.add_scaled(&constant, Fp::ONE - at.double());
             claim.add_scaled(&quadratic, at * (at - Fp::ONE));
-            if let Some((a, b)) = &mut tables {
-                *a = fold(std::mem::take(a), at);
-                *b = fold(std::mem::take(b), at);
-            }
+            coefficients = tables.as_mut().map(|(a, b)| fold_dot_round(a, b, at));
             point.push(at);
         }
         let terminal_weights = eq_table(&point);

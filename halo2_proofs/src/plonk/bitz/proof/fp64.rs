@@ -148,7 +148,9 @@ impl Fp64Key {
         inputs: &[bool],
     ) -> Result<Fp64Proof, String> {
         let key = &self.native;
+        stage("fp64 synthesis start");
         let advice = key.circuit_advice(circuit, instance)?;
+        stage("fp64 synthesis");
         let (mut witness, values, operands) =
             key.relation.witness_from_advice(instance, inputs, |cell| {
                 advice[key
