@@ -1,4 +1,4 @@
-use super::super::{Key, OpeningProfile, Proof};
+use super::super::{assemble, BinaryCircuit, Key, OpeningProfile, Proof, Relation};
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Expression, Selector, TableColumn},
@@ -163,15 +163,20 @@ impl Circuit<Fp> for MixedLookups {
 
 #[test]
 fn ordinary_keygen_round_trip_with_mixed_indexed_lookups() {
-    check_mixed_lookups("beep:6-8");
+    check_mixed_lookups("beep:6-8", false);
 }
 
 #[test]
 fn masked_round_trip_with_mixed_indexed_lookups() {
-    check_mixed_lookups("beep-mask-pallas:6-8");
+    check_mixed_lookups("beep-mask-pallas:6-8", false);
 }
 
-fn check_mixed_lookups(ladder: &str) {
+#[test]
+fn split_indexed_tables_round_trip_with_masked_gates() {
+    check_mixed_lookups("beep-mask-pallas:6-8", true);
+}
+
+fn check_mixed_lookups(ladder: &str, shared: bool) {
     let circuit = MixedLookups {
         plain: [0, 23, 23, 1023].map(plain).to_vec(),
         tagged: vec![[Fp::ZERO; 4], tagged(0), tagged(23), tagged(1023)],
@@ -185,18 +190,34 @@ fn check_mixed_lookups(ladder: &str) {
         query_grinding: 0,
         final_log: 0,
     };
-    let keygen =
-        |circuit: &MixedLookups| Key::from_circuit(11, circuit, b"test circuit", profile).unwrap();
+    let keygen = |circuit: &MixedLookups| {
+        if shared {
+            let mut cs = ConstraintSystem::default();
+            let config = MixedLookups::configure(&mut cs);
+            let data = assemble(11, cs, config, circuit).unwrap();
+            let relation =
+                Relation::compile_binary(&data, None, BinaryCircuit::default(), false, Some(128))
+                    .unwrap();
+            Key::from_relation(relation, b"test circuit", profile, true).unwrap()
+        } else {
+            Key::from_circuit(11, circuit, b"test circuit", profile).unwrap()
+        }
+    };
     let key = keygen(&circuit.without_witnesses());
-    assert_eq!(key.relation.lookups.len(), 2);
-    let plain_lookup = key
-        .relation
-        .lookups
-        .iter()
-        .find(|l| l.kind.columns() == 3)
-        .unwrap();
-    assert_eq!(plain_lookup.inputs.len(), circuit.plain.len());
-    assert!(key.relation.lookups.iter().any(|l| l.kind.columns() == 4));
+    if shared {
+        assert!(key.relation.lookups.is_empty());
+        assert_eq!(key.relation.selections.len(), 2);
+    } else {
+        assert_eq!(key.relation.lookups.len(), 2);
+        let plain_lookup = key
+            .relation
+            .lookups
+            .iter()
+            .find(|l| l.kind.columns() == 3)
+            .unwrap();
+        assert_eq!(plain_lookup.inputs.len(), circuit.plain.len());
+        assert!(key.relation.lookups.iter().any(|l| l.kind.columns() == 4));
+    }
 
     let proof = key.prove_circuit(&circuit, &[]).unwrap();
     assert!(key.verify(&[], &proof));
@@ -209,19 +230,27 @@ fn check_mixed_lookups(ladder: &str) {
     assert_ne!(key.circuit_digest(), other_key.circuit_digest());
     assert!(!other_key.verify(&[], &proof));
 
+    let check_rejected = |candidate: &MixedLookups| {
+        let proof = key.prove_circuit(candidate, &[]);
+        if shared {
+            assert!(!proof.is_ok_and(|proof| key.verify(&[], &proof)));
+        } else {
+            assert!(proof.is_err());
+        }
+    };
     // Each wrong tuple uses coordinates from the other table at the same index.
     let mut wrong_plain = circuit.clone();
     wrong_plain.plain[1][1..].copy_from_slice(&tagged(23)[2..]);
-    assert!(key.prove_circuit(&wrong_plain, &[]).is_err());
+    check_rejected(&wrong_plain);
     let mut wrong_tagged = circuit.clone();
     wrong_tagged.tagged[2][2..].copy_from_slice(&plain(23)[1..]);
-    assert!(key.prove_circuit(&wrong_tagged, &[]).is_err());
+    check_rejected(&wrong_tagged);
 
     let mut wrong_short = circuit.clone();
     wrong_short.short = plain(1);
-    assert!(key.prove_circuit(&wrong_short, &[]).is_err());
+    check_rejected(&wrong_short);
 
     let mut wrong_disabled = circuit;
     wrong_disabled.tagged[0][2] = Fp::ONE;
-    assert!(key.prove_circuit(&wrong_disabled, &[]).is_err());
+    check_rejected(&wrong_disabled);
 }

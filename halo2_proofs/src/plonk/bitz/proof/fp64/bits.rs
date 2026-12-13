@@ -41,9 +41,8 @@ impl SumcheckField for Fq2 {
 }
 
 struct Limb {
-    word: WordShape,
-    slot: usize,
-    digit: usize,
+    slot: u32,
+    digit: u8,
 }
 
 pub(super) struct Layout {
@@ -68,18 +67,19 @@ pub(super) struct Terminal {
 impl Layout {
     pub(super) fn new(relation: &Relation, log: usize) -> Option<Self> {
         let mut limbs = Vec::new();
+        let mut words = Vec::new();
         for (slot, shape) in relation.slots.iter().enumerate() {
             if shape.width > LIMBS * LIMB_BITS {
                 return None;
             }
             for (digit, offset) in (0..shape.width).step_by(LIMB_BITS).enumerate() {
+                words.push(WordShape {
+                    bit: shape.bit + offset,
+                    width: (shape.width - offset).min(LIMB_BITS) as u8,
+                });
                 limbs.push(Limb {
-                    word: WordShape {
-                        bit: shape.bit + offset,
-                        width: (shape.width - offset).min(LIMB_BITS) as u8,
-                    },
-                    slot,
-                    digit,
+                    slot: slot.try_into().ok()?,
+                    digit: digit.try_into().ok()?,
                 });
             }
         }
@@ -93,8 +93,7 @@ impl Layout {
             .separated_binary
             .as_ref()
             .map_or(relation.bits, |placement| placement.arithmetic_bits);
-        let chunks =
-            BitChunks::from_intervals(limbs.iter().map(|limb| limb.word), arithmetic_bits, log);
+        let chunks = BitChunks::from_intervals(words, arithmetic_bits, log);
         Some(Self {
             limbs,
             chunks,
@@ -104,10 +103,11 @@ impl Layout {
 
     fn column_sums(&self, digits: &[[u32; LIMBS]], witness: &Packed) -> [u64; COLUMNS] {
         let mut sums = [0; COLUMNS];
-        for limb in &self.limbs {
-            let value = witness.read(limb.word);
-            let columns = &mut sums[limb.digit..limb.digit + LIMBS];
-            for (&digit, sum) in digits[limb.slot].iter().zip(columns) {
+        for (limb, &word) in self.limbs.iter().zip(self.chunks.intervals()) {
+            let value = witness.read(word);
+            let digit = usize::from(limb.digit);
+            let columns = &mut sums[digit..digit + LIMBS];
+            for (&digit, sum) in digits[limb.slot as usize].iter().zip(columns) {
                 *sum += value * u64::from(digit);
             }
         }
@@ -136,9 +136,10 @@ impl Layout {
             .iter()
             .map(|limb| {
                 let mut weighted = [0; 2];
-                for (&digit, mix) in digits[limb.slot]
+                let digit = usize::from(limb.digit);
+                for (&digit, mix) in digits[limb.slot as usize]
                     .iter()
-                    .zip(&coordinates[limb.digit..limb.digit + LIMBS])
+                    .zip(&coordinates[digit..digit + LIMBS])
                 {
                     weighted[0] += u128::from(digit) * mix[0];
                     weighted[1] += u128::from(digit) * mix[1];
@@ -199,12 +200,12 @@ impl Layout {
             suffix[i] = value + suffix[i + 1].double();
         }
         let mut sum = Fq2::ZERO;
-        for (limb, &weight) in self.limbs.iter().zip(weights) {
+        for (&word, &weight) in self.chunks.intervals().iter().zip(weights) {
             if weight == Fq2::ZERO {
                 continue;
             }
-            let mut bit = limb.word.bit;
-            let mut remaining = usize::from(limb.word.width);
+            let mut bit = word.bit;
+            let mut remaining = usize::from(word.width);
             let mut offset = 0;
             while remaining != 0 {
                 let start = bit % low.len();
