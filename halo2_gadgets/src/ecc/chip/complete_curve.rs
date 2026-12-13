@@ -22,9 +22,9 @@ use halo2_proofs::{
 use pasta_curves::{arithmetic::CurveAffine as _, pallas};
 use sinsemilla::{K, SINSEMILLA_S};
 
-// Complete addition reads the coordinates of two points and five hints.
+// Complete addition reads the coordinates of two points and three identity indicators.
 const COORDINATES: usize = 4;
-const HINTS: usize = 5;
+const IDENTITY_INDICATORS: usize = 3;
 /// The number of scalar bits selecting each fixed-base multiple.
 const FIXED_WINDOW_BITS: usize = 4;
 const FIXED_WINDOW_VALUES: usize = 1 << FIXED_WINDOW_BITS;
@@ -180,12 +180,16 @@ impl CompleteCurveConfig {
         }
     }
 
-    /// Coordinate and auxiliary columns for complete addition.
-    /// The first three auxiliary columns carry identity indicators.
-    pub fn addition_columns(&self) -> ([Column<Advice>; COORDINATES], [Column<Advice>; HINTS]) {
+    /// The coordinate and identity-indicator columns of complete addition.
+    pub fn addition_columns(
+        &self,
+    ) -> (
+        [Column<Advice>; COORDINATES],
+        [Column<Advice>; IDENTITY_INDICATORS],
+    ) {
         (
             std::array::from_fn(|coordinate| self.pack_columns[coordinate]),
-            std::array::from_fn(|hint| self.pack_columns[COORDINATES + hint]),
+            std::array::from_fn(|indicator| self.pack_columns[COORDINATES + indicator]),
         )
     }
 
@@ -909,6 +913,110 @@ mod tests {
                 .unwrap()
                 .assert_satisfied();
         }
+    }
+
+    /// Multiplies a nonidentity variable base by the integer in a base-field cell, with
+    /// the Orchard multiplication running over the compact addition gate.
+    struct BaseFieldMulCircuit {
+        base: pallas::Affine,
+        scalar: pallas::Base,
+    }
+
+    impl Circuit<pallas::Base> for BaseFieldMulCircuit {
+        type Config = (CompleteCurveConfig, Column<Advice>, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            unimplemented!("the tests only run the mock prover")
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let result = meta.instance_column();
+            meta.enable_equality(result);
+            let advices = std::array::from_fn(|_| meta.advice_column());
+            for advice in advices {
+                meta.enable_equality(advice);
+            }
+            let scalar = meta.advice_column();
+            meta.enable_equality(scalar);
+            (
+                CompleteCurveConfig::configure(meta, advices),
+                scalar,
+                result,
+            )
+        }
+
+        fn synthesize(
+            &self,
+            (curve, scalar, result): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            curve.load(&mut layouter)?;
+            let base =
+                curve.nonidentity_point(layouter.namespace(|| "base"), Value::known(self.base))?;
+            let scalar = layouter.assign_region(
+                || "scalar",
+                |mut region| {
+                    region.assign_advice(|| "scalar", scalar, 0, || Value::known(self.scalar))
+                },
+            )?;
+            let product = curve.multiply_variable_base_field(
+                layouter.namespace(|| "base-field multiplication"),
+                &base,
+                &scalar,
+            )?;
+            layouter.constrain_instance(product.x().cell(), result, 0)?;
+            layouter.constrain_instance(product.y().cell(), result, 1)
+        }
+    }
+
+    #[test]
+    fn base_field_multiplication_matches_group() {
+        let base = (pallas::Point::generator() * scalar(3)).to_affine();
+        let two_254 = pallas::Base::from(2).pow_vartime([254]);
+        // The scalar modulus is 2^254 + t_q. The anchored multiplication adds t_q
+        // and checks the sum for overflow, so test scalars on either side of that.
+        let t_q = pallas::Base::from_u128(0x224698fc0994a8dd8c46eb2100000001);
+        for multiplier in [
+            pallas::Base::ZERO,
+            pallas::Base::ONE,
+            pallas::Base::from(2),
+            pallas::Base::from(3),
+            two_254 - pallas::Base::ONE,
+            two_254,
+            t_q,
+            -t_q,
+            -t_q - pallas::Base::ONE,
+            -pallas::Base::ONE,
+            pallas::Base::from_uniform_bytes(&[5; 64]),
+        ] {
+            let integer = pallas::Scalar::from_repr(multiplier.to_repr()).unwrap();
+            let mut expected = coordinates((base * integer).to_affine()).to_vec();
+            let circuit = BaseFieldMulCircuit {
+                base,
+                scalar: multiplier,
+            };
+            MockProver::run(ROW_LOG, &circuit, vec![expected.clone()])
+                .unwrap()
+                .assert_satisfied();
+
+            expected[1] += pallas::Base::ONE;
+            assert!(MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .verify()
+                .is_err());
+        }
+
+        let circuit = BaseFieldMulCircuit {
+            base: pallas::Affine::identity(),
+            scalar: pallas::Base::ONE,
+        };
+        assert!(matches!(
+            MockProver::run(ROW_LOG, &circuit, vec![vec![]]),
+            Err(Error::Synthesis)
+        ));
     }
 
     /// One zero Sinsemilla symbol, with an arbitrary initial point.
