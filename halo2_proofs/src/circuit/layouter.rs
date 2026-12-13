@@ -147,7 +147,9 @@ impl Ord for RegionColumn {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         match (self, other) {
             (Self::Column(ref a), Self::Column(ref b)) => a.cmp(b),
-            (Self::Selector(ref a), Self::Selector(ref b)) => a.0.cmp(&b.0),
+            (Self::Selector(a), Self::Selector(b)) => {
+                (a.0, a.is_simple()).cmp(&(b.0, b.is_simple()))
+            }
             (Self::Column(_), Self::Selector(_)) => cmp::Ordering::Less,
             (Self::Selector(_), Self::Column(_)) => cmp::Ordering::Greater,
         }
@@ -184,6 +186,13 @@ impl RegionShape {
     pub fn row_count(&self) -> usize {
         self.row_count
     }
+
+    fn record(&mut self, column: RegionColumn, offset: usize) -> Result<(), Error> {
+        let rows = offset.checked_add(1).ok_or(Error::BoundsFailure)?;
+        self.columns.insert(column);
+        self.row_count = cmp::max(self.row_count, rows);
+        Ok(())
+    }
 }
 
 impl<F: Field> RegionLayouter<F> for RegionShape {
@@ -194,9 +203,7 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         offset: usize,
     ) -> Result<(), Error> {
         // Track the selector's fixed column as part of the region's shape.
-        self.columns.insert((*selector).into());
-        self.row_count = cmp::max(self.row_count, offset + 1);
-        Ok(())
+        self.record((*selector).into(), offset)
     }
 
     fn assign_advice<'v>(
@@ -206,8 +213,7 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         offset: usize,
         _to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<Cell, Error> {
-        self.columns.insert(Column::<Any>::from(column).into());
-        self.row_count = cmp::max(self.row_count, offset + 1);
+        self.record(Column::<Any>::from(column).into(), offset)?;
 
         Ok(Cell {
             region_index: self.region_index,
@@ -235,8 +241,7 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         advice: Column<Advice>,
         offset: usize,
     ) -> Result<(Cell, Value<F>), Error> {
-        self.columns.insert(Column::<Any>::from(advice).into());
-        self.row_count = cmp::max(self.row_count, offset + 1);
+        self.record(Column::<Any>::from(advice).into(), offset)?;
 
         Ok((
             Cell {
@@ -263,8 +268,7 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         offset: usize,
         _to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<Cell, Error> {
-        self.columns.insert(Column::<Any>::from(column).into());
-        self.row_count = cmp::max(self.row_count, offset + 1);
+        self.record(Column::<Any>::from(column).into(), offset)?;
 
         Ok(Cell {
             region_index: self.region_index,

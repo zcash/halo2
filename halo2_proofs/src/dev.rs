@@ -13,7 +13,7 @@ use crate::{
     circuit,
     plonk::{
         permutation, Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Error, Expression,
-        Fixed, FloorPlanner, Instance, Selector,
+        Fixed, FloorPlanner, Instance, Selector, TableCell, TableColumn,
     },
 };
 
@@ -315,6 +315,58 @@ impl<F: Field> InstanceValue<F> {
     }
 }
 
+impl<F: VartimeField> MockProver<F> {
+    fn write_fixed(
+        &mut self,
+        column: Column<Fixed>,
+        row: usize,
+        to: impl FnOnce() -> circuit::Value<Assigned<F>>,
+    ) -> Result<(), Error> {
+        if !self.usable_rows.contains(&row) {
+            return Err(Error::not_enough_rows_available(self.k));
+        }
+        let cell = self
+            .fixed
+            .get_mut(column.index())
+            .ok_or(Error::BoundsFailure)?;
+        if cell[row] != CellValue::Unassigned {
+            return Err(Error::FixedCellAlreadyAssigned {
+                column: column.index(),
+                row,
+            });
+        }
+        cell[row] = CellValue::Assigned(to().evaluate_vartime().assign()?);
+        if let Some(region) = self.current_region.as_mut() {
+            region.update_extent(column.into(), row);
+            region.cells.push((column.into(), row));
+        }
+        Ok(())
+    }
+
+    fn fill_fixed(
+        &mut self,
+        col: Column<Fixed>,
+        from_row: usize,
+        to: circuit::Value<Assigned<F>>,
+    ) -> Result<(), Error> {
+        if !self.usable_rows.contains(&from_row) {
+            return Err(Error::not_enough_rows_available(self.k));
+        }
+
+        let column = col.index();
+        let cells = self.fixed.get_mut(column).ok_or(Error::BoundsFailure)?;
+        let rows = from_row..self.usable_rows.end;
+        if let Some(row) = rows
+            .clone()
+            .find(|&row| cells[row] != CellValue::Unassigned)
+        {
+            return Err(Error::FixedCellAlreadyAssigned { column, row });
+        }
+        cells[rows].fill(CellValue::Assigned(to.evaluate_vartime().assign()?));
+        Ok(())
+    }
+}
+
 impl<F: VartimeField> Assignment<F> for MockProver<F> {
     fn enter_region<NR, N>(&mut self, name: N)
     where
@@ -344,6 +396,9 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
+        if !selector.is_valid(&self.cs.selectors) {
+            return Err(Error::InvalidQuery);
+        }
         // Track that this selector was enabled. We require that all selectors are enabled
         // inside some region (i.e. no floating selectors).
         self.current_region
@@ -420,23 +475,33 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         A: FnOnce() -> AR,
         AR: Into<String>,
     {
-        if !self.usable_rows.contains(&row) {
-            return Err(Error::not_enough_rows_available(self.k));
+        if TableColumn::is_table(column, &self.cs.table_columns) {
+            return Err(Error::InvalidQuery);
         }
+        self.write_fixed(column, row, || to().into_field())
+    }
 
-        if let Some(region) = self.current_region.as_mut() {
-            region.update_extent(column.into(), row);
-            region.cells.push((column.into(), row));
+    fn assign_table_cell(
+        &mut self,
+        _: &dyn Fn() -> String,
+        cell: TableCell,
+        to: &mut dyn FnMut() -> circuit::Value<Assigned<F>>,
+    ) -> Result<(), Error> {
+        if !cell.column.is_valid(&self.cs.table_columns) {
+            return Err(Error::InvalidQuery);
         }
+        self.write_fixed(cell.column.inner(), cell.row, to)
+    }
 
-        *self
-            .fixed
-            .get_mut(column.index())
-            .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? =
-            CellValue::Assigned(to().into_field().evaluate_vartime().assign()?);
-
-        Ok(())
+    fn fill_table_column(
+        &mut self,
+        start: TableCell,
+        to: circuit::Value<Assigned<F>>,
+    ) -> Result<(), Error> {
+        if !start.column.is_valid(&self.cs.table_columns) {
+            return Err(Error::InvalidQuery);
+        }
+        self.fill_fixed(start.column.inner(), start.row, to)
     }
 
     fn copy(
@@ -456,19 +521,14 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
 
     fn fill_from_row(
         &mut self,
-        col: Column<Fixed>,
+        column: Column<Fixed>,
         from_row: usize,
         to: circuit::Value<Assigned<F>>,
     ) -> Result<(), Error> {
-        if !self.usable_rows.contains(&from_row) {
-            return Err(Error::not_enough_rows_available(self.k));
+        if TableColumn::is_table(column, &self.cs.table_columns) {
+            return Err(Error::InvalidQuery);
         }
-
-        for row in self.usable_rows.clone().skip(from_row) {
-            self.assign_fixed(|| "", col, row, || to)?;
-        }
-
-        Ok(())
+        self.fill_fixed(column, from_row, to)
     }
 
     fn push_namespace<NR, N>(&mut self, _: N)
@@ -492,11 +552,11 @@ impl<F: VartimeField + Ord> MockProver<F> {
         circuit: &ConcreteCircuit,
         instance: Vec<Vec<F>>,
     ) -> Result<Self, Error> {
-        let n = 1 << k;
+        let n = 1usize.checked_shl(k).ok_or(Error::BoundsFailure)?;
 
         let mut cs = ConstraintSystem::default();
         let config = ConcreteCircuit::configure(&mut cs);
-        let cs = cs;
+        cs.validate_queries(cs.selectors.len())?;
 
         if n < cs.minimum_rows() {
             return Err(Error::not_enough_rows_available(k));
@@ -524,7 +584,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
         // Fixed columns contain no blinding factors.
         let fixed = vec![vec![CellValue::Unassigned; n]; cs.num_fixed_columns];
-        let selectors = vec![vec![false; n]; cs.num_selectors];
+        let selectors = vec![vec![false; n]; cs.selectors.len()];
         // Advice columns contain blinding factors.
         let blinding_factors = cs.blinding_factors();
         let usable_rows = n - (blinding_factors + 1);
