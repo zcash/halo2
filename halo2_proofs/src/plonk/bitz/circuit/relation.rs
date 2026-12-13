@@ -188,6 +188,21 @@ impl Poly {
         self.products.retain(|term| term.coefficient != Fp::ZERO);
     }
 
+    // Distribution treats the entire linear form as one factor.
+    fn term_count(&self) -> usize {
+        self.products.len()
+            + usize::from(!self.linear.is_empty())
+            + usize::from(self.constant != Fp::ZERO)
+    }
+
+    fn degree(&self) -> usize {
+        self.products
+            .iter()
+            .map(FactoredProduct::len)
+            .max()
+            .unwrap_or_else(|| usize::from(!self.linear.is_empty()))
+    }
+
     fn evaluate(&self, values: &[Fp]) -> Fp {
         let mut y = self.constant;
         for &(a, c) in &self.linear {
@@ -209,6 +224,9 @@ impl Poly {
             key.extend_from_slice(coefficient.to_repr().as_ref());
         }
         for term in &self.products {
+            // Materialized expressions can contain products of different
+            // degrees. Frame each product so its factors have a unique parse.
+            key.extend_from_slice(&term.len().to_le_bytes());
             for form in term.forms() {
                 key.extend_from_slice(&(form.len() as u32).to_le_bytes());
                 for (word, coefficient) in form {
@@ -391,6 +409,8 @@ struct Compiler {
     sources: Vec<Option<Var>>,
     views: BTreeMap<usize, Var>,
     materialized: BTreeMap<Vec<u8>, Var>,
+    // Public cells whose range checks are discharged by their slot widths.
+    packed_public: Vec<Cell>,
 }
 
 impl Relation {
@@ -420,16 +440,8 @@ impl Relation {
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
     ) -> Result<Self, &'static str> {
-        // Only the binary circuit constrains these cells, so each needs its own binding.
         let bound: BTreeSet<_> = binary.bindings.iter().map(|binding| binding.cell).collect();
-        if data
-            .binary_bound_cells
-            .iter()
-            .any(|cell| !bound.contains(cell))
-        {
-            return Err("a cell that requires a binary binding has none");
-        }
-        let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref())?;
+        let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref(), &bound)?;
         let bindings = binary
             .bindings
             .iter()
@@ -454,6 +466,7 @@ impl Relation {
             sources: vec![None; layout.widths.len()],
             views: BTreeMap::new(),
             materialized: BTreeMap::new(),
+            packed_public: Vec::new(),
             widths: layout.widths,
             relation: Self {
                 equations: Vec::new(),
@@ -481,6 +494,7 @@ impl Relation {
             // slot widths were inferred. Use the packed range checks only when
             // the stored width is already small enough. Keep public checks
             // explicit in the reduced layout so they bind to their instances.
+            // A packed range on a public cell still needs its bound slot.
             let range = gate.range().filter(|&(cell, mask)| {
                 let largest_root = mask.ilog2();
                 let width = u32::BITS - largest_root.leading_zeros();
@@ -510,11 +524,14 @@ impl Relation {
                     let poly = c.expression(gate)?;
                     c.emit(poly)?;
                 }
+            } else if let Some((cell, _)) = range {
+                c.pack_public(cell);
             }
         }
         for (lookup, table) in layout.lookups.into_iter().zip(tables) {
             c.lookup(lookup, table, separate_at.is_some())?;
         }
+        c.bind_packed_public()?;
         match separate_at.filter(|_| c.relation.binary.bits != 0) {
             Some(rows) => c.bind_separated_binary(bindings, rows)?,
             None => c.bind_binary(bindings)?,
@@ -525,11 +542,13 @@ impl Relation {
         c.relation
             .bit_products
             .sort_unstable_by_key(|p| (p.right, p.equation));
-        println!(
-            "layout active_rows={} materialized_fields={}",
-            layout.active,
-            c.materialized.len(),
-        );
+        if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
+            println!(
+                "layout active_rows={} materialized_fields={}",
+                layout.active,
+                c.materialized.len(),
+            );
+        }
         Ok(c.relation)
     }
 
@@ -538,9 +557,12 @@ impl Relation {
     }
 
     /// Check public-input dimensions and any declared lengths and value bounds.
+    /// As in Halo 2, public inputs occupy usable rows only.
     pub(crate) fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
         instance.len() == self.instance_columns
-            && instance.iter().all(|column| column.len() <= self.rows)
+            && instance
+                .iter()
+                .all(|column| column.len() <= self.usable_rows_end)
             && self
                 .instance_shape
                 .as_ref()
@@ -851,6 +873,24 @@ impl Compiler {
         Ok(Value::Var(var))
     }
 
+    /// A range check discharged by a slot's width emits no equation. Remember a
+    /// public cell, so that the check binds its instance value even when no
+    /// other constraint reads the cell.
+    fn pack_public(&mut self, cell: Cell) {
+        if cell as usize >= self.relation.advice_len {
+            self.packed_public.push(cell);
+        }
+    }
+
+    /// Give each remembered public cell its slot and instance equation. Doing
+    /// this after the gates and lookups keeps every slot they read in place.
+    fn bind_packed_public(&mut self) -> Result<(), &'static str> {
+        for cell in std::mem::take(&mut self.packed_public) {
+            self.read(Atom::Cell(cell))?;
+        }
+        Ok(())
+    }
+
     fn bit(&mut self, value: Value, index: usize) -> Value {
         match value {
             Value::Constant(value) => Value::Constant(Fp::from(u64::from(
@@ -893,8 +933,6 @@ impl Compiler {
     }
 
     fn multiply(&mut self, mut a: Poly, mut b: Poly) -> Result<Poly, &'static str> {
-        // A product of affine forms fits in one sumcheck term. Only
-        // materialize a nonlinear operand when necessary to cap the degree.
         a.normalize();
         b.normalize();
         if a.products.is_empty() && a.linear.is_empty() {
@@ -903,7 +941,17 @@ impl Compiler {
         if b.products.is_empty() && b.linear.is_empty() {
             return Ok(a.scale(b.constant));
         }
-        if !self.relation.factored {
+        // An indexed lookup enables factored gates throughout the circuit.
+        // Bound both the expansion of products of sums and the degree of
+        // single-term products. Each distinct degree d needs d terminal
+        // values in the factored sumcheck, all of which need masking.
+        // Splitting at degree eight bounds that cost to 2 + ... + 8 = 35.
+        const MAX_EXPANDED_TERMS: usize = 64;
+        const MAX_DEGREE: usize = 8;
+        if !self.relation.factored
+            || a.term_count().saturating_mul(b.term_count()) > MAX_EXPANDED_TERMS
+            || a.degree().saturating_add(b.degree()) > MAX_DEGREE
+        {
             for poly in [&mut a, &mut b] {
                 if !poly.products.is_empty() {
                     *poly = self.materialize(std::mem::take(poly))?;
@@ -1055,10 +1103,13 @@ impl Compiler {
                 let mut row = row.into_iter();
                 let expression = row.next().ok_or("missing range input")?;
                 if let Some(atom) = expression.atom() {
-                    if let Atom::Const(x) = atom {
-                        if u32::from(layout::bits(x)) > length.ilog2() {
-                            return Err("constant outside range table");
+                    match atom {
+                        Atom::Const(x) => {
+                            if u32::from(layout::bits(x)) > length.ilog2() {
+                                return Err("constant outside range table");
+                            }
                         }
+                        Atom::Cell(cell) => self.pack_public(cell),
                     }
                 } else {
                     let expression = self.expression(expression)?;
@@ -1136,7 +1187,18 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plonk::{keygen::assembly::Assembly, Assignment, ConstraintSystem};
+    use crate::{
+        plonk::{keygen::assembly::Assembly, Assignment, Column, ConstraintSystem, Fixed},
+        poly::Rotation,
+    };
+
+    fn assemble_on_usable_rows(cs: ConstraintSystem<Fp>, enabled: Column<Fixed>) -> Assembled<Fp> {
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly
+            .fill_from_row(enabled, 0, crate::circuit::Value::known(Fp::ONE.into()))
+            .unwrap();
+        assembly.finish(cs)
+    }
 
     fn binary_data(public: bool) -> Assembled<Fp> {
         let mut cs = ConstraintSystem::default();
@@ -1164,6 +1226,11 @@ mod tests {
     }
 
     fn satisfied(relation: &Relation, values: &[Fp], instance: &[&[Fp]]) -> bool {
+        failing(relation, values, instance).is_empty()
+    }
+
+    /// The equations that the values do not satisfy.
+    fn failing(relation: &Relation, values: &[Fp], instance: &[&[Fp]]) -> Vec<usize> {
         let mut equations = relation
             .equations
             .iter()
@@ -1188,7 +1255,9 @@ mod tests {
         for selection in &relation.selections {
             selection.evaluate(&mut equations, values);
         }
-        equations.iter().all(|&value| value == Fp::ZERO)
+        (0..equations.len())
+            .filter(|&equation| equations[equation] != Fp::ZERO)
+            .collect()
     }
 
     #[test]
@@ -1225,6 +1294,7 @@ mod tests {
                 widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
                 views: BTreeMap::new(),
                 materialized: BTreeMap::new(),
+                packed_public: Vec::new(),
                 relation,
             };
             let inputs = std::array::from_fn(|i| {
@@ -1254,6 +1324,73 @@ mod tests {
                 assert!(!accepts([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO]));
                 assert!(!accepts([Fp::from(2), Fp::ZERO, Fp::ZERO, Fp::ZERO]));
             }
+        }
+    }
+
+    #[test]
+    fn separated_remap_rejects_a_slot_that_alternates_between_regions() {
+        let mut builder = BinaryCircuit::builder();
+        for _ in 0..2 {
+            builder.input().unwrap();
+        }
+        let mut relation = Relation::compile(&binary_data(false), None).unwrap();
+        relation.binary = builder.build();
+        let mut compiler = Compiler {
+            sources: vec![None; relation.advice_len],
+            widths: vec![1; relation.advice_len],
+            views: BTreeMap::new(),
+            materialized: BTreeMap::new(),
+            packed_public: Vec::new(),
+            relation,
+        };
+        // Four one-bit cells occupy consecutive bits. Binding the second and
+        // fourth moves them behind the other two.
+        for cell in 0..4 {
+            compiler.read(Atom::Cell(cell)).unwrap();
+        }
+        // This view starts on the first cell and ends on the last. Its
+        // endpoints stay three addresses apart while the middle bits swap.
+        compiler.view(0, 4);
+        let bindings = vec![(0, 1, Atom::Cell(1)), (1, 1, Atom::Cell(3))];
+        assert_eq!(
+            compiler.bind_separated_binary(bindings, 128),
+            Err("binary split would break a packed slot")
+        );
+    }
+
+    #[test]
+    fn separated_binding_moves_cached_bit_views_with_their_cells() {
+        let width = Fp::NUM_BITS as usize;
+        let mut builder = BinaryCircuit::builder();
+        for _ in 0..2 * width {
+            builder.input().unwrap();
+        }
+        let mut relation = Relation::compile(&binary_data(false), None).unwrap();
+        relation.binary = builder.build();
+        let mut compiler = Compiler {
+            sources: vec![None; relation.advice_len],
+            widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
+            views: BTreeMap::new(),
+            materialized: BTreeMap::new(),
+            packed_public: Vec::new(),
+            relation,
+        };
+        // The canonical check of each full-width cell caches a view of each of its
+        // bits. Both cells then move behind the arithmetic bits of those checks,
+        // which puts the first where the second was.
+        let bindings = vec![(0, width, Atom::Cell(0)), (width, width, Atom::Cell(1))];
+        compiler.bind_separated_binary(bindings, 128).unwrap();
+        let first = compiler.sources[0].unwrap();
+        let start = compiler.relation.slots[first as usize].bit;
+        for i in 0..width {
+            let Value::Var(view) = compiler.bit(Value::Var(first), i) else {
+                unreachable!("a cell bit is a variable");
+            };
+            assert_eq!(
+                compiler.relation.slots[view as usize].bit,
+                start + i,
+                "bit {i}"
+            );
         }
     }
 
@@ -1321,22 +1458,260 @@ mod tests {
     }
 
     #[test]
-    fn rewritten_range_is_checked_with_full_width_advice() {
-        use crate::plonk::Expression;
-        use crate::poly::Rotation;
+    fn final_row_rotation_constrains_the_first_public_input() {
+        let mut cs = ConstraintSystem::default();
+        let public = cs.instance_column();
+        let advice = cs.advice_column();
+        cs.create_gate("next input is zero", |meta| {
+            [meta.query_instance(public, Rotation::next())]
+        });
+        // The zero-padded instance disables this gate on blinded advice rows.
+        cs.create_gate("input times advice", |meta| {
+            [meta.query_instance(public, Rotation::cur())
+                * meta.query_advice(advice, Rotation::cur())]
+        });
+        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let relation = Relation::compile(&data, None).unwrap();
+
+        // With zero advice, the only violation for input 1 is at row 15.
+        for value in [Fp::ZERO, Fp::ONE] {
+            let column = [value];
+            let instance = [&column[..]];
+            let accepts = relation
+                .witness_from_advice(&instance, &[], |_| Fp::ZERO)
+                .is_ok_and(|(_, values, _)| satisfied(&relation, &values, &instance));
+            assert_eq!(accepts, value == Fp::ZERO);
+        }
+    }
+
+    #[test]
+    fn rejects_a_gate_that_rotates_into_blinded_advice() {
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        let selector = cs.selector();
+        cs.create_gate("previous advice is zero", |meta| {
+            [meta.query_selector(selector) * meta.query_advice(advice, Rotation::prev())]
+        });
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly
+            .enable_selector(|| "first row", &selector, 0)
+            .unwrap();
+        let data = assembly.finish(cs);
+        assert!(matches!(
+            Relation::compile(&data, None),
+            Err("gate queries blinded advice")
+        ));
+    }
+
+    #[test]
+    fn lookup_rotations_only_read_usable_advice() {
+        const K: u32 = 4;
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        let public = cs.instance_column();
+        let selector = cs.complex_selector();
+        let left = cs.lookup_table_column();
+        let right = cs.lookup_table_column();
+        cs.lookup(|meta| {
+            let q = meta.query_selector(selector);
+            let p = meta.query_instance(public, Rotation::cur());
+            let prev = meta.query_advice(advice, Rotation::prev());
+            let next = meta.query_advice(advice, Rotation::next());
+            vec![(q.clone() * p * prev, left), (q * next, right)]
+        });
+
+        // At row 0 the first coordinate wraps into blinding. At the last
+        // usable row the second coordinate advances into blinding. Selecting
+        // row 1 leaves both boundary queries disabled.
+        let last = (1 << K) - cs.blinding_factors() - 2;
+        let blinded = Some("lookup queries blinded advice");
+        for (row, expected) in [(0, blinded), (last, blinded), (1, None)] {
+            let mut assembly = Assembly::new(K, &cs).unwrap();
+            assembly
+                .enable_selector(|| "lookup", &selector, row)
+                .unwrap();
+            let data = assembly.finish(cs.clone());
+            assert_eq!(Relation::compile(&data, None).err(), expected, "row {row}");
+        }
+    }
+
+    #[test]
+    fn public_zeros_disable_blinded_gate_and_lookup_queries() {
+        use crate::plonk::{
+            bitz::InstanceValue::{Signed, Unsigned},
+            VirtualCells,
+        };
+
+        for lookup in [false, true] {
+            let mut cs = ConstraintSystem::default();
+            let a = cs.advice_column();
+            let p = cs.instance_column();
+            let q = cs.complex_selector();
+            let input = |m: &mut VirtualCells<'_, Fp>| {
+                m.query_selector(q)
+                    * m.query_instance(p, Rotation::cur())
+                    * m.query_advice(a, Rotation::prev())
+            };
+            let error = if lookup {
+                let table = cs.lookup_table_column();
+                cs.lookup(|m| vec![(input(m), table)]);
+                "lookup queries blinded advice"
+            } else {
+                cs.create_gate("public switch", |m| [input(m)]);
+                "gate queries blinded advice"
+            };
+            let mut assembly = Assembly::new(4, &cs).unwrap();
+            assembly.enable_selector(|| "first row", &q, 0).unwrap();
+            let data = assembly.finish(cs);
+            for column in [vec![], vec![Unsigned(0)], vec![Signed(0)]] {
+                let shape = InstanceShape::new([column]);
+                assert!(Relation::compile(&data, Some(shape)).is_ok());
+            }
+            for shape in [None, Some(InstanceShape::new([[Unsigned(1)]]))] {
+                assert_eq!(Relation::compile(&data, shape).err(), Some(error));
+            }
+        }
+    }
+
+    #[test]
+    fn copied_public_zero_still_constrains_the_other_public_cell() {
+        use crate::plonk::bitz::InstanceValue::Unsigned;
 
         let mut cs = ConstraintSystem::default();
+        let a = cs.advice_column();
+        let p = cs.instance_column();
+        cs.enable_equality(a);
+        cs.enable_equality(p);
+        let q = cs.selector();
+        cs.create_gate("copied switch", |m| {
+            let switch = m.query_instance(p, Rotation::cur()) + m.query_advice(a, Rotation::cur());
+            [m.query_selector(q) * switch * m.query_advice(a, Rotation::prev())]
+        });
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly.enable_selector(|| "first row", &q, 0).unwrap();
+        assembly.copy(a.into(), 0, p.into(), 0).unwrap();
+        assembly.copy(a.into(), 0, p.into(), 1).unwrap();
+        let shape = InstanceShape::new([[Unsigned(1), Unsigned(0)]]);
+        let relation = Relation::compile(&assembly.finish(cs), Some(shape)).unwrap();
+        let valid = [Fp::ZERO, Fp::ZERO];
+        let invalid = [Fp::ONE, Fp::ZERO];
+        let (_, values, _) = relation
+            .witness_from_advice(&[&valid], &[], |_| Fp::ZERO)
+            .unwrap();
+        assert!(satisfied(&relation, &values, &[&valid]));
+        assert!(relation.accepts_instance(&[&invalid]));
+        assert!(!satisfied(&relation, &values, &[&invalid]));
+    }
+
+    #[test]
+    fn indexed_lookup_bounds_expansion_of_unrelated_gates() {
+        use crate::{circuit::Value, plonk::Expression};
+
+        let mut cs = ConstraintSystem::default();
+        let x = cs.advice_column();
+        let index = cs.advice_column();
+        let q = cs.complex_selector();
+        let table = cs.lookup_table_column();
+        cs.create_gate("power", |m| {
+            let base = m.query_advice(x, Rotation::cur()) + Expression::Constant(Fp::ONE);
+            [m.query_selector(q) * (1..16).fold(base.clone(), |acc, _| acc * base.clone())]
+        });
+        cs.create_gate("sum of powers", |m| {
+            // Each power has only one term, so the expansion budget alone
+            // would allow every degree from 2 through 16 into the opening.
+            let base = m.query_advice(x, Rotation::cur()) + m.query_advice(index, Rotation::cur());
+            let mut power = base.clone();
+            let mut sum = Expression::Constant(Fp::ZERO);
+            for _ in 2..=16 {
+                power = power * base.clone();
+                sum = sum + power.clone();
+            }
+            [m.query_selector(q) * sum]
+        });
+        cs.lookup_with_key(|m| {
+            let i = m.query_selector(q) * m.query_advice(index, Rotation::cur());
+            vec![
+                (i.clone(), table, true),
+                (i.clone(), table, false),
+                (i, table, false),
+            ]
+        });
+        let mut assembly = Assembly::new(11, &cs).unwrap();
+        assembly.enable_selector(|| "one row", &q, 0).unwrap();
+        for row in 0..1024 {
+            assembly
+                .assign_table_cell(
+                    &|| "index".to_owned(),
+                    crate::plonk::TableCell { column: table, row },
+                    &mut || Value::known(Fp::from(row as u64).into()),
+                )
+                .unwrap();
+        }
+        let data = assembly.finish(cs);
+        let relation =
+            Relation::compile_binary(&data, None, BinaryCircuit::default(), true, Some(1 << 16))
+                .unwrap();
+        assert!(relation.factored);
+        // Unbounded distribution emitted 32,767 products for the first gate.
+        assert!(relation.products.len() < 256);
+        assert!(relation.products.iter().all(|term| term.factors.len() <= 8));
+        let witness = |value, index| {
+            relation
+                .witness_from_advice(
+                    &[],
+                    &[],
+                    |cell| {
+                        if cell < data.rows {
+                            value
+                        } else {
+                            index
+                        }
+                    },
+                )
+                .unwrap()
+                .1
+        };
+        let mut valid = witness(-Fp::ONE, Fp::ONE);
+        assert!(satisfied(&relation, &valid, &[]));
+        // In each case exactly one gate fails and the index remains in range.
+        assert!(!satisfied(&relation, &witness(Fp::ZERO, Fp::ZERO), &[]));
+        assert!(!satisfied(&relation, &witness(-Fp::ONE, Fp::from(2)), &[]));
+
+        // Check the equation defining a materialized intermediate directly.
+        let intermediate = relation
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Evaluate(var, _)
+                    if relation.slots[*var as usize].width == Fp::NUM_BITS as usize =>
+                {
+                    Some(*var as usize)
+                }
+                _ => None,
+            })
+            .unwrap();
+        valid[intermediate] += Fp::ONE;
+        assert!(!satisfied(&relation, &valid, &[]));
+    }
+
+    #[test]
+    fn rewritten_range_is_checked_with_full_width_advice() {
+        use crate::plonk::Expression;
+
+        let mut cs = ConstraintSystem::default();
+        let enabled = cs.fixed_column();
         let left = cs.advice_column();
         let right = cs.advice_column();
         cs.create_gate("linear definition and range", |meta| {
+            let q = meta.query_fixed(enabled);
             let left = meta.query_advice(left, Rotation::cur());
             let right = meta.query_advice(right, Rotation::cur());
             [
-                left.clone() - right.clone(),
-                left * (Expression::Constant(Fp::ONE) - right),
+                q.clone() * (left.clone() - right.clone()),
+                q * left * (Expression::Constant(Fp::ONE) - right),
             ]
         });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let data = assemble_on_usable_rows(cs, enabled);
         let relation =
             Relation::compile_with_binary(&data, None, BinaryCircuit::default(), true).unwrap();
         let mut advice = vec![vec![Fp::ONE; data.rows]; 2];
@@ -1445,15 +1820,80 @@ mod tests {
     }
 
     #[test]
+    fn delegated_reads_need_bindings_before_linear_elimination() {
+        use crate::circuit::Value;
+
+        for lookup in [false, true] {
+            let mut cs = ConstraintSystem::default();
+            let advice = cs.advice_column();
+            let public = cs.instance_column();
+            let q = cs.complex_selector();
+            cs.require_binary_binding(advice);
+            if lookup {
+                let table = cs.lookup_table_column();
+                cs.lookup(|m| {
+                    vec![(
+                        m.query_selector(q) * m.query_advice(advice, Rotation::next()),
+                        table,
+                    )]
+                });
+            } else {
+                cs.create_gate("public equals delegated cell", |m| {
+                    [m.query_selector(q)
+                        * (m.query_advice(advice, Rotation::next())
+                            - m.query_instance(public, Rotation::cur()))]
+                });
+            }
+            let mut assembly = Assembly::new(4, &cs).unwrap();
+            assembly.enable_selector(|| "", &q, 0).unwrap();
+            // The enabled expression reads row 1. Disabled rows read other
+            // addresses, including blinded ones, and need no extra bindings.
+            for row in [0, 2] {
+                assembly
+                    .assign_advice(|| "", advice, row, Value::<Fp>::unknown)
+                    .unwrap();
+            }
+            let data = assembly.finish(cs);
+            for (eliminate, split) in [(false, None), (true, None), (true, Some(1 << 16))] {
+                let compile =
+                    |rows| Relation::compile_binary(&data, None, bind_rows(rows), eliminate, split);
+                assert_eq!(
+                    compile(&[0, 2]).err(),
+                    Some("a cell that requires a binary binding has none")
+                );
+                assert!(compile(&[0, 1, 2]).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_copy_endpoints_need_their_own_bindings() {
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        let fixed = cs.fixed_column();
+        cs.require_binary_binding(advice);
+        cs.enable_equality(advice);
+        cs.enable_equality(fixed);
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly.copy(advice.into(), 1, fixed.into(), 0).unwrap();
+        let data = assembly.finish(cs);
+        assert_eq!(
+            Relation::compile_with_binary(&data, None, bind_rows(&[]), true).err(),
+            Some("a cell that requires a binary binding has none")
+        );
+        assert!(Relation::compile_with_binary(&data, None, bind_rows(&[1]), true).is_ok());
+    }
+
+    #[test]
     fn binary_binding_widths_propagate_to_packed_preimages() {
         let mut cs = ConstraintSystem::default();
+        let enabled = cs.fixed_column();
         let columns = [cs.advice_column(), cs.advice_column(), cs.advice_column()];
         cs.create_gate("pack nibbles", |meta| {
-            let [lo, hi, word] =
-                columns.map(|column| meta.query_advice(column, crate::poly::Rotation::cur()));
-            vec![word - lo - hi * Fp::from(16)]
+            let [lo, hi, word] = columns.map(|column| meta.query_advice(column, Rotation::cur()));
+            vec![meta.query_fixed(enabled) * (word - lo - hi * Fp::from(16))]
         });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let data = assemble_on_usable_rows(cs, enabled);
         let mut builder = BinaryCircuit::builder();
         for column in 0..2 {
             let wires = (0..4).map(|_| builder.input().unwrap()).collect::<Vec<_>>();
@@ -1534,6 +1974,106 @@ mod tests {
             .collect::<Vec<_>>();
         let (_, values, _) = relation.witness_with_binary(&advice, &[], &inputs).unwrap();
         assert!(!satisfied(&relation, &values, &[]));
+    }
+
+    /// The separated layout compares the wires with the bits of the cell's own slot.
+    /// A prover can spell both as the value plus the modulus, so that every bit agrees
+    /// and only the canonical check on the cell rejects them.
+    #[test]
+    fn separated_full_width_binding_rejects_modulus_alias() {
+        let width = Fp::NUM_BITS as usize;
+        let data = binary_data(false);
+        let relation =
+            Relation::compile_binary(&data, None, bound_binary(width, (0, 0)), false, Some(128))
+                .unwrap();
+        let placement = relation.separated_binary.as_ref().unwrap();
+        let [binding] = placement.bindings.as_slice() else {
+            panic!("one binding");
+        };
+        let BoundBits::Cell(cell) = binding.bits else {
+            panic!("a binding to a cell");
+        };
+        let cell_var = relation
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Read(var, 0) => Some(*var),
+                _ => None,
+            })
+            .unwrap();
+        let limbs = |bytes: [u8; 32]| -> [u64; 4] {
+            std::array::from_fn(|i| u64::from_le_bytes(bytes[8 * i..][..8].try_into().unwrap()))
+        };
+        let mut modulus = (-Fp::ONE).to_repr();
+        modulus[0] += 1;
+        let modulus = limbs(modulus);
+
+        // The alias is a second 255-bit spelling for values below 2^255 - p, the
+        // largest of which spells as 255 ones.
+        let largest = Fp::from(2).pow([Fp::NUM_BITS.into()]) - Fp::ONE;
+        for value in [Fp::ZERO, Fp::from(5), largest] {
+            let mut alias = [0; 4];
+            let mut carry = 0;
+            for ((sum, value), modulus) in alias.iter_mut().zip(limbs(value.to_repr())).zip(modulus)
+            {
+                let total = u128::from(value) + u128::from(modulus) + carry;
+                *sum = total as u64;
+                carry = total >> 64;
+            }
+            assert!(carry == 0 && alias[3] >> 63 == 0);
+            let bits_of = |limbs: [u64; 4]| -> Vec<bool> {
+                (0..width)
+                    .map(|i| limbs[i / 64] >> (i % 64) & 1 != 0)
+                    .collect()
+            };
+            let mut advice = vec![vec![Fp::ZERO; data.rows]];
+            advice[0][0] = value;
+
+            let (_, values, _) = relation
+                .witness_with_binary(&advice, &[], &bits_of(limbs(value.to_repr())))
+                .unwrap();
+            assert!(satisfied(&relation, &values, &[]));
+
+            // Give the wires the alias, write the cell's slot as the alias too, and
+            // recompute every value that reads those bits.
+            let (mut packed, mut values, _) = relation
+                .witness_with_binary(&advice, &[], &bits_of(alias))
+                .unwrap();
+            for (word, limb) in cell.words().zip(alias) {
+                packed.write(word, limb).unwrap();
+            }
+            for step in &relation.steps {
+                match step {
+                    Step::Packed(var) => {
+                        values[*var as usize] = relation.slots[*var as usize].read(&packed);
+                    }
+                    Step::Evaluate(var, poly) => {
+                        let value = poly.evaluate(&values);
+                        values[*var as usize] = value;
+                        relation.slots[*var as usize]
+                            .write(&mut packed, value)
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            // The values are what the committed bits spell, the cell still holds
+            // its value, and every wire equals its bit of the cell.
+            assert!(relation
+                .slots
+                .iter()
+                .zip(&values)
+                .all(|(slot, &value)| slot.read(&packed) == value));
+            assert_eq!(values[cell_var as usize], value);
+            assert!((0..width).all(|i| {
+                packed.bit(placement.address(binding.start + i)) == packed.bit(cell.bit + i)
+            }));
+            // Only the last equation, the canonical check's final comparison, fails.
+            assert_eq!(
+                failing(&relation, &values, &[]),
+                [relation.equations.len() - 1]
+            );
+        }
     }
 
     fn table(kind: LookupKind, delta: u64) -> layout::Lookup {

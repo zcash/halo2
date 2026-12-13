@@ -10,7 +10,7 @@ use crate::{
     plonk::{
         keygen::assembly::{Assembled, Assembly},
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
-        FloorPlanner, Instance, Selector,
+        FloorPlanner, Instance, Selector, TableCell,
     },
 };
 
@@ -119,6 +119,23 @@ impl<V: FnMut(usize, &str, CellAddress)> Assignment<Fp> for CircuitAssignment<V>
         AR: Into<String>,
     {
         self.assembly.assign_fixed(annotation, column, row, to)
+    }
+
+    fn assign_table_cell(
+        &mut self,
+        annotation: &dyn Fn() -> String,
+        cell: TableCell,
+        to: &mut dyn FnMut() -> Value<Assigned<Fp>>,
+    ) -> Result<(), Error> {
+        self.assembly.assign_table_cell(annotation, cell, to)
+    }
+
+    fn fill_table_column(
+        &mut self,
+        start: TableCell,
+        to: Value<Assigned<Fp>>,
+    ) -> Result<(), Error> {
+        self.assembly.fill_table_column(start, to)
     }
 
     fn copy(

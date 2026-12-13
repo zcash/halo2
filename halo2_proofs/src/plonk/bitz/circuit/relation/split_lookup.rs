@@ -99,6 +99,26 @@ pub(in crate::plonk::bitz) fn monomial_coefficients<const N: usize>(
     }
 }
 
+/// Each subset product is a bit. A constant one is carried by the unit slot.
+fn selection_slots<const N: usize>(
+    subsets: &[Value],
+    unit: Var,
+) -> Result<[Option<Var>; N], &'static str> {
+    if subsets.len() != N {
+        return Err("wrong indexed lookup subset count");
+    }
+    let mut slots = [None; N];
+    for (slot, &subset) in slots.iter_mut().zip(subsets) {
+        *slot = match subset {
+            Value::Var(var) => Some(var),
+            Value::Constant(value) if value == Fp::ZERO => None,
+            Value::Constant(value) if value == Fp::ONE => Some(unit),
+            Value::Constant(_) => return Err("indexed lookup subset is not a bit"),
+        };
+    }
+    Ok(slots)
+}
+
 impl Compiler {
     pub(super) fn split_lookup(
         &mut self,
@@ -110,14 +130,6 @@ impl Compiler {
             return Ok(());
         }
         let unit = self.assign(Poly::value(Value::Constant(Fp::ONE)), 1)?;
-        let slot = |value| match value {
-            Value::Var(var) => Some(var),
-            Value::Constant(value) if value == Fp::ZERO => None,
-            Value::Constant(value) => {
-                debug_assert_eq!(value, Fp::ONE);
-                Some(unit)
-            }
-        };
         let offset = usize::from(matches!(kind, LookupKind::Tagged));
         let mut rows = Vec::with_capacity(inputs.len());
         let mut outputs = Vec::with_capacity(inputs.len());
@@ -127,9 +139,9 @@ impl Compiler {
             outputs.push([row[offset + 1], row[offset + 2]]);
             rows.push(SelectionRow {
                 equation: 0,
-                low: std::array::from_fn(|i| slot(low[i])),
-                middle: std::array::from_fn(|i| slot(middle[i])),
-                high: std::array::from_fn(|i| slot(high[i])),
+                low: selection_slots(&low, unit)?,
+                middle: selection_slots(&middle, unit)?,
+                high: selection_slots(&high, unit)?,
             });
         }
         // An even/odd pair shares every batching coordinate except the
@@ -218,8 +230,10 @@ impl Compiler {
                 (Value::Constant(c), value) | (value, Value::Constant(c)) => {
                     if c == Fp::ZERO {
                         Value::Constant(c)
-                    } else {
+                    } else if c == Fp::ONE {
                         value
+                    } else {
+                        return Err("indexed lookup bit is not Boolean");
                     }
                 }
                 (Value::Var(left), Value::Var(right)) if left == right => a,
@@ -228,8 +242,14 @@ impl Compiler {
                     let output = if let Some(&product) = products.get(&key) {
                         product
                     } else {
-                        debug_assert_eq!(self.relation.slots[left as usize].width, 1);
-                        debug_assert_eq!(self.relation.slots[right as usize].width, 1);
+                        // The product equation and its sumcheck weights
+                        // assume both operands are single committed bits.
+                        if [left, right]
+                            .iter()
+                            .any(|&operand| self.relation.slots[operand as usize].width != 1)
+                        {
+                            return Err("indexed lookup product operand is not a bit");
+                        }
                         let output = self.allocate(1);
                         self.relation.steps.push(Step::BitProduct {
                             output,
@@ -253,5 +273,26 @@ impl Compiler {
             subsets.push(product);
         }
         Ok(subsets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_slots_accept_only_bits() {
+        let unit = 7;
+        let subsets = [
+            Value::Var(3),
+            Value::Constant(Fp::ZERO),
+            Value::Constant(Fp::ONE),
+        ];
+        assert_eq!(
+            selection_slots::<3>(&subsets, unit),
+            Ok([Some(3), None, Some(unit)])
+        );
+        assert!(selection_slots::<2>(&subsets, unit).is_err());
+        assert!(selection_slots::<1>(&[Value::Constant(Fp::from(2))], unit).is_err());
     }
 }
