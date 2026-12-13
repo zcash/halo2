@@ -249,6 +249,7 @@ enum Step {
     Read(Var, Cell),
     Evaluate(Var, Poly),
     Packed(Var),
+    LookupCounts(usize),
     Select {
         inputs: Vec<Value>,
         table: Arc<[Vec<Fp>]>,
@@ -266,10 +267,79 @@ pub(crate) struct Product {
     pub(crate) factors: FactoredProduct,
 }
 
+/// The plain table contains (index, x, y). The tagged table contains
+/// (enabled, index, x, y) and has one all-zero disabled row.
+#[derive(Clone, Copy)]
+pub(in crate::plonk::bitz) enum LookupKind {
+    Plain,
+    Tagged,
+}
+
+impl LookupKind {
+    pub(in crate::plonk::bitz) fn columns(self) -> usize {
+        match self {
+            Self::Plain => 3,
+            Self::Tagged => 4,
+        }
+    }
+
+    fn row_index(self, row: &[Fp; 4]) -> Option<usize> {
+        match self {
+            Self::Plain => table_index(row[0]),
+            Self::Tagged if row[0] == Fp::ONE => table_index(row[1]).map(|index| index + 1),
+            Self::Tagged if *row == [Fp::ZERO; 4] => Some(0),
+            Self::Tagged => None,
+        }
+    }
+}
+
+pub(in crate::plonk::bitz) struct IndexedLookup {
+    pub(in crate::plonk::bitz) kind: LookupKind,
+    pub(in crate::plonk::bitz) table: Vec<[Fp; 4]>,
+    pub(in crate::plonk::bitz) inputs: Vec<[Value; 4]>,
+    pub(in crate::plonk::bitz) counts: Vec<Var>,
+}
+
+/// Recognize either complete ten-bit encoding with its exact declared key positions.
+/// Declarations select a candidate format; every table tuple is still validated.
+fn indexed_table(lookup: &layout::Lookup) -> Option<(LookupKind, Vec<[Fp; 4]>)> {
+    let kind = match (lookup.table.first()?.len(), lookup.key_positions.as_slice()) {
+        (3, [0]) => LookupKind::Plain,
+        (4, [0, 1]) => LookupKind::Tagged,
+        _ => return None,
+    };
+    let len = (1 << 10) + usize::from(matches!(kind, LookupKind::Tagged));
+    if lookup.table.len() != len {
+        return None;
+    }
+    let mut rows = vec![None; len];
+    for entry in &lookup.table {
+        if entry.len() != kind.columns() {
+            return None;
+        }
+        let mut row = [Fp::ZERO; 4];
+        row[..entry.len()].copy_from_slice(entry);
+        let index = kind.row_index(&row)?;
+        if rows.get_mut(index)?.replace(row).is_some() {
+            return None;
+        }
+    }
+    Some((kind, rows.into_iter().collect::<Option<_>>()?))
+}
+
+fn table_index(value: Fp) -> Option<usize> {
+    let bytes = value.to_repr();
+    bytes[2..]
+        .iter()
+        .all(|&byte| byte == 0)
+        .then(|| usize::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+}
+
 pub(crate) struct Relation {
     pub(crate) equations: Vec<Equation>,
     pub(crate) products: Vec<Product>,
     pub(crate) factored: bool,
+    pub(in crate::plonk::bitz) lookups: Vec<IndexedLookup>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) public: Vec<(usize, Cell)>,
     pub(crate) bits: usize,
@@ -295,6 +365,7 @@ impl Relation {
         instance_shape: Option<InstanceShape>,
     ) -> Result<Self, &'static str> {
         let layout = Layout::compile(data, instance_shape.as_ref())?;
+        let tables: Vec<_> = layout.lookups.iter().map(indexed_table).collect();
         let mut c = Compiler {
             sources: vec![None; layout.widths.len()],
             views: BTreeMap::new(),
@@ -303,7 +374,8 @@ impl Relation {
             relation: Self {
                 equations: Vec::new(),
                 products: Vec::new(),
-                factored: false,
+                factored: tables.iter().any(Option::is_some),
+                lookups: Vec::new(),
                 slots: Vec::new(),
                 public: Vec::new(),
                 bits: 0,
@@ -342,8 +414,8 @@ impl Relation {
                 }
             }
         }
-        for lookup in layout.lookups {
-            c.lookup(lookup)?;
+        for (lookup, table) in layout.lookups.into_iter().zip(tables) {
+            c.lookup(lookup, table)?;
         }
         if c.relation.factored {
             c.relation.products.sort_by_key(|term| term.factors.len());
@@ -403,6 +475,25 @@ impl Relation {
                 Step::Evaluate(var, poly) => (*var, poly.evaluate(&values)),
                 Step::Packed(var) => {
                     values[*var as usize] = self.slots[*var as usize].read(&packed);
+                    continue;
+                }
+                Step::LookupCounts(index) => {
+                    let lookup = &self.lookups[*index];
+                    let mut counts = vec![0u64; lookup.table.len()];
+                    for input in &lookup.inputs {
+                        let row = input.map(|value| value.evaluate(&values));
+                        let index = lookup.kind.row_index(&row).ok_or("invalid lookup index")?;
+                        if lookup.table.get(index) != Some(&row) {
+                            return Err("lookup fails");
+                        }
+                        counts[index] += 1;
+                    }
+                    for (&slot, count) in lookup.counts.iter().zip(counts) {
+                        let slot = slot as usize;
+                        let count = Fp::from(count);
+                        values[slot] = count;
+                        self.slots[slot].write(&mut packed, count)?;
+                    }
                     continue;
                 }
                 Step::Select {
@@ -621,8 +712,39 @@ impl Compiler {
             .collect()
     }
 
-    fn lookup(&mut self, lookup: layout::Lookup) -> Result<(), &'static str> {
+    fn lookup(
+        &mut self,
+        lookup: layout::Lookup,
+        indexed: Option<(LookupKind, Vec<[Fp; 4]>)>,
+    ) -> Result<(), &'static str> {
         let widths = lookup.column_widths();
+        if let Some((kind, table)) = indexed {
+            let inputs: Vec<[Value; 4]> = lookup
+                .inputs
+                .into_iter()
+                .map(|row| {
+                    if row.len() != kind.columns() {
+                        return Err("wrong indexed lookup arity");
+                    }
+                    let values = self.lookup_inputs(row, &widths)?;
+                    let mut fields = [Value::Constant(Fp::ZERO); 4];
+                    fields[..values.len()].copy_from_slice(&values);
+                    Ok(fields)
+                })
+                .collect::<Result<_, _>>()?;
+            let width = (usize::BITS - inputs.len().leading_zeros()) as usize;
+            let counts = (0..table.len()).map(|_| self.allocate(width)).collect();
+            self.relation
+                .steps
+                .push(Step::LookupCounts(self.relation.lookups.len()));
+            self.relation.lookups.push(IndexedLookup {
+                kind,
+                table,
+                inputs,
+                counts,
+            });
+            return Ok(());
+        }
         let table: Arc<[Vec<Fp>]> = lookup.table.into();
         let arity = widths.len();
         let length = table.len();
@@ -713,5 +835,117 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(kind: LookupKind, delta: u64) -> layout::Lookup {
+        let mut table: Vec<_> = (0..1024u64)
+            .rev()
+            .map(|index| {
+                let mut row = vec![
+                    Fp::from(index),
+                    Fp::from(index + delta),
+                    Fp::from(index * index + delta),
+                ];
+                if matches!(kind, LookupKind::Tagged) {
+                    row.insert(0, Fp::ONE);
+                }
+                row
+            })
+            .collect();
+        if matches!(kind, LookupKind::Tagged) {
+            table.push(vec![Fp::ZERO; 4]);
+        }
+        layout::Lookup {
+            table,
+            key_positions: match kind {
+                LookupKind::Plain => vec![0],
+                LookupKind::Tagged => vec![0, 1],
+            },
+            inputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recognizes_both_indexed_encodings_without_table_order() {
+        for kind in [LookupKind::Plain, LookupKind::Tagged] {
+            let lookup = table(kind, 17);
+            let (detected, rows) = indexed_table(&lookup).unwrap();
+            assert_eq!(detected.columns(), kind.columns());
+            assert_eq!(rows.len(), lookup.table.len());
+            for (index, row) in rows.iter().enumerate() {
+                assert_eq!(detected.row_index(row), Some(index));
+                assert!(lookup
+                    .table
+                    .iter()
+                    .any(|entry| entry == &row[..kind.columns()]));
+            }
+        }
+    }
+
+    #[test]
+    fn requires_the_exact_declared_key_positions() {
+        for kind in [LookupKind::Plain, LookupKind::Tagged] {
+            let lookup = table(kind, 17);
+            for positions in [
+                vec![],
+                vec![0],
+                vec![1],
+                vec![2],
+                vec![0, 1],
+                vec![0, 2],
+                vec![1, 2],
+                vec![0, 1, 2],
+                vec![1, 0],
+                vec![0, 0],
+                vec![4],
+            ] {
+                if positions == lookup.key_positions {
+                    continue;
+                }
+                let mut candidate = table(kind, 17);
+                candidate.key_positions = positions;
+                assert!(indexed_table(&candidate).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_or_ambiguous_indexed_encodings() {
+        assert!(indexed_table(&layout::Lookup {
+            table: Vec::new(),
+            key_positions: vec![0],
+            inputs: Vec::new(),
+        })
+        .is_none());
+        for kind in [LookupKind::Plain, LookupKind::Tagged] {
+            let mut lookup = table(kind, 17);
+            lookup.table.pop();
+            assert!(indexed_table(&lookup).is_none());
+            let mut lookup = table(kind, 17);
+            lookup.table.push(lookup.table[0].clone());
+            assert!(indexed_table(&lookup).is_none());
+            let mut lookup = table(kind, 17);
+            lookup.table[1].pop();
+            assert!(indexed_table(&lookup).is_none());
+            let column = usize::from(matches!(kind, LookupKind::Tagged));
+            for index in [Fp::ZERO, Fp::from(1024), Fp::from(65536), -Fp::ONE] {
+                let mut lookup = table(kind, 17);
+                lookup.table[0][column] = index;
+                assert!(indexed_table(&lookup).is_none());
+            }
+        }
+        for column in 0..4 {
+            let mut lookup = table(LookupKind::Tagged, 17);
+            lookup.table.last_mut().unwrap()[column] = Fp::ONE;
+            assert!(indexed_table(&lookup).is_none());
+        }
+        let mut lookup = table(LookupKind::Tagged, 17);
+        lookup.table[0][0] = Fp::from(2);
+        assert!(indexed_table(&lookup).is_none());
     }
 }
