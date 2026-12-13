@@ -151,6 +151,38 @@ impl Policy {
         views
     }
 
+    pub(in crate::plonk::hinoki) fn accepts_proof_len(&self, len: usize) -> bool {
+        // The binding samples are in the proof header. Each fold sends a
+        // fold and a batch nonce, each level a batch and a query nonce.
+        // Each transition to a new level sends its root.
+        let fields = self.view_count() - BINDING_SAMPLES;
+        let levels = self.levels.len();
+        let folds = self.packed_log - self.final_log();
+        let fixed = fields * size_of::<F>()
+            + 2 * (folds + levels) * size_of::<u64>()
+            + (levels - 1) * size_of::<Hash>();
+        let Some(hashes) = len.checked_sub(fixed) else {
+            return false;
+        };
+        if !hashes.is_multiple_of(size_of::<Hash>()) {
+            return false;
+        }
+
+        // Each queried row carries a salt. Only the multiproof sibling
+        // count depends on the transcript and is checked exactly in verify.
+        let mut min = 0;
+        let mut max = 0;
+        let mut log = self.packed_log;
+        for (level, geometry) in self.levels.iter().enumerate() {
+            let security = self.security(&self.params(level, log), level);
+            let (lo, hi) = commitment::sibling_bounds(security.queries, security.positions);
+            min += security.queries + lo;
+            max += security.queries + hi;
+            log -= geometry.lanes_log;
+        }
+        (min..=max).contains(&(hashes / size_of::<Hash>()))
+    }
+
     fn mask_layout(&self) -> compact_mask::Layout {
         compact_mask::Layout {
             words: 1 << self.packed_log,
@@ -852,6 +884,16 @@ mod tests {
         let first = smaller.security(&smaller.initial_params(), 0);
         let second = smaller.security(&smaller.params(1, 11), 1);
         assert_eq!((first.queries, second.queries), (37, 28));
+        // The opening carries 1,134 fields, 18 nonces, one new root and
+        // 65 salts. The two trees need 15..=434 and 12..=312 siblings.
+        let fixed = 1_134 * 16 + 18 * 8 + (1 + 65) * 32;
+        let min = fixed + (15 + 12) * 32;
+        let max = fixed + (434 + 312) * 32;
+        assert!(smaller.accepts_proof_len(min));
+        assert!(smaller.accepts_proof_len(max));
+        for bad_len in [min - 32, min + 1, max - 1, max + 32] {
+            assert!(!smaller.accepts_proof_len(bad_len));
+        }
         assert_eq!((first.list, second.list), (4780, 430));
         assert_eq!((first.fold_work, second.fold_work), (17, 16));
         assert_eq!((first.batch_work, second.batch_work), (13, 9));

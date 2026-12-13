@@ -14,7 +14,7 @@ use ff::{Field, FromUniformBytes, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
 use self::{
-    integer_folds::{integer_folds_prefix, row_claim, row_images, Powers},
+    integer_folds::{integer_folds_prefix, row_claim, row_images, Powers, POWERS},
     prime_fingerprints::Canonical,
 };
 use super::{
@@ -110,6 +110,12 @@ impl Layout {
 
     fn fold_bits(self) -> usize {
         u64::BITS as usize + self.shape.log_rows()
+    }
+
+    pub(super) fn integer_bytes(self) -> usize {
+        // One masked fold per active column and coordinate, a Pallas
+        // quotient, and one quotient per congruence.
+        self.folds() * self.fold_bits().div_ceil(8) + (1 + CONGRUENCES) * QUOTIENT_BYTES
     }
 
     pub(in crate::plonk::hinoki) fn column_start(self) -> usize {
@@ -463,7 +469,7 @@ pub(super) fn reduce(
 ) -> Option<SumClaimGf> {
     let timing = prover.is_some() && std::env::var_os("HALO2_BITZ_OPENING_TIMINGS").is_some();
     let start = Instant::now();
-    let powers = Powers::new();
+    let powers = &*POWERS;
     let shape = layout.shape;
     let columns = shape.columns();
     let active_columns = layout.active_columns;
@@ -489,7 +495,7 @@ pub(super) fn reduce(
             .map(|j| {
                 let exponent = 1u128 << j;
                 let image = if (masked >> j) & 1 == 0 {
-                    negative_image(&powers, exponent)
+                    negative_image(powers, exponent)
                 } else {
                     powers.at(exponent)
                 };
@@ -502,7 +508,7 @@ pub(super) fn reduce(
         });
     }
     let folded = Instant::now();
-    let mut checks = fingerprint_bridge(exchange, layout, &powers, claim, padded)?;
+    let mut checks = fingerprint_bridge(exchange, layout, powers, claim, padded)?;
     let equation = fp64_equation(layout, claim, &announced);
     for (i, (terms, target)) in equation
         .terms
@@ -513,7 +519,7 @@ pub(super) fn reduce(
         let start = layout.quotient_start() + 64 * (1 + prime_fingerprints::COUNT + i);
         checks.push(congruence(
             exchange,
-            &powers,
+            powers,
             terms,
             target as u64,
             MODULUS,
@@ -538,7 +544,7 @@ pub(super) fn reduce(
         trees.push(Tree { lane, factors });
     }
     let prepared = Instant::now();
-    let images = row_images(&powers, claim.rows);
+    let images = row_images(powers, claim.rows);
     let point = exchange.challenge(shape.columns_log + FOLD_LOG)?;
     let root = equality_table(&point)
         .into_iter()
@@ -628,7 +634,6 @@ mod tests {
         witness.words[0] = 3;
         let pad_address = 64;
         witness.words[1] = 0x55;
-        let powers = Powers::new();
         let terms = [(0, MODULUS - 9), (1, 12)];
         let mut exchange = Exchange {
             transcript: Blake3Transcript::with_domain("test private congruence"),
@@ -637,7 +642,7 @@ mod tests {
         };
         let factors = congruence(
             &mut exchange,
-            &powers,
+            &POWERS,
             &terms,
             3,
             MODULUS,

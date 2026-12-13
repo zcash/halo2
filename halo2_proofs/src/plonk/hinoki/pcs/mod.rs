@@ -139,6 +139,30 @@ impl BinaryMasks {
         self.witness_words + self.affine_words() + 2 * self.rounds + ring_switch::MASK_WORDS
     }
 
+    /// Length of the BitZ reduction and of the opening prefix before BEEP.
+    pub(super) fn proof_lengths(
+        self,
+        layout: bitz::Layout,
+        binary_gates: usize,
+        compact_work: bool,
+    ) -> (usize, usize) {
+        let work_bytes = if compact_work {
+            size_of::<u16>()
+        } else {
+            size_of::<u64>()
+        };
+        // The root challenge always has coordinates. The binary gate
+        // challenge has coordinates only when batching multiple gates.
+        let reduction = layout.integer_bytes() + work_bytes + self.gkr.proof_len(work_bytes);
+        let binary = self.circuit.map_or(0, |circuit| {
+            usize::from(binary_gates > 1) * work_bytes + circuit.proof_len(work_bytes)
+        });
+        (
+            reduction,
+            binary + ring_switch::proof_len(self.rounds, work_bytes),
+        )
+    }
+
     fn gkr_words(self) -> usize {
         self.gkr.words()
     }

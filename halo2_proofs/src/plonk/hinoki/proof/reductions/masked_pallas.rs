@@ -23,6 +23,7 @@ const SACRIFICE_WORDS: usize = 2 * TRIPLE_WORDS;
 pub(in crate::plonk::hinoki) struct Layout {
     messages: usize,
     products: usize,
+    gate_rounds: usize,
 }
 
 impl Layout {
@@ -35,7 +36,11 @@ impl Layout {
             messages += fields;
             products += checks;
         }
-        Self { messages, products }
+        Self {
+            messages,
+            products,
+            gate_rounds: gates.rounds,
+        }
     }
 
     fn batch_products(self) -> bool {
@@ -54,6 +59,20 @@ impl Layout {
 
     fn product_start(self, index: usize) -> usize {
         self.messages + self.product_stride() * index
+    }
+
+    pub(in crate::plonk::hinoki::proof) fn proof_len(self) -> usize {
+        // Each product sends two masked operands. Individual sacrifices
+        // send two differences each. Batching sends two fields per round
+        // and ends with one masked product and its sacrifice.
+        let checks = if self.batch_products() {
+            2 * arity(self.products) + 4
+        } else {
+            2 * self.products
+        };
+        let fields = self.messages + 2 * self.products + checks;
+        // The gate rounds, projection and final batch each grind once.
+        fields * size_of::<<Fp as PrimeField>::Repr>() + (self.gate_rounds + 2) * size_of::<u64>()
     }
 
     pub(in crate::plonk::hinoki) fn words(self) -> usize {
@@ -440,7 +459,11 @@ pub(super) fn lookup_matches_witness(
     values: &[Fp],
 ) -> bool {
     let (messages, products) = indexed_lookup::masked_counts(lookup);
-    let layout = Layout { messages, products };
+    let layout = Layout {
+        messages,
+        products,
+        gate_rounds: 0,
+    };
     let mut pads = (0..layout.words())
         .map(|i| Fp::from(i as u64 + 1))
         .collect::<Vec<_>>();
@@ -495,6 +518,7 @@ mod tests {
         let layout = Layout {
             messages: 0,
             products: 7,
+            gate_rounds: 0,
         };
         let mut pads: Vec<_> = (1..=layout.words())
             .map(|i| Fp::from((i * 43) as u64))

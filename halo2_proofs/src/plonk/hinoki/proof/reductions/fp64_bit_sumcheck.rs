@@ -269,6 +269,11 @@ fn combine_columns(columns: &[u64; COLUMNS], mixes: &[Fq2; COLUMNS]) -> Fq2 {
 }
 
 impl Proof {
+    pub(in crate::plonk::hinoki::proof) fn encoded_len(log_bits: usize) -> usize {
+        let round = 2 * size_of::<<Fq2 as SumcheckField>::Bytes>() + size_of::<u64>();
+        size_of::<[u64; COLUMNS]>() + log_bits * round
+    }
+
     pub(in crate::plonk::hinoki::proof) fn write(&self, out: &mut Vec<u8>) {
         for &column in &self.columns {
             out.extend_from_slice(&column.to_le_bytes());
@@ -276,18 +281,13 @@ impl Proof {
         write_rounds(out, &self.rounds);
     }
 
-    pub(in crate::plonk::hinoki::proof) fn read(
-        input: &mut &[u8],
-        log_bits: usize,
-    ) -> Option<Self> {
+    pub(in crate::plonk::hinoki::proof) fn read(mut input: &[u8], log_bits: usize) -> Option<Self> {
         let mut columns = [0; COLUMNS];
         for column in &mut columns {
-            *column = u64::from_le_bytes(take(input)?);
+            *column = u64::from_le_bytes(take(&mut input)?);
         }
-        Some(Self {
-            columns,
-            rounds: read_rounds(input, log_bits)?,
-        })
+        let rounds = read_rounds(&mut input, log_bits)?;
+        input.is_empty().then_some(Self { columns, rounds })
     }
 }
 
