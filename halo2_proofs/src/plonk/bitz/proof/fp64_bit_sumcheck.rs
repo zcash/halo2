@@ -4,19 +4,18 @@
 //! batches the resulting bounded integer column identities in Fq² after
 //! receiving the XOR-masked column sums.
 
-pub(super) use super::super::sumcheck::eq_table;
-
 use ff::PrimeField;
 use pasta_curves::pallas::Base as Fp;
 
-use super::super::{
+use super::{
     bit_sumcheck::BitChunks,
-    codec::{read_rounds, take, write_rounds},
-    sumcheck::{eval_round, replay, Round, SumcheckField},
+    proof_encoding::{read_rounds, take, write_rounds},
+    sumcheck::{eq_table, eval_round, replay, Round, SumcheckField},
 };
 use crate::plonk::bitz::{
     circuit::relation::{Packed, Relation, WordShape},
-    fp64::{field::Fq2, COLUMNS, LIMBS, LIMB_BITS},
+    fp64_field::Fq2,
+    pcs::fp64_opening::{COLUMNS, LIMBS, LIMB_BITS},
     transcript::Blake3Transcript,
 };
 

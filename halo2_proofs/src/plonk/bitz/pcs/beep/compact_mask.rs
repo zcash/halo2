@@ -5,7 +5,7 @@
 //! the opening. The lane rule covers the tested Boolean fold schedules.
 //! Joint hiding for the full Fiat–Shamir transcript remains an open argument.
 
-use super::{masking, Hash, F};
+use super::{witness_masking, Hash, F};
 
 pub(super) const PAD_WORDS: usize = 2048;
 
@@ -56,7 +56,7 @@ impl Layout {
         if unused.iter().any(|&word| word != F::ZERO) {
             return None;
         }
-        let mut message = masking::fields(PAD_WORDS)?;
+        let mut message = witness_masking::fields(PAD_WORDS)?;
         message.resize(self.words, F::ZERO);
         let start = self.words - self.active;
         self.visit(seed, |pos, pad, scale| {

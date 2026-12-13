@@ -550,9 +550,6 @@ fn fold(pairs: &mut Vec<[Fraction; 2]>, at: Fp) {
 }
 
 #[cfg(test)]
-mod circuit_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::plonk::bitz::circuit::relation::LookupKind;
