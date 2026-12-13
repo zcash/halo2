@@ -103,6 +103,9 @@ jobs:
         # the backend also has to build and pass without `multicore`.
         threads: [multicore, single]
         include:
+          # `halo2_gadgets` depends on `halo2_proofs` without default features.
+          - threads: multicore
+            gadget_features: ",halo2_proofs/multicore"
           - threads: single
             name_suffix: " without multicore"
             extra_flags: --no-default-features
@@ -127,6 +130,17 @@ jobs:
           --features unstable-hinoki
           --lib
           plonk::hinoki
+      - name: Run gadget tests
+        run: >
+          cargo test
+          --verbose
+          --release
+          --package halo2_gadgets
+          --features unstable-hinoki${{ matrix.gadget_features }}
+          --lib
+          --
+          blake2b
+          blake3
 
   build:
     name: Build target ${{ matrix.target }}
