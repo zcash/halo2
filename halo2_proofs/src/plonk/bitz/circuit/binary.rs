@@ -72,6 +72,11 @@ impl BinaryWire {
         }
     }
 
+    /// Return the bit value if the affine expression is constant.
+    pub fn constant_value(&self) -> Option<bool> {
+        self.value.slots.is_empty().then_some(self.value.constant)
+    }
+
     /// XOR two affine expressions without allocating a gate.
     pub fn xor(self, rhs: &Self) -> Result<Self, &'static str> {
         if let (Some(left), Some(right)) = (&self.owner, &rhs.owner) {
@@ -110,7 +115,7 @@ pub(crate) struct Binding {
 #[derive(Clone, Debug, Default)]
 pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
-    pub(crate) products: Vec<usize>,
+    pub(crate) products: Vec<u32>,
     offsets: Vec<u32>,
     wide_spans: Vec<Range<usize>>,
     pub(crate) bits: usize,
@@ -232,6 +237,7 @@ pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
     owner: Arc<()>,
     shared_forms: HashMap<u64, Range<usize>>,
+    fold_constants: bool,
 }
 
 impl BinaryCircuitBuilder {
@@ -240,12 +246,25 @@ impl BinaryCircuitBuilder {
         Self::default()
     }
 
-    fn store_affine(&mut self, mut expression: AffineBuilder) -> Affine {
+    /// Enable constant folding in participating hash gadgets.
+    ///
+    /// This can change the allocated wire layout and the resulting circuit digest.
+    pub fn with_constant_folding(mut self) -> Self {
+        self.fold_constants = true;
+        self
+    }
+
+    /// Whether participating hash gadgets should fold constant inputs.
+    pub fn folds_constants(&self) -> bool {
+        self.fold_constants
+    }
+
+    fn store_affine(&mut self, mut expression: AffineBuilder) -> Result<Affine, &'static str> {
         let Some(base) = expression.slots.iter().copied().min() else {
-            return Affine {
-                span: Span::new(0..0, expression.constant, &mut self.circuit.wide_spans),
+            return Ok(Affine {
+                span: Span::new(0..0, expression.constant, &mut self.circuit.wide_spans)?,
                 base: 0,
-            };
+            });
         };
         for slot in &mut expression.slots {
             *slot -= base;
@@ -266,10 +285,10 @@ impl BinaryCircuitBuilder {
                 .or_insert(range.clone());
             range
         });
-        Affine {
-            span: Span::new(range, expression.constant, &mut self.circuit.wide_spans),
+        Ok(Affine {
+            span: Span::new(range, expression.constant, &mut self.circuit.wide_spans)?,
             base,
-        }
+        })
     }
 
     /// Number of slots allocated so far.
@@ -277,7 +296,8 @@ impl BinaryCircuitBuilder {
         self.circuit.bits
     }
 
-    fn validate(&self, wire: &BinaryWire) -> Result<(), &'static str> {
+    /// Check that a wire belongs to this builder or is a shared constant.
+    pub fn validate(&self, wire: &BinaryWire) -> Result<(), &'static str> {
         if let Some(owner) = &wire.owner {
             if !Arc::ptr_eq(owner, &self.owner) {
                 return Err("binary wire belongs to another builder");
@@ -367,12 +387,17 @@ impl BinaryCircuitBuilder {
                 product = None;
             }
         }
+        let linear = self.store_affine(linear)?;
+        let product = product
+            .map(|[left, right]| -> Result<_, &'static str> {
+                Ok([self.store_affine(left)?, self.store_affine(right)?])
+            })
+            .transpose()?;
         let output = self.slot()?;
         if product.is_some() {
-            self.circuit.products.push(self.circuit.gates.len());
+            // Each gate allocates a slot, so its index also fits u32.
+            self.circuit.products.push(self.circuit.gates.len() as u32);
         }
-        let linear = self.store_affine(linear);
-        let product = product.map(|operands| operands.map(|form| self.store_affine(form)));
         self.circuit.gates.push(Gate {
             output,
             linear,

@@ -8,12 +8,16 @@
 
 use rand::{rngs::SysRng, TryRng};
 
-use super::{Hash, NovelBasis, F};
+use super::{NovelBasis, F};
 
-fn random_stream() -> Option<blake3::OutputReader> {
+pub(super) fn random_seed() -> Option<[u8; 32]> {
     let mut seed = [0; 32];
     SysRng.try_fill_bytes(&mut seed).ok()?;
-    Some(blake3::Hasher::new_keyed(&seed).finalize_xof())
+    Some(seed)
+}
+
+fn random_stream() -> Option<blake3::OutputReader> {
+    Some(blake3::Hasher::new_keyed(&random_seed()?).finalize_xof())
 }
 
 fn random_field(stream: &mut blake3::OutputReader) -> F {
@@ -55,19 +59,6 @@ pub(super) fn extend_weights(weights: &[F], active: usize, half: usize) -> Vec<F
         pair[0] = weight;
     }
     extended
-}
-
-pub(super) fn salts(rows: usize) -> Option<Vec<Hash>> {
-    let mut stream = random_stream()?;
-    Some(
-        (0..rows)
-            .map(|_| {
-                let mut salt = [0; size_of::<Hash>()];
-                stream.fill(&mut salt);
-                salt
-            })
-            .collect(),
-    )
 }
 
 /// Evaluate sum_l z^l P_l(z^lanes), where P_l is the code's lane polynomial.
