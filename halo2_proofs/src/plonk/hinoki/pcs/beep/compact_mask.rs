@@ -4,6 +4,11 @@
 //! the same pad, so assigning a matching coefficient at the anchor preserves
 //! the opening. The lane rule covers the tested Boolean fold schedules.
 //! Joint hiding for the full Fiat–Shamir transcript remains an open argument.
+//!
+//! The mixer covers whole final-fold blocks. The final message sends one
+//! combination of each block, and the row at the zero point opens the first
+//! pad of every lane. A data word alone in its block would rest on a single
+//! pad, so the words below the first data word in its block are mixed too.
 
 use super::{witness_masking, Hash, F};
 
@@ -17,9 +22,11 @@ pub(super) struct Layout {
 
 impl Layout {
     /// Select distinct pads within each lane and exclude pads in that lane.
+    /// Mixing starts at the block boundary at or below the first data word.
     fn visit(&self, seed: &Hash, mut mix: impl FnMut(usize, usize, F)) -> Option<()> {
         let start = self.words.checked_sub(self.active)?;
-        if start < PAD_WORDS {
+        let first_block = start - start % self.final_lanes;
+        if first_block < PAD_WORDS {
             return None;
         }
         let mut hash = blake3::Hasher::new_derive_key("Halo2 BEEP compact mixer v1");
@@ -29,8 +36,7 @@ impl Layout {
         for lane in 0..self.final_lanes {
             available.clear();
             available.extend((0..PAD_WORDS).filter(|i| i % self.final_lanes != lane));
-            let first =
-                start + (lane + self.final_lanes - start % self.final_lanes) % self.final_lanes;
+            let first = first_block + lane;
             for (i, pos) in (first..self.words).step_by(self.final_lanes).enumerate() {
                 let remaining = available.len().checked_sub(i).filter(|&n| n > 0)?;
                 let mut bytes = [0; 8];
@@ -60,7 +66,9 @@ impl Layout {
         message.resize(self.words, F::ZERO);
         let start = self.words - self.active;
         self.visit(seed, |pos, pad, scale| {
-            message[pos] = data[pos - start] + scale * message[pad];
+            // Words below `start` complete a block and hold no data.
+            let word = pos.checked_sub(start).map_or(F::ZERO, |i| data[i]);
+            message[pos] = word + scale * message[pad];
         })?;
         Some(message)
     }
@@ -74,7 +82,9 @@ impl Layout {
         let mut result = vec![F::ZERO; self.words];
         result[start..].copy_from_slice(weights);
         self.visit(seed, |pos, pad, scale| {
-            result[pad] += scale * weights[pos - start]
+            if let Some(i) = pos.checked_sub(start) {
+                result[pad] += scale * weights[i];
+            }
         })?;
         Some(result)
     }
@@ -110,6 +120,53 @@ mod tests {
             .collect();
         let message = layout.mask(&values, &seed).unwrap();
         let physical = layout.extend_weights(&weights, &seed).unwrap();
+        assert_eq!(dot(&physical, &message), dot(&weights, &values));
+    }
+
+    #[test]
+    fn mixes_every_word_of_the_first_occupied_block() {
+        // The first data word is the last word of its block.
+        let layout = Layout {
+            active: 5761,
+            words: 8192,
+            final_lanes: 128,
+        };
+        let start = layout.words - layout.active;
+        let first_block = start - start % layout.final_lanes;
+        assert_eq!(start, first_block + layout.final_lanes - 1);
+        assert!(first_block > PAD_WORDS);
+
+        let seed = [7; 32];
+        let mut mixed = vec![false; layout.words];
+        layout
+            .visit(&seed, |pos, _, _| {
+                assert!(!std::mem::replace(&mut mixed[pos], true));
+            })
+            .unwrap();
+        for (pos, &mixed) in mixed.iter().enumerate() {
+            assert_eq!(mixed, pos >= first_block);
+        }
+
+        let values: Vec<_> = (0..layout.active)
+            .map(|i| F::from_bits(5 + 77 * i as u128))
+            .collect();
+        let weights: Vec<_> = (0..layout.active)
+            .map(|i| F::from_bits(9 + 31 * i as u128))
+            .collect();
+        let message = layout.mask(&values, &seed).unwrap();
+        let physical = layout.extend_weights(&weights, &seed).unwrap();
+        // The added words hold a scaled pad and carry no opening weight.
+        layout
+            .visit(&seed, |pos, pad, scale| {
+                if pos < start {
+                    assert_eq!(message[pos], scale * message[pad]);
+                    assert_eq!(physical[pos], F::ZERO);
+                }
+            })
+            .unwrap();
+        assert!(message[PAD_WORDS..first_block]
+            .iter()
+            .all(|&word| word == F::ZERO));
         assert_eq!(dot(&physical, &message), dot(&weights, &values));
     }
 }
