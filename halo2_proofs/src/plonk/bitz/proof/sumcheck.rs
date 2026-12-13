@@ -183,7 +183,11 @@ pub(super) fn dot_round<S: SumcheckField>(left: &[S], right: &[S]) -> [S; 2] {
 
 /// Fold both tables in place and accumulate the next round from each
 /// resulting pair while it is still in registers.
-fn fold_dot_round<S: SumcheckField>(left: &mut Vec<S>, right: &mut Vec<S>, at: S) -> [S; 2] {
+pub(super) fn fold_dot_round<S: SumcheckField>(
+    left: &mut Vec<S>,
+    right: &mut Vec<S>,
+    at: S,
+) -> [S; 2] {
     let mut constant = S::SC_ZERO;
     let mut quadratic = S::SC_ZERO;
     let len = left.len();
@@ -231,17 +235,29 @@ fn fold_dot_round<S: SumcheckField>(left: &mut Vec<S>, right: &mut Vec<S>, at: S
 }
 
 pub(super) fn prove_dot<S: SumcheckField>(
+    left: Vec<S>,
+    right: Vec<S>,
+    claim: S,
+    transcript: &mut Blake3Transcript,
+) -> Result<Sumcheck<S>, &'static str> {
+    prove_dot_with(left, right, claim, transcript, |_, coefficients| {
+        coefficients
+    })
+}
+
+pub(super) fn prove_dot_with<S: SumcheckField>(
     mut left: Vec<S>,
     mut right: Vec<S>,
     mut claim: S,
     transcript: &mut Blake3Transcript,
+    mut message: impl FnMut(usize, [S; 2]) -> [S; 2],
 ) -> Result<Sumcheck<S>, &'static str> {
     let mut rounds = Vec::new();
     let mut point = Vec::new();
     let serial = crate::multicore::current_num_threads() == 1;
     let mut coefficients = dot_round(&left, &right);
     while left.len() > 1 {
-        let (round, at) = prove_round(coefficients, transcript);
+        let (round, at) = prove_round(message(rounds.len(), coefficients), transcript);
         claim = eval_round(claim, coefficients, at);
         if serial {
             coefficients = fold_dot_round(&mut left, &mut right, at);

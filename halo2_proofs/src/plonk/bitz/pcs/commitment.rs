@@ -26,6 +26,10 @@ impl Code {
     }
 
     pub(super) fn commit(self, message: &[F]) -> Oracle {
+        self.commit_with_salts(message, None)
+    }
+
+    pub(super) fn commit_with_salts(self, message: &[F], salts: Option<Vec<Hash>>) -> Oracle {
         assert_eq!(message.len(), 1 << self.message_log);
         let log = self.message_log - self.lanes_log;
         let basis = NovelBasis::new(log);
@@ -47,11 +51,22 @@ impl Code {
             .enumerate()
             .for_each(|(i, block)| transform(i, block));
 
-        let mut levels = vec![hash_leaves(&codeword, self.lanes())];
+        let leaves = match &salts {
+            Some(salts) => {
+                assert_eq!(salts.len(), self.positions());
+                hash_salted_leaves(&codeword, salts, self.lanes())
+            }
+            None => hash_leaves(&codeword, self.lanes()),
+        };
+        let mut levels = vec![leaves];
         while levels.last().unwrap().len() > 1 {
             levels.push(hash_parents(levels.last().unwrap()));
         }
-        Oracle { codeword, levels }
+        Oracle {
+            codeword,
+            levels,
+            salts,
+        }
     }
 }
 
@@ -174,10 +189,13 @@ impl NovelBasis {
 
 const NODE_DOMAIN: &str = "Halo2 BitZ codeword Merkle node v1";
 const LEAF_DOMAIN: &str = "Halo2 BitZ codeword Merkle leaf v1";
+const SALTED_LEAF_DOMAIN: &str = "Halo2 BitZ salted codeword Merkle leaf v1";
 static NODE_HASHER: LazyLock<blake3::Hasher> =
     LazyLock::new(|| blake3::Hasher::new_derive_key(NODE_DOMAIN));
 static LEAF_HASHER: LazyLock<blake3::Hasher> =
     LazyLock::new(|| blake3::Hasher::new_derive_key(LEAF_DOMAIN));
+static SALTED_LEAF_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key(SALTED_LEAF_DOMAIN));
 
 fn hash_leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
     #[cfg(all(
@@ -189,6 +207,22 @@ fn hash_leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
         return batch::leaves(codeword, lanes);
     }
     codeword.par_chunks_exact(lanes).map(hash_leaf).collect()
+}
+
+fn hash_salted_leaves(codeword: &[F], salts: &[Hash], lanes: usize) -> Vec<Hash> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if matches!(lanes, 4 | 8 | 16) && salts.len().is_multiple_of(4) {
+        return batch::salted_leaves(codeword, salts, lanes);
+    }
+    codeword
+        .par_chunks_exact(lanes)
+        .zip(salts.into_par_iter())
+        .map(|(row, salt)| hash_salted_leaf(row, salt))
+        .collect()
 }
 
 fn hash_parents(children: &[Hash]) -> Vec<Hash> {
@@ -212,12 +246,14 @@ fn hash_parents(children: &[Hash]) -> Vec<Hash> {
     target_endian = "little"
 ))]
 mod batch {
-    use super::{Hash, LazyLock, F, LEAF_DOMAIN, NODE_DOMAIN};
+    use super::{Hash, LazyLock, F, LEAF_DOMAIN, NODE_DOMAIN, SALTED_LEAF_DOMAIN};
     use crate::plonk::bitz::transcript::blake3_neon::DerivedKey;
     use maybe_rayon::prelude::*;
 
     static NODE_KEY: LazyLock<DerivedKey> = LazyLock::new(|| DerivedKey::new(NODE_DOMAIN));
     static LEAF_KEY: LazyLock<DerivedKey> = LazyLock::new(|| DerivedKey::new(LEAF_DOMAIN));
+    static SALTED_LEAF_KEY: LazyLock<DerivedKey> =
+        LazyLock::new(|| DerivedKey::new(SALTED_LEAF_DOMAIN));
 
     pub(super) fn leaves(codeword: &[F], lanes: usize) -> Vec<Hash> {
         let batches: Vec<_> = codeword
@@ -225,6 +261,26 @@ mod batch {
             .map(|rows| {
                 LEAF_KEY.hash_four(lanes / 4, |word| {
                     std::array::from_fn(|row| rows[row * lanes + word].bits())
+                })
+            })
+            .collect();
+        batches.into_flattened()
+    }
+
+    pub(super) fn salted_leaves(codeword: &[F], salts: &[Hash], lanes: usize) -> Vec<Hash> {
+        let batches: Vec<_> = codeword
+            .par_chunks_exact(4 * lanes)
+            .zip(salts.par_chunks_exact(4))
+            .map(|(rows, salts)| {
+                SALTED_LEAF_KEY.hash_four_words(lanes + 2, |word| {
+                    std::array::from_fn(|row| {
+                        if word < 2 {
+                            let start = 16 * word;
+                            u128::from_le_bytes(salts[row][start..start + 16].try_into().unwrap())
+                        } else {
+                            rows[row * lanes + word - 2].bits()
+                        }
+                    })
                 })
             })
             .collect();
@@ -256,7 +312,16 @@ fn hash_node(left: &Hash, right: &Hash) -> Hash {
 }
 
 pub(super) fn hash_leaf(row: &[F]) -> Hash {
-    let mut hash = LEAF_HASHER.clone();
+    hash_row(LEAF_HASHER.clone(), row)
+}
+
+pub(super) fn hash_salted_leaf(row: &[F], salt: &Hash) -> Hash {
+    let mut hash = SALTED_LEAF_HASHER.clone();
+    hash.update(salt);
+    hash_row(hash, row)
+}
+
+fn hash_row(mut hash: blake3::Hasher, row: &[F]) -> Hash {
     let mut bytes = [0; 256];
     for fields in row.chunks(16) {
         for (&value, dst) in fields.iter().zip(bytes.chunks_exact_mut(16)) {
@@ -270,9 +335,14 @@ pub(super) fn hash_leaf(row: &[F]) -> Hash {
 pub(super) struct Oracle {
     pub(super) codeword: Vec<F>,
     levels: Vec<Vec<Hash>>,
+    salts: Option<Vec<Hash>>,
 }
 
 impl Oracle {
+    pub(super) fn salt(&self, position: usize) -> Hash {
+        self.salts.as_ref().expect("salted commitment")[position]
+    }
+
     pub(super) fn root(&self) -> Hash {
         self.levels.last().unwrap()[0]
     }
@@ -407,13 +477,22 @@ mod tests {
 }
 #[test]
 fn batched_merkle_hashes_match_individual_hashes() {
-    for lanes in [8, 16] {
+    let salts: Vec<Hash> = (0u8..16)
+        .map(|i| std::array::from_fn(|j| i.wrapping_mul(29).wrapping_add(j as u8)))
+        .collect();
+    for lanes in [4, 8, 16] {
         let codeword: Vec<_> = (0..16 * lanes)
             .map(|i| F::from_bits((1 + i) as u128 * 0x9912_ab43_dc67_8fc2_aa52_1829))
             .collect();
         let leaves = hash_leaves(&codeword, lanes);
         let expected: Vec<_> = codeword.chunks_exact(lanes).map(hash_leaf).collect();
         assert_eq!(leaves, expected);
+        let expected: Vec<_> = codeword
+            .chunks_exact(lanes)
+            .zip(&salts)
+            .map(|(row, salt)| hash_salted_leaf(row, salt))
+            .collect();
+        assert_eq!(hash_salted_leaves(&codeword, &salts, lanes), expected);
         let parents: Vec<_> = leaves
             .chunks_exact(2)
             .map(|pair| hash_node(&pair[0], &pair[1]))

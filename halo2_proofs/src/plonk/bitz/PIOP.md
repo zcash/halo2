@@ -108,3 +108,35 @@ After the shared opening succeeds, the verifier recombines the digit folds and c
 [BEEP opening](pcs/beep.rs)
 
 </details>
+
+### Experimental masking
+
+The `beep-mask:` profile pads the packed witness with random field elements
+and salts the Merkle leaves. The `beep-mask-binary:` profile also masks the
+binary opening sumcheck and ring-switch slices. The `beep-mask-gkr:` profile
+extends the masking to GKR product checks and optional binary gate checks.
+
+The `beep-mask-folds:` profile commits to bit pads alongside the witness.
+It sends each integer-fold sum XORed with its pad and checks both the product
+roots and the Pallas recomposition against the committed bits. The quotient
+and carries for the recomposition use their own pads in the same commitment.
+When the auxiliary products fit, a single GKR reduction checks all three
+sets of products. The verifier uses the public masked sum as the exponent
+for each witness product after including the inverse of its pad product.
+The three bounded integer relations for recomposition occupy the unused
+fourth limb lanes and each has product one.
+
+The `beep-mask-pallas-bits:` profile masks the Pallas bit sumcheck and omits
+the clear witness evaluation. The final opening binds the mask corrections
+alongside the witness evaluation. The `beep-mask-pallas:` profile extends
+this to the Pallas gate and lookup messages. It verifies their product
+checks with committed multiplication triples. A batched sumcheck
+authenticates the triple products with one terminal sacrifice. Its
+linear checks share the witness opening. Additional pad words may
+enlarge the binary opening grid, while the Pallas bit sumcheck and the
+integer-fold witness trees use the original grid.
+
+These profiles are experimental. The full transcript still needs a
+composed zero-knowledge and soundness argument.
+
+[BEEP masks](pcs/beep/masking.rs) · [GKR masks](pcs/gkr/masking.rs) · [Ring-switch masks](pcs/trace.rs) · [Private integer folds](pcs/private_folds.rs) · [Pallas masks](proof/masked_pallas.rs)

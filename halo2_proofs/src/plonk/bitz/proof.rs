@@ -1,12 +1,13 @@
 //! The Pallas PIOP checks the compiled circuit relation and opens its packed witness.
 
-mod binary;
+pub(super) mod binary;
 #[cfg(test)]
 mod binary_tests;
 mod bit_sumcheck;
 mod codec;
 mod factored_sumcheck;
 mod lookup;
+pub(super) mod masked_pallas;
 mod sumcheck;
 
 use std::fmt;
@@ -35,8 +36,8 @@ use self::{
 use crate::plonk::bitz::{
     circuit::relation::{linear_value, Product, Relation, Value},
     pcs::{
-        Binding, CommittedWitness, Opening, PairedProof, Policy, Root, RowExponents, Shape,
-        ARITHMETIC_FOLDS, FIRST_FOLD_LOG, OPENING_RADIX,
+        digits, private_folds, ArithmeticClaim, BinaryMasks, Binding, CommittedWitness,
+        MaskedCircuit, Opening, PairedProof, Policy, Root, RowExponents, Shape,
     },
     transcript::Blake3Transcript,
     BinaryCircuit, InstanceShape,
@@ -52,12 +53,21 @@ pub struct Key {
     digest: [u8; 32],
     shape: Shape,
     beep: Policy,
+    binary_masks: Option<BinaryMasks>,
 }
 
 /// Parameters for the witness commitment and its opening.
 #[derive(Clone, Copy, Debug)]
 pub struct OpeningProfile<'a> {
     /// Opening profile, such as `beep:6` for initial inverse rate 64.
+    /// The experimental `beep-mask:` prefix enables opening-only masking.
+    /// `beep-mask-binary:` also masks the binary opening's reduction.
+    /// `beep-mask-gkr:` also masks the GKR product checks and binary gate proof.
+    ///
+    /// `beep-mask-folds:` also masks the exact integer-fold sums.
+    /// `beep-mask-pallas-bits:` also masks the Pallas bit sumcheck and its
+    /// witness evaluation. `beep-mask-pallas:` adds masking to the Pallas
+    /// gate and lookup reductions.
     pub ladder: &'a str,
     /// Base-two logarithm of the witness grid's row count.
     pub row_log: Option<usize>,
@@ -74,14 +84,23 @@ pub struct Proof {
     root: Root,
     witness_binding: Binding,
     batch_nonce: u64,
+    pallas: PallasProof,
+    bits: Vec<Round>,
+    evaluation: Option<Fp>,
+    binary: Option<BinaryProof>,
+    opening: PairedProof,
+}
+
+enum PallasProof {
+    Clear(ClearPallasProof),
+    Masked(Vec<u8>),
+}
+
+struct ClearPallasProof {
     linear: Fp,
     products: ProductProof,
     lookups: Vec<lookup::Proof>,
     combine_nonce: u64,
-    bits: Vec<Round>,
-    evaluation: Fp,
-    binary: Option<BinaryProof>,
-    opening: PairedProof,
 }
 
 enum ProductProof {
@@ -175,12 +194,12 @@ impl Key {
         profile: OpeningProfile<'_>,
     ) -> Result<Self, String> {
         let log = arity(relation.bits).max(20);
-        let (shape, beep) = Self::opening_profile(log, profile)?;
+        let (shape, beep, binary_masks) = Self::opening_profile(log, &relation, profile)?;
         let digest = relation_digest(&relation);
         let factored = relation
             .factored
             .then(|| factored_sumcheck::Layout::new(&relation.products));
-        let chunks = BitChunks::new(&relation, log);
+        let chunks = BitChunks::new(&relation, shape.log_bits());
         let advice_selection =
             AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
         println!(
@@ -211,18 +230,36 @@ impl Key {
             digest,
             shape,
             beep,
+            binary_masks,
         })
     }
 
     /// Select a new opening profile for the compiled relation.
     pub fn select_opening_profile(&mut self, profile: OpeningProfile<'_>) -> Result<(), String> {
-        let (shape, beep) = Self::opening_profile(self.shape.log_bits(), profile)?;
+        let log = arity(self.relation.bits).max(20);
+        let (shape, beep, binary_masks) = Self::opening_profile(log, &self.relation, profile)?;
+        if shape.log_bits() != self.shape.log_bits() {
+            self.chunks = BitChunks::new(&self.relation, shape.log_bits());
+        }
         self.shape = shape;
         self.beep = beep;
+        self.binary_masks = binary_masks;
         Ok(())
     }
 
-    fn opening_profile(log: usize, profile: OpeningProfile<'_>) -> Result<(Shape, Policy), String> {
+    fn opening_profile(
+        log: usize,
+        relation: &Relation,
+        profile: OpeningProfile<'_>,
+    ) -> Result<(Shape, Policy, Option<BinaryMasks>), String> {
+        let pallas_arithmetic = profile
+            .ladder
+            .starts_with("beep-mask-pallas:")
+            .then(|| masked_pallas::Layout::new(relation));
+        let pallas_bits =
+            pallas_arithmetic.is_some() || profile.ladder.starts_with("beep-mask-pallas-bits:");
+        let private_folds = pallas_bits || profile.ladder.starts_with("beep-mask-folds:");
+        let witness_bits = relation.bits;
         let log_rows = profile
             .row_log
             .unwrap_or_else(|| (log.div_ceil(2).max(16) + 2).min(log - 1));
@@ -230,10 +267,43 @@ impl Key {
             .checked_sub(log_rows)
             .ok_or("row log exceeds witness arity")?;
         let shape = Shape::new(log_rows, log_columns).ok_or("invalid BitZ witness shape")?;
-        let rates = profile
+        let private = if private_folds {
+            Some(
+                private_folds::Layout::new(shape, witness_bits, pallas_bits, pallas_arithmetic)
+                    .ok_or("invalid padded BitZ opening shape")?,
+            )
+        } else {
+            None
+        };
+        let (rates, active_words, binary_masks) = if let Some(rates) = profile
             .ladder
-            .strip_prefix("beep:")
-            .ok_or("expected a BEEP profile")?;
+            .strip_prefix("beep-mask-pallas:")
+            .or_else(|| profile.ladder.strip_prefix("beep-mask-pallas-bits:"))
+            .or_else(|| profile.ladder.strip_prefix("beep-mask-folds:"))
+            .or_else(|| profile.ladder.strip_prefix("beep-mask-gkr:"))
+        {
+            let circuit_arity =
+                (relation.binary.bits != 0).then(|| arity(relation.binary.products.len()));
+            let mut layout = BinaryMasks::new(witness_bits, shape, true, circuit_arity);
+            if let Some(private) = private {
+                layout = layout.with_private_folds(private, shape);
+            }
+            (rates, Some(layout.committed_words()), Some(layout))
+        } else if let Some(rates) = profile.ladder.strip_prefix("beep-mask-binary:") {
+            let layout = BinaryMasks::new(witness_bits, shape, false, None);
+            (rates, Some(layout.committed_words()), Some(layout))
+        } else if let Some(rates) = profile.ladder.strip_prefix("beep-mask:") {
+            (rates, Some(witness_bits.div_ceil(128)), None)
+        } else {
+            (
+                profile
+                    .ladder
+                    .strip_prefix("beep:")
+                    .ok_or("expected a BEEP profile")?,
+                None,
+                None,
+            )
+        };
         let (first, second) = rates
             .split_once('-')
             .map_or((rates, None), |(first, second)| (first, Some(second)));
@@ -242,21 +312,51 @@ impl Key {
             Some(second) => second.parse().map_err(debug_error)?,
             None => first.checked_add(1).ok_or("invalid BEEP parameters")?,
         };
-        let packed_log = shape.log_packed_len();
+        let packed_log = private
+            .map_or(shape, private_folds::Layout::opening_shape)
+            .log_packed_len();
         let second_fold_log = profile.recursive_k;
         let policy = Policy::new(
             packed_log,
             [first, second],
             profile.query_grinding,
             second_fold_log,
+            active_words,
         )
         .ok_or("invalid BEEP parameters")?;
-        if profile.final_log != 0
-            && packed_log.checked_sub(FIRST_FOLD_LOG + second_fold_log) != Some(profile.final_log)
-        {
+        if profile.final_log != 0 && policy.final_log() != profile.final_log {
             return Err("invalid BEEP final message length".into());
         }
-        Ok((shape, policy))
+        Ok((shape, policy, binary_masks))
+    }
+
+    fn masks_pallas_bits(&self) -> bool {
+        self.binary_masks
+            .and_then(BinaryMasks::private_folds)
+            .is_some_and(private_folds::Layout::masks_pallas_bits)
+    }
+
+    fn masks_pallas_arithmetic(&self) -> Option<masked_pallas::Layout> {
+        self.binary_masks
+            .and_then(BinaryMasks::private_folds)
+            .and_then(private_folds::Layout::pallas_arithmetic)
+    }
+
+    fn ordinary_binary_proof(&self) -> bool {
+        self.relation.binary.bits != 0 && !self.binary_masks.is_some_and(BinaryMasks::masks_circuit)
+    }
+
+    fn masked_circuit<'a>(
+        &'a self,
+        operands: Option<&'a [[bool; 2]]>,
+    ) -> Option<MaskedCircuit<'a>> {
+        self.binary_masks
+            .is_some_and(BinaryMasks::masks_circuit)
+            .then_some(MaskedCircuit {
+                relation: &self.relation.binary,
+                start: self.relation.binary_start,
+                operands,
+            })
     }
 
     /// Synthesize and prove a circuit with the layout used to construct this key.
@@ -322,89 +422,74 @@ impl Key {
         drop(advice);
         stage("witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
-        let commitment = CommittedWitness::new(&self.beep, &witness);
+        let padded = match self.binary_masks.and_then(BinaryMasks::private_folds) {
+            Some(layout) => Some(
+                layout
+                    .pad(&witness)
+                    .ok_or("could not pad the integer folds")?,
+            ),
+            None => None,
+        };
+        let opening_witness = padded.as_ref().map(|p| &p.witness);
+        let commitment = CommittedWitness::new(
+            &self.beep,
+            opening_witness.unwrap_or(&witness),
+            self.binary_masks,
+        )
+        .ok_or("BEEP randomness unavailable")?;
         let root = commitment.root();
         let witness_binding = commitment.binding(&self.beep);
         stage("commit");
         let mut transcript = self.transcript(instance, root, &witness_binding);
         let batch_nonce = grind(&mut transcript);
         let mut batch = self.batch(instance, &mut transcript);
-        let linear = (&batch.words)
-            .into_par_iter()
-            .zip(&values)
-            .map(|(&weight, &value)| weight * value)
-            .the_best_reduce(|| Fp::ZERO, |a, b| a + b)
-            .unwrap_or(Fp::ZERO);
-        absorb(&mut transcript, linear);
-
-        let terms = &self.relation.products;
-        let initial = Fp::ZERO - batch.constant - linear;
-        let (products, product_point) = if let Some(layout) = &self.factored {
-            let (proof, point) =
-                layout.prove(terms, &batch.equations, &values, initial, &mut transcript)?;
-            (ProductProof::Factored(proof), point)
-        } else {
-            let mut left = vec![Fp::ZERO; terms.len().max(1)];
-            let mut right = vec![Fp::ZERO; terms.len().max(1)];
-            left.par_iter_mut()
-                .zip(&mut right)
-                .zip(terms)
-                .for_each(|((a, b), term)| {
-                    *a = linear_value(&term.factors.left, &values);
-                    *b = batch.equations[term.equation]
-                        * term.factors.coefficient
-                        * linear_value(&term.factors.right, &values);
-                });
-            let (rounds, point, terminal) = prove_dot(left, right, initial, &mut transcript)?;
-            for value in terminal {
-                absorb(&mut transcript, value);
-            }
-            (
-                ProductProof::Quadratic {
-                    rounds,
-                    values: terminal,
-                },
-                point,
-            )
-        };
-        stage("product sumcheck");
-        let (lookups, lookup_claims): (Vec<_>, Vec<_>) = self
-            .relation
-            .lookups
-            .iter()
-            .map(|lookup| lookup::Proof::prove(lookup, &values, &mut transcript))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("indexed lookup reduction failed")?
-            .into_iter()
-            .unzip();
-        if !lookups.is_empty() {
-            stage("lookup reduction");
-        }
-
-        let combine_nonce = grind(&mut transcript);
-        let eta = sample(&mut transcript);
-        let claim = self
-            .project_products(linear, &products, &product_point, eta, &mut batch)
-            .ok_or("wrong Pallas sumcheck mode")?;
-        let claim = claim
-            + lookup::project(
-                &self.relation.lookups,
-                &lookup_claims,
-                &mut transcript,
+        let (pallas, initial, claim, initial_masks) = if let Some(layout) =
+            self.masks_pallas_arithmetic()
+        {
+            let pads = padded
+                .as_ref()
+                .ok_or("missing Pallas masks")?
+                .arithmetic_masks();
+            let (bytes, claim) = masked_pallas::prove(
+                layout,
+                &self.relation,
+                &values,
                 &mut batch,
+                pads,
+                &mut transcript,
             )
-            .ok_or("invalid indexed lookup claim")?;
+            .ok_or("masked Pallas reduction failed")?;
+            let clear = claim.evaluate(pads);
+            (
+                PallasProof::Masked(bytes),
+                claim.announced,
+                clear,
+                claim.weights,
+            )
+        } else {
+            let (proof, claim) = self.prove_clear_pallas(&values, &mut batch, &mut transcript)?;
+            (PallasProof::Clear(proof), claim, claim, Vec::new())
+        };
         let weights = self.chunks.word_weights(&batch.words);
-        let (bits, point, [_, evaluation]) =
+        let bit_masks = padded.as_ref().map_or(&[][..], |p| p.bit_masks());
+        let (bits, point, [weight, evaluation]) =
             self.chunks
-                .prove(&weights, &witness, claim, &mut transcript)?;
+                .prove(&weights, &witness, claim, &mut transcript, bit_masks)?;
         stage("bit sumcheck");
-        absorb(&mut transcript, evaluation);
-        let (binary, binary_claim) = if self.relation.binary.bits != 0 {
+        let (value, scale, pallas_masks, evaluation) = if self.masks_pallas_bits() {
+            let (value, mut masks) = bit_sumcheck::masked_claim(&bits, &point, initial);
+            append_initial_masks(&point, initial_masks, &mut masks);
+            (value, weight, masks, None)
+        } else {
+            absorb(&mut transcript, evaluation);
+            (evaluation, Fp::ONE, Vec::new(), Some(evaluation))
+        };
+        let mut binary_operands = Some(binary_operands);
+        let (binary, binary_claim) = if self.ordinary_binary_proof() {
             let (proof, claim) = BinaryProof::prove(
                 &self.relation.binary,
                 self.relation.binary_start,
-                binary_operands,
+                binary_operands.take().expect("binary witness operands"),
                 &self.shape,
                 &mut transcript,
             )?;
@@ -413,7 +498,13 @@ impl Key {
         } else {
             (None, None)
         };
-        let (weights, _, context) = self.opening(&point, &mut transcript);
+        let (weights, columns, context) = self.opening(&point, scale, &mut transcript);
+        let arithmetic = ArithmeticClaim {
+            rows: &weights,
+            columns: &columns,
+            value,
+            pallas_masks: &pallas_masks,
+        };
         let opening = Opening {
             shape: self.shape,
             policy: &self.beep,
@@ -421,18 +512,23 @@ impl Key {
             binding: &witness_binding,
             context,
             compact_work: !self.relation.lookups.is_empty(),
+            binary_masks: self.binary_masks,
+            binary_circuit: self.masked_circuit(binary_operands.as_deref()),
         }
-        .prove(&weights, binary_claim, &witness, &commitment)
+        .prove(
+            &arithmetic,
+            binary_claim,
+            &witness,
+            opening_witness,
+            &commitment,
+        )
         .ok_or("BitZ witness opening failed")?;
         stage("opening");
         Ok(Proof {
             root,
             witness_binding,
             batch_nonce,
-            linear,
-            products,
-            lookups,
-            combine_nonce,
+            pallas,
             bits,
             evaluation,
             binary,
@@ -447,26 +543,172 @@ impl Key {
 
     fn verify_inner(&self, instance: &[&[Fp]], proof: &Proof) -> Option<()> {
         if !self.accepts_instance(instance)
-            || (self.relation.binary.bits != 0) != proof.binary.is_some()
-            || self.relation.lookups.len() != proof.lookups.len()
+            || self.ordinary_binary_proof() != proof.binary.is_some()
         {
             return None;
         }
         let mut transcript = self.transcript(instance, proof.root, &proof.witness_binding);
         check_work(&mut transcript, proof.batch_nonce)?;
         let mut batch = self.batch(instance, &mut transcript);
-        absorb(&mut transcript, proof.linear);
+        let (initial, initial_masks) = match (self.masks_pallas_arithmetic(), &proof.pallas) {
+            (Some(layout), PallasProof::Masked(bytes)) => {
+                let claim = masked_pallas::verify(
+                    layout,
+                    &self.relation,
+                    &mut batch,
+                    bytes,
+                    &mut transcript,
+                )?;
+                (claim.announced, claim.weights)
+            }
+            (None, PallasProof::Clear(clear)) => (
+                self.verify_clear_pallas(clear, &mut batch, &mut transcript)?,
+                Vec::new(),
+            ),
+            _ => return None,
+        };
+        let (claim, point) = replay(&proof.bits, self.shape.log_bits(), initial, &mut transcript)?;
+        let weights = self.chunks.word_weights(&batch.words);
+        let weight = self.chunks.evaluate(&weights, &point);
+        let (value, scale, pallas_masks) = match (self.masks_pallas_bits(), proof.evaluation) {
+            (true, None) => {
+                let (_, mut masks) = bit_sumcheck::masked_claim(&proof.bits, &point, initial);
+                append_initial_masks(&point, initial_masks, &mut masks);
+                (claim, weight, masks)
+            }
+            (false, Some(evaluation)) if weight * evaluation == claim => {
+                absorb(&mut transcript, evaluation);
+                (evaluation, Fp::ONE, Vec::new())
+            }
+            _ => return None,
+        };
+        let binary_claim = match &proof.binary {
+            Some(binary) => Some(binary.verify(
+                &self.relation.binary,
+                self.relation.binary_start,
+                &self.shape,
+                &mut transcript,
+            )?),
+            None => None,
+        };
+        let (weights, columns, context) = self.opening(&point, scale, &mut transcript);
+        let arithmetic = ArithmeticClaim {
+            rows: &weights,
+            columns: &columns,
+            value,
+            pallas_masks: &pallas_masks,
+        };
+        Opening {
+            shape: self.shape,
+            policy: &self.beep,
+            root: proof.root,
+            binding: &proof.witness_binding,
+            context,
+            compact_work: !self.relation.lookups.is_empty(),
+            binary_masks: self.binary_masks,
+            binary_circuit: self.masked_circuit(None),
+        }
+        .verify(&arithmetic, binary_claim, &proof.opening)
+    }
+
+    fn prove_clear_pallas(
+        &self,
+        values: &[Fp],
+        batch: &mut Batch,
+        transcript: &mut Blake3Transcript,
+    ) -> Result<(ClearPallasProof, Fp), String> {
+        let linear = (&batch.words)
+            .into_par_iter()
+            .zip(values)
+            .map(|(&weight, &value)| weight * value)
+            .the_best_reduce(|| Fp::ZERO, |a, b| a + b)
+            .unwrap_or(Fp::ZERO);
+        absorb(transcript, linear);
+
+        let terms = &self.relation.products;
+        let initial = Fp::ZERO - batch.constant - linear;
+        let (products, product_point) = if let Some(layout) = &self.factored {
+            let (proof, point) =
+                layout.prove(terms, &batch.equations, values, initial, transcript)?;
+            (ProductProof::Factored(proof), point)
+        } else {
+            let mut left = vec![Fp::ZERO; terms.len().max(1)];
+            let mut right = vec![Fp::ZERO; terms.len().max(1)];
+            left.par_iter_mut()
+                .zip(&mut right)
+                .zip(terms)
+                .for_each(|((a, b), term)| {
+                    *a = linear_value(&term.factors.left, values);
+                    *b = batch.equations[term.equation]
+                        * term.factors.coefficient
+                        * linear_value(&term.factors.right, values);
+                });
+            let (rounds, point, terminal) = prove_dot(left, right, initial, transcript)?;
+            for value in terminal {
+                absorb(transcript, value);
+            }
+            (
+                ProductProof::Quadratic {
+                    rounds,
+                    values: terminal,
+                },
+                point,
+            )
+        };
+        stage("product sumcheck");
+        let (lookups, lookup_claims): (Vec<_>, Vec<_>) = self
+            .relation
+            .lookups
+            .iter()
+            .map(|lookup| lookup::Proof::prove(lookup, values, transcript))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("indexed lookup reduction failed")?
+            .into_iter()
+            .unzip();
+        if !lookups.is_empty() {
+            stage("lookup reduction");
+        }
+
+        let combine_nonce = grind(transcript);
+        let eta = sample(transcript);
+        let claim = self
+            .project_products(linear, &products, &product_point, eta, batch)
+            .ok_or("wrong Pallas sumcheck mode")?;
+        let claim = claim
+            + lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)
+                .ok_or("invalid indexed lookup claim")?;
+        Ok((
+            ClearPallasProof {
+                linear,
+                products,
+                lookups,
+                combine_nonce,
+            },
+            claim,
+        ))
+    }
+
+    fn verify_clear_pallas(
+        &self,
+        proof: &ClearPallasProof,
+        batch: &mut Batch,
+        transcript: &mut Blake3Transcript,
+    ) -> Option<Fp> {
+        if self.relation.lookups.len() != proof.lookups.len() {
+            return None;
+        }
+        absorb(transcript, proof.linear);
         let initial = Fp::ZERO - batch.constant - proof.linear;
         let product_point = match (&self.factored, &proof.products) {
             (Some(layout), ProductProof::Factored(proof)) => {
-                layout.verify(proof, initial, &mut transcript)?
+                layout.verify(proof, initial, transcript)?
             }
             (None, ProductProof::Quadratic { rounds, values }) => {
                 let (claim, point) = replay(
                     rounds,
                     arity(self.relation.products.len()),
                     initial,
-                    &mut transcript,
+                    transcript,
                 )?;
                 if values[0] * values[1] != claim
                     || (self.relation.products.is_empty() && *values != [Fp::ZERO; 2])
@@ -474,7 +716,7 @@ impl Key {
                     return None;
                 }
                 for &value in values {
-                    absorb(&mut transcript, value);
+                    absorb(transcript, value);
                 }
                 point
             }
@@ -485,61 +727,15 @@ impl Key {
             .lookups
             .iter()
             .zip(&proof.lookups)
-            .map(|(lookup, proof)| proof.verify(lookup, &mut transcript))
+            .map(|(lookup, proof)| proof.verify(lookup, transcript))
             .collect::<Option<Vec<_>>>()?;
-        check_work(&mut transcript, proof.combine_nonce)?;
-        let eta = sample(&mut transcript);
-        let initial = self.project_products(
-            proof.linear,
-            &proof.products,
-            &product_point,
-            eta,
-            &mut batch,
-        )?;
-        let initial = initial
-            + lookup::project(
-                &self.relation.lookups,
-                &lookup_claims,
-                &mut transcript,
-                &mut batch,
-            )?;
-        let (claim, point) = replay(&proof.bits, self.shape.log_bits(), initial, &mut transcript)?;
-        let weights = self.chunks.word_weights(&batch.words);
-        if self.chunks.evaluate(&weights, &point) * proof.evaluation != claim {
-            return None;
-        }
-        absorb(&mut transcript, proof.evaluation);
-        let binary_claim = match &proof.binary {
-            Some(binary) => Some(binary.verify(
-                &self.relation.binary,
-                self.relation.binary_start,
-                &self.shape,
-                &mut transcript,
-            )?),
-            None => None,
-        };
-        let (weights, columns, context) = self.opening(&point, &mut transcript);
-        let folds = Opening {
-            shape: self.shape,
-            policy: &self.beep,
-            root: proof.root,
-            binding: &proof.witness_binding,
-            context,
-            compact_work: !self.relation.lookups.is_empty(),
-        }
-        .verify(&weights, binary_claim, &proof.opening)?;
-        let radix = Fp::from_u128(OPENING_RADIX);
-        let evaluation = columns
-            .iter()
-            .enumerate()
-            .fold(Fp::ZERO, |sum, (i, &weight)| {
-                let value = folds
-                    .iter()
-                    .rev()
-                    .fold(Fp::ZERO, |sum, f| sum * radix + Fp::from_u128(f[i]));
-                sum + weight * value
-            });
-        (evaluation == proof.evaluation).then_some(())
+        check_work(transcript, proof.combine_nonce)?;
+        let eta = sample(transcript);
+        let initial =
+            self.project_products(proof.linear, &proof.products, &product_point, eta, batch)?;
+        let initial =
+            initial + lookup::project(&self.relation.lookups, &lookup_claims, transcript, batch)?;
+        Some(initial)
     }
 
     fn project_products(
@@ -576,6 +772,22 @@ impl Key {
         }
         transcript.absorb_slice(&root.0);
         transcript.absorb_slice(&self.beep.frame());
+        if self.binary_masks.is_some() {
+            transcript.absorb_slice(b"masked binary reduction v1");
+        }
+        if self
+            .binary_masks
+            .and_then(BinaryMasks::private_folds)
+            .is_some()
+        {
+            transcript.absorb_slice(b"private integer folds v1");
+        }
+        if self.masks_pallas_bits() {
+            transcript.absorb_slice(b"masked Pallas bit sumcheck v1");
+        }
+        if self.masks_pallas_arithmetic().is_some() {
+            transcript.absorb_slice(b"masked Pallas gate and lookup reductions v1");
+        }
         transcript.absorb_slice(binding);
         transcript
     }
@@ -604,6 +816,7 @@ impl Key {
     fn opening(
         &self,
         point: &[Fp],
+        scale: Fp,
         transcript: &mut Blake3Transcript,
     ) -> (RowExponents, Vec<Fp>, [u8; 32]) {
         let (r, c) = point.split_at(self.shape.log_rows());
@@ -613,7 +826,7 @@ impl Key {
         transcript.fill_sampling_bytes(&mut context);
         let digits: Vec<_> = (&rows)
             .into_par_iter()
-            .map(|&value| digits(value))
+            .map(|&value| digits(value * scale))
             .collect();
         let weights = std::array::from_fn(|coordinate| {
             digits.iter().map(|digits| digits[coordinate]).collect()
@@ -622,19 +835,13 @@ impl Key {
     }
 }
 
-/// Decompose a Pallas residue in the radix used by the integer BitZ folds.
-/// Their exact integer row sums can be recombined with these radix powers.
-fn digits(value: Fp) -> [u128; ARITHMETIC_FOLDS] {
-    let repr = value.to_repr();
-    let lo = u128::from_le_bytes(repr[..16].try_into().unwrap());
-    let hi = u128::from_le_bytes(repr[16..].try_into().unwrap());
-    let bits = OPENING_RADIX.trailing_zeros();
-    let mask = OPENING_RADIX - 1;
-    [
-        lo & mask,
-        ((lo >> bits) | (hi << (128 - bits))) & mask,
-        hi >> (2 * bits - 128),
-    ]
+/// The mask on the initial claim is multiplied by every bit-sumcheck
+/// challenge. Move it to the witness side of the final linear equation.
+fn append_initial_masks(point: &[Fp], initial: Vec<Fp>, masks: &mut Vec<Fp>) {
+    if !initial.is_empty() {
+        let scale = -point.iter().copied().product::<Fp>();
+        masks.extend(initial.into_iter().map(|weight| weight * scale));
+    }
 }
 
 struct Batch {
@@ -964,6 +1171,64 @@ mod tests {
     }
 
     #[test]
+    fn masked_bit_sumcheck_opens_without_a_clear_witness_evaluation() {
+        let circuit = StaticCircuit;
+        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
+        let instance: &[&[Fp]] = &[&column];
+        let profile = OpeningProfile {
+            ladder: "beep-mask-pallas-bits:6-8",
+            row_log: Some(16),
+            recursive_k: 3,
+            query_grinding: 0,
+            final_log: 0,
+        };
+        let key = Key::from_circuit(4, &circuit, b"masked-bit-sumcheck test", profile).unwrap();
+        let proof = key.prove_circuit(&circuit, instance).unwrap();
+        assert!(proof.evaluation.is_none());
+        let bytes = proof.to_bytes();
+        let mut decoded = Proof::from_bytes(&key, &bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), bytes);
+        assert!(key.verify(instance, &decoded));
+        assert_ne!(
+            key.prove_circuit(&circuit, instance).unwrap().to_bytes(),
+            bytes
+        );
+        assert!(!key.verify(&[&[Fp::ZERO, Fp::ZERO, Fp::from(4)]], &decoded));
+        decoded.evaluation = Some(Fp::ZERO);
+        assert!(!key.verify(instance, &decoded));
+        decoded.evaluation = None;
+        decoded.bits[0].coefficients[0] += Fp::ONE;
+        assert!(!key.verify(instance, &decoded));
+    }
+
+    #[test]
+    fn masked_pallas_round_trip_and_rejects_changed_messages() {
+        let circuit = StaticCircuit;
+        let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
+        let instance: &[&[Fp]] = &[&column];
+        let profile = OpeningProfile {
+            ladder: "beep-mask-pallas:6-8",
+            row_log: Some(16),
+            recursive_k: 3,
+            query_grinding: 0,
+            final_log: 0,
+        };
+        let key = Key::from_circuit(4, &circuit, b"masked-pallas test", profile).unwrap();
+        let proof = key.prove_circuit(&circuit, instance).unwrap();
+        let bytes = proof.to_bytes();
+        let mut decoded = Proof::from_bytes(&key, &bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), bytes);
+        assert!(key.verify(instance, &decoded));
+        assert!(decoded.evaluation.is_none());
+        assert!(!key.verify(&[&[Fp::ZERO, Fp::ZERO, Fp::from(4)]], &decoded));
+        let PallasProof::Masked(fields) = &mut decoded.pallas else {
+            panic!("the profile must mask its circuit messages");
+        };
+        fields[0] ^= 1;
+        assert!(!key.verify(instance, &decoded));
+    }
+
+    #[test]
     fn instance_shape_reduces_widths_and_rejects_invalid_inputs() {
         use crate::plonk::bitz::InstanceValue::{Field, Signed, Unsigned};
 
@@ -1074,6 +1339,7 @@ mod tests {
 
     #[test]
     fn opening_digits_reconstruct_the_pallas_residue() {
+        use crate::plonk::bitz::pcs::OPENING_RADIX;
         let radix = Fp::from_u128(OPENING_RADIX);
         assert_eq!(digits(radix), [0, 1, 0]);
         assert_eq!(digits(radix.square()), [0, 0, 1]);

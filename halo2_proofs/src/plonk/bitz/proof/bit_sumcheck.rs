@@ -4,7 +4,7 @@ use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
-use super::sumcheck::{eq_table, eval_round, prove_dot, prove_round, Sumcheck};
+use super::sumcheck::{eq_table, eval_round, prove_dot_with, prove_round, Round, Sumcheck};
 use crate::{
     multicore::TheBestReduce,
     plonk::bitz::{
@@ -226,20 +226,26 @@ impl BitChunks {
         witness: &Packed,
         mut claim: Fp,
         transcript: &mut Blake3Transcript,
+        masks: &[[Fp; 2]],
     ) -> Result<Sumcheck, &'static str> {
+        assert!(masks.is_empty() || masks.len() == self.log);
+        let message = |round: usize, [constant, quadratic]: [Fp; 2]| {
+            let [a, b] = masks.get(round).copied().unwrap_or([Fp::ZERO; 2]);
+            [constant + a, quadratic + b]
+        };
         let low_rounds = self
             .log
             .saturating_sub(DENSE_LOG)
             .clamp(1, MAX_PACKED_ROUNDS);
         let first = self.first_round(coefficients, witness);
-        let (round, at) = prove_round(first, transcript);
+        let (round, at) = prove_round(message(0, first), transcript);
         claim = eval_round(claim, first, at);
         let mut rounds = vec![round];
         let mut point = vec![at];
-        for _ in 1..low_rounds {
+        for i in 1..low_rounds {
             let fold = ChunkFold::new(&point);
             let coefficients = self.packed_round(coefficients, witness, &fold);
-            let (round, at) = prove_round(coefficients, transcript);
+            let (round, at) = prove_round(message(i, coefficients), transcript);
             claim = eval_round(claim, coefficients, at);
             rounds.push(round);
             point.push(at);
@@ -255,11 +261,34 @@ impl BitChunks {
         chunks.enumerate().for_each(|(chunk, (a, b))| {
             self.fold_into(chunk, coefficients, witness, &fold, a, b);
         });
-        let (tail, coordinates, values) = prove_dot(left, right, claim, transcript)?;
+        let (tail, coordinates, values) =
+            prove_dot_with(left, right, claim, transcript, |round, coefficients| {
+                message(low_rounds + round, coefficients)
+            })?;
         rounds.extend(tail);
         point.extend(coordinates);
         Ok((rounds, point, values))
     }
+}
+
+/// Evaluate the announced claim and the coefficients of its secret round
+/// pads. The incoming claim at each round is multiplied by the challenge,
+/// so the later challenges scale the contribution of each earlier pad.
+pub(super) fn masked_claim(rounds: &[Round], point: &[Fp], initial: Fp) -> (Fp, Vec<Fp>) {
+    let announced = rounds
+        .iter()
+        .zip(point)
+        .fold(initial, |value, (round, &at)| {
+            eval_round(value, round.coefficients, at)
+        });
+    let mut weights = vec![Fp::ZERO; 2 * point.len()];
+    let mut suffix = Fp::ONE;
+    for (&at, pair) in point.iter().zip(weights.chunks_exact_mut(2)).rev() {
+        pair[0] = suffix * (Fp::ONE - at.double());
+        pair[1] = suffix * at * (at - Fp::ONE);
+        suffix *= at;
+    }
+    (announced, weights)
 }
 
 /// With the low coordinates fixed, a packed group is evaluated
