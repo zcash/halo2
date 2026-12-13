@@ -71,6 +71,8 @@ and this project adheres to Rust's notion of
   the base's tables.
 
 ### Added
+- `halo2_gadgets::ecc::chip::{CompleteAddChip, CompleteAddConfig}` for
+  witnessing and adding Pallas points with complete addition.
 - `halo2_gadgets::utilities::rigidity`, through which these chips assign the
   values they compute. With the `test-dependencies` feature, a test can replace
   one assigned value to check that the constraints reject it.
