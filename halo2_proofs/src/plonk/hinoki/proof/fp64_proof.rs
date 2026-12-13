@@ -85,7 +85,7 @@ impl Fp64Key {
         Self::from_hinoki(Key {
             segments,
             assigned_advice,
-            ..Key::from_relation(relation, domain, profile)?
+            ..Key::from_relation(relation, domain, profile, false)?
         })
         .map_err(String::from)
     }
@@ -96,6 +96,7 @@ impl Fp64Key {
         let pallas = native
             .masks_pallas_arithmetic()
             .ok_or("fp64 requires masked Pallas gates")?;
+        native.chunks = None;
         let bits = fp64_bit_sumcheck::Layout::new(&native.relation, native.shape.log_bits())
             .ok_or("fp64 bridge column bound exceeds the small field")?;
         let active_columns =
@@ -278,7 +279,7 @@ impl Fp64Key {
             root,
             binding,
             context,
-            compact_work: !key.relation.lookups.is_empty(),
+            compact_work: key.relation.compact_opening_work(),
             binary_masks: key.binary_masks,
             binary_circuit: key.masked_circuit(operands),
         }

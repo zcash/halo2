@@ -27,7 +27,7 @@ pub(in crate::plonk::hinoki) struct Layout {
 
 impl Layout {
     pub(in crate::plonk::hinoki::proof) fn new(relation: &Relation) -> Self {
-        let gates = pallas_gate_sumcheck::Layout::new(&relation.products);
+        let gates = pallas_gate_sumcheck::Layout::new(relation);
         let mut messages = 1 + gates.degree * gates.rounds + gates.terminals;
         let mut products = gates.terminal_products();
         for lookup in &relation.lookups {
@@ -391,21 +391,15 @@ fn reduce(
     }))?;
     let mut initial = Affine::public(-batch.constant);
     initial.add_scaled(&linear, -Fp::ONE);
-    let gates = pallas_gate_sumcheck::Layout::new(&relation.products);
-    let (point, factors) = gates.reduce_masked(
-        &relation.products,
-        &batch.equations,
-        values,
-        initial,
-        exchange,
-    )?;
+    let gates = pallas_gate_sumcheck::Layout::new(relation);
+    let (point, factors) = gates.reduce_masked(relation, batch, values, initial, exchange)?;
     let mut lookups = Vec::with_capacity(relation.lookups.len());
     for lookup in &relation.lookups {
         lookups.push(indexed_lookup::reduce_masked(lookup, values, exchange)?);
     }
     let eta = exchange.grind()?;
     let mut claim = linear;
-    gates.project_factors(&relation.products, &point, eta, batch, |i, weight| {
+    gates.project_factors(relation, &point, eta, batch, |i, weight| {
         claim.add_scaled(&factors[i], weight)
     });
     indexed_lookup::project_masked(&relation.lookups, &lookups, exchange, batch, &mut claim)?;

@@ -1,6 +1,7 @@
 //! Lift the Halo2 layout to equations over Pallas itself.
 
 mod separated_binary;
+mod split_lookup;
 
 pub(in crate::plonk::hinoki) use separated_binary::{BoundBits, SeparatedBinary};
 
@@ -15,6 +16,13 @@ use crate::plonk::hinoki::{BinaryCircuit, InstanceShape};
 use super::{
     layout::{self, Atom, Cell, Expr, Layout},
     layouter::Collected,
+};
+#[cfg(test)]
+pub(in crate::plonk::hinoki) use split_lookup::SelectionRow;
+
+pub(in crate::plonk::hinoki) use split_lookup::{
+    monomial_coefficients, SplitSelection, HIGH_BITS, HIGH_SUBSETS, SELECTION_LOG, SIDE_BITS,
+    SIDE_SUBSETS,
 };
 
 type Var = u32;
@@ -255,6 +263,11 @@ impl Slot {
 enum Step {
     Read(Var, Cell),
     Evaluate(Var, Poly),
+    BitProduct {
+        output: Var,
+        left: Var,
+        right: Var,
+    },
     Packed(Var),
     LookupCounts(usize),
     Select {
@@ -272,6 +285,15 @@ pub(crate) struct Equation {
 pub(crate) struct Product {
     pub(crate) equation: usize,
     pub(crate) factors: FactoredProduct,
+}
+
+/// A Boolean multiplication equation, kept in operand order for the
+/// quadratic gate sumcheck to combine terms with a shared right factor.
+pub(in crate::plonk::hinoki) struct BitProduct {
+    pub(in crate::plonk::hinoki) equation: usize,
+    pub(in crate::plonk::hinoki) output: Var,
+    pub(in crate::plonk::hinoki) left: Var,
+    pub(in crate::plonk::hinoki) right: Var,
 }
 
 /// The plain table contains (index, x, y). The tagged table contains
@@ -345,8 +367,10 @@ fn table_index(value: Fp) -> Option<usize> {
 pub(crate) struct Relation {
     pub(crate) equations: Vec<Equation>,
     pub(crate) products: Vec<Product>,
+    pub(in crate::plonk::hinoki) bit_products: Vec<BitProduct>,
     pub(crate) factored: bool,
     pub(in crate::plonk::hinoki) lookups: Vec<IndexedLookup>,
+    pub(in crate::plonk::hinoki) selections: Vec<SplitSelection>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) public: Vec<(usize, Cell)>,
     pub(crate) bits: usize,
@@ -432,8 +456,10 @@ impl Relation {
             relation: Self {
                 equations: Vec::new(),
                 products: Vec::new(),
+                bit_products: Vec::new(),
                 factored: tables.iter().any(Option::is_some),
                 lookups: Vec::new(),
+                selections: Vec::new(),
                 slots: Vec::new(),
                 public: Vec::new(),
                 bits: 0,
@@ -484,7 +510,7 @@ impl Relation {
             }
         }
         for (lookup, table) in layout.lookups.into_iter().zip(tables) {
-            c.lookup(lookup, table)?;
+            c.lookup(lookup, table, separate_at.is_some())?;
         }
         match separate_at.filter(|_| c.relation.binary.bits != 0) {
             Some(rows) => c.bind_separated_binary(bindings, rows)?,
@@ -493,8 +519,15 @@ impl Relation {
         if c.relation.factored {
             c.relation.products.sort_by_key(|term| term.factors.len());
         }
+        c.relation
+            .bit_products
+            .sort_unstable_by_key(|p| (p.right, p.equation));
         println!("layout materialized_fields={}", c.materialized.len());
         Ok(c.relation)
+    }
+
+    pub(in crate::plonk::hinoki) fn compact_opening_work(&self) -> bool {
+        !self.lookups.is_empty() || !self.selections.is_empty()
     }
 
     /// Check public-input dimensions and any declared lengths and value bounds.
@@ -555,6 +588,25 @@ impl Relation {
             let (var, value) = match step {
                 Step::Read(var, cell) => (*var, cell_value(*cell)),
                 Step::Evaluate(var, poly) => (*var, poly.evaluate(&values)),
+                Step::BitProduct {
+                    output,
+                    left,
+                    right,
+                } => {
+                    let left = packed.bit(self.slots[*left as usize].bit);
+                    let right = packed.bit(self.slots[*right as usize].bit);
+                    let output = *output as usize;
+                    let bit = u64::from(left & right);
+                    packed.write(
+                        WordShape {
+                            bit: self.slots[output].bit,
+                            width: 1,
+                        },
+                        bit,
+                    )?;
+                    values[output] = Fp::from(bit);
+                    continue;
+                }
                 Step::Packed(var) => {
                     values[*var as usize] = self.slots[*var as usize].read(&packed);
                     continue;
@@ -922,6 +974,7 @@ impl Compiler {
         &mut self,
         lookup: layout::Lookup,
         indexed: Option<(LookupKind, Vec<[Fp; 4]>)>,
+        split_indexed: bool,
     ) -> Result<(), &'static str> {
         let widths = lookup.column_widths();
         if let Some((kind, table)) = indexed {
@@ -938,6 +991,9 @@ impl Compiler {
                     Ok(fields)
                 })
                 .collect::<Result<_, _>>()?;
+            if split_indexed {
+                return self.split_lookup(kind, &table, inputs);
+            }
             let width = (usize::BITS - inputs.len().leading_zeros()) as usize;
             let counts = (0..table.len()).map(|_| self.allocate(width)).collect();
             self.relation
@@ -1190,6 +1246,10 @@ mod tests {
         }
     }
 
+    fn compile(data: &Data, shape: Option<InstanceShape>) -> Result<Relation, &'static str> {
+        compile_binary(data, shape, BinaryCircuit::default(), false, None)
+    }
+
     fn compile_with_binary(
         data: &Data,
         shape: Option<InstanceShape>,
@@ -1303,7 +1363,81 @@ mod tests {
                     value * linear_value(form, values)
                 });
         }
+        for product in &relation.bit_products {
+            equations[product.equation] += values[product.left as usize]
+                * values[product.right as usize]
+                - values[product.output as usize];
+        }
+        for selection in &relation.selections {
+            selection.evaluate(&mut equations, values);
+        }
         equations.iter().all(|&value| value == Fp::ZERO)
+    }
+
+    #[test]
+    fn split_index_enforces_both_coordinates_and_the_disabled_row() {
+        let mut cs = ConstraintSystem::default();
+        for _ in 0..4 {
+            cs.advice_column();
+        }
+        let data = Grid::new(4, &cs).finish(cs);
+        let table: Vec<_> = (0..1024)
+            .map(|index| {
+                let index = index as u64;
+                let x = index.wrapping_mul(0x90b5_2d43_d31e_b893).rotate_left(7);
+                let y = index.wrapping_mul(0x4f61_ca37_2569_abb7).rotate_left(37);
+                [Fp::ONE, Fp::from(index), Fp::from(x) + Fp::ONE, Fp::from(y)]
+            })
+            .collect();
+        for (kind, rows) in [
+            (
+                LookupKind::Plain,
+                table.iter().map(|r| [r[1], r[2], r[3], Fp::ZERO]).collect(),
+            ),
+            (
+                LookupKind::Tagged,
+                std::iter::once([Fp::ZERO; 4])
+                    .chain(table.iter().copied())
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            let mut relation = compile(&data, None).unwrap();
+            relation.factored = true;
+            let mut compiler = Compiler {
+                sources: vec![None; relation.advice_len],
+                widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
+                views: BTreeMap::new(),
+                materialized: BTreeMap::new(),
+                relation,
+            };
+            let inputs = std::array::from_fn(|i| {
+                let cell = (i * data.rows) as Cell;
+                compiler.read(Atom::Cell(cell)).unwrap()
+            });
+            compiler.split_lookup(kind, &rows, vec![inputs]).unwrap();
+            let relation = &compiler.relation;
+            let accepts = |row: [Fp; 4]| {
+                relation
+                    .witness_from_advice(&[], &[], |cell| row[cell / data.rows])
+                    .is_ok_and(|(_, values, _)| satisfied(relation, &values, &[]))
+            };
+            let index = usize::from(matches!(kind, LookupKind::Tagged));
+            for &row in &rows {
+                assert!(accepts(row));
+                for coordinate in index + 1..index + 3 {
+                    let mut wrong = row;
+                    wrong[coordinate] += Fp::ONE;
+                    assert!(!accepts(wrong));
+                }
+            }
+            let mut wide = rows[0];
+            wide[index] = Fp::from(1024);
+            assert!(!accepts(wide));
+            if matches!(kind, LookupKind::Tagged) {
+                assert!(!accepts([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO]));
+                assert!(!accepts([Fp::from(2), Fp::ZERO, Fp::ZERO, Fp::ZERO]));
+            }
+        }
     }
 
     #[test]
