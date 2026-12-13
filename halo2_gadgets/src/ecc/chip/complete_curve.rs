@@ -922,9 +922,12 @@ mod tests {
 
     /// Multiplies a nonidentity variable base by the integer in a base-field cell, with
     /// the Orchard multiplication running over the compact addition gate.
+    #[derive(Default)]
     struct BaseFieldMulCircuit {
         base: pallas::Affine,
         scalar: pallas::Base,
+        overflow_word: Option<pallas::Base>,
+        inverse: Option<pallas::Base>,
     }
 
     impl Circuit<pallas::Base> for BaseFieldMulCircuit {
@@ -955,9 +958,12 @@ mod tests {
 
         fn synthesize(
             &self,
-            (curve, scalar, result): Self::Config,
+            (mut curve, scalar, result): Self::Config,
             mut layouter: impl Layouter<pallas::Base>,
         ) -> Result<(), Error> {
+            curve
+                .mul
+                .override_overflow_witnesses(self.overflow_word, self.inverse);
             curve.load(&mut layouter)?;
             let base =
                 curve.nonidentity_point(layouter.namespace(|| "base"), Value::known(self.base))?;
@@ -1002,6 +1008,7 @@ mod tests {
             let circuit = BaseFieldMulCircuit {
                 base,
                 scalar: multiplier,
+                ..Default::default()
             };
             MockProver::run(ROW_LOG, &circuit, vec![expected.clone()])
                 .unwrap()
@@ -1017,11 +1024,55 @@ mod tests {
         let circuit = BaseFieldMulCircuit {
             base: pallas::Affine::identity(),
             scalar: pallas::Base::ONE,
+            ..Default::default()
         };
         assert!(matches!(
             MockProver::run(ROW_LOG, &circuit, vec![vec![]]),
             Err(Error::Synthesis)
         ));
+    }
+
+    #[test]
+    fn overflow_witnesses_do_not_choose_the_product() {
+        let base = pallas::Point::generator().to_affine();
+        let accepts = |alpha: pallas::Base, word, inverse, claimed: pallas::Base| {
+            let circuit = BaseFieldMulCircuit {
+                base,
+                scalar: alpha,
+                overflow_word: word,
+                inverse,
+            };
+            let scalar = pallas::Scalar::from_repr(claimed.to_repr()).unwrap();
+            let public = coordinates((base * scalar).to_affine()).to_vec();
+            MockProver::run(ROW_LOG, &circuit, vec![public])
+                .unwrap()
+                .verify()
+                .is_ok()
+        };
+        let zero = pallas::Base::ZERO;
+        let one = pallas::Base::ONE;
+        // k_254 = 0 and z_130 = 1. A correct inverse disables the final-sum
+        // check, even when all thirteen words differ from the honest decomposition.
+        let alpha = pallas::Base::from(2).pow_vartime([130]) + one;
+        let other_word = Some(pallas::Base::from(2));
+        assert!(accepts(alpha, Some(zero), None, alpha));
+        assert!(accepts(alpha, other_word, None, alpha));
+        assert!(!accepts(
+            alpha,
+            Some(pallas::Base::from(1 << K)),
+            None,
+            alpha
+        ));
+        assert!(!accepts(alpha, other_word, Some(zero), alpha));
+        assert!(!accepts(alpha, other_word, None, alpha + one));
+        assert!(!accepts(alpha + one, other_word, None, alpha));
+
+        // With z_130 = 0 or k_254 = 1, the final sum must vanish regardless
+        // of the inverse. Changing the words now violates the overflow gate.
+        for alpha in [one, -one] {
+            assert!(accepts(alpha, None, Some(one), alpha));
+            assert!(!accepts(alpha, other_word, Some(one), alpha));
+        }
     }
 
     /// An all-zero Sinsemilla message with an arbitrary initial point.

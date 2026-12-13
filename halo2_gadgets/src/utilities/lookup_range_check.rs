@@ -66,6 +66,9 @@ pub struct LookupRangeCheckConfig<F: PrimeFieldBits, const K: usize> {
     q_bitshift: Selector,
     running_sum: Column<Advice>,
     table_idx: TableColumn,
+    // Tests can choose the digits and recompute the actual running sums.
+    #[cfg(test)]
+    pub(crate) word_override: Option<F>,
     _marker: PhantomData<F>,
 }
 
@@ -211,6 +214,12 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         let mut z = element;
         let inv_two_pow_k = F::from(1u64 << K).invert_vartime().unwrap();
         for (idx, word) in words.iter().enumerate() {
+            #[cfg(test)]
+            let word = &self
+                .config()
+                .word_override
+                .map(Value::known)
+                .unwrap_or(*word);
             // Enable q_lookup on this row
             self.config().q_lookup.enable(region, idx)?;
             // Enable q_running on this row
@@ -331,6 +340,8 @@ impl<F: PrimeFieldBits + VartimeField, const K: usize> LookupRangeCheck<F, K>
             q_bitshift,
             running_sum,
             table_idx,
+            #[cfg(test)]
+            word_override: None,
             _marker: PhantomData,
         };
 
@@ -547,6 +558,8 @@ impl<F: PrimeFieldBits, const K: usize> LookupRangeCheck4_5BConfig<F, K> {
                 q_bitshift,
                 running_sum,
                 table_idx,
+                #[cfg(test)]
+                word_override: None,
                 _marker: PhantomData,
             },
             q_range_check_4,
