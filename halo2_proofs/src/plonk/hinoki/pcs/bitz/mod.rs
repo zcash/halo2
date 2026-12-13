@@ -5,6 +5,7 @@
 //! of the two extension coordinates. All auxiliary leaves are affine in bits of
 //! pads committed alongside the witness.
 
+pub(in crate::plonk::hinoki) mod integer_folds;
 pub(in crate::plonk::hinoki) mod masked_pallas_folds;
 mod prime_fingerprints;
 
@@ -14,12 +15,12 @@ use ff::{Field, FromUniformBytes, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
 use self::{
+    integer_folds::{integer_folds_prefix, row_claim, row_images, Powers},
     masked_pallas_folds::{padding_terms, project_factor, Factor},
     prime_fingerprints::Canonical,
 };
 use super::{
-    beep, equality_table, gkr, integer_folds_prefix, row_claim, row_images, Exchange, Packed,
-    Powers, Shape, SumClaimGf, F, FOLD_LANES, FOLD_LOG,
+    beep, equality_table, gkr, Exchange, Packed, Shape, SumClaimGf, F, FOLD_LANES, FOLD_LOG,
 };
 use crate::plonk::hinoki::{
     fp64_field::{Fq2, MODULUS},

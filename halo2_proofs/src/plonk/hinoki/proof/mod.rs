@@ -29,8 +29,9 @@ use crate::plonk::hinoki::{
         relation::{linear_value, Product, Relation, Value},
     },
     pcs::{
-        bitz::masked_pallas_folds, digits, ArithmeticClaim, BinaryMasks, Binding, CommittedWitness,
-        MaskedCircuit, Opening, PairedProof, Policy, Root, RowExponents, Shape,
+        bitz::{integer_folds::digits, masked_pallas_folds},
+        ArithmeticClaim, BinaryMasks, Binding, CommittedWitness, MaskedCircuit, Opening,
+        PairedProof, Policy, Root, RowExponents, Shape,
     },
     transcript::Blake3Transcript,
     InstanceShape,

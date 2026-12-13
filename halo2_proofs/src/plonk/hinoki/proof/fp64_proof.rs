@@ -11,6 +11,7 @@ use pasta_curves::pallas::Base as Fp;
 use crate::plonk::{
     hinoki::{
         circuit::relation::Packed,
+        fp64_field::Fq2,
         pcs::{
             bitz::{self, COLUMNS},
             BinaryMasks, Binding, CommittedWitness, Opening, PairedProof, Root,
@@ -285,8 +286,6 @@ impl Fp64Key {
         }
     }
 }
-
-use crate::plonk::hinoki::fp64_field::Fq2;
 
 fn opening_weights(
     key: &Key,

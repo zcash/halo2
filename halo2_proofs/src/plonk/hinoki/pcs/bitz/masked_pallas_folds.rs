@@ -13,10 +13,10 @@ use pasta_curves::pallas::Base as Fp;
 use crate::plonk::hinoki::proof::reductions::masked_pallas;
 
 use super::super::{
-    beep, digits, dot, equality_table, gkr, integer_folds, row_claim, ArithmeticClaim, Exchange,
-    Packed, Powers, Shape, SumClaimGf, Weights, ARITHMETIC_FOLDS, F, FOLD_LANES, FOLD_LOG,
-    OPENING_RADIX, PACKING_LOG,
+    beep, dot, equality_table, gkr, ArithmeticClaim, Exchange, Packed, Shape, SumClaimGf, Weights,
+    ARITHMETIC_FOLDS, F, FOLD_LANES, FOLD_LOG, OPENING_RADIX, PACKING_LOG,
 };
+use super::integer_folds::{digits, integer_folds, row_claim, row_images, Powers};
 
 const WORD_BITS: usize = 1 << PACKING_LOG;
 const LIMB_BITS: usize = OPENING_RADIX.trailing_zeros() as usize;
@@ -321,7 +321,7 @@ pub(in crate::plonk::hinoki::pcs) fn reduce(
         layout.gkr_layout(shape),
         prover.as_ref().map(|p| p.masks),
     )));
-    let images = super::super::row_images(&powers, arithmetic.rows);
+    let images = row_images(&powers, arithmetic.rows);
     let carry_factors = recomposition(layout, coefficients, carries, &powers)?;
     let selector_factors = selectors(layout, shape, &announced, &powers, join);
     let products = ProductTrees {
