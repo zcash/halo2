@@ -1,9 +1,12 @@
 //! Reduction of 512-bit integers to canonical field elements, and limb encodings.
 //!
-//! A value is held as radix-2^64 limbs, least significant first, each range-checked to
-//! 64 bits. The chip reduces a 512-bit integer, such as a BLAKE2b-512 digest, modulo the
-//! Pallas base or scalar field by long multiplication with carries, checks that limbs
-//! encode a canonical field element, and decomposes limbs into bits.
+//! A value is held as radix-2^64 limbs, least significant first. Each limb is a
+//! [`CheckedWord`], and limbs that encode a canonical field element are
+//! [`CanonicalWords`]. The chip reduces a 512-bit integer, such as a BLAKE2b-512
+//! digest, modulo the Pallas base or scalar field by long multiplication with carries,
+//! checks that limbs encode a canonical field element, and decomposes limbs into bits.
+
+use std::{borrow::Borrow, marker::PhantomData};
 
 use num_bigint::BigUint;
 
@@ -30,6 +33,59 @@ impl std::ops::Deref for CheckedBit {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+/// A cell constrained to hold an integer below 2^64.
+///
+/// Only this crate constructs this type: the reduction chip from range-checked limbs,
+/// and the BLAKE2b chip from sixteen checked nibbles. A BLAKE2b lane in capture mode
+/// (the `unstable-hinoki` feature) returns digest words whose range only the bound
+/// binary circuit enforces. The reduction takes this type instead of an arbitrary
+/// assigned cell, because its integer equalities hold only for limbs below 2^64.
+#[derive(Clone, Debug)]
+pub struct CheckedWord(pub(crate) Cell);
+
+impl std::ops::Deref for CheckedWord {
+    type Target = Cell;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Borrow<Cell> for CheckedWord {
+    fn borrow(&self) -> &Cell {
+        &self.0
+    }
+}
+
+/// The four [`CheckedWord`] limbs, least significant first, of an integer below the
+/// modulus of `F`.
+///
+/// [`ReductionConfig::reduce`] and the canonicity checks construct this type, and
+/// [`ReductionConfig::base_from_words`] takes it. A scalar-field value at or above the
+/// base modulus therefore cannot wrap when it is read as a base-field element.
+#[derive(Clone, Debug)]
+pub struct CanonicalWords<F> {
+    words: [CheckedWord; FIELD_WORDS],
+    field: PhantomData<F>,
+}
+
+impl<F> CanonicalWords<F> {
+    fn new(words: [CheckedWord; FIELD_WORDS]) -> Self {
+        Self {
+            words,
+            field: PhantomData,
+        }
+    }
+}
+
+impl<F> std::ops::Deref for CanonicalWords<F> {
+    type Target = [CheckedWord];
+
+    fn deref(&self) -> &Self::Target {
+        &self.words
     }
 }
 
@@ -175,9 +231,8 @@ impl ReductionConfig {
     pub fn reduce<P: PrimeField>(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
-        digest: &[Cell],
-    ) -> Result<Vec<Cell>, Error> {
-        assert_eq!(digest.len(), WIDE_WORDS);
+        digest: &[CheckedWord; WIDE_WORDS],
+    ) -> Result<CanonicalWords<P>, Error> {
         let modulus =
             BigUint::parse_bytes(P::MODULUS.trim_start_matches("0x").as_bytes(), 16).unwrap();
         let max = &modulus - 1u8;
@@ -202,7 +257,7 @@ impl ReductionConfig {
         let r = self.witness_words(&mut layouter, "remainder limb", remainder)?;
         let c = self.witness_words(&mut layouter, "complement limb", complement)?;
 
-        // Digest = q * pallas_scalar_modulus + r, by radix-2^64 long multiplication.
+        // digest = q * modulus + r, by radix-2^64 long multiplication.
         let modulus_words = words::<FIELD_WORDS>(&modulus);
         let rows = digest
             .iter()
@@ -211,17 +266,17 @@ impl ReductionConfig {
                 terms: std::array::from_fn(|j| {
                     i.checked_sub(j)
                         .and_then(|k| q.get(k))
-                        .map(|word| (modulus_words[j], word))
+                        .map(|word| (modulus_words[j], &word.0))
                 }),
-                addend: r.get(i),
-                target,
+                addend: r.get(i).map(|word| &word.0),
+                target: &target.0,
             })
             .collect::<Vec<_>>();
         self.enforce_rows(layouter.namespace(|| "quotient and remainder"), &rows)?;
 
-        // The nonnegative complement witnesses r <= pallas_scalar_modulus - 1.
+        // The nonnegative complement witnesses r <= modulus - 1.
         let max_words = layouter.assign_region(
-            || "maximum scalar limbs",
+            || "modulus minus one limbs",
             |mut region| {
                 words::<FIELD_WORDS>(&max)
                     .into_iter()
@@ -242,25 +297,24 @@ impl ReductionConfig {
             .enumerate()
             .map(|(i, target)| {
                 let mut terms = [None; FIELD_WORDS];
-                terms[0] = Some((1, &r[i]));
+                terms[0] = Some((1, &r[i].0));
                 Row {
                     terms,
-                    addend: Some(&c[i]),
+                    addend: Some(&c[i].0),
                     target,
                 }
             })
             .collect::<Vec<_>>();
-        self.enforce_rows(layouter.namespace(|| "canonical scalar"), &rows)?;
-        Ok(r)
+        self.enforce_rows(layouter.namespace(|| "canonical remainder"), &rows)?;
+        Ok(CanonicalWords::new(r))
     }
 
-    /// Interpret canonical limbs as their base field value.
+    /// The base field element that canonical limbs encode.
     pub fn base_from_words(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
-        limbs: &[Cell],
+        limbs: &CanonicalWords<pallas::Base>,
     ) -> Result<Cell, Error> {
-        assert_eq!(limbs.len(), FIELD_WORDS);
         layouter.assign_region(
             || "pack canonical limbs into pallas::Base",
             |mut region| {
@@ -308,7 +362,7 @@ impl ReductionConfig {
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         value: &Cell,
-    ) -> Result<Vec<Cell>, Error> {
+    ) -> Result<CanonicalWords<pallas::Base>, Error> {
         let limbs = self.witness_words(
             &mut layouter,
             "canonical limb",
@@ -325,19 +379,23 @@ impl ReductionConfig {
                 Ok(())
             },
         )?;
-        self.require_base_words(layouter, &limbs)?;
-        Ok(limbs)
+        self.require_base_words(layouter, &limbs)
     }
 
-    /// Check that four words encode a 256-bit integer below the base modulus.
-    /// This checks the input word ranges, then proves `r + c = p - 1` for a
-    /// nonnegative, range-checked complement `c`.
-    pub fn require_base_words(
+    /// Check that four words encode a 256-bit integer below the base modulus, and
+    /// return them as canonical limbs. This checks the input word ranges, then proves
+    /// `r + c = p - 1` for a nonnegative, range-checked complement `c`.
+    pub fn require_base_words<L: Borrow<Cell>>(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
-        limbs: &[Cell],
-    ) -> Result<(), Error> {
-        assert_eq!(limbs.len(), FIELD_WORDS);
+        limbs: &[L],
+    ) -> Result<CanonicalWords<pallas::Base>, Error> {
+        let limbs: [Cell; FIELD_WORDS] = limbs
+            .iter()
+            .map(|limb| limb.borrow().clone())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("a base field element has four limbs");
         layouter.assign_region(
             || "range-check base words",
             |mut region| {
@@ -399,12 +457,13 @@ impl ReductionConfig {
                 terms[0] = Some((1, &limbs[i]));
                 Row {
                     terms,
-                    addend: Some(&complement[i]),
+                    addend: Some(&complement[i].0),
                     target,
                 }
             })
             .collect::<Vec<_>>();
-        self.enforce_rows(layouter.namespace(|| "canonical base words"), &rows)
+        self.enforce_rows(layouter.namespace(|| "canonical base words"), &rows)?;
+        Ok(CanonicalWords::new(limbs.map(CheckedWord)))
     }
 
     /// Expose a little-endian, binary decomposition of the supplied limbs.
@@ -412,7 +471,7 @@ impl ReductionConfig {
     pub fn limb_bits(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
-        limbs: &[Cell],
+        limbs: &[CheckedWord],
     ) -> Result<Vec<CheckedBit>, Error> {
         layouter.assign_region(
             || "bits of canonical limbs",
@@ -439,12 +498,12 @@ impl ReductionConfig {
         layouter: &mut impl Layouter<pallas::Base>,
         site: &'static str,
         words: Value<[u64; N]>,
-    ) -> Result<Vec<Cell>, Error> {
+    ) -> Result<[CheckedWord; N], Error> {
         let words = rigidity::limbs(site, words);
         layouter.assign_region(
-            || "range-checked scalar reduction limbs",
+            || "range-checked limbs",
             |mut region| {
-                (0..N)
+                let limbs = (0..N)
                     .map(|index| {
                         let offset = index * WORD_BITS.div_ceil(BITS_PER_ROW);
                         let limb = region.assign_advice(
@@ -454,9 +513,10 @@ impl ReductionConfig {
                             || words.map(|words| pallas::Base::from(words[index])),
                         )?;
                         self.assign_bits(&mut region, offset, &limb, WORD_BITS)?;
-                        Ok(limb)
+                        Ok(CheckedWord(limb))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>, Error>>()?;
+                Ok(limbs.try_into().unwrap())
             },
         )
     }
@@ -640,7 +700,7 @@ mod tests {
             let scalar = config.reduce::<pallas::Scalar>(layouter.namespace(|| "mod q"), &words)?;
             config.limb_bits(layouter.namespace(|| "reduced base bits"), &base)?;
             if self.expose_result {
-                for (row, limb) in base.iter().chain(&scalar).enumerate() {
+                for (row, limb) in base.iter().chain(scalar.iter()).enumerate() {
                     layouter.constrain_instance(limb.cell(), reduced, row)?;
                 }
             }
@@ -728,7 +788,7 @@ mod tests {
         }
     }
 
-    /// A direct test of the base-field canonicality check, with no public output.
+    /// A direct test of the base-field canonicity check, with no public output.
     struct CanonicalCircuit {
         limbs: [pallas::Base; FIELD_WORDS],
     }
@@ -768,7 +828,8 @@ mod tests {
                         .collect::<Result<Vec<_>, _>>()
                 },
             )?;
-            config.require_base_words(layouter.namespace(|| "canonical"), &limbs)
+            config.require_base_words(layouter.namespace(|| "canonical"), &limbs)?;
+            Ok(())
         }
     }
 
@@ -824,5 +885,90 @@ mod tests {
         });
         assert!(lie.is_some());
         assert!(prover.verify().is_err());
+    }
+
+    /// Decomposes a base field element into canonical words, reads the words back as
+    /// a base field element, and requires the element to be nonzero.
+    struct BaseWordsCircuit {
+        value: Value<pallas::Base>,
+    }
+
+    impl Circuit<pallas::Base> for BaseWordsCircuit {
+        type Config = (ReductionConfig, Column<Advice>, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self {
+                value: Value::unknown(),
+            }
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let input = meta.advice_column();
+            meta.enable_equality(input);
+            let words = meta.instance_column();
+            meta.enable_equality(words);
+            (ReductionConfig::configure(meta), input, words)
+        }
+
+        fn synthesize(
+            &self,
+            (config, input, words): Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            let value = layouter.assign_region(
+                || "value",
+                |mut region| region.assign_advice(|| "value", input, 0, || self.value),
+            )?;
+            let limbs = config.base_words(layouter.namespace(|| "words"), &value)?;
+            let packed = config.base_from_words(layouter.namespace(|| "packed"), &limbs)?;
+            layouter.assign_region(
+                || "round trip",
+                |mut region| region.constrain_equal(value.cell(), packed.cell()),
+            )?;
+            config.require_nonzero(layouter.namespace(|| "nonzero"), &value)?;
+            for (row, limb) in limbs.iter().enumerate() {
+                layouter.constrain_instance(limb.cell(), words, row)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn decomposes_base_values_into_canonical_words() {
+        for value in [
+            pallas::Base::ONE,
+            pallas::Base::from_u128(1 << WORD_BITS),
+            -pallas::Base::ONE,
+            pallas::Base::from_uniform_bytes(&[7; 2 * FIELD_BYTES]),
+        ] {
+            let circuit = BaseWordsCircuit {
+                value: Value::known(value),
+            };
+            let mut expected = limbs(value).to_vec();
+            MockProver::run(ROW_LOG, &circuit, vec![expected.clone()])
+                .unwrap()
+                .assert_satisfied();
+
+            expected[0] += pallas::Base::ONE;
+            assert!(MockProver::run(ROW_LOG, &circuit, vec![expected])
+                .unwrap()
+                .verify()
+                .is_err());
+        }
+
+        // Zero has canonical words, and only the nonzero gate rejects it.
+        let circuit = BaseWordsCircuit {
+            value: Value::known(pallas::Base::ZERO),
+        };
+        let failures = MockProver::run(ROW_LOG, &circuit, vec![vec![pallas::Base::ZERO; 4]])
+            .unwrap()
+            .verify()
+            .unwrap_err();
+        assert!(failures
+            .iter()
+            .all(|failure| failure.to_string().contains("nonzero recovery field value")));
     }
 }
