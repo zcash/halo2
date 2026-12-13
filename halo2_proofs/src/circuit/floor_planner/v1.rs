@@ -5,12 +5,12 @@ use ff::Field;
 use crate::{
     circuit::{
         layouter::{RegionColumn, RegionLayouter, RegionShape},
-        table_layouter::{compute_table_lengths, SimpleTableLayouter},
-        Cell, Layouter, Region, RegionIndex, RegionStart, Table, TableLayouter, Value,
+        table_layouter::assign_table,
+        Cell, Layouter, Region, RegionStart, Table, Value,
     },
     plonk::{
-        Advice, Any, Assigned, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance,
-        Selector, TableColumn,
+        Any, Assigned, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance,
+        TableColumn,
     },
 };
 
@@ -20,7 +20,7 @@ mod strategy;
 ///
 /// - No column optimizations are performed. Circuit configuration is left entirely to the
 ///   circuit designer.
-/// - A dual-pass layouter is used to measures regions prior to assignment.
+/// - A dual-pass layouter measures regions prior to assignment.
 /// - Regions are measured as rectangles, bounded on the cells they assign.
 /// - Regions are laid out using a greedy first-fit strategy, after sorting regions by
 ///   their "advice area" (number of advice columns * rows).
@@ -76,8 +76,10 @@ impl FloorPlanner for V1 {
 
         // Planning:
         // - Position the regions.
-        let (regions, column_allocations) = strategy::slot_in_biggest_advice_first(measure.regions);
-        plan.regions = regions;
+        let (regions, column_allocations) =
+            strategy::slot_in_biggest_advice_first(measure.regions)?;
+        let (starts, shapes): (_, Vec<_>) = regions.into_iter().unzip();
+        plan.regions = starts;
 
         // - Determine how many rows our planned circuit will require.
         let first_unassigned_row = column_allocations
@@ -109,14 +111,18 @@ impl FloorPlanner for V1 {
 
         // Second pass:
         // - Assign the regions.
-        let mut assign = AssignmentPass::new(&mut plan);
-        {
-            let pass = &mut assign;
-            circuit.synthesize(config, V1Pass::assign(pass))?;
+        let mut shapes = shapes.into_iter();
+        let mut assign = AssignmentPass {
+            plan: &mut plan,
+            shapes: &mut shapes,
+        };
+        circuit.synthesize(config, V1Pass::assign(&mut assign))?;
+        if shapes.len() != 0 {
+            return Err(Error::RegionShapeMismatch);
         }
 
         // - Assign the constants.
-        if constant_positions().count() < plan.constants.len() {
+        if constant_positions().take(plan.constants.len()).count() < plan.constants.len() {
             return Err(Error::NotEnoughColumnsForConstants);
         }
         for ((fixed_column, fixed_row), (value, advice)) in constant_positions().zip(plan.constants)
@@ -131,7 +137,7 @@ impl FloorPlanner for V1 {
                 fixed_column.into(),
                 fixed_row,
                 advice.column,
-                *plan.regions[*advice.region_index] + advice.row_offset,
+                advice.absolute_row(&plan.regions)?,
             )?;
         }
 
@@ -252,76 +258,33 @@ impl MeasurementPass {
 #[derive(Debug)]
 pub struct AssignmentPass<'p, 'a, F: Field, CS: Assignment<F> + 'a> {
     plan: &'p mut V1Plan<'a, F, CS>,
-    /// Counter tracking which region we need to assign next.
-    region_index: usize,
+    /// Measured shapes in the original synthesis order.
+    shapes: &'p mut std::vec::IntoIter<RegionShape>,
 }
 
 impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> AssignmentPass<'p, 'a, F, CS> {
-    fn new(plan: &'p mut V1Plan<'a, F, CS>) -> Self {
-        AssignmentPass {
-            plan,
-            region_index: 0,
-        }
-    }
-
-    fn assign_region<A, AR, N, NR>(&mut self, name: N, mut assignment: A) -> Result<AR, Error>
+    fn assign_region<A, AR, N, NR>(&mut self, name: N, assignment: A) -> Result<AR, Error>
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
         NR: Into<String>,
     {
-        // Get the next region we are assigning.
-        let region_index = self.region_index;
-        self.region_index += 1;
-
-        self.plan.cs.enter_region(name);
-        let mut region = V1Region::new(self.plan, region_index.into());
-        let result = {
-            let region: &mut dyn RegionLayouter<F> = &mut region;
-            assignment(region.into())
-        }?;
-        self.plan.cs.exit_region();
-
-        Ok(result)
+        super::RegionAssignment {
+            cs: self.plan.cs,
+            starts: &self.plan.regions,
+            shape: self.shapes.next().ok_or(Error::RegionShapeMismatch)?,
+            constants: &mut self.plan.constants,
+        }
+        .assign(name, assignment)
     }
 
-    fn assign_table<A, AR, N, NR>(&mut self, name: N, mut assignment: A) -> Result<AR, Error>
+    fn assign_table<A, N, NR>(&mut self, name: N, assignment: A) -> Result<(), Error>
     where
-        A: FnMut(Table<'_, F>) -> Result<AR, Error>,
+        A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
         NR: Into<String>,
     {
-        // Maintenance hazard: there is near-duplicate code in `SingleChipLayouter::assign_table`.
-
-        // Assign table cells.
-        self.plan.cs.enter_region(name);
-        let mut table = SimpleTableLayouter::new(self.plan.cs, &self.plan.table_columns);
-        let result = {
-            let table: &mut dyn TableLayouter<F> = &mut table;
-            assignment(table.into())
-        }?;
-        let default_and_assigned = table.default_and_assigned;
-        self.plan.cs.exit_region();
-
-        // Check that all table columns have the same length `first_unused`,
-        // and all cells up to that length are assigned.
-        let first_unused = compute_table_lengths(&default_and_assigned)?;
-
-        // Record these columns so that we can prevent them from being used again.
-        for column in default_and_assigned.keys() {
-            self.plan.table_columns.push(*column);
-        }
-
-        for (col, (default_val, _)) in default_and_assigned {
-            // default_val must be Some because we must have assigned
-            // at least one cell in each column, and in that case we checked
-            // that all cells up to first_unused were assigned.
-            self.plan
-                .cs
-                .fill_from_row(col.inner(), first_unused, default_val.unwrap())?;
-        }
-
-        Ok(result)
+        assign_table(self.plan.cs, &mut self.plan.table_columns, name, assignment)
     }
 
     fn constrain_instance(
@@ -332,157 +295,10 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> AssignmentPass<'p, 'a, F, CS> {
     ) -> Result<(), Error> {
         self.plan.cs.copy(
             cell.column,
-            *self.plan.regions[*cell.region_index] + cell.row_offset,
+            cell.absolute_row(&self.plan.regions)?,
             instance.into(),
             row,
         )
-    }
-}
-
-struct V1Region<'r, 'a, F: Field, CS: Assignment<F> + 'a> {
-    plan: &'r mut V1Plan<'a, F, CS>,
-    region_index: RegionIndex,
-}
-
-impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> fmt::Debug for V1Region<'r, 'a, F, CS> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("V1Region")
-            .field("plan", &self.plan)
-            .field("region_index", &self.region_index)
-            .finish()
-    }
-}
-
-impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> V1Region<'r, 'a, F, CS> {
-    fn new(plan: &'r mut V1Plan<'a, F, CS>, region_index: RegionIndex) -> Self {
-        V1Region { plan, region_index }
-    }
-}
-
-impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F> for V1Region<'r, 'a, F, CS> {
-    fn enable_selector<'v>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
-        selector: &Selector,
-        offset: usize,
-    ) -> Result<(), Error> {
-        self.plan.cs.enable_selector(
-            annotation,
-            selector,
-            *self.plan.regions[*self.region_index] + offset,
-        )
-    }
-
-    fn assign_advice<'v>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
-        column: Column<Advice>,
-        offset: usize,
-        to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
-        copied_from: Option<Cell>,
-    ) -> Result<Cell, Error> {
-        let cell = Cell {
-            region_index: self.region_index,
-            row_offset: offset,
-            column: column.into(),
-        };
-        self.plan.cs.assign_advice(
-            annotation,
-            column,
-            *self.plan.regions[*self.region_index] + offset,
-            to,
-            cell,
-            copied_from,
-        )?;
-
-        Ok(cell)
-    }
-
-    fn assign_advice_from_constant<'v>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
-        column: Column<Advice>,
-        offset: usize,
-        constant: Assigned<F>,
-    ) -> Result<Cell, Error> {
-        let advice = self.assign_advice(
-            annotation,
-            column,
-            offset,
-            &mut || Value::known(constant),
-            None,
-        )?;
-        self.constrain_constant(advice, constant)?;
-
-        Ok(advice)
-    }
-
-    fn assign_advice_from_instance<'v>(
-        &mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
-        instance: Column<Instance>,
-        row: usize,
-        advice: Column<Advice>,
-        offset: usize,
-    ) -> Result<(Cell, Value<F>), Error> {
-        let value = self.plan.cs.query_instance(instance, row)?;
-
-        let cell =
-            self.assign_advice(annotation, advice, offset, &mut || value.to_field(), None)?;
-
-        self.plan.cs.copy(
-            cell.column,
-            *self.plan.regions[*cell.region_index] + cell.row_offset,
-            instance.into(),
-            row,
-        )?;
-
-        Ok((cell, value))
-    }
-
-    fn instance_value(
-        &mut self,
-        instance: Column<Instance>,
-        row: usize,
-    ) -> Result<Value<F>, Error> {
-        self.plan.cs.query_instance(instance, row)
-    }
-
-    fn assign_fixed<'v>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
-        column: Column<Fixed>,
-        offset: usize,
-        to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
-    ) -> Result<Cell, Error> {
-        self.plan.cs.assign_fixed(
-            annotation,
-            column,
-            *self.plan.regions[*self.region_index] + offset,
-            to,
-        )?;
-
-        Ok(Cell {
-            region_index: self.region_index,
-            row_offset: offset,
-            column: column.into(),
-        })
-    }
-
-    fn constrain_constant(&mut self, cell: Cell, constant: Assigned<F>) -> Result<(), Error> {
-        self.plan.constants.push((constant, cell));
-        Ok(())
-    }
-
-    fn constrain_equal(&mut self, left: Cell, right: Cell) -> Result<(), Error> {
-        self.plan.cs.copy(
-            left.column,
-            *self.plan.regions[*left.region_index] + left.row_offset,
-            right.column,
-            *self.plan.regions[*right.region_index] + right.row_offset,
-        )?;
-
-        Ok(())
     }
 }
 
