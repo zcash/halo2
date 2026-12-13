@@ -83,7 +83,8 @@ impl Fp64Key {
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
         let relation = Relation::compile_binary(&data, instance_shape, binary, true, Some(rows))?;
-        Self::from_hinoki(Key::from_relation(relation, domain, profile)?).map_err(String::from)
+        Self::from_hinoki(Key::from_relation(relation, domain, profile, false)?)
+            .map_err(String::from)
     }
 
     /// Reuse a compiled circuit and the compact masked BEEP rate and fold
@@ -92,6 +93,7 @@ impl Fp64Key {
         let pallas = native
             .masks_pallas_arithmetic()
             .ok_or("fp64 requires masked Pallas gates")?;
+        native.chunks = None;
         let bits = bits::Layout::new(&native.relation, native.shape.log_bits())
             .ok_or("fp64 bridge column bound exceeds the small field")?;
         let active_columns =
@@ -276,7 +278,7 @@ impl Fp64Key {
             root,
             binding,
             context,
-            compact_work: !key.relation.lookups.is_empty(),
+            compact_work: key.relation.compact_opening_work(),
             binary_masks: key.binary_masks,
             binary_circuit: key.masked_circuit(operands),
         }

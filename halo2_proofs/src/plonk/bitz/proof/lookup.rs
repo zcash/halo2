@@ -569,6 +569,7 @@ mod tests {
         let mut transcript = make_transcript();
         let claim = proof.verify(lookup, &mut transcript).unwrap();
         let mut batch = Batch {
+            coordinate_mix: Fp::ZERO,
             words: vec![Fp::ZERO; values.len()],
             equations: Vec::new(),
             constant: Fp::ZERO,
