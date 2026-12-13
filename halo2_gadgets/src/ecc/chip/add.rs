@@ -1,3 +1,5 @@
+mod compact;
+
 use super::EccPoint;
 
 use group::ff::PrimeField;
@@ -31,6 +33,7 @@ pub struct Config {
     gamma: Column<Advice>,
     // δ = inv0(y_p + y_q) if x_q = x_p, 0 otherwise
     delta: Column<Advice>,
+    compact: Option<compact::CompactAddition>,
 }
 
 impl Config {
@@ -63,11 +66,38 @@ impl Config {
             beta,
             gamma,
             delta,
+            compact: None,
         };
 
         config.create_gate(meta);
 
         config
+    }
+
+    pub(super) fn configure_compact(
+        meta: &mut ConstraintSystem<pallas::Base>,
+        advices: [Column<Advice>; 9],
+    ) -> Self {
+        let [x_p, y_p, x_qr, y_qr, lambda, alpha, beta, gamma, delta] = advices;
+        let compact = compact::CompactAddition::configure(
+            meta,
+            [x_p, y_p],
+            [x_qr, y_qr],
+            [lambda, alpha, beta],
+        );
+        Self {
+            q_add: compact.enabled,
+            x_p,
+            y_p,
+            x_qr,
+            y_qr,
+            lambda,
+            alpha,
+            beta,
+            gamma,
+            delta,
+            compact: Some(compact),
+        }
     }
 
     pub(crate) fn output_columns(&self) -> HashSet<Column<Advice>> {
@@ -200,6 +230,9 @@ impl Config {
         region: &mut Region<'_, pallas::Base>,
     ) -> Result<EccPoint, Error> {
         // Enable `q_add` selector
+        if let Some(compact) = self.compact {
+            return compact.assign(p, q, offset, region);
+        }
         self.q_add.enable(region, offset)?;
 
         // Copy point `p` into `x_p`, `y_p` columns
