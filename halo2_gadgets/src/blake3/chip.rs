@@ -5,6 +5,10 @@ use crate::blake2b::chip::{
 };
 use halo2_proofs::plonk::Error;
 
+#[cfg(feature = "unstable-binary-circuits")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+pub mod binary;
+
 const WORD_BITS: usize = u32::BITS as usize;
 const WORD_NIBBLES: usize = WORD_BITS / NIBBLE_BITS;
 const CV_WORDS: usize = 8;
