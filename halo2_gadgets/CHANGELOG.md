@@ -7,6 +7,10 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `halo2_gadgets::ecc::chip::{CompleteAddChip, CompleteAddConfig}` for
+  witnessing and adding Pallas points with complete addition.
+
 ## [0.6.0] - 2026-09-29
 ### Changed
 - The minimum supported Rust version is now 1.88.
