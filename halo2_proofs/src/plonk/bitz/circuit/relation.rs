@@ -5,7 +5,10 @@ mod split_lookup;
 
 pub(in crate::plonk::bitz) use separated_binary::{BoundBits, SeparatedBinary};
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::plonk::keygen::assembly::Assembled;
 use ff::{Field, PrimeField};
@@ -395,6 +398,9 @@ impl Relation {
         data: &Assembled<Fp>,
         instance_shape: Option<InstanceShape>,
     ) -> Result<Self, &'static str> {
+        if !data.cs.binary_bound_advice.is_empty() {
+            return Err("the circuit requires a binary circuit to bind some of its cells");
+        }
         Self::compile_with_binary(data, instance_shape, BinaryCircuit::default(), false)
     }
 
@@ -414,6 +420,15 @@ impl Relation {
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
     ) -> Result<Self, &'static str> {
+        // Only the binary circuit constrains these cells, so each needs its own binding.
+        let bound: BTreeSet<_> = binary.bindings.iter().map(|binding| binding.cell).collect();
+        if data
+            .binary_bound_cells
+            .iter()
+            .any(|cell| !bound.contains(cell))
+        {
+            return Err("a cell that requires a binary binding has none");
+        }
         let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref())?;
         let bindings = binary
             .bindings
@@ -1377,6 +1392,56 @@ mod tests {
                 Relation::compile_with_binary(&data, None, bound_binary(1, cell), false).is_err()
             );
         }
+    }
+
+    /// One advice column that requires binary bindings, with `rows` assigned.
+    fn delegated_data(rows: &[usize]) -> Assembled<Fp> {
+        use crate::circuit::Value;
+
+        let mut cs = ConstraintSystem::default();
+        let advice = cs.advice_column();
+        cs.enable_equality(advice);
+        cs.require_binary_binding(advice);
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        for &row in rows {
+            assembly
+                .assign_advice(|| "delegated", advice, row, Value::<Fp>::unknown)
+                .unwrap();
+        }
+        assembly.finish(cs)
+    }
+
+    /// Bind one input bit to each of `rows` in the first advice column.
+    fn bind_rows(rows: &[usize]) -> BinaryCircuit {
+        let mut builder = BinaryCircuit::builder();
+        for &row in rows {
+            let wire = builder.input().unwrap();
+            builder.bind((0, row), &[wire]).unwrap();
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn delegated_cells_require_binary_bindings() {
+        let data = delegated_data(&[0, 2, 2]);
+        assert_eq!(data.binary_bound_cells, [(0, 0), (0, 2)]);
+        // Without a binary circuit, nothing constrains these cells.
+        assert!(Relation::compile(&data, None).is_err());
+        // With one, every assigned cell needs a binding of its own.
+        for rows in [&[][..], &[0], &[2], &[0, 1]] {
+            let binary = bind_rows(rows);
+            let compiled = Relation::compile_with_binary(&data, None, binary, false);
+            assert!(compiled.is_err(), "bound rows {rows:?}");
+        }
+        assert!(Relation::compile_with_binary(&data, None, bind_rows(&[0, 2]), false).is_ok());
+
+        // A column without assignments needs no binding, but still a binary circuit.
+        let unassigned = delegated_data(&[]);
+        assert!(Relation::compile(&unassigned, None).is_err());
+        assert!(
+            Relation::compile_with_binary(&unassigned, None, BinaryCircuit::default(), false)
+                .is_ok()
+        );
     }
 
     #[test]

@@ -963,6 +963,10 @@ pub struct ConstraintSystem<F: Field> {
     pub(crate) constants: Vec<Column<Fixed>>,
 
     pub(crate) minimum_degree: Option<usize>,
+
+    // Advice columns whose assigned cells a binary circuit must bind.
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) binary_bound_advice: Vec<Column<Advice>>,
 }
 
 /// Represents the minimal parameters that determine a `ConstraintSystem`.
@@ -1010,6 +1014,8 @@ impl<F: Field> Default for ConstraintSystem<F> {
             lookups: Vec::new(),
             constants: vec![],
             minimum_degree: None,
+            #[cfg(feature = "unstable-hinoki")]
+            binary_bound_advice: Vec::new(),
         }
     }
 }
@@ -1052,6 +1058,26 @@ impl<F: Field> ConstraintSystem<F> {
         let column = column.into();
         self.query_any_index(column, Rotation::cur());
         self.permutation.add_column(column);
+    }
+
+    /// Require a binary circuit to bind every assigned cell of `column`.
+    ///
+    /// Use this for a column whose cells only a binary circuit constrains, such as
+    /// the digest of a hash that a gadget delegates to Hinoki. Such a circuit
+    /// describes only part of its relation, so [`keygen_vk`], [`keygen_pk`] and
+    /// Hinoki key generation without a binary circuit reject it. With a binary
+    /// circuit, Hinoki key generation rejects it if any assigned cell of the column
+    /// has no binding. [`MockProver`] checks only this relation, and does not report
+    /// a missing binding.
+    ///
+    /// [`keygen_vk`]: crate::plonk::keygen_vk
+    /// [`keygen_pk`]: crate::plonk::keygen_pk
+    /// [`MockProver`]: crate::dev::MockProver
+    #[cfg(feature = "unstable-hinoki")]
+    pub fn require_binary_binding(&mut self, column: Column<Advice>) {
+        if !self.binary_bound_advice.contains(&column) {
+            self.binary_bound_advice.push(column);
+        }
     }
 
     /// Add a lookup argument for some input expressions and table columns.
