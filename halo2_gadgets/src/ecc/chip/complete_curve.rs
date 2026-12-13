@@ -19,7 +19,7 @@ use halo2_proofs::{
     poly::Rotation,
 };
 use pasta_curves::{arithmetic::CurveAffine as _, pallas};
-use sinsemilla::{K, SINSEMILLA_S};
+use sinsemilla::{C, K, SINSEMILLA_S};
 
 // Complete addition reads the coordinates of two points and three identity indicators.
 const COORDINATES: usize = 4;
@@ -227,6 +227,8 @@ impl CompleteCurveConfig {
 
     /// Hash checked message bits from the initial point `q` of a Sinsemilla domain.
     ///
+    /// Returns [`Error::Synthesis`] for messages longer than `K * C` bits.
+    ///
     /// Both additions in each step require distinct x-coordinates. The chip
     /// proves this by checking that their differences have a nonzero product.
     /// The domain point and looked-up generators are nonidentity. Adding two
@@ -241,6 +243,9 @@ impl CompleteCurveConfig {
         q: pallas::Affine,
         message: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        if message.len() > K * C {
+            return Err(Error::Synthesis);
+        }
         if message.is_empty() {
             return self
                 .chip()
@@ -634,7 +639,7 @@ mod tests {
         },
         plonk::{Circuit, Instance},
     };
-    use sinsemilla::CommitDomain;
+    use sinsemilla::{CommitDomain, HashDomain};
 
     use super::*;
     use crate::{
@@ -1020,17 +1025,19 @@ mod tests {
         ));
     }
 
-    /// One zero Sinsemilla symbol, with an arbitrary initial point.
-    struct OneSymbolCircuit {
+    /// An all-zero Sinsemilla message with an arbitrary initial point.
+    #[derive(Clone, Copy)]
+    struct ZeroMessageCircuit {
         q: pallas::Affine,
+        message_bits: usize,
     }
 
-    impl Circuit<pallas::Base> for OneSymbolCircuit {
+    impl Circuit<pallas::Base> for ZeroMessageCircuit {
         type Config = (CompleteCurveConfig, ReductionConfig, Column<Instance>);
         type FloorPlanner = SimpleFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
-            Self { q: self.q }
+            *self
         }
 
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
@@ -1058,11 +1065,34 @@ mod tests {
             let words =
                 reduction.witness_words(&mut layouter, "zero symbol", Value::known([0u64]))?;
             let bits = reduction.limb_bits(layouter.namespace(|| "symbol bits"), &words)?;
+            let message = vec![bits[0].clone(); self.message_bits];
             let point =
-                curve.sinsemilla_hash(layouter.namespace(|| "Sinsemilla"), self.q, &bits[..K])?;
+                curve.sinsemilla_hash(layouter.namespace(|| "Sinsemilla"), self.q, &message)?;
             layouter.constrain_instance(point.x().cell(), result, 0)?;
             layouter.constrain_instance(point.y().cell(), result, 1)
         }
+    }
+
+    #[test]
+    fn sinsemilla_enforces_the_message_limit() {
+        let domain = HashDomain::new(DOMAIN);
+        let mut circuit = ZeroMessageCircuit {
+            q: domain.Q().to_affine(),
+            message_bits: K * C,
+        };
+        let expected = domain
+            .hash_to_point(std::iter::repeat_n(false, circuit.message_bits))
+            .unwrap();
+        let public = vec![coordinates(expected.to_affine()).to_vec()];
+        MockProver::run(ROW_LOG, &circuit, public.clone())
+            .unwrap()
+            .assert_satisfied();
+
+        circuit.message_bits += 1;
+        assert!(matches!(
+            MockProver::run(ROW_LOG, &circuit, public),
+            Err(Error::Synthesis)
+        ));
     }
 
     #[test]
@@ -1074,7 +1104,10 @@ mod tests {
         // Identity Q, opposite first addends, and opposite second addends.
         // In the last case the complete result itself is the identity.
         for q in [pallas::Point::identity(), -generator, -(generator * half)] {
-            let circuit = OneSymbolCircuit { q: q.to_affine() };
+            let circuit = ZeroMessageCircuit {
+                q: q.to_affine(),
+                message_bits: K,
+            };
             assert!(matches!(
                 MockProver::run(ROW_LOG, &circuit, vec![vec![pallas::Base::ZERO; 2]]),
                 Err(Error::Synthesis)
@@ -1091,7 +1124,7 @@ mod tests {
     }
 
     impl Circuit<pallas::Base> for SinsemillaDifferencesCircuit {
-        type Config = <OneSymbolCircuit as Circuit<pallas::Base>>::Config;
+        type Config = <ZeroMessageCircuit as Circuit<pallas::Base>>::Config;
         type FloorPlanner = SimpleFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
@@ -1099,7 +1132,7 @@ mod tests {
         }
 
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
-            OneSymbolCircuit::configure(meta)
+            ZeroMessageCircuit::configure(meta)
         }
 
         fn synthesize(
