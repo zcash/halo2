@@ -26,6 +26,10 @@ mod vanishing;
 mod prover;
 mod verifier;
 
+#[cfg(feature = "unstable-binary-circuits")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+pub mod binary_layout;
+
 #[cfg(feature = "unstable-verifier-fingerprint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-verifier-fingerprint")))]
 pub mod fingerprint;
