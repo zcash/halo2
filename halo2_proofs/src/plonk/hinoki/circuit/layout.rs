@@ -211,7 +211,50 @@ pub struct Layout {
     /// that a public input can have in it.
     pub instance_rows: usize,
     pub advice_len: usize,
-    aliases: Vec<Atom>,
+}
+
+/// A copy cycle can resolve an advice cell to another cell or to a fixed value.
+/// Store the fixed values once per cycle so every advice cell only needs an index.
+pub(super) struct CopyAliases {
+    entries: Vec<u64>,
+    constants: Vec<Fp>,
+}
+
+impl CopyAliases {
+    const CONSTANT_TAG: u64 = 1 << Cell::BITS;
+
+    fn new(advice_len: usize) -> Self {
+        Self {
+            entries: (0..advice_len as u64).collect(),
+            constants: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, members: &[Cell], head: Atom) {
+        if members.is_empty() {
+            return;
+        }
+        let entry = match head {
+            Atom::Cell(cell) => u64::from(cell),
+            Atom::Const(value) => {
+                let index = self.constants.len() as u64;
+                self.constants.push(value);
+                Self::CONSTANT_TAG + index
+            }
+        };
+        for &cell in members {
+            self.entries[cell as usize] = entry;
+        }
+    }
+
+    fn get(&self, index: usize) -> Atom {
+        let entry = self.entries[index];
+        if entry < Self::CONSTANT_TAG {
+            Atom::Cell(entry as Cell)
+        } else {
+            Atom::Const(self.constants[(entry - Self::CONSTANT_TAG) as usize])
+        }
+    }
 }
 
 impl Layout {
@@ -233,7 +276,7 @@ impl Layout {
         cs: &ConstraintSystem<Fp>,
         collected: &Collected,
         instance: Option<&InstanceShape>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<(Self, CopyAliases), &'static str> {
         const BEFORE_REGION: Cell = Cell::MAX;
         fn queries_instance(expr: &Expression<Fp>) -> bool {
             match expr {
@@ -370,7 +413,7 @@ impl Layout {
                 .or_default()
                 .push(ends[node]);
         }
-        let mut aliases: Vec<_> = (0..advice_len).map(|i| Atom::Cell(i as Cell)).collect();
+        let mut aliases = CopyAliases::new(advice_len);
         let mut gates = Vec::new();
         for members in classes.into_values() {
             let mut constant = None;
@@ -391,9 +434,7 @@ impl Layout {
                 Some(value) => Atom::Const(value),
                 None => Atom::Cell(*public.first().or_else(|| advice.first()).unwrap()),
             };
-            for &cell in &advice {
-                aliases[cell as usize] = head;
-            }
+            aliases.set(&advice, head);
             for cell in public {
                 let value = Atom::Cell(cell);
                 if value != head {
@@ -440,7 +481,7 @@ impl Layout {
                         at.and_then(|(region, offset)| {
                             let key = (query.column_index, rotated(offset, query.rotation.0)?);
                             Some(match collected.regions[region].advice.get(&key) {
-                                Some(&cell) => aliases[cell as usize],
+                                Some(&cell) => aliases.get(cell as usize),
                                 None => Atom::Cell(free[region][&key] as Cell),
                             })
                         })
@@ -574,19 +615,21 @@ impl Layout {
                 }
             }
         }
-        Ok(Self {
-            gates,
-            lookups,
-            widths,
-            instance_rows: rows,
-            advice_len,
+        Ok((
+            Self {
+                gates,
+                lookups,
+                widths,
+                instance_rows: rows,
+                advice_len,
+            },
             aliases,
-        })
+        ))
     }
 
     /// The wire of an advice cell that the circuit assigned.
-    pub(super) fn resolve_cell(&self, cell: Cell) -> Atom {
-        self.aliases[cell as usize]
+    pub(super) fn resolve_cell(&self, aliases: &CopyAliases, cell: Cell) -> Atom {
+        aliases.get(cell as usize)
     }
 
     pub(crate) fn bound(&mut self, atom: Atom, width: usize) -> Result<(), &'static str> {

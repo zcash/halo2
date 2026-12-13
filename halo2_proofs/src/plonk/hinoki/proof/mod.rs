@@ -254,7 +254,7 @@ impl Key {
         instance: &[&[Fp]],
     ) -> Result<Proof, String> {
         let (advice, inputs) = self.circuit_advice(circuit, instance)?;
-        self.prove_inner(&advice, instance, &inputs)
+        self.prove_inner(advice, instance, &inputs)
     }
 
     /// Synthesize `circuit`, for the values of its advice cells and of the
@@ -287,7 +287,7 @@ impl Key {
 
     fn prove_inner(
         &self,
-        advice: &[Fp],
+        advice: Vec<Fp>,
         instance: &[&[Fp]],
         inputs: &[bool],
     ) -> Result<Proof, String> {
@@ -297,6 +297,7 @@ impl Key {
                     // A cell that the circuit does not assign has a free value.
                     advice.get(cell).copied().unwrap_or(Fp::ZERO)
                 })?;
+        drop(advice);
         stage("witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
         let commitment = CommittedWitness::new(&self.beep, &witness);

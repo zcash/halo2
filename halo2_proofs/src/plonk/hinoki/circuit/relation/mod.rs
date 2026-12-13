@@ -378,16 +378,18 @@ impl Relation {
         if !collected.binary.derived.is_empty() {
             return Err("derived binary wires are not supported");
         }
-        let mut layout = Layout::compile_collected(cs, &collected, instance_shape.as_ref())?;
+        let (mut layout, aliases) =
+            Layout::compile_collected(cs, &collected, instance_shape.as_ref())?;
         let bindings = collected
             .bindings
             .iter()
             .map(|binding| {
-                let atom = layout.resolve_cell(binding.cell);
+                let atom = layout.resolve_cell(&aliases, binding.cell);
                 layout.bound(atom, binding.bits)?;
                 Ok((binding.start, binding.bits, atom))
             })
             .collect::<Result<Vec<_>, &'static str>>()?;
+        drop(aliases);
         Self::compile_layout(
             layout,
             bindings,
