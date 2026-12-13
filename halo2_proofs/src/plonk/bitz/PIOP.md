@@ -54,6 +54,10 @@ proof uses the circuit's own `x` and `y` values. Lookup inputs share a group onl
 when both the complete tuple sets and declared key positions match. Unkeyed
 lookups, other declarations, and other tables keep their existing membership checks.
 
+The Recovery bit sumcheck uses the quadratic extension of the fp64 field
+$\mathbb{F}_q$ with $q = 2^{64} - 59$. Prime fingerprints bind the fp64 claim
+to the Pallas claim through bounded integer column sums.
+
 [Circuit proof and verifier](proof.rs) · [Bit sumcheck](proof/bit_sumcheck.rs) · [Indexed lookup reduction](proof/lookup.rs)
 
 </details>

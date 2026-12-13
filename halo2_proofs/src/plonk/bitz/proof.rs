@@ -6,6 +6,7 @@ mod binary_tests;
 mod bit_sumcheck;
 mod codec;
 mod factored_sumcheck;
+pub(super) mod fp64;
 mod lookup;
 pub(super) mod masked_pallas;
 mod sumcheck;
@@ -396,6 +397,7 @@ impl Key {
             .then_some(MaskedCircuit {
                 relation: &self.relation.binary,
                 start: self.relation.binary_start,
+                separated: self.relation.separated_binary.as_ref(),
                 operands,
             })
     }
@@ -1005,6 +1007,9 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
         h.update(b"binary circuit placement v1");
         number(&mut h, relation.binary_start);
         relation.binary.absorb(&mut h);
+        if let Some(placement) = &relation.separated_binary {
+            placement.absorb(&mut h);
+        }
     }
     *h.finalize().as_bytes()
 }
