@@ -5,16 +5,15 @@
 //! of the two extension coordinates. All auxiliary leaves are affine in bits of
 //! pads committed alongside the witness.
 
-use std::time::Instant;
+use std::{num::NonZeroU32, time::Instant};
 
 use ff::{Field, FromUniformBytes, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
-use super::masked_pallas_folds::{padding_terms, project_factor, Factor};
 use super::{
     beep, equality_table, gkr,
     integer_folds::{integer_folds_prefix, row_claim, row_images, Powers},
-    Exchange, Packed, Shape, SumClaimGf, F, FOLD_LANES, FOLD_LOG,
+    Exchange, Packed, Shape, SumClaimGf, Weights, F, FOLD_LANES, FOLD_LOG,
 };
 use crate::plonk::bitz::{
     fp64_field::{Fq2, MODULUS},
@@ -654,4 +653,72 @@ mod tests {
         witness.words[0] ^= 1;
         assert_ne!(product(&witness), F::ONE);
     }
+}
+
+#[derive(Clone, Copy)]
+struct Factor {
+    // Constants have no address. A bit factor is one plus its coefficient
+    // times the bit at this nonzero, one-based address.
+    address: Option<NonZeroU32>,
+    coefficient: [u8; 16],
+}
+
+impl Factor {
+    const fn constant(value: F) -> Self {
+        Self {
+            address: None,
+            coefficient: value.bits().to_le_bytes(),
+        }
+    }
+
+    fn power(bit: usize, selected: F) -> Self {
+        let address = u32::try_from(bit + 1).expect("BitZ witness addresses fit u32");
+        Self {
+            address: NonZeroU32::new(address),
+            coefficient: (selected + F::ONE).to_bytes(),
+        }
+    }
+
+    fn value(self, witness: &Packed) -> F {
+        let coefficient = F::from_bytes(self.coefficient);
+        match self.address {
+            Some(bit) if witness.bit((bit.get() - 1) as usize) => F::ONE + coefficient,
+            Some(_) => F::ONE,
+            None => coefficient,
+        }
+    }
+}
+
+fn project_factor(factor: Factor, weight: F, start: usize, weights: &mut [F]) -> F {
+    let coefficient = F::from_bytes(factor.coefficient);
+    match factor.address {
+        Some(bit) => {
+            if coefficient != F::ZERO {
+                weights[(bit.get() - 1) as usize - start] += weight * coefficient;
+            }
+            F::ZERO
+        }
+        None if coefficient == F::ONE => F::ZERO,
+        None => weight * (coefficient + F::ONE),
+    }
+}
+
+fn padding_terms(shape: Shape, start: usize, weights: &[F]) -> Vec<Weights> {
+    let mut terms = Vec::new();
+    let mut column = start / shape.rows();
+    let mut row = start % shape.rows();
+    let mut remaining = weights;
+    while !remaining.is_empty() {
+        let len = (shape.rows() - row).min(remaining.len());
+        let (part, rest) = remaining.split_at(len);
+        let mut rows = vec![F::ZERO; shape.rows()];
+        rows[row..row + len].copy_from_slice(part);
+        let mut columns = vec![F::ZERO; shape.columns()];
+        columns[column] = F::ONE;
+        terms.push((rows, columns));
+        remaining = rest;
+        column += 1;
+        row = 0;
+    }
+    terms
 }

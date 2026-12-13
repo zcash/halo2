@@ -5,20 +5,16 @@ mod beep;
 mod commitment;
 pub(super) mod fp64_opening;
 mod gkr;
-pub(super) mod integer_folds;
-pub(super) mod masked_pallas_folds;
+mod integer_folds;
 mod prime_fingerprints;
 mod ring_switch;
 mod trace_packing;
-
-use pasta_curves::pallas::Base as Fp;
 
 pub(super) use self::beep::{Binding, Policy};
 pub(super) use self::gkr::transcript_masks::{Layout as CircuitMasks, State as MaskState};
 use self::{
     beep::PackedClaim,
     commitment::{Hash, Oracle},
-    integer_folds::{integer_reduction, recompose},
 };
 
 use super::{
@@ -83,15 +79,6 @@ impl Shape {
 pub(super) struct Root(pub(super) Hash);
 
 type Weights = (Vec<F>, Vec<F>);
-pub(super) type RowExponents = [Vec<u128>; ARITHMETIC_FOLDS];
-
-pub(super) struct ArithmeticClaim<'a> {
-    pub(super) rows: &'a RowExponents,
-    pub(super) columns: &'a [Fp],
-    pub(super) value: Fp,
-    pub(super) pallas_masks: &'a [Fp],
-}
-
 pub(super) struct SumClaimGf {
     terms: Vec<Weights>,
     target: F,
@@ -137,47 +124,18 @@ pub(super) struct PairedProof {
 pub(super) struct BinaryMasks {
     witness_words: usize,
     rounds: usize,
-    gkr: Option<gkr::MaskLayout>,
+    gkr: gkr::MaskLayout,
     circuit: Option<CircuitMasks>,
-    private_folds: Option<masked_pallas_folds::Layout>,
 }
 
 impl BinaryMasks {
-    pub(super) fn new(
-        witness_bits: usize,
-        shape: Shape,
-        mask_gkr: bool,
-        binary_arity: Option<usize>,
-    ) -> Self {
+    pub(super) fn new(layout: fp64_opening::Layout, binary_arity: Option<usize>) -> Self {
         Self {
-            witness_words: witness_bits.div_ceil(1 << PACKING_LOG),
-            rounds: shape.log_bits(),
-            gkr: mask_gkr.then(|| gkr::MaskLayout::new(shape)),
+            witness_words: layout.end_word(),
+            rounds: layout.shape.log_bits(),
+            gkr: layout.gkr_layout(),
             circuit: binary_arity.map(CircuitMasks::for_circuit),
-            private_folds: None,
         }
-    }
-
-    pub(super) fn with_private_folds(
-        mut self,
-        layout: masked_pallas_folds::Layout,
-        shape: Shape,
-    ) -> Self {
-        self.witness_words = layout.end_word();
-        self.rounds = layout.opening_shape().log_bits();
-        self.gkr = Some(layout.gkr_layout(shape));
-        self.private_folds = Some(layout);
-        self
-    }
-
-    pub(super) fn with_fp64(mut self, layout: fp64_opening::Layout) -> Self {
-        self.witness_words = layout.end_word();
-        self.gkr = Some(layout.gkr_layout());
-        self
-    }
-
-    pub(super) fn private_folds(self) -> Option<masked_pallas_folds::Layout> {
-        self.private_folds
     }
 
     pub(super) fn committed_words(self) -> usize {
@@ -185,22 +143,16 @@ impl BinaryMasks {
     }
 
     fn gkr_words(self) -> usize {
-        self.gkr.map_or(0, gkr::MaskLayout::words)
+        self.gkr.words()
     }
 
     fn affine_words(self) -> usize {
         self.gkr_words() + self.circuit.map_or(0, CircuitMasks::words)
     }
 
-    pub(super) fn masks_circuit(self) -> bool {
-        self.circuit.is_some()
-    }
-
     fn sample(self) -> Option<Vec<F>> {
         let mut masks = beep::random_fields(self.committed_words() - self.witness_words - 1)?;
-        if let Some(layout) = self.gkr {
-            layout.prepare(&mut masks);
-        }
+        self.gkr.prepare(&mut masks);
         if let Some(layout) = self.circuit {
             layout.prepare(&mut masks[self.gkr_words()..]);
         }
@@ -214,35 +166,26 @@ pub(super) struct CommittedWitness {
     message: Vec<F>,
     oracle: Oracle,
     mixer_seed: Option<Hash>,
-    binary_masks: Option<Vec<F>>,
+    binary_masks: Vec<F>,
 }
 
 impl CommittedWitness {
-    pub(super) fn new(
-        policy: &Policy,
-        witness: &Packed,
-        mask_layout: Option<BinaryMasks>,
-    ) -> Option<Self> {
+    pub(super) fn new(policy: &Policy, witness: &Packed, mask_layout: BinaryMasks) -> Option<Self> {
         let mut message: Vec<_> = witness
             .words
             .chunks_exact(2)
             .map(|w| F::from_bits(u128::from(w[0]) | (u128::from(w[1]) << 64)))
             .collect();
-        let binary_masks = if let Some(layout) = mask_layout {
-            if message
-                .get(layout.witness_words..)?
-                .iter()
-                .any(|&w| w != F::ZERO)
-            {
-                return None;
-            }
-            let masks = layout.sample()?;
-            message.truncate(layout.witness_words);
-            message.extend_from_slice(&masks);
-            Some(masks)
-        } else {
-            None
-        };
+        if message
+            .get(mask_layout.witness_words..)?
+            .iter()
+            .any(|&w| w != F::ZERO)
+        {
+            return None;
+        }
+        let binary_masks = mask_layout.sample()?;
+        message.truncate(mask_layout.witness_words);
+        message.extend_from_slice(&binary_masks);
         let (message, mixer_seed) = policy.prepare_message(message)?;
         let oracle = policy.commit(policy.initial_params(), &message)?;
         Some(Self {
@@ -269,7 +212,7 @@ pub(super) struct Opening<'a> {
     pub(super) binding: &'a Binding,
     pub(super) context: [u8; 32],
     pub(super) compact_work: bool,
-    pub(super) binary_masks: Option<BinaryMasks>,
+    pub(super) binary_masks: BinaryMasks,
     pub(super) binary_circuit: Option<MaskedCircuit<'a>>,
 }
 
@@ -281,12 +224,6 @@ pub(super) struct MaskedCircuit<'a> {
 }
 
 impl Opening<'_> {
-    fn opening_shape(&self) -> Shape {
-        self.binary_masks
-            .and_then(BinaryMasks::private_folds)
-            .map_or(self.shape, masked_pallas_folds::Layout::opening_shape)
-    }
-
     fn masked_binary_claim(
         &self,
         exchange: &mut Exchange<'_>,
@@ -295,14 +232,14 @@ impl Opening<'_> {
         let Some(circuit) = &self.binary_circuit else {
             return Some(None);
         };
-        let layout = self.binary_masks?;
+        let layout = self.binary_masks;
         let prover = circuit
             .operands
             .zip(masks.map(|masks| &masks[layout.gkr_words()..layout.affine_words()]));
         let mut claim = super::proof::binary_sumcheck::masked_circuit(
             exchange,
             circuit,
-            &self.opening_shape(),
+            &self.shape,
             layout.circuit?,
             prover,
         )?;
@@ -322,19 +259,8 @@ impl Opening<'_> {
         if self.compact_work {
             transcript.absorb_slice(b"compact opening work v1");
         }
-        if self.binary_masks.is_some() {
-            transcript.absorb_slice(b"masked binary reduction v1");
-        }
-        if self.binary_masks.and_then(|masks| masks.gkr).is_some() {
-            transcript.absorb_slice(b"masked GKR products v1");
-        }
-        if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
-            transcript.absorb_slice(b"private integer folds v2");
-            transcript.absorb_slice(&layout.opening_shape().frame());
-            if layout.joins_trees(self.shape) {
-                transcript.absorb_slice(b"joint private fold products v1");
-            }
-        }
+        transcript.absorb_slice(b"masked binary reduction v1");
+        transcript.absorb_slice(b"masked GKR products v1");
         Exchange {
             transcript,
             wire,
@@ -343,52 +269,6 @@ impl Opening<'_> {
     }
 
     pub(super) fn prove(
-        &self,
-        arithmetic: &ArithmeticClaim<'_>,
-        binary: Option<SumClaimGf>,
-        witness: &Packed,
-        padded: Option<&Packed>,
-        committed: &CommittedWitness,
-    ) -> Option<PairedProof> {
-        let mut reduction = self.exchange("Halo2 BitZ product reduction v2", Wire::new());
-        let gkr = self
-            .binary_masks
-            .and_then(|masks| masks.gkr)
-            .map(|layout| (layout, committed.binary_masks.as_deref()));
-        let arithmetic =
-            if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
-                masked_pallas_folds::reduce(
-                    &mut reduction,
-                    layout,
-                    self.shape,
-                    arithmetic,
-                    Some(masked_pallas_folds::Prover {
-                        data: witness,
-                        padded: padded?,
-                        masks: committed.binary_masks.as_deref()?,
-                    }),
-                )?
-            } else {
-                integer_reduction(
-                    &mut reduction,
-                    self.shape,
-                    arithmetic.rows,
-                    Some(witness),
-                    gkr,
-                )?
-                .0
-            };
-        self.prove_opening(
-            arithmetic,
-            binary,
-            witness,
-            padded,
-            committed,
-            reduction.into_bytes(),
-        )
-    }
-
-    pub(super) fn prove_fp64(
         &self,
         layout: fp64_opening::Layout,
         claim: &fp64_opening::Claim<'_>,
@@ -404,47 +284,21 @@ impl Opening<'_> {
             Some(fp64_opening::Prover {
                 data: witness,
                 padded,
-                masks: committed.binary_masks.as_deref()?,
+                masks: &committed.binary_masks,
             }),
         )?;
-        self.prove_opening(
-            arithmetic,
-            None,
-            witness,
-            Some(padded),
-            committed,
-            reduction.into_bytes(),
-        )
-    }
-
-    fn prove_opening(
-        &self,
-        arithmetic: SumClaimGf,
-        binary: Option<SumClaimGf>,
-        witness: &Packed,
-        padded: Option<&Packed>,
-        committed: &CommittedWitness,
-        reduction: Vec<u8>,
-    ) -> Option<PairedProof> {
+        let reduction = reduction.into_bytes();
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::new());
         opening.transcript.absorb_slice(&reduction);
-        let binary = self
-            .masked_binary_claim(&mut opening, committed.binary_masks.as_deref())?
-            .or(binary);
+        let binary = self.masked_binary_claim(&mut opening, Some(&committed.binary_masks))?;
         let claim = batch(&mut opening, arithmetic, binary);
-        let (weights, target) = match self.binary_masks {
-            Some(layout) => ring_switch::reduce_masked(
-                &mut opening,
-                self.opening_shape(),
-                claim,
-                layout,
-                Some((
-                    padded.unwrap_or(witness),
-                    committed.binary_masks.as_deref()?,
-                )),
-            )?,
-            None => ring_switch::reduce(&mut opening, self.shape, claim, Some(witness))?,
-        };
+        let (weights, target) = ring_switch::reduce_masked(
+            &mut opening,
+            self.shape,
+            claim,
+            self.binary_masks,
+            Some((padded, &committed.binary_masks)),
+        )?;
         let claim = PackedClaim {
             root: self.root.0,
             binding: self.binding,
@@ -460,37 +314,6 @@ impl Opening<'_> {
 
     pub(super) fn verify(
         &self,
-        arithmetic: &ArithmeticClaim<'_>,
-        binary: Option<SumClaimGf>,
-        proof: &PairedProof,
-    ) -> Option<()> {
-        let mut reduction = self.exchange(
-            "Halo2 BitZ product reduction v2",
-            Wire::Verify(&proof.reduction),
-        );
-        let gkr = self
-            .binary_masks
-            .and_then(|masks| masks.gkr)
-            .map(|layout| (layout, None));
-        let arithmetic =
-            if let Some(layout) = self.binary_masks.and_then(BinaryMasks::private_folds) {
-                masked_pallas_folds::reduce(&mut reduction, layout, self.shape, arithmetic, None)?
-            } else {
-                let (claim, folds) =
-                    integer_reduction(&mut reduction, self.shape, arithmetic.rows, None, gkr)?;
-                if recompose(&folds, arithmetic.columns) != arithmetic.value {
-                    return None;
-                }
-                claim
-            };
-        if !reduction.remaining().is_empty() {
-            return None;
-        }
-        self.verify_opening(arithmetic, binary, proof)
-    }
-
-    pub(super) fn verify_fp64(
-        &self,
         layout: fp64_opening::Layout,
         claim: &fp64_opening::Claim<'_>,
         proof: &PairedProof,
@@ -500,25 +323,12 @@ impl Opening<'_> {
         if !reduction.remaining().is_empty() {
             return None;
         }
-        self.verify_opening(arithmetic, None, proof)
-    }
-
-    fn verify_opening(
-        &self,
-        arithmetic: SumClaimGf,
-        binary: Option<SumClaimGf>,
-        proof: &PairedProof,
-    ) -> Option<()> {
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
         opening.transcript.absorb_slice(&proof.reduction);
-        let binary = self.masked_binary_claim(&mut opening, None)?.or(binary);
+        let binary = self.masked_binary_claim(&mut opening, None)?;
         let claim = batch(&mut opening, arithmetic, binary);
-        let (weights, target) = match self.binary_masks {
-            Some(layout) => {
-                ring_switch::reduce_masked(&mut opening, self.opening_shape(), claim, layout, None)?
-            }
-            None => ring_switch::reduce(&mut opening, self.shape, claim, None)?,
-        };
+        let (weights, target) =
+            ring_switch::reduce_masked(&mut opening, self.shape, claim, self.binary_masks, None)?;
         let claim = PackedClaim {
             root: self.root.0,
             binding: self.binding,
@@ -716,8 +526,6 @@ impl BitLinearMap {
 
 #[cfg(test)]
 mod opening_tests {
-    use ff::Field;
-
     use super::*;
 
     #[test]
@@ -729,194 +537,5 @@ mod opening_tests {
         };
         assert_eq!(exchange.challenge(0), Some(Vec::new()));
         assert!(exchange.into_bytes().is_empty());
-    }
-
-    #[test]
-    fn opens_integer_and_binary_claims_against_one_commitment() {
-        check_paired_opening(None, false, false, false);
-    }
-
-    #[test]
-    fn opens_integer_and_binary_claims_with_opening_masks() {
-        check_paired_opening(Some(256), false, false, false);
-        check_paired_opening(Some(1024), false, false, false);
-    }
-
-    #[test]
-    fn opens_with_a_masked_sumcheck_and_trace_packing() {
-        check_paired_opening(Some(256), true, false, false);
-    }
-
-    #[test]
-    fn opens_with_masked_gkr_products() {
-        check_paired_opening(Some(256), true, true, false);
-    }
-
-    #[test]
-    fn opens_with_private_integer_folds_and_recomposition() {
-        check_paired_opening(Some(256), true, true, true);
-        // The mask words spill into an extra opening column here.
-        check_paired_opening(Some(1000), true, true, true);
-    }
-
-    fn check_paired_opening(
-        active_words: Option<usize>,
-        mask_binary: bool,
-        mask_gkr: bool,
-        private: bool,
-    ) {
-        let shape = if private {
-            Shape::new(13, 4).unwrap()
-        } else {
-            Shape::new(7, 10).unwrap()
-        };
-        let binary_masks = mask_binary.then(|| {
-            let bits = active_words.unwrap() << PACKING_LOG;
-            let layout = BinaryMasks::new(bits, shape, mask_gkr, None);
-            if private {
-                layout.with_private_folds(
-                    masked_pallas_folds::Layout::new(shape, bits, false, None).unwrap(),
-                    shape,
-                )
-            } else {
-                layout
-            }
-        });
-        let committed_words = binary_masks
-            .map(BinaryMasks::committed_words)
-            .or(active_words);
-        let opening_shape = binary_masks
-            .and_then(BinaryMasks::private_folds)
-            .map_or(shape, masked_pallas_folds::Layout::opening_shape);
-        let policy = Policy::new(
-            opening_shape.log_packed_len(),
-            [4, 5],
-            0,
-            4,
-            committed_words,
-        )
-        .unwrap();
-        let mut witness = Packed::new(1 << shape.log_bits());
-        let words = active_words.map_or(witness.words.len(), |n| 2 * n);
-        for (i, word) in witness.words[..words].iter_mut().enumerate() {
-            *word = (i as u64).wrapping_mul(0xc32b_ad02_da66_7dcd);
-        }
-        let padded = binary_masks
-            .and_then(BinaryMasks::private_folds)
-            .map(|layout| layout.pad(&witness).unwrap().witness);
-        let active_witness = padded.as_ref().unwrap_or(&witness);
-        let committed = CommittedWitness::new(&policy, active_witness, binary_masks).unwrap();
-        if active_words.is_some() {
-            let rerandomized =
-                CommittedWitness::new(&policy, active_witness, binary_masks).unwrap();
-            assert_ne!(committed.root().0, rerandomized.root().0);
-        }
-        let binding = committed.binding(&policy);
-        let statement = Opening {
-            shape,
-            policy: &policy,
-            root: committed.root(),
-            binding: &binding,
-            context: [37; 32],
-            compact_work: false,
-            binary_masks,
-            binary_circuit: None,
-        };
-        let weights: RowExponents = std::array::from_fn(|fold| {
-            (0..shape.rows())
-                .map(|i| (OPENING_RADIX - 1) - ((fold + 2) * i) as u128)
-                .collect()
-        });
-        let binary = || {
-            let rows: Vec<_> = (0..shape.rows())
-                .map(|row| F::from_bits((3 * row + 1) as u128))
-                .collect();
-            let mut columns = vec![F::ZERO; opening_shape.columns()];
-            columns[9] = F::from_bits(57);
-            columns[11] = F::from_bits(17);
-            let expected = columns.iter().take(shape.columns()).enumerate().fold(
-                F::ZERO,
-                |sum, (col, &value)| {
-                    sum + rows
-                        .iter()
-                        .enumerate()
-                        .fold(F::ZERO, |acc, (row, &weight)| {
-                            if witness.bit(col * shape.rows() + row) {
-                                acc + value * weight
-                            } else {
-                                acc
-                            }
-                        })
-                },
-            );
-            SumClaimGf::new(opening_shape, vec![(rows, columns)], expected).unwrap()
-        };
-        let expected = weights.each_ref().map(|rows| {
-            (0..shape.columns())
-                .map(|col| {
-                    rows.iter()
-                        .enumerate()
-                        .filter(|(row, _)| witness.bit(col * shape.rows() + row))
-                        .map(|(_, &weight)| weight)
-                        .sum()
-                })
-                .collect::<Vec<_>>()
-        });
-        let columns: Vec<_> = (0..shape.columns())
-            .map(|i| Fp::from(i as u64 + 1))
-            .collect();
-        let arithmetic = ArithmeticClaim {
-            rows: &weights,
-            columns: &columns,
-            value: recompose(&expected, &columns),
-            pallas_masks: &[],
-        };
-        let mut proof = statement
-            .prove(
-                &arithmetic,
-                Some(binary()),
-                &witness,
-                padded.as_ref(),
-                &committed,
-            )
-            .unwrap();
-        assert!(statement
-            .verify(&arithmetic, Some(binary()), &proof)
-            .is_some());
-        assert!(statement.verify(&arithmetic, None, &proof).is_none());
-        let wrong = ArithmeticClaim {
-            value: arithmetic.value + Fp::ONE,
-            ..arithmetic
-        };
-        assert!(statement.verify(&wrong, Some(binary()), &proof).is_none());
-        let other = active_words
-            .is_none()
-            .then_some(1 << shape.log_packed_len());
-        let other_policy =
-            Policy::new(opening_shape.log_packed_len(), [4, 5], 0, 4, other).unwrap();
-        let other = Opening {
-            policy: &other_policy,
-            binary_circuit: None,
-            ..statement
-        };
-        assert!(other.verify(&arithmetic, Some(binary()), &proof).is_none());
-
-        proof.reduction[0] ^= 1;
-        assert!(statement
-            .verify(&arithmetic, Some(binary()), &proof)
-            .is_none());
-        proof.reduction[0] ^= 1;
-        if private {
-            let carries = ARITHMETIC_FOLDS * shape.columns() * size_of::<u128>();
-            proof.reduction[carries] ^= 1;
-            assert!(statement
-                .verify(&arithmetic, Some(binary()), &proof)
-                .is_none());
-            proof.reduction[carries] ^= 1;
-        }
-        *proof.opening.last_mut().unwrap() ^= 1;
-        assert!(statement
-            .verify(&arithmetic, Some(binary()), &proof)
-            .is_none());
     }
 }

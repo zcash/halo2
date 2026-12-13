@@ -67,7 +67,8 @@ fn ceil_log2(x: usize) -> usize {
 }
 
 impl Policy {
-    pub(in crate::plonk::bitz) fn new(
+    #[cfg(test)]
+    fn new(
         packed_log: usize,
         inverse_rate_logs: [usize; 2],
         query_work: usize,
@@ -148,11 +149,8 @@ impl Policy {
         1 << self.packed_log
     }
 
-    pub(in crate::plonk::bitz) fn with_compact_active_words(
-        &self,
-        packed_log: usize,
-        active_words: usize,
-    ) -> Option<Self> {
+    #[cfg(test)]
+    fn with_compact_active_words(&self, packed_log: usize, active_words: usize) -> Option<Self> {
         self.uses_compact_mask().then_some(())?;
         Self::new_compact(
             packed_log,

@@ -414,6 +414,7 @@ struct Compiler {
 }
 
 impl Relation {
+    #[cfg(test)]
     pub(crate) fn compile(
         data: &Assembled<Fp>,
         instance_shape: Option<InstanceShape>,
@@ -424,6 +425,7 @@ impl Relation {
         Self::compile_with_binary(data, instance_shape, BinaryCircuit::default(), false)
     }
 
+    #[cfg(test)]
     pub(crate) fn compile_with_binary(
         data: &Assembled<Fp>,
         instance_shape: Option<InstanceShape>,

@@ -750,52 +750,9 @@ pub(super) use auxiliary::Tree as AuxiliaryTree;
 pub(super) use transcript_masks::Layout as MaskLayout;
 use transcript_masks::{Affine, State as MaskState};
 
-pub(super) fn reduce(
-    exchange: &mut Exchange<'_>,
-    shape: Shape,
-    images: &[Vec<F>; ARITHMETIC_FOLDS],
-    witness: Option<&Packed>,
-    point: Vec<F>,
-    claim: F,
-    layout: Option<(MaskLayout, Option<&[F]>)>,
-) -> Option<(Vec<F>, F, Vec<F>)> {
-    let mut masks = MaskState::new(layout);
-    let (point, claim) = reduce_witness(
-        exchange,
-        shape,
-        images,
-        witness,
-        point,
-        Affine::public(claim),
-        &mut masks,
-    )?;
-    let (target, weights) = masks.finish(exchange, claim)?;
-    Some((point, target, weights))
-}
-
-pub(super) fn reduce_witness(
-    exchange: &mut Exchange<'_>,
-    shape: Shape,
-    images: &[Vec<F>; ARITHMETIC_FOLDS],
-    witness: Option<&Packed>,
-    point: Vec<F>,
-    claim: Affine,
-    masks: &mut MaskState<'_>,
-) -> Option<(Vec<F>, Affine)> {
-    let forest = witness.map(|witness| {
-        Forest::new(
-            shape,
-            images,
-            witness,
-            shape.columns(),
-            WitnessProducts::Stream,
-        )
-    });
-    reduce_forest(exchange, shape, forest, point, claim, masks, None)
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum WitnessProducts {
+    #[cfg(test)]
     Stream,
     Reuse,
 }
@@ -1092,40 +1049,6 @@ fn finish_layer(
     left.scale(F::ONE + next);
     left.add_scaled(&right, next);
     Some((left, next))
-}
-
-/// Reduce a small product forest with power-of-two width and all lanes
-/// materialized. The lane coordinates are the least significant ones.
-pub(super) fn reduce_dense(
-    exchange: &mut Exchange<'_>,
-    masks: &mut MaskState<'_>,
-    leaves: Option<Vec<F>>,
-    mut point: Vec<F>,
-    mut claim: Affine,
-    start_depth: usize,
-    tree_log: usize,
-) -> Option<(Vec<F>, Affine)> {
-    let mut forest = leaves.map(|leaves| {
-        debug_assert_eq!(leaves.len(), 1 << (point.len() + tree_log));
-        let mut layers = vec![leaves];
-        for _ in 1..tree_log {
-            let children = layers.last().unwrap();
-            let (lo, hi) = children.split_at(children.len() / 2);
-            layers.push(lo.iter().zip(hi).map(|(&a, &b)| a * b).collect());
-        }
-        layers
-    });
-
-    for depth in start_depth..start_depth + tree_log {
-        let mut children = forest.as_mut().map(|f| f.pop().unwrap());
-        let mut layer = FoldedLayer::new(children.as_deref_mut());
-        let arity = point.len();
-        layer.reduce(exchange, masks, &mut claim, &mut point, 0..arity, None)?;
-        let (joined, at) = finish_layer(exchange, masks, depth, layer.finish(), &claim)?;
-        claim = joined;
-        point.push(at);
-    }
-    Some((point, claim))
 }
 
 struct FoldedLayer<'a> {

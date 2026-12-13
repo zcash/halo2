@@ -127,10 +127,6 @@ pub(super) fn absorb<S: SumcheckField>(transcript: &mut Blake3Transcript, value:
     transcript.absorb_slice(value.encode().as_ref());
 }
 
-pub(super) fn combine<S: SumcheckField>(linear: S, [a, b]: [S; 2], eta: S) -> S {
-    linear + eta * (a + eta * b)
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Round<S = Fp> {
     pub(super) coefficients: [S; 2],
@@ -234,17 +230,6 @@ pub(super) fn fold_dot_round<S: SumcheckField>(
     left.truncate(next);
     right.truncate(next);
     [constant, quadratic]
-}
-
-pub(super) fn prove_dot<S: SumcheckField>(
-    left: Vec<S>,
-    right: Vec<S>,
-    claim: S,
-    transcript: &mut Blake3Transcript,
-) -> Result<Sumcheck<S>, &'static str> {
-    prove_dot_with(left, right, claim, transcript, |_, coefficients| {
-        coefficients
-    })
 }
 
 pub(super) fn prove_dot_with<S: SumcheckField>(

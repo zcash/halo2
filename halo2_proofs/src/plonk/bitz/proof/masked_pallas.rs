@@ -122,6 +122,7 @@ pub(super) struct Claim {
     pub(super) weights: Vec<Fp>,
 }
 
+#[cfg(test)]
 impl Claim {
     pub(super) fn evaluate(&self, pads: &[Fp]) -> Fp {
         assert_eq!(self.weights.len(), pads.len());
@@ -431,6 +432,58 @@ pub(super) fn verify(
     let mut exchange = Exchange::new(transcript, layout, Wire::Verify(bytes), None);
     let claim = reduce(relation, None, batch, &mut exchange)?;
     matches!(exchange.wire, Wire::Verify([])).then_some(claim)
+}
+
+#[cfg(test)]
+pub(super) fn lookup_matches_witness(
+    lookup: &crate::plonk::bitz::circuit::relation::IndexedLookup,
+    values: &[Fp],
+) -> bool {
+    let (messages, products) = indexed_lookup::masked_counts(lookup);
+    let layout = Layout { messages, products };
+    let mut pads = (0..layout.words())
+        .map(|i| Fp::from(i as u64 + 1))
+        .collect::<Vec<_>>();
+    layout.prepare(&mut pads);
+    let reduce = |exchange: &mut Exchange<'_>, values_for_prover| {
+        let mut batch = Batch {
+            coordinate_mix: Fp::ZERO,
+            words: vec![Fp::ZERO; values.len()],
+            equations: Vec::new(),
+            constant: Fp::ZERO,
+        };
+        let lookup_claim = indexed_lookup::reduce_masked(lookup, values_for_prover, exchange)?;
+        let mut claim = Affine::public(Fp::ZERO);
+        indexed_lookup::project_masked(
+            std::slice::from_ref(lookup),
+            &[lookup_claim],
+            exchange,
+            &mut batch,
+            &mut claim,
+        )?;
+        Some((batch.words, exchange.finish(claim)?))
+    };
+    let transcript = || Blake3Transcript::with_domain("indexed lookup projection test");
+    let mut prover_transcript = transcript();
+    let mut prover = Exchange::new(
+        &mut prover_transcript,
+        layout,
+        Wire::Prove(Vec::new()),
+        Some(&pads),
+    );
+    let (prover_weights, prover_claim) = reduce(&mut prover, Some(values)).unwrap();
+    let Wire::Prove(bytes) = prover.wire else {
+        unreachable!();
+    };
+    let mut verifier_transcript = transcript();
+    let mut verifier = Exchange::new(&mut verifier_transcript, layout, Wire::Verify(&bytes), None);
+    let (weights, claim) = reduce(&mut verifier, None).unwrap();
+    assert!(matches!(verifier.wire, Wire::Verify([])));
+    assert_eq!(prover_weights, weights);
+    assert_eq!(prover_claim.announced, claim.announced);
+    assert_eq!(prover_claim.weights, claim.weights);
+    let computed: Fp = weights.iter().zip(values).map(|(w, v)| w * v).sum();
+    computed == claim.evaluate(&pads)
 }
 
 #[cfg(test)]

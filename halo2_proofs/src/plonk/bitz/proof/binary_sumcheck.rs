@@ -14,152 +14,9 @@ use crate::plonk::bitz::{
     BinaryCircuit,
 };
 
-use super::{
-    proof_encoding::{read_rounds, take, write_rounds},
-    sumcheck::{
-        absorb, arity, check_work, combine, dot_round, fold_dot_round, grind, prove_dot, replay,
-        Round, SumcheckField,
-    },
-};
+use super::sumcheck::{arity, dot_round, fold_dot_round};
 
-pub(super) struct BinaryProof {
-    batch_nonce: u64,
-    linear: Gf,
-    products: Vec<Round<Gf>>,
-    product_values: [Gf; 2],
-    combine_nonce: u64,
-}
-
-impl BinaryProof {
-    pub(super) fn prove(
-        relation: &BinaryCircuit,
-        start: usize,
-        operands: Vec<[bool; 2]>,
-        shape: &Shape,
-        transcript: &mut Blake3Transcript,
-    ) -> Result<(Self, SumClaimGf), &'static str> {
-        let batch_nonce = grind(transcript);
-        let weights = batch_weights(relation, transcript);
-        let end = start
-            .checked_add(relation.bits)
-            .ok_or("binary witness overflow")?;
-        if end > (1usize << shape.log_bits()) {
-            return Err("binary opening shape mismatch");
-        }
-        if operands.len() != relation.products.len() {
-            return Err("binary product operand count mismatch");
-        }
-        let (mut left, mut right) = product_tables(relation, &operands, &weights);
-
-        // Witness generation sets each output to its linear form plus the
-        // product of the recorded operands. The weighted linear residual
-        // therefore equals the weighted product sum, with affine gates
-        // contributing zero. Verification still binds both to the witness.
-        let linear = product_sum(&left, &right);
-        absorb(transcript, linear);
-
-        if left.is_empty() {
-            left.push(Gf::ZERO);
-            right.push(Gf::ZERO);
-        }
-        let (products, point, product_values) = prove_dot(left, right, linear, transcript)?;
-        product_values
-            .iter()
-            .for_each(|&value| absorb(transcript, value));
-        let combine_nonce = grind(transcript);
-        let eta = Gf::challenge(transcript);
-        let target = combine(linear, product_values, eta);
-        let weights = GateWeights::Dense(weights);
-        let claim = project(relation, start, shape, &weights, &point, eta, target, None)
-            .ok_or("binary opening shape mismatch")?;
-
-        Ok((
-            Self {
-                batch_nonce,
-                linear,
-                products,
-                product_values,
-                combine_nonce,
-            },
-            claim,
-        ))
-    }
-
-    pub(super) fn verify(
-        &self,
-        relation: &BinaryCircuit,
-        start: usize,
-        shape: &Shape,
-        transcript: &mut Blake3Transcript,
-    ) -> Option<SumClaimGf> {
-        check_work(transcript, self.batch_nonce)?;
-        let weights = batch_weights(relation, transcript);
-        absorb(transcript, self.linear);
-        let (claim, point) = replay(
-            &self.products,
-            arity(relation.products.len()),
-            self.linear,
-            transcript,
-        )?;
-        let [left, right] = self.product_values;
-        if left * right != claim
-            || (relation.products.is_empty() && self.product_values != [Gf::ZERO; 2])
-        {
-            return None;
-        }
-        self.product_values
-            .iter()
-            .for_each(|&value| absorb(transcript, value));
-        check_work(transcript, self.combine_nonce)?;
-        let eta = Gf::challenge(transcript);
-        let target = combine(self.linear, self.product_values, eta);
-        let weights = GateWeights::Dense(weights);
-        project(relation, start, shape, &weights, &point, eta, target, None)
-    }
-
-    pub(super) fn write(&self, bytes: &mut Vec<u8>) {
-        bytes.extend_from_slice(&self.batch_nonce.to_le_bytes());
-        bytes.extend_from_slice(&self.linear.to_bytes());
-        write_rounds(bytes, &self.products);
-        for value in self.product_values {
-            bytes.extend_from_slice(&value.to_bytes());
-        }
-        bytes.extend_from_slice(&self.combine_nonce.to_le_bytes());
-    }
-
-    pub(super) fn read(bytes: &mut &[u8], relation: &BinaryCircuit) -> Option<Self> {
-        let batch_nonce = u64::from_le_bytes(take(bytes)?);
-        let linear = Gf::from_bytes(take(bytes)?);
-        let products = read_rounds(bytes, arity(relation.products.len()))?;
-        let product_values = [Gf::from_bytes(take(bytes)?), Gf::from_bytes(take(bytes)?)];
-        let combine_nonce = u64::from_le_bytes(take(bytes)?);
-        Some(Self {
-            batch_nonce,
-            linear,
-            products,
-            product_values,
-            combine_nonce,
-        })
-    }
-}
-
-fn product_tables(
-    relation: &BinaryCircuit,
-    operands: &[[bool; 2]],
-    weights: &[Gf],
-) -> (Vec<Gf>, Vec<Gf>) {
-    operands
-        .into_par_iter()
-        .zip(&relation.products)
-        .map(|(&[a, b], &i)| {
-            (
-                if a { Gf::ONE } else { Gf::ZERO },
-                if b { weights[i as usize] } else { Gf::ZERO },
-            )
-        })
-        .unzip()
-}
-
+#[cfg(test)]
 fn product_sum(left: &[Gf], right: &[Gf]) -> Gf {
     left.into_par_iter()
         .zip(right)
@@ -250,20 +107,17 @@ pub(in crate::plonk::bitz) fn masked_circuit(
 }
 
 /// Split an equality table into its low and high address coordinates.
-enum GateWeights {
-    Dense(Vec<Gf>),
-    Factored {
-        lo: Vec<Gf>,
-        hi: Vec<Gf>,
-        split: usize,
-    },
+struct GateWeights {
+    lo: Vec<Gf>,
+    hi: Vec<Gf>,
+    split: usize,
 }
 
 impl GateWeights {
     fn factored(point: &[Gf]) -> Self {
         let split = point.len().div_ceil(2);
         let (lo, hi) = point.split_at(split);
-        Self::Factored {
+        Self {
             lo: eq_table(lo),
             hi: eq_table(hi),
             split,
@@ -272,10 +126,7 @@ impl GateWeights {
 
     #[inline]
     fn at(&self, i: usize) -> Gf {
-        match self {
-            Self::Dense(table) => table[i],
-            Self::Factored { lo, hi, split } => lo[i & (lo.len() - 1)] * hi[i >> split],
-        }
+        self.lo[i & (self.lo.len() - 1)] * self.hi[i >> self.split]
     }
 }
 
@@ -423,13 +274,6 @@ impl ProductTables {
     }
 }
 
-fn batch_weights(relation: &BinaryCircuit, transcript: &mut Blake3Transcript) -> Vec<Gf> {
-    let point: Vec<_> = (0..arity(relation.gates.len()))
-        .map(|_| Gf::challenge(transcript))
-        .collect();
-    eq_table(&point)
-}
-
 struct Projection<'a> {
     rows: Vec<Vec<Gf>>,
     row_log: usize,
@@ -500,17 +344,11 @@ fn project(
     // to packed addresses. Multiple forms often reference the same slot.
     let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
     let mut derived = vec![Gf::ZERO; relation.derived.len()];
-    let mut product_weights = match weights {
-        GateWeights::Dense(_) => GateWeights::Dense(eq_table(point)),
-        GateWeights::Factored { .. } => GateWeights::factored(point),
-    };
+    let mut product_weights = GateWeights::factored(point);
     // Both product projections use eta times the product equality weight.
-    // Apply eta once to one factor of the short table when it is factored.
-    let scaled = match &mut product_weights {
-        GateWeights::Dense(table) => table,
-        GateWeights::Factored { hi, .. } => hi,
-    };
-    scaled.iter_mut().for_each(|value| *value *= eta);
+    for weight in &mut product_weights.hi {
+        *weight *= eta;
+    }
     let mut product = 0;
     for (i, gate) in relation.gates.iter().enumerate() {
         let weight = weights.at(i);
@@ -612,7 +450,7 @@ mod tests {
         let operands: [[bool; 2]; 33] =
             std::array::from_fn(|i| [i.wrapping_mul(17) % 7 < 3, i.wrapping_mul(31) % 11 < 5]);
         let gates: [u32; 33] = std::array::from_fn(|i| (2 * i + (i % 2)) as u32);
-        let weights = GateWeights::Dense((1..=128).map(Gf::from_bits).collect());
+        let weights = GateWeights::factored(&[Gf::from_bits(17); 7]);
         let coordinates = [Gf::from_bits(3), Gf::from_bits(4), Gf::from_bits(7)];
         let dense = eq_table(&coordinates);
         let factored = GateWeights::factored(&coordinates);
@@ -662,40 +500,6 @@ mod tests {
                 }
                 assert_eq!(tables.terminal(&point), [left[0], right[0]]);
             }
-        }
-    }
-
-    #[test]
-    fn input_only_and_affine_gates_have_checked_zero_products() {
-        for affine in [false, true] {
-            let mut builder = BinaryCircuitBuilder::new();
-            let input = builder.input().unwrap();
-            if affine {
-                builder.assign(input, None).unwrap();
-            }
-            let circuit = builder.build();
-            let start = 3;
-            let shape = Shape::new(7, 0).unwrap();
-            let mut prover = Blake3Transcript::new();
-            let (mut proof, _) =
-                BinaryProof::prove(&circuit, start, Vec::new(), &shape, &mut prover).unwrap();
-            assert!(proof.products.is_empty());
-            assert_eq!(proof.product_values, [Gf::ZERO; 2]);
-            assert!(proof
-                .verify(&circuit, start, &shape, &mut Blake3Transcript::new(),)
-                .is_some());
-            proof.product_values[0] = Gf::ONE;
-            assert!(proof
-                .verify(&circuit, start, &shape, &mut Blake3Transcript::new(),)
-                .is_none());
-            assert!(BinaryProof::prove(
-                &circuit,
-                128,
-                Vec::new(),
-                &shape,
-                &mut Blake3Transcript::new(),
-            )
-            .is_err());
         }
     }
 
@@ -759,7 +563,7 @@ mod tests {
                 &relation.binary,
                 relation.binary_start,
                 &shape,
-                &GateWeights::Dense(Vec::new()),
+                &GateWeights::factored(&[]),
                 &[],
                 Gf::from_bits(7),
                 Gf::ZERO,

@@ -1,4 +1,4 @@
-//! Experimental BitZ + BEEP prover over the Pallas base field.
+//! Hinoki proves Pallas circuits with a packed bit witness and a BitZ + BEEP opening.
 //!
 //! The prover checks the compiled relation with sumcheck and opens the packed witness
 //! using the BitZ GKR reduction and BEEP. This implementation is for synthetic
@@ -16,7 +16,4 @@ pub use circuit::binary_circuit::{BinaryCircuit, BinaryCircuitBuilder, BinaryWir
 pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
-pub use proof::fp64_proof::{Fp64Key, Fp64Proof};
-#[doc(hidden)]
-pub use proof::fp64_proof::{Fp64Key as AkitaKey, Fp64Proof as AkitaProof};
-pub use proof::{Key, OpeningProfile, Proof};
+pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
