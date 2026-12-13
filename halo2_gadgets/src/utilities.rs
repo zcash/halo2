@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::Range;
 
+pub mod blake3;
 pub mod cond_swap;
 pub mod decompose_running_sum;
 pub mod lookup_range_check;
