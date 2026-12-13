@@ -183,7 +183,11 @@ impl BitChunks {
         let width = fold.width;
         let pair_width = 2 * width;
         let tables = fold.aligned_round_tables();
-        let shifts: Vec<_> = (0..pair_width).map(|i| S::from_word(1u64 << i)).collect();
+        let boundaries = BoundaryResponses::new(fold);
+        let pair_round = |word, start| match &boundaries {
+            Some(responses) => responses.round(word, start, witness),
+            None => fold.pair_round(word, start, witness),
+        };
 
         // Add each word's weight contribution independently. The round
         // coefficients are linear in these weights, including overlapping views.
@@ -195,6 +199,10 @@ impl BitChunks {
                     return [S::SC_ZERO; 2];
                 }
                 if word.width == 1 {
+                    if boundaries.is_some() {
+                        let [a, b] = pair_round(word, word.bit & !(pair_width - 1));
+                        return [coefficient * a, coefficient * b];
+                    }
                     let bits = witness.read(WordShape {
                         bit: word.bit & !(pair_width - 1),
                         width: pair_width as u8,
@@ -227,19 +235,21 @@ impl BitChunks {
                         constant = constant + a;
                         quadratic = quadratic + b;
                     }
-                    let shift = shifts[aligned_start - word.bit];
-                    constant = constant * shift;
-                    quadratic = quadratic * shift;
+                    if aligned_start != word.bit {
+                        let shift = 1 << (aligned_start - word.bit);
+                        constant = scale(constant, shift);
+                        quadratic = scale(quadratic, shift);
+                    }
                 }
                 // Boundary pairs use only the bits in the word for the weights
                 // and the whole pair for the witness evaluations.
                 if word.bit != aligned_start {
-                    let [a, b] = fold.pair_round(word, first * pair_width, witness);
+                    let [a, b] = pair_round(word, first * pair_width);
                     constant = constant + a;
                     quadratic = quadratic + b;
                 }
                 if end != aligned_end && (first != last || word.bit == aligned_start) {
-                    let [a, b] = fold.pair_round(word, last * pair_width, witness);
+                    let [a, b] = pair_round(word, last * pair_width);
                     constant = constant + a;
                     quadratic = quadratic + b;
                 }
@@ -474,6 +484,68 @@ impl<S: PackedField> ChunkFold<S> {
     }
 }
 
+/// Responses for a partial pair of folded groups. For a fixed overlap,
+/// a pattern contributes linearly to the constant and quadratic coefficients.
+struct BoundaryResponses<S> {
+    width: usize,
+    entries: Vec<[S; 2]>,
+}
+
+impl<S: PackedField> BoundaryResponses<S> {
+    fn new(fold: &ChunkFold<S>) -> Option<Self> {
+        let width = fold.width;
+        if width > u8::BITS as usize {
+            return None;
+        }
+        let patterns = 1 << width;
+        let pair = 2 * width;
+        let mut entries = vec![[S::SC_ZERO; 2]; pair * (pair + 1) / 2 * patterns];
+        for hi in 1..=pair {
+            for lo in 0..hi {
+                let word = WordShape {
+                    bit: lo,
+                    width: (hi - lo) as u8,
+                };
+                let left = fold.group_weight(word, 0);
+                let delta = fold.group_weight(word, width) - left;
+                let offset = (hi * (hi - 1) / 2 + lo) * patterns;
+                let table = &mut entries[offset..][..patterns];
+                for bit in 0..width {
+                    let weight = fold.value(1u64 << bit);
+                    let a = left * weight;
+                    let b = delta * weight;
+                    for pattern in 0..1 << bit {
+                        let [c, d] = table[pattern];
+                        table[pattern | (1 << bit)] = [c + a, d + b];
+                    }
+                }
+            }
+        }
+        Some(Self { width, entries })
+    }
+
+    fn round(&self, word: WordShape, start: usize, witness: &Packed) -> [S; 2] {
+        let pair = 2 * self.width;
+        let lo = word.bit.saturating_sub(start);
+        let hi = (word.bit + usize::from(word.width) - start).min(pair);
+        let bits = witness.read(WordShape {
+            bit: start,
+            width: pair as u8,
+        }) as usize;
+        let patterns = 1 << self.width;
+        let offset = (hi * (hi - 1) / 2 + lo) * patterns;
+        let [constant, left] = self.entries[offset + (bits & (patterns - 1))];
+        let [_, right] = self.entries[offset + (bits >> self.width)];
+        let quadratic = right - left;
+        if start > word.bit {
+            let shift = 1 << (start - word.bit);
+            [scale(constant, shift), scale(quadratic, shift)]
+        } else {
+            [constant, quadratic]
+        }
+    }
+}
+
 pub(super) trait PackedField: SumcheckField {
     const DENSE_LOG: usize;
     const SKIP_ZERO: bool;
@@ -525,18 +597,26 @@ mod tests {
 
     #[test]
     fn packed_rounds_match_dense_rounds() {
+        let seeds = [3u64, 17, 41, 71, 101];
+        check_packed_rounds(seeds.map(Fp::from));
+        check_packed_rounds(
+            seeds.map(|seed| Fq2::from_coordinates([u128::from(seed), u128::from(seed + 11)])),
+        );
+    }
+
+    fn check_packed_rounds<S: PackedField + std::fmt::Debug>(point: [S; MAX_PACKED_ROUNDS]) {
         let witness = Packed {
             words: vec![0xf051_8752_9c65_70fb, 0x82bb_e67a_a4dc_125e],
         };
         let mut words = Vec::new();
         let mut coefficients = Vec::new();
-        let mut weights = vec![Fp::ZERO; 128];
+        let mut weights = vec![S::SC_ZERO; 128];
 
         // Check every start alignment and limb width, including overlapping
         // views and words that cross a packed u64 boundary.
         for bit in 0..64 {
             for width in 1..=64 {
-                let coefficient = Fp::from((bit * 13 + width * 19) as u64);
+                let coefficient = S::from_word((bit * 13 + width * 19) as u64);
                 words.push(WordShape {
                     bit,
                     width: width as u8,
@@ -544,8 +624,8 @@ mod tests {
                 coefficients.push(coefficient);
                 let mut weight = coefficient;
                 for entry in &mut weights[bit..bit + width] {
-                    *entry += weight;
-                    weight = weight.double();
+                    *entry = *entry + weight;
+                    weight = weight + weight;
                 }
             }
         }
@@ -557,13 +637,12 @@ mod tests {
             log: 7,
         };
         let mut values: Vec<_> = (0..128)
-            .map(|bit| Fp::from(u64::from(witness.bit(bit))))
+            .map(|bit| S::from_word(u64::from(witness.bit(bit))))
             .collect();
         assert_eq!(
             chunks.first_round(&coefficients, &witness),
             dot_round(&weights, &values),
         );
-        let point = [3u64, 17, 41, 71, 101].map(Fp::from);
         for (i, &at) in point.iter().enumerate() {
             weights = fold(weights, at);
             values = fold(values, at);
