@@ -6,6 +6,7 @@
 
 mod binary_field;
 mod circuit;
+mod fp64_field;
 mod instance;
 mod pcs;
 mod proof;
@@ -13,4 +14,7 @@ mod transcript;
 
 pub use crate::circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 pub use instance::{InstanceShape, InstanceValue};
+pub use proof::fp64_proof::{Fp64Key, Fp64Proof};
+#[doc(hidden)]
+pub use proof::fp64_proof::{Fp64Key as AkitaKey, Fp64Proof as AkitaProof};
 pub use proof::{Key, OpeningProfile, Proof};

@@ -1,5 +1,6 @@
 //! The Pallas PIOP checks the compiled circuit relation and opens its packed witness.
 
+pub(super) mod fp64_proof;
 mod proof_encoding;
 pub(super) mod reductions;
 
@@ -181,20 +182,27 @@ impl Key {
             instance_shape,
             profile,
             eliminate_linear_advice,
+            None,
         )
     }
 
     /// Compile a proof of `circuit`, substituting linear definitions of advice
-    /// if `eliminate_linear_advice` is set.
+    /// if `eliminate_linear_advice` is set, and with the binary circuit in
+    /// columns of `separate_at` rows of its own if that is given.
     fn compile<C: Circuit<Fp>>(
         circuit: &C,
         domain: &'static [u8],
         instance_shape: Option<InstanceShape>,
         profile: OpeningProfile<'_>,
         eliminate_linear_advice: bool,
+        separate_at: Option<usize>,
     ) -> Result<Self, String> {
-        let (relation, segments, assigned_advice) =
-            compile_relation(circuit, instance_shape, eliminate_linear_advice)?;
+        let (relation, segments, assigned_advice) = compile_relation(
+            circuit,
+            instance_shape,
+            eliminate_linear_advice,
+            separate_at,
+        )?;
         Ok(Self {
             segments,
             assigned_advice,
@@ -402,6 +410,7 @@ impl Key {
             .then_some(MaskedCircuit {
                 relation: &self.relation.binary,
                 start: self.relation.binary_start,
+                separated: self.relation.separated_binary.as_ref(),
                 operands,
             })
     }
@@ -913,21 +922,28 @@ fn stage(name: &str) {
 }
 
 /// Collect `circuit` and compile its relation, substituting linear definitions
-/// of advice if `eliminate_linear_advice` is set. Return with it the segments
-/// of the binary circuit and the number of advice cells that the circuit
-/// assigns.
+/// of advice if `eliminate_linear_advice` is set, and with the binary circuit
+/// in columns of `separate_at` rows of its own if that is given. Return with
+/// it the segments of the binary circuit and the number of advice cells that
+/// the circuit assigns.
 fn compile_relation<C: Circuit<Fp>>(
     circuit: &C,
     instance_shape: Option<InstanceShape>,
     eliminate_linear_advice: bool,
+    separate_at: Option<usize>,
 ) -> Result<(Relation, Vec<SegmentSlots>, usize), String> {
     let mut cs = ConstraintSystem::default();
     let config = C::configure(&mut cs);
     let collected = collect(circuit, config).map_err(debug_error)?;
     let segments = collected.segments.clone();
     let assigned_advice = collected.advice_cells;
-    let relation =
-        Relation::compile_collected(&cs, collected, instance_shape, eliminate_linear_advice)?;
+    let relation = Relation::compile_collected(
+        &cs,
+        collected,
+        instance_shape,
+        eliminate_linear_advice,
+        separate_at,
+    )?;
     Ok((relation, segments, assigned_advice))
 }
 
@@ -1020,6 +1036,9 @@ fn relation_digest(relation: &Relation) -> [u8; 32] {
         h.update(b"binary circuit placement v1");
         number(&mut h, relation.binary_start);
         relation.binary.absorb(&mut h);
+        if let Some(placement) = &relation.separated_binary {
+            placement.absorb(&mut h);
+        }
     }
     *h.finalize().as_bytes()
 }
