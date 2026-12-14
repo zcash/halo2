@@ -16,7 +16,8 @@ mod compact_mask;
 
 const FIELD_BITS: usize = 128;
 const TARGET: usize = 128;
-const JOHNSON_SLACK: f64 = 1.0 / 256.0;
+// Without explicit slacks the agreement fraction is sqrt(rate) + 2^-8.
+const JOHNSON_SLACK_LOG: u32 = 8;
 const MIN_SLACK_LOG: u8 = 8;
 const MAX_SLACK_LOG: u8 = 14;
 const FIRST_FOLD_LOG: usize = 4;
@@ -268,10 +269,7 @@ impl Policy {
 
     fn security(&self, params: &Code, level: usize) -> Security {
         let positions = params.positions();
-        let rate = 2.0f64.powi(-(params.log_inv_rate as i32));
-        let agreement = rate.sqrt() + JOHNSON_SLACK;
-        let default_bad_positions = ((1.0 - agreement) * positions as f64).floor() as usize;
-        let default_list = (1.0 / (agreement * agreement - rate)).ceil() as usize;
+        let (default_bad_positions, default_list) = default_johnson(positions, params.log_inv_rate);
         let (bad_positions, list) = self
             .slack_logs
             .map_or((default_bad_positions, default_list), |logs| {
@@ -293,8 +291,7 @@ impl Policy {
             // budget, using the bound for sampling without replacement.
             distinct_queries(positions, positions - bad_positions, TARGET + 1 - work)
         } else {
-            let miss = 1.0 - bad_positions as f64 / positions as f64;
-            (((TARGET - work) as f64) / -miss.log2()).ceil() as usize + 1
+            independent_queries(positions, positions - bad_positions, TARGET - work) + 1
         };
         Security {
             positions,
@@ -303,6 +300,60 @@ impl Policy {
             fold_work: ceil_log2(bad_positions + 1 + 2 * list),
             batch_work: ceil_log2(list),
             fold_sample_bits,
+        }
+    }
+}
+
+/// The default threshold for rate r = 2^-l and slack s = 2^-8, in exact
+/// integer arithmetic so that every platform derives the same parameters.
+/// The agreement fraction is sqrt(r) + s. Returns the number of positions
+/// outside it, floor((1 - sqrt(r) - s) n), and the list bound
+/// ceil(1 / ((sqrt(r) + s)^2 - r)).
+fn default_johnson(positions: usize, log_inv_rate: usize) -> (usize, usize) {
+    let ceil_sqrt = |x: u128| {
+        let root = x.isqrt();
+        root + u128::from(root * root != x)
+    };
+    let slack = JOHNSON_SLACK_LOG;
+    let rate = log_inv_rate as u32;
+    let n = positions as u128;
+    // Scale by 2^8, so that the irrational part is one square root.
+    let root = ceil_sqrt((n * n) << (2 * slack - rate));
+    let bad_positions = ((((1 << slack) - 1) * n) - root) >> slack;
+    // With x = 2^9 sqrt(r), the bound is 2^16 / (x + 1), which equals
+    // (2^16 x - 2^16) / (x^2 - 1) and has an integer denominator.
+    let list = (ceil_sqrt(1 << (6 * slack + 2 - rate)) - (1 << (2 * slack)))
+        .div_ceil((1 << (2 * slack + 2 - rate)) - 1);
+    (bad_positions as usize, list as usize)
+}
+
+/// The least q for which q independent queries all land in an agreement
+/// set with probability at most 2^-bits, so (agreement / positions)^q is
+/// at most 2^-bits. The power is kept exactly.
+fn independent_queries(positions: usize, agreement: usize, bits: usize) -> usize {
+    debug_assert!(positions.is_power_of_two() && (1..positions).contains(&agreement));
+    let log = positions.ilog2() as usize;
+    let mut power = vec![1u64];
+    let mut queries = 0;
+    loop {
+        queries += 1;
+        let mut carry = 0;
+        for limb in &mut power {
+            let product = u128::from(*limb) * agreement as u128 + carry;
+            *limb = product as u64;
+            carry = product >> u64::BITS;
+        }
+        if carry != 0 {
+            power.push(carry as u64);
+        }
+        // Compare agreement^q with positions^q / 2^bits = 2^exponent.
+        let Some(exponent) = (queries * log).checked_sub(bits) else {
+            continue;
+        };
+        let top = power.len() - 1;
+        let length = u64::BITS as usize * (top + 1) - power[top].leading_zeros() as usize;
+        if length <= exponent || (length == exponent + 1 && agreement.is_power_of_two()) {
+            return queries;
         }
     }
 }
@@ -903,6 +954,19 @@ mod tests {
         );
         assert_eq!([10, 9, 8].map(|log| second.fold_samples(log)), [5, 5, 5]);
         assert!(Policy::new(15, [6, 8], 18, 3, 30_000, Some([15, 10])).is_none());
+    }
+
+    #[test]
+    fn default_threshold_and_query_count_are_exact() {
+        // sqrt(1/64) + 1/256 is 33/256 of the positions.
+        assert_eq!(default_johnson(1 << 17, 6), ((1 << 17) - (33 << 9), 1009));
+        // An irrational square root rounds the agreement count up.
+        assert_eq!(default_johnson(1 << 12, 5), (3355, 717));
+        // A power-of-two fraction meets the target with equality.
+        assert_eq!(independent_queries(16, 8, 5), 5);
+        assert_eq!(independent_queries(16, 4, 5), 3);
+        // 111 bits divided by the bits per query is 44.99993.
+        assert_eq!(independent_queries(1 << 12, (1 << 12) - 3355, 111), 45);
     }
 
     #[test]
