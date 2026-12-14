@@ -488,9 +488,10 @@ The check has two halves, and both run in CI.
    the fixture in this directory.
 2. The `Lean library` workflow (`.github/workflows/lean.yml`) runs
    `scripts/ci/regenerate.py --check`, which fails if a generated check module is
-   not what its fixture renders to. It then runs `lake build`, which fails if a
-   proof under `Halo2/CI` does not hold of its fixture. Last, it fails if a module
-   has `sorry`, `native_decide`, or an `axiom`.
+   not what its fixture renders to. It then runs `lake build --wfail`, which fails
+   if a proof under `Halo2/CI` does not hold of its fixture, or if any module
+   raises a warning. Last, it fails if a module has `sorry`, `native_decide`, or an
+   `axiom`.
 
 | Fixture | Rust test of `halo2_gadgets` | Circuit |
 | --- | --- | --- |
