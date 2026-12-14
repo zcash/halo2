@@ -58,6 +58,23 @@ use crate::plonk::bitz::{
     BinaryCircuit, InstanceShape,
 };
 
+/// The fewest witness bits for which the claim of the bit gates has no rows
+/// (`pcs::LazyRows`). A smaller relation keeps the rows.
+///
+/// Lazy rows save memory but run each projection two times. A sweep on an
+/// Apple M5 Pro (14 December 2026, medians of 5 proofs) chose this value:
+///
+/// - The hash statement (depth 30, `beep:6-8` and
+///   `beep-mask-pallas-compact:6-8`) at 4, 8, 16 and 32 parts (1.4 to 11.4
+///   million bits) proves 17 to 30 percent faster with rows, at 1 and 6
+///   threads, and its peak moves by less than 3 percent.
+/// - A recursion step (19.9 million bits) keeps a 10 to 15 MiB smaller peak
+///   with lazy rows, at the same time within noise.
+///
+/// `2^24` bits lies between the two sizes. `HALO2_BITZ_LAZY_ROWS=0` or `=1`
+/// overrides the choice.
+const LAZY_ROWS_MIN_BITS: usize = 1 << 24;
+
 /// A compiled circuit relation and opening profile.
 pub struct Key {
     relation: Relation,
@@ -911,16 +928,20 @@ impl Key {
             (evaluation, Fp::ONE, Vec::new(), Some(evaluation))
         };
         let mut binary_operands = Some(binary_operands);
-        // EXPERIMENT (prover memory): the claim of the bit gates has no
-        // rows of 16 bytes for each witness bit (`pcs::LazyRows`). The
-        // prover runs each projection two times. The second run is short
-        // (`pcs::LowRows`), and the whole path is not slower than the path
-        // with rows. The proof bytes are the same. A masked profile takes
-        // this path too: the lazy rows give the same clear part of each
-        // message of the ring switch, and each message adds the same mask
-        // one time. `HALO2_BITZ_LAZY_ROWS=0` selects the rows (for a
-        // comparison only).
-        let lazy_rows = std::env::var_os("HALO2_BITZ_LAZY_ROWS").is_none_or(|v| v != "0");
+        // EXPERIMENT (prover memory): for a large relation, the claim of
+        // the bit gates has no rows of 16 bytes for each witness bit
+        // (`pcs::LazyRows`). The prover runs each projection two times. The
+        // second run is short (`pcs::LowRows`). The proof bytes are the
+        // same. A masked profile takes this path too: the lazy rows give the
+        // same clear part of each message of the ring switch, and each
+        // message adds the same mask one time. `LAZY_ROWS_MIN_BITS` gives the
+        // size, and `HALO2_BITZ_LAZY_ROWS=0` or `=1` overrides it.
+        let lazy_rows = match std::env::var_os("HALO2_BITZ_LAZY_ROWS") {
+            Some(value) => value != "0",
+            // Tests take lazy rows at each size, so that their small circuits
+            // cover that path. `tests::KEEP_ROWS` selects the rows.
+            None => cfg!(test) || self.relation.bits >= LAZY_ROWS_MIN_BITS,
+        };
         #[cfg(test)]
         let lazy_rows = lazy_rows && !tests::KEEP_ROWS.get();
         let lazy_rows = lazy_rows && self.relation.separated_binary.is_none();
@@ -1849,7 +1870,7 @@ mod tests {
     thread_local! {
         /// EXPERIMENT (prover memory): the next proofs of this thread
         /// keep the rows of the claim of the bit gates. Without it a
-        /// proof has lazy rows.
+        /// proof of a test build has lazy rows.
         pub(super) static KEEP_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
