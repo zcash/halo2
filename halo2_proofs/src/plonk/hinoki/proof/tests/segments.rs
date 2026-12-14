@@ -36,3 +36,21 @@ fn a_circuit_with_a_segment_is_proved_without_a_floor_planner() {
         assert!(key.prove_circuit(&Sum::of(a, w), &[&other]).is_err());
     }
 }
+
+#[test]
+fn the_key_does_not_depend_on_the_witness() {
+    let with_witness = HinokiKey::from_circuit(
+        &Sum::of(5, 9),
+        b"test segments",
+        None,
+        OpeningProfile {
+            ladder: "beep-mask-pallas-compact:6-8",
+            row_log: Some(16),
+            recursive_k: 3,
+            query_grinding: 0,
+            final_log: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(key().key_digest(), with_witness.key_digest());
+}
