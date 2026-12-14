@@ -29,7 +29,7 @@ impl CircuitLayout {
             .cs
             .binary_bound_advice
             .get(&column.index())
-            .map(AsRef::as_ref)
+            .map(|requirement| requirement.context.as_ref())
     }
 
     /// Run static synthesis, visiting advice assignments with their region index,

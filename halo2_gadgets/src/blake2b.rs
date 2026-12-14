@@ -189,8 +189,9 @@ impl Blake2bConfig {
     /// of 64 output bits to each digest word is what makes the word a
     /// [`CheckedWord`].
     ///
-    /// Key generation requires every captured cell to be bound under this
-    /// personalization through [`ConstraintSystem::require_binary_binding_with_context`].
+    /// Key generation requires exactly one binding under this personalization
+    /// for each captured nibble and digest word. A capture from a longer message
+    /// would bind additional input cells and is rejected.
     /// A key without the binary circuit, including a key for the native prover,
     /// cannot be built.
     /// [`MockProver`] checks only this relation, so it accepts any digest.
@@ -206,9 +207,9 @@ impl Blake2bConfig {
         personalization: &[u8; PERSONALIZATION_BYTES],
     ) -> Self {
         let [inputs, outputs] = core::array::from_fn(|_| meta.advice_column());
-        for column in [inputs, outputs] {
+        for (column, width) in [(inputs, NIBBLE_BITS), (outputs, u64::BITS as usize)] {
             meta.enable_equality(column);
-            meta.require_binary_binding_with_context(column, personalization);
+            meta.require_exact_binary_bindings(column, width, personalization);
         }
         self.binary_capture = Some(BinaryCapture {
             inputs,

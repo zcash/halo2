@@ -413,11 +413,11 @@ mod capture_tests {
 
     /// Derives keys from one secret in several calls, as Orchard derives `ask`, `nk`
     /// and `rivk` from `sk`: each call hashes the same nibble cells of the secret,
-    /// followed by a constant byte of its own.
+    /// followed by a constant suffix of its own.
     #[derive(Clone)]
     struct Derived {
         secret: Vec<u8>,
-        domains: Vec<u8>,
+        domains: Vec<Vec<u8>>,
         /// A call and the digest that it claims in place of the hash of its preimage.
         forged: Option<(usize, [u64; DIGEST_WORDS])>,
     }
@@ -426,7 +426,7 @@ mod capture_tests {
         fn preimages(&self) -> Vec<Vec<u8>> {
             self.domains
                 .iter()
-                .map(|&domain| self.secret.iter().copied().chain([domain]).collect())
+                .map(|domain| [self.secret.as_slice(), domain].concat())
                 .collect()
         }
     }
@@ -471,9 +471,11 @@ mod capture_tests {
                     let secret: Vec<_> = self.secret.iter().copied().map(Value::known).collect();
                     let secret = hasher.assign_preimage(&secret)?;
                     let mut words = Vec::new();
-                    for (call, &domain) in self.domains.iter().enumerate() {
+                    for (call, domain) in self.domains.iter().enumerate() {
                         let mut preimage = secret.clone();
-                        preimage.extend(hasher.constant_byte(domain));
+                        for &byte in domain {
+                            preimage.extend(hasher.constant_byte(byte));
+                        }
                         words.extend(match self.forged {
                             Some((forged, digest)) if forged == call => {
                                 hasher.assign_capture(capture, &preimage, Value::known(digest))?
@@ -592,6 +594,28 @@ mod capture_tests {
     }
 
     #[test]
+    fn rejects_a_capture_with_a_different_preimage_length() {
+        // Constants occupy no extra witness rows. The longer call therefore
+        // covers every cell of the shorter call, including all digest words.
+        let circuit = |suffix| Derived {
+            secret: vec![],
+            domains: vec![suffix],
+            forged: None,
+        };
+        let short = circuit(vec![0x42]);
+        let long = circuit(vec![0x42, 0]);
+        let a = captured(&short);
+        let b = captured(&long);
+        assert_eq!(a[0].digest, b[0].digest);
+        assert!(b[0].preimage.starts_with(&a[0].preimage));
+        assert_ne!(short.instance(), long.instance());
+        assert!(key(&short, &a).is_ok());
+        assert!(key(&long, &b).is_ok());
+        assert!(key(&long, &a).is_err());
+        assert!(key(&short, &b).is_err());
+    }
+
+    #[test]
     fn rejects_capture_from_a_different_personalization() {
         let circuit = Captured::one(&MESSAGE);
         let (lanes, _) = Captured::configure(&mut ConstraintSystem::default());
@@ -681,7 +705,7 @@ mod capture_tests {
         const DOMAINS: [u8; 3] = [0x06, 0x07, 0x08];
         let honest = Derived {
             secret: MESSAGE.to_vec(),
-            domains: DOMAINS.to_vec(),
+            domains: DOMAINS.into_iter().map(|byte| vec![byte]).collect(),
             forged: None,
         };
         let preimages = honest.preimages();

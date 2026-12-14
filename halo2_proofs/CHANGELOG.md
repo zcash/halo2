@@ -12,7 +12,9 @@ and this project adheres to Rust's notion of
   both sides of a binary binding with
   `ConstraintSystem::require_binary_binding_with_context` and
   `BinaryCircuitBuilder::bind_with_context`. Key generation rejects a
-  missing or mismatched context.
+  missing or mismatched context. `ConstraintSystem::require_exact_binary_bindings`
+  also checks for one binding of the specified width per assigned cell and
+  rejects bindings to unassigned cells in that column.
 
 ## [0.4.2] - 2026-11-26
 ### Added
