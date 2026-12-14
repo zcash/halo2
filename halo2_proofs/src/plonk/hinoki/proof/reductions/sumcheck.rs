@@ -272,10 +272,12 @@ pub(in crate::plonk::hinoki::proof) fn prove_dot_with<S: SumcheckField>(
         rounds.push(round);
         point.push(at);
     }
-    if claim != left[0] * right[0] {
+    // An empty table is all zero, as the padding of each round already assumes.
+    let terminal = [&left, &right].map(|table| table.first().copied().unwrap_or(S::SC_ZERO));
+    if claim != terminal[0] * terminal[1] {
         return Err("batched constraints fail");
     }
-    Ok((rounds, point, [left[0], right[0]]))
+    Ok((rounds, point, terminal))
 }
 
 pub(in crate::plonk::hinoki::proof) fn replay<S: SumcheckField>(
@@ -317,5 +319,17 @@ mod tests {
             assert_eq!(b, fold(right, x));
             assert_eq!(coefficients, dot_round(&a, &b));
         }
+    }
+
+    #[test]
+    fn dot_sumcheck_accepts_only_a_zero_claim_for_empty_tables() {
+        let prove = |claim| {
+            let mut transcript = Blake3Transcript::with_domain("empty dot sumcheck test");
+            prove_dot_with(vec![], vec![], claim, &mut transcript, |_, message| message)
+        };
+        let (rounds, point, terminal) = prove(Fp::ZERO).unwrap();
+        assert!(rounds.is_empty() && point.is_empty());
+        assert_eq!(terminal, [Fp::ZERO; 2]);
+        assert!(prove(Fp::ONE).is_err());
     }
 }
