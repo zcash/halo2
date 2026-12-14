@@ -162,16 +162,7 @@ impl Circuit<Fp> for MixedLookups {
 }
 
 #[test]
-fn masked_round_trip_with_mixed_indexed_lookups() {
-    check_mixed_lookups(false);
-}
-
-#[test]
 fn split_indexed_tables_round_trip_with_masked_gates() {
-    check_mixed_lookups(true);
-}
-
-fn check_mixed_lookups(shared: bool) {
     let circuit = MixedLookups {
         plain: [0, 23, 23, 1023].map(plain).to_vec(),
         tagged: vec![[Fp::ZERO; 4], tagged(0), tagged(23), tagged(1023)],
@@ -186,31 +177,11 @@ fn check_mixed_lookups(shared: bool) {
         final_log: 0,
     };
     let keygen = |circuit: &MixedLookups| {
-        HinokiKey::compile(
-            circuit,
-            b"test circuit",
-            None,
-            profile,
-            false,
-            shared.then_some(128),
-        )
-        .unwrap()
+        HinokiKey::from_circuit(circuit, b"test circuit", None, profile).unwrap()
     };
     let key = keygen(&circuit.without_witnesses());
-    if shared {
-        assert!(key.relation.lookups.is_empty());
-        assert_eq!(key.relation.selections.len(), 2);
-    } else {
-        assert_eq!(key.relation.lookups.len(), 2);
-        let plain_lookup = key
-            .relation
-            .lookups
-            .iter()
-            .find(|l| l.kind.columns() == 3)
-            .unwrap();
-        assert_eq!(plain_lookup.inputs.len(), circuit.plain.len());
-        assert!(key.relation.lookups.iter().any(|l| l.kind.columns() == 4));
-    }
+    // Each indexed table lowers to one selection shared by its queries.
+    assert_eq!(key.relation.selections.len(), 2);
 
     let proof = key.prove_circuit(&circuit, &[]).unwrap();
     assert!(key.verify(&[], &proof));
@@ -225,11 +196,7 @@ fn check_mixed_lookups(shared: bool) {
 
     let check_rejected = |candidate: &MixedLookups| {
         let proof = key.prove_circuit(candidate, &[]);
-        if shared {
-            assert!(!proof.is_ok_and(|proof| key.verify(&[], &proof)));
-        } else {
-            assert!(proof.is_err());
-        }
+        assert!(!proof.is_ok_and(|proof| key.verify(&[], &proof)));
     };
     // Each wrong tuple uses coordinates from the other table at the same index.
     let mut wrong_plain = circuit.clone();

@@ -134,13 +134,13 @@ mod tests {
 
     #[test]
     fn cross_sums_match_three_leaf_rounds() {
-        for (column_log, active_columns, folds) in [(0, 1, 2), (2, 3, 3), (6, 44, 2), (7, 88, 3)] {
+        for (column_log, active_columns) in [(0, 1), (2, 3), (6, 44), (7, 88)] {
             let shape = Shape::new(7, column_log).unwrap();
             let mut witness = Packed::new(1 << shape.log_bits());
             for (i, word) in witness.words.iter_mut().enumerate() {
                 *word = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             }
-            let images: Vec<Vec<F>> = (0..folds)
+            let images: Vec<Vec<F>> = (0..super::super::ARITHMETIC_FOLDS)
                 .map(|fold| {
                     (0..shape.rows())
                         .map(|row| F::from_bits((row + fold * 83 + 1) as u128 * 0x8514_fc42))

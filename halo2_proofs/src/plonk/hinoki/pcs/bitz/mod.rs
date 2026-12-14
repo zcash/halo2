@@ -18,8 +18,8 @@ use self::{
     prime_fingerprints::Canonical,
 };
 use super::{
-    beep, equality_table, gkr, Exchange, Packed, Shape, SumClaimGf, Weights, F, FOLD_LANES,
-    FOLD_LOG,
+    beep, equality_table, gkr, Exchange, Packed, Shape, SumClaimGf, Weights, ARITHMETIC_FOLDS, F,
+    FOLD_LANES, FOLD_LOG,
 };
 use crate::plonk::hinoki::{
     fp64_field::{Fq2, MODULUS},
@@ -31,7 +31,7 @@ pub(in crate::plonk::hinoki) const LIMBS: usize = 255_usize.div_ceil(LIMB_BITS);
 pub(in crate::plonk::hinoki) const COLUMNS: usize = 2 * LIMBS - 1;
 
 const WORD_BITS: usize = 128;
-const COORDINATES: usize = 2;
+const COORDINATES: usize = ARITHMETIC_FOLDS;
 const CONGRUENCES: usize = prime_fingerprints::COUNT + COORDINATES;
 /// Bounds the quotient and the number of summands in each congruence.
 /// Every exact integer check then has absolute residual below 2^90.
@@ -569,10 +569,8 @@ pub(super) fn reduce(
             .collect();
         (p.data, trees)
     });
-    let mut masks = gkr::transcript_masks::State::new(Some((
-        layout.gkr_layout(),
-        prover.as_ref().map(|p| p.masks),
-    )));
+    let mut masks =
+        gkr::transcript_masks::State::new(layout.gkr_layout(), prover.as_ref().map(|p| p.masks));
     let (data_point, branch, terminal) = gkr::reduce_witness_with_auxiliary(
         exchange,
         shape,
