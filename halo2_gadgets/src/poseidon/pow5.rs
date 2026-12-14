@@ -607,6 +607,7 @@ mod tests {
         primitives::{self as poseidon, ConstantLength, P128Pow5T3 as OrchardNullifier, Spec},
         Hash,
     };
+    use crate::test_circuits::test_utils::test_against_stored_transcription;
     use std::convert::TryInto;
     use std::marker::PhantomData;
 
@@ -823,6 +824,16 @@ mod tests {
         };
         let prover = MockProver::run(k, &circuit, vec![]).unwrap();
         assert_eq!(prover.verify(), Ok(()))
+    }
+
+    #[test]
+    fn test_poseidon_hash_against_stored_transcription() {
+        let circuit = MyHashCircuit::<OrchardNullifier, 3, 2, 2> {
+            message: Value::unknown(),
+            output: Value::unknown(),
+            _spec: PhantomData,
+        };
+        test_against_stored_transcription(&circuit, "PoseidonHash");
     }
 
     #[test]

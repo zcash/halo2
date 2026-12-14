@@ -884,7 +884,9 @@ mod tests {
 
     use crate::{
         sinsemilla::primitives::K,
-        test_circuits::test_utils::test_against_stored_circuit,
+        test_circuits::test_utils::{
+            test_against_stored_circuit, test_against_stored_transcription,
+        },
         utilities::lookup_range_check::{
             LookupRangeCheck, PallasLookupRangeCheck, PallasLookupRangeCheck4_5BConfig,
             PallasLookupRangeCheckConfig,
@@ -998,6 +1000,12 @@ mod tests {
     fn test_lookup_range_check_against_stored_circuit() {
         let circuit = MyLookupCircuit::<pallas::Base, PallasLookupRangeCheckConfig>::new(6);
         test_against_stored_circuit(circuit, "lookup_range_check", 1888);
+    }
+
+    #[test]
+    fn test_lookup_range_check_against_stored_transcription() {
+        let circuit = MyLookupCircuit::<pallas::Base, PallasLookupRangeCheckConfig>::new(6);
+        test_against_stored_transcription(&circuit, "LookupRangeCheck");
     }
 
     #[test]
