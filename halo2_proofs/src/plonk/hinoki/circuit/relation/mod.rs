@@ -433,7 +433,30 @@ impl Relation {
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
     ) -> Result<Self, &'static str> {
-        let bound: BTreeSet<_> = binary.bindings.iter().map(|binding| binding.cell).collect();
+        // Check physical addresses before copy aliases can merge them. Layout
+        // compilation checks the other direction, including any missing cells.
+        let mut bound = BTreeSet::new();
+        for binding in &binary.bindings {
+            let first = bound.insert(binding.cell);
+            let requirement = data.cs.binary_bound_advice.get(&binding.cell.0);
+            let context = requirement.map(|r| r.context.as_ref()).unwrap_or_default();
+            if binding.context.as_ref() != context {
+                return Err("binary binding context differs from the configured advice column");
+            }
+            if let Some(width) = requirement.and_then(|r| r.exact_width) {
+                if binding.bits != width {
+                    return Err("binary binding width differs from the configured advice column");
+                }
+                if !first
+                    || data
+                        .binary_bound_cells
+                        .binary_search(&binding.cell)
+                        .is_err()
+                {
+                    return Err("unexpected binary binding for an advice column");
+                }
+            }
+        }
         let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref(), &bound)?;
         let bindings = binary
             .bindings
@@ -2003,6 +2026,53 @@ mod tests {
             Relation::compile_with_binary(&unassigned, None, BinaryCircuit::default(), false)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn exact_binary_bindings_check_addresses_multiplicity_and_width() {
+        use crate::circuit::Value;
+
+        let mut cs = ConstraintSystem::default();
+        let column = cs.advice_column();
+        cs.require_exact_binary_bindings(column, 1, &[]);
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly
+            .assign_advice(|| "delegated", column, 0, Value::<Fp>::unknown)
+            .unwrap();
+        let data = assembly.finish(cs);
+        let compile = |binary| Relation::compile_with_binary(&data, None, binary, false);
+        assert!(compile(bind_rows(&[0])).is_ok());
+        assert!(compile(bind_rows(&[])).is_err());
+        assert!(compile(bind_rows(&[0, 0])).is_err());
+        assert!(compile(bind_rows(&[0, 1])).is_err());
+        assert!(compile(bound_binary(2, (0, 0))).is_err());
+    }
+
+    #[test]
+    fn binary_binding_contexts_must_match_each_configured_cell() {
+        use crate::circuit::Value;
+
+        let mut cs = ConstraintSystem::default();
+        let column = cs.advice_column();
+        cs.require_binary_binding_with_context(column, b"first");
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        for row in 0..2 {
+            assembly
+                .assign_advice(|| "delegated", column, row, Value::<Fp>::unknown)
+                .unwrap();
+        }
+        let data = assembly.finish(cs);
+        let compile = |context: &[u8]| {
+            let mut builder = BinaryCircuit::builder();
+            for (row, tag) in [b"first".as_slice(), context].into_iter().enumerate() {
+                let bit = builder.input().unwrap();
+                builder.bind_with_context((0, row), &[bit], tag).unwrap();
+            }
+            Relation::compile_with_binary(&data, None, builder.build(), false)
+        };
+        assert!(compile(b"first").is_ok());
+        assert!(compile(b"second").is_err());
+        assert!(compile(&[]).is_err());
     }
 
     #[test]

@@ -1044,6 +1044,14 @@ impl<F: Field> Gate<F> {
     }
 }
 
+#[cfg(feature = "unstable-hinoki")]
+#[derive(Debug, Clone)]
+pub(crate) struct BinaryBindingRequirement {
+    pub(crate) context: Box<[u8]>,
+    // Some(width) requires one binding of this width per assignment and no others.
+    pub(crate) exact_width: Option<usize>,
+}
+
 /// This is a description of the circuit environment, such as the gate, column and
 /// permutation arrangements.
 #[derive(Debug, Clone)]
@@ -1085,9 +1093,9 @@ pub struct ConstraintSystem<F: Field> {
 
     pub(crate) minimum_degree: Option<usize>,
 
-    // Advice columns whose assigned or actively queried cells need binary bindings.
+    // Advice columns that need binary bindings.
     #[cfg(feature = "unstable-hinoki")]
-    pub(crate) binary_bound_advice: Vec<Column<Advice>>,
+    pub(crate) binary_bound_advice: std::collections::BTreeMap<usize, BinaryBindingRequirement>,
 }
 
 /// Represents the minimal parameters that determine a `ConstraintSystem`.
@@ -1138,7 +1146,7 @@ impl<F: Field> Default for ConstraintSystem<F> {
             constants: vec![],
             minimum_degree: None,
             #[cfg(feature = "unstable-hinoki")]
-            binary_bound_advice: Vec::new(),
+            binary_bound_advice: Default::default(),
         }
     }
 }
@@ -1200,10 +1208,57 @@ impl<F: Field> ConstraintSystem<F> {
     /// [`MockProver`]: crate::dev::MockProver
     #[cfg(feature = "unstable-hinoki")]
     pub fn require_binary_binding(&mut self, column: Column<Advice>) {
+        self.require_binary_binding_with_context(column, &[]);
+    }
+
+    /// Require a binary binding with the given configuration for every cell covered by
+    /// [`Self::require_binary_binding`]. For example, a hash gadget can supply its
+    /// personalization here and when binding the hash in the binary circuit.
+    ///
+    /// Key generation checks that the two configurations agree. The binary circuit
+    /// must still implement the operation with that configuration. An empty context
+    /// is equivalent to [`Self::require_binary_binding`].
+    #[cfg(feature = "unstable-hinoki")]
+    pub fn require_binary_binding_with_context(&mut self, column: Column<Advice>, context: &[u8]) {
+        self.register_binary_binding(column, context, None);
+    }
+
+    /// Require exactly one `width`-bit binding for each assigned cell of `column`.
+    ///
+    /// Use this when the assignments define the inputs or outputs of a delegated
+    /// operation. Key generation rejects extra bindings, including bindings to
+    /// unassigned rows. For columns that also bind unassigned cells through
+    /// rotations or copies, use [`Self::require_binary_binding_with_context`].
+    #[cfg(feature = "unstable-hinoki")]
+    pub fn require_exact_binary_bindings(
+        &mut self,
+        column: Column<Advice>,
+        width: usize,
+        context: &[u8],
+    ) where
+        F: ff::PrimeField,
+    {
+        self.invalid_query |= !(1..=F::NUM_BITS as usize).contains(&width);
+        self.register_binary_binding(column, context, Some(width));
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    fn register_binary_binding(
+        &mut self,
+        column: Column<Advice>,
+        context: &[u8],
+        exact_width: Option<usize>,
+    ) {
         self.invalid_query |= column.index >= self.num_advice_columns;
-        if !self.binary_bound_advice.contains(&column) {
-            self.binary_bound_advice.push(column);
-        }
+        let existing = self
+            .binary_bound_advice
+            .entry(column.index)
+            .or_insert_with(|| BinaryBindingRequirement {
+                context: context.into(),
+                exact_width,
+            });
+        self.invalid_query |=
+            existing.context.as_ref() != context || existing.exact_width != exact_width;
     }
 
     /// Add a lookup argument for some input expressions and table columns.
