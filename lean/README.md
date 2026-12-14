@@ -6,7 +6,12 @@
 | Path | What it is |
 | --- | --- |
 | `Halo2/Proofs/Prelude.lean` | The definitions every transcription is stated with, such as `Region`, `All`, and `IsBool`. It is the one module a transcription imports, and it imports nothing. |
+| `Halo2/Proofs/Axioms.lean` | The command `assert_axioms`, which fails unless each theorem it names depends on no axiom but Lean's three and the one behind the order of the group. |
 | `Halo2/Proofs/Reading.lean` | The tactic `each_field`, which reads a run of fields of a transcription whose names differ in one number. |
+| `Halo2/Gadgets/<Gadget>/` | For each gadget of `halo2_gadgets`, what each of its instructions establishes. |
+| `Halo2/Gadgets/Pasta/` | The Pallas fields and curve, which are those of [CompElliptic](https://github.com/daira/CompElliptic). |
+| `Halo2/CI/<Fixture>/` | The integration tests of the library, one directory per test circuit of `halo2_gadgets`. `Transcription.lean` is the transcription of the circuit (the fixture), and the other modules prove that the fixture satisfies the gadgets' contracts. Nothing outside `Halo2/CI` imports them. |
+| `scripts/ci/` | The scripts that generate some of the modules under `Halo2/CI`. |
 
 ## Building
 
@@ -21,7 +26,8 @@ lake build
 `lake exe cache get` downloads Mathlib's compiled files. `lake build` builds every
 module under `Halo2`, whether or not another imports it. `lake build <Module>`
 builds one module and what it imports, for example
-`lake build Halo2.Proofs.Prelude`.
+`lake build Halo2.CI.MerkleChip.CalculateRoot`. Each module needs 2 to 3 GB of
+memory to check.
 
 ## Transcribing a circuit
 
@@ -123,7 +129,7 @@ structure, named after the annotations of the Rust code. With the circuit named
 | `Circuit.Cells F` and `Circuit c instances` | The same for the whole circuit, with `instances : Nat → Nat → F` the instance cells by column and row. |
 | `Circuit.Witness F`, `Circuit.Intermediate F`, and `Circuit.PublicInputs F` | The values that the circuit declares (see "Declared values"). |
 
-For example, the conditional swap of a circuit that computes a Merkle path (comments omitted):
+For example, the conditional swap of the `MerkleChip` fixture (comments omitted):
 
 ```lean
 structure Gate.«a' = b ⋅ swap + a ⋅ (1-swap)» (r : Region F) (offset : Int) : Prop where
@@ -184,3 +190,378 @@ collects them into `Circuit.Witness F`, `Circuit.Intermediate F`, and
 which read each value from its cells. A value of one cell is an `F`, of up to four
 cells a tuple, and of more a `Vector`. To refer to a cell by a declared name from a
 proof, declare it in the Rust circuit.
+
+## Proving something about a transcription
+
+For each instruction the circuit calls, prove that the regions it produced satisfy
+the gadget's `Constraints` (see "How a gadget is stated"), and conclude its
+`Contract` with `sound`. The modules under `Halo2/CI` do this for the fixtures, and
+are the examples to copy.
+
+### Reading a circuit by its fields
+
+A proof reads a fact by the name of its field. With `c : Circuit.Cells F` and
+`h : Circuit c instances`:
+
+| What | Where |
+| --- | --- |
+| The region that the circuit entered as `b` inside the namespace `a` | `c.a.b : Region F` |
+| The shape of that region | `h.a.b : Shape.«<shape>» c.a.b` |
+| A gate or a lookup argument of it at an offset | `h.a.b.«<gate> @ <offset>»` and `h.a.b.«lookup<i> @ <offset>»` |
+| A constraint of that gate | `h.a.b.«<gate> @ <offset>».«<constraint>»` |
+| A value that the region fixes in its cell `x`, or an equality of `x` with an earlier cell of the same region | `h.a.b.«x»` |
+| Its cell `x`, as a value | `Cell.«<shape>».«x» c.a.b` |
+| What the circuit states of the namespace `a` | `h.a : Namespace.«a».Constraints c.a`, or `Component.«<component>».Constraints c.a` |
+| An equality of `x` with a cell of another region, a constant, or an instance cell | `h.a.«b / x»`, or `h.«a / b / x»` (see "Equalities between regions") |
+| A declared value | A field of `Circuit.witness c`, `Circuit.intermediate c`, or `Circuit.publicInputs instances` |
+
+A check of one region takes its shape as its hypothesis, and gives the fields of a
+gate to the `Constraints` of the library. For example, `swap` of
+`Halo2/CI/MerkleChip/CondSwap.lean`:
+
+```lean
+theorem swap_contract {r : Region Fp} (h : Shape.«swap» r) :
+    CondSwap.Swap.Contract (Cell.«swap».«copy a» r) (Cell.«swap».«witness b» r)
+      (Cell.«swap».«swap» r) (Cell.«swap».«a_swapped» r) (Cell.«swap».«b_swapped» r) :=
+  let g := h.«a' = b ⋅ swap + a ⋅ (1-swap) @ 0»
+  CondSwap.Swap.sound ⟨g.«a check», g.«b check», g.«swap is bool»⟩
+```
+
+### Cells
+
+The constraints of a gate are stated over `r.advice <column> <offset>` and
+`r.fixed <column> <offset>`, and `Cell.«<shape>».«x» r` is a definition that unfolds
+to one of those. The two are equal by definition, so `exact` accepts one for the
+other, but `rw`, `ring`, and `norm_num` do not see through the name. Either `unfold`
+the cell first, or state the fact in the form that is needed with
+`have g : <statement> := h.«<gate> @ 0».«<constraint>»`.
+
+A `Constraints` of the library is stated in the shape of the chip's gates, so a
+field of a gate is a field of the `Constraints` by definition, or after a rewriting
+that the check does.
+
+### A run of fields: `each_field`
+
+A region of many rows has a field for the gate of each row, `«<gate> @ 0»`,
+`«<gate> @ 1»`, and so on, and the library states the same of every row at once, as
+`∀ i < n, P i`. Lean cannot compute the name of a field from `i`. Import
+`Halo2.Proofs.Reading`, split the statement into its cases with `interval_cases` (of
+`Mathlib.Tactic.IntervalCases`), and read the field of each case with `each_field`:
+
+```lean
+  interval_cases i
+  each_field g := h "lookup0 @ " 0 "" => exact lookup0_running g
+```
+
+In goal `k`, counted from zero, `each_field f := h "<before>" lo "<after>" => tac`
+adds the hypothesis `f := h.«<before><lo + k><after>»` and runs `tac`. Several runs
+are separated by commas, and `lo by s` counts in steps of `s`. For example, the
+partial rounds of `Halo2/CI/PoseidonHash/Permute.lean`, where row `4 + j` holds the
+constants of round `4 + 2 j`:
+
+```lean
+  each_field c0 := hs "round_" 4 by 2 " rc_0", c1 := hs "round_" 4 by 2 " rc_1",
+      c2 := hs "round_" 4 by 2 " rc_2" =>
+    exact Pow5.rc_eq c0 c1 c2
+```
+
+A name that the structure does not have is an error. Fields that are no such run,
+as the `q_s2` cells of a `hash_to_point` shape, which are named after their value,
+are listed one by one (`exacts [h.«…», …]`).
+
+### Namespaces and components
+
+Calls of an instruction that state the same share one component, so prove what the
+instruction establishes once, over `Component.«<component>».Constraints n`, and
+apply it to the field of every call. For example, `mul_contract` of
+`Halo2/CI/EccChip/Mul.lean` takes `h : Component.«ecc.mul».Constraints n`, and
+`Halo2/CI/EccChip/MulCircuit.lean` applies it to three calls of the circuit.
+
+Calls that differ, as the levels of a Merkle path that each fix their own level
+number, are variants of the component, `Component.«sinsemilla.merkle.hash_layer #1»`
+and so on, each a type of its own. A lemma that has the same name under the type of
+each variant, as `Component.«<component> #k».Constraints.contract`, is found as
+`h.contract` whichever variant `h` is of.
+
+### Equalities between regions
+
+An equality that ties a cell to a cell of another region, to a constant, or to an
+instance cell is a field of the `Constraints` of the lowest namespace that holds
+both, or of the circuit. It is named after the later cell, by the path of its region
+from that namespace and then the cell: `h.a.«b / x»` for the cell `x` of the region
+`b` of `a`, and `h.«a / b / x»` if the other cell is outside `a`. It states that the
+later cell equals the earlier. A second field for the same cell in one structure
+gains the suffix ` (2)`, a third ` (3)`, and so on.
+
+A copy states the cell that it was copied from, so following a value to where it was
+loaded may take more than one equality. A `Constraints` takes `instances` exactly
+when an equality with an instance cell is at or below it.
+
+A contract over a region is stated over the cells of that region. A contract over a
+component or over the circuit is stated over the cells that hold the inputs, and
+rewrites with these equalities. For example, `commit_contract` of
+`Halo2/CI/SinsemillaChip/Commit.lean`, with `hn` the `Constraints` of the component
+`sinsemilla.commit`, has the contract of the addition region over its own cells, and
+rewrites them into the outputs of the hash and of the multiplication:
+
+```lean
+  have add := add_contract hn.«M + [r] R»
+  rw [hn.«M + [r] R / x_p», hn.«M + [r] R / y_p», hn.«M + [r] R / x_q», hn.«M + [r] R / y_q»]
+    at add
+```
+
+### Lookups
+
+The field `«lookup<i> @ <offset>»` of a shape states that there is a row of the
+table that each input equals a word of, as an `All` of a short list. Take it apart
+with `obtain ⟨f0, hmem, e0, -⟩ := h.«lookup0 @ 0»`, or apply `mem_of_lookup`,
+`mem_fst_of_lookup`, or `mem_of_lookup₃` of `Halo2/Gadgets/Utilities/Lemmas.lean`,
+which conclude that the inputs are in the table. `Circuit c instances` also has a
+field `«lookup<i> disabled»` for each lookup argument, which states the same of the
+rows where none of its selectors is enabled.
+
+### Writing a check
+
+1. In the transcription, find the shapes of the regions that the instruction
+   produced, and the component or the namespace of the call.
+2. For each shape, prove the contract of what the region computes from
+   `h : Shape.«<shape>» r`. For a `hash_to_point` region, give `Columns.constraints`
+   of `Halo2/Gadgets/Sinsemilla/HashToPoint.lean` the columns of the chip, the
+   numbers of words of the pieces, and the gate, the lookup, and the `q_s2` cell of
+   each row, as the modules that `scripts/ci/sinsemilla_gen.py` writes do.
+3. For the call, take the `Constraints` of its component as the hypothesis, apply
+   the lemmas of step 2 to its fields, and join them with its equalities into the
+   `Constraints` of the gadget. Conclude with `sound`.
+4. For an occurrence in the circuit, take `h : Circuit c instances`, apply step 3
+   to the field of the call, and rewrite with the equalities of the circuit, so
+   that the contract is over the cells that the circuit loads its inputs into.
+
+State each lemma at the most local type that suffices, a shape and then a component
+or a namespace, so that it applies to every region or call of that type.
+
+## How a gadget is stated
+
+Each instruction `Op` of a gadget has a module `Halo2/Gadgets/<Gadget>/<Op>.lean`
+with three declarations.
+
+- `Contract` is a proposition over the values of the instruction's input and output
+  cells, named as the Rust API names them: what the caller must supply, and how the
+  outputs then relate to the inputs. It states what the chip establishes and no
+  more. Where a chip constrains nothing (a Sinsemilla hash that is `⊥`, an
+  incomplete addition of equal points) or accepts more than one encoding, the
+  contract says so.
+- `Constraints` is a predicate in the shape of the chip's gates, over cell values or
+  over functions from a row to a cell value. It mentions no region, column index, or
+  name of a transcription.
+- `sound : Constraints … → Contract …`.
+
+A proof about a circuit uses the contracts. For example, complete addition
+(`Halo2/Gadgets/Ecc/Add.lean`):
+
+```lean
+def Contract (p q r : Fp × Fp) : Prop :=
+  ∀ P Q : Point, p = coords P → q = coords Q → r = coords (P + Q)
+```
+
+Constants that a circuit fixes are hypotheses of a gadget: the window table of a
+fixed base (`WindowTable`, or `IsWindowTable` for a table of numbers), and the
+Sinsemilla generator table (`GeneratorTable`). Each can be proved of the numbers of a
+circuit from a check that `decide +kernel` closes:
+
+- `Ecc.MulFixed.Cert.isWindowTable` (`Halo2/Gadgets/Ecc/MulFixed/Cert.lean`): if
+  `Cert.check c m t = true` then `t` is the window table of the base of the
+  certificate `c`.
+- `Sinsemilla.HashToPoint.Cert.generatorTable`
+  (`Halo2/Gadgets/Sinsemilla/HashToPoint/Cert.lean`): if `Cert.check d = true` then
+  the rows `Cert.rows d` are the generator table of the points `Cert.generators d`.
+
+The gadgets take the order of the group, `q • B = 0`, as a hypothesis, which
+`Pasta.q_nsmul` (`Halo2/Gadgets/Pasta/Order.lean`) proves of every point. A theorem
+that uses it depends on one axiom beyond Lean's three, from a `native_decide` of
+CompElliptic. `assert_axioms` (`Halo2/Proofs/Axioms.lean`) fails unless the theorems
+it names depend on no other axiom. No file of the library declares an axiom, uses
+`native_decide`, or leaves a proof as `sorry`.
+
+### The layout of a gadget's modules
+
+`Halo2/Gadgets/<Gadget>/<Op>.lean` is the interface of the instruction. In reading
+order, it has:
+
+1. the description of the instruction;
+2. `Contract`, `Constraints`, and `sound`, with their variants (`AnchoredContract`
+   and `sound_anchored` of `Ecc/Mul.lean`, for example); and
+3. the corollaries of the contract that a user of the gadget applies, such as
+   `Contract.canonical` and `Contract.anchored`.
+
+A module that states several instructions (`Sinsemilla/Merkle.lean`,
+`Utilities/LookupRangeCheck.lean`, and others) has a namespace for each, laid out in
+the same way.
+
+Whatever exists only to state or to prove these is in modules under
+`Halo2/Gadgets/<Gadget>/<Op>/`, which the interface module imports.
+
+| Path | Holds |
+| --- | --- |
+| `<Op>/Defs.lean` | The definitions that the statements of the interface and the lemmas use, each with its description, and nothing else. A small definition that only the interface needs may stay in the interface module. |
+| `<Op>/Lemmas.lean`, `<Op>/<Topic>.lean`, and `Common.lean` | Lemmas about the specification and about the definitions, which are not steps of one proof. A module for a part of an instruction (`Ecc/Mul/{Incomplete,Complete,Overflow}.lean`, `Poseidon/Pow5/Gates.lean`) states the `Constraints` of the part here. |
+| `<Op>/Sound.lean`, or modules under `<Op>/Sound/` | What only the proof of `sound` uses, with the `sound` of each part. |
+
+A module that several instructions of a gadget share is named in the same way, one
+level up: `Ecc/Sound.lean` beside `Ecc/Basic.lean`, and `Ecc/MulFixed/Sound.lean`
+beside `Ecc/MulFixed/{Defs,Common,Table}.lean`. A lemma about the fields of
+`Constraints` is stated over those fields, not over `Constraints`.
+
+To know what an instruction claims, read `<Op>.lean` and, when there is one,
+`<Op>/Defs.lean`: nothing in the other modules changes the meaning of `sound`. A
+proof about a circuit imports the interface module, which gives it every name
+beneath.
+
+For example, `hash_to_point`:
+
+| Module | Holds |
+| --- | --- |
+| `Sinsemilla/HashToPoint.lean` | `Contract`, `Constraints`, `sound`, and `Contract.canonical`; and `Columns.constraints` and `Columns.contract`, the same of a region over the columns of a chip. |
+| `Sinsemilla/HashToPoint/Defs.lean` | `GeneratorTable`, `Row`, `Pieces`, `sumCells`, `message`, `runningSums`, `numWords`, and `hashWords`. |
+| `Sinsemilla/HashToPoint/{Words,Lemmas}.lean` | The words of a message, the hash as a fold over them, and the words of a generator table. |
+| `Sinsemilla/HashToPoint/Region.lean` | What `Columns.constraints` is stated with: `Columns`, the polynomials of the chip's gates over them (`Columns.Polys`, `Columns.InitialYQ`, and `Columns.RowGate`), the value of `q_s2` on each row of a message (`Columns.qOf`), and its pieces (`Columns.piecesOf`). |
+| `Sinsemilla/HashToPoint/Sound/{Rows,Pieces,Region}.lean` | The lemmas of the proof of `sound`, and a lemma for each field of `Constraints` from the gates of a region. |
+
+An interface may give a second form of `sound` for the way a circuit lays the
+instruction out. `Columns.constraints` and `Columns.contract` of
+`Sinsemilla/HashToPoint.lean` are for a `hash_to_point` region of any chip and any
+message: a circuit gives the columns of its chip, the numbers of words of the
+pieces, and the gate, the lookup, and the `q_s2` cell of each row.
+`CalculateRoot.Level.path` of `Sinsemilla/Merkle.lean` is `CalculateRoot.sound` for
+a path given as a list of its levels, each over cells of its own.
+
+Some modules are not the interface of an instruction, and hold what several gadgets
+share: the `Spec.lean` of a gadget, `Ecc/Basic.lean`,
+`Utilities/{Bits,Lemmas,Range}.lean`, `Poseidon/Constants.lean`, and
+`Ecc/MulFixed/{Defs,Common,Table}.lean`, of which `Ecc/MulFixed/Defs.lean` is the
+`Defs` module of the three fixed-base multiplications.
+
+### What is covered
+
+| Gadget | Instructions | Checked against |
+| --- | --- | --- |
+| `Ecc` | `WitnessPoint`, `WitnessPointNonId`, `Add`, `AddIncomplete`, `ConstrainEqual`, `Mul`, `MulFixed.FullWidth`, `MulFixed.BaseFieldElem`, `MulFixed.Short` | `EccChip` |
+| `Sinsemilla` | `HashToPoint`, `Commit`, `Merkle.HashLayer`, `Merkle.CalculateRoot` | `SinsemillaChip`, `MerkleChip` |
+| `Poseidon` | `Permute`, `Hash` of two elements (P128Pow5T3) | `PoseidonHash` |
+| `Utilities` | `LookupRangeCheck.RangeCheck`, `LookupRangeCheck.ShortRangeCheck`, `RunningSum.Decompose`, `CondSwap.Swap`, `CondSwap.Mux` | `LookupRangeCheck`, `EccChip`, `MerkleChip` |
+
+Not covered: `mul_sign`, `hash_to_point_with_private_init`, the `4_5B` lookup
+variant, and Poseidon hashes of other lengths. `CondSwap.Mux` has no check, since
+no fixture exercises it. The check of `Commit` takes the contract of its fixed-base
+multiplication as a hypothesis.
+
+## Adding a gadget or an instruction
+
+1. Write `Halo2/Gadgets/<Gadget>/<Op>.lean` with `Contract`, `Constraints`, and
+   `sound`. Put what only states or proves them in modules under
+   `Halo2/Gadgets/<Gadget>/<Op>/`: the definitions in `Defs.lean`, what only `sound`
+   uses in `Sound.lean` or under `Sound/`, and the other lemmas in `Lemmas.lean` or a
+   module named after its topic (see "The layout of a gadget's modules"). Begin each
+   file as "Modules" shows.
+2. If no fixture exercises the instruction, add a stored-transcription test for a
+   test circuit that does, next to the tests listed below, and regenerate.
+3. Prove the contract from the fixture's shapes in `Halo2/CI/<Fixture>/<Op>.lean`,
+   and for one occurrence from the fixture's `Circuit` alone, so that the equalities
+   between regions are checked too (see "Writing a check").
+4. Add the instruction to the tables in this file.
+
+## How the library is checked against the Rust
+
+The check has two halves, and both run in CI.
+
+1. `cargo test` renders each test circuit, and fails if a rendering differs from
+   the fixture in this directory.
+2. The `Lean library` workflow (`.github/workflows/lean.yml`) runs
+   `scripts/ci/regenerate.py --check`, which fails if a generated check module is
+   not what its fixture renders to. It then runs `lake build`, which fails if a
+   proof under `Halo2/CI` does not hold of its fixture. Last, it fails if a module
+   has `sorry`, `native_decide`, or an `axiom`.
+
+| Fixture | Rust test of `halo2_gadgets` | Circuit |
+| --- | --- | --- |
+| `Halo2/CI/EccChip/Transcription.lean` | `ecc::tests::test_ecc_chip_fixed_against_stored_transcription` | `MyEccCircuit`, `CircuitVersion::AnchoredBase` |
+| `Halo2/CI/SinsemillaChip/Transcription.lean` | `sinsemilla::tests::test_sinsemilla_chip_against_stored_transcription` | `MySinsemillaCircuit` |
+| `Halo2/CI/MerkleChip/Transcription.lean` | `sinsemilla::merkle::tests::test_merkle_chip_against_stored_transcription` | `MyMerkleCircuit` |
+| `Halo2/CI/PoseidonHash/Transcription.lean` | `poseidon::pow5::tests::test_poseidon_hash_against_stored_transcription` | `MyHashCircuit<OrchardNullifier, 3, 2, 2>` |
+| `Halo2/CI/LookupRangeCheck/Transcription.lean` | `utilities::lookup_range_check::tests::test_lookup_range_check_against_stored_transcription` | `MyLookupCircuit` |
+
+One module of `Halo2/Gadgets` is generated and checked in the same way:
+`Halo2/Gadgets/Poseidon/Constants.lean` holds `ROUND_CONSTANTS`, `MDS`, and
+`MDS_INV` of `halo2_poseidon/src/fp.rs`, and the test
+`fp::tests::test_against_stored_lean_constants` of `halo2_poseidon` fails if its
+rendering of them differs from the file.
+
+### Regenerating
+
+From the repository root, after a change to the transcriber, to a chip, or to a
+test circuit:
+
+```text
+CIRCUIT_TEST_GENERATE_NEW_DATA=1 cargo test --release -p halo2_gadgets stored_transcription
+python3 lean/scripts/ci/regenerate.py
+```
+
+The first command rewrites the fixtures. `CIRCUIT_TEST_GENERATE_NEW_DATA` also
+rewrites the stored proofs and verifying keys of any other test the filter matches,
+so keep the filter. The second command rewrites the check modules that are generated
+from the fixtures, and can be run from any directory. Then run `lake build` (see
+"Building"): a proof that does not hold of a regenerated fixture fails there.
+
+After a change to the Poseidon constants of `halo2_poseidon/src/fp.rs`:
+
+```text
+POSEIDON_GENERATE_LEAN_CONSTANTS=1 cargo test -p halo2_poseidon lean_constants
+```
+
+With `POSEIDON_GENERATE_LEAN_CONSTANTS` set to any value, the test writes
+`Halo2/Gadgets/Poseidon/Constants.lean`.
+
+### The generated modules and their scripts
+
+Most checks are written by hand. A module is generated where it spells what only
+the fixture knows: the numbers of a window table, the columns of a chip and the
+numbered names of the cells of a shape, and one theorem for each level of a Merkle
+path, each of which is a component variant of its own.
+
+| Script | Writes | Holds |
+| --- | --- | --- |
+| `scripts/ci/mulfixed_gen_tables.py` | `Halo2/CI/EccChip/MulFixedTables.lean` | The window tables that the shapes of the three fixed-base multiplications fix, as lists of numbers. |
+| `scripts/ci/sinsemilla_gen.py` | `Halo2/CI/SinsemillaChip/HashRows.lean` and `Halo2/CI/SinsemillaChip/CommitHashRows.lean` | For one `hash_to_point` shape each: the columns of its chip (`chip`), the gate, the lookup, and the `q_s2` cell of every row (`gates`, `q_s2`), and `constraints` and `contract`, by `Columns.constraints` and `Columns.contract` of the library. |
+| `scripts/ci/sinsemilla_gen.py` | `Halo2/CI/MerkleChip/HashToPointRows.lean` | The same for the `hash_to_point` shapes of the two chips of the fixture, in the namespaces `Chip1` and `Chip2`. |
+| `scripts/ci/merkle_gen.py` | `Halo2/CI/MerkleChip/Levels.lean` | `layer_<k>`, the contract of the `hash_layer` of each level of the path, and `levels`, `level`, and `level_next`, which state the path as a list of its levels. |
+| `scripts/ci/regenerate.py` | Everything above, by running each generator. | |
+| `scripts/ci/common.py` | Nothing: the readers of a transcription that the generators share. It is not run on its own. | |
+
+The scripts need only Python 3 and its standard library, and each docstring says
+what the script reads, what it finds in the fixture, and what it writes.
+
+- Every script but `common.py` takes `--check`: it then writes nothing, names each
+  generated file that is not what its fixture renders to, and exits with 1 if there
+  is one.
+- A generator exits with 2 and a message when a fixture does not have what it
+  expects.
+- A generated module names its script on its first line, and `.gitattributes` at
+  the root of the repository lists the generated modules. Every other module under
+  `Halo2/CI` but `Transcription.lean` is written by hand.
+- A script deletes nothing. `regenerate.py`, with or without `--check`, fails and
+  names every module whose first line names a generator that does not render it:
+  delete that file.
+- `mulfixed_gen_tables.py` checks nothing about the tables it copies. That a table
+  is the window table of a base is the hypothesis `IsWindowTable` of the theorems
+  that use it. The tests `test_circuit_*_tables` of `halo2_gadgets`
+  (`src/ecc/chip/constants.rs`) check that property in Rust, of the tables that the
+  test circuit loads.
+
+### When a regenerated fixture breaks a hand-written check
+
+A hand-written check names fields, shapes, gates, and cells of the fixture. If a
+change renames one, the proof fails at the line that names it, with an error that
+the structure has no such field or that the name is unknown. Open
+`Transcription.lean`, find the structure (`Shape.«…»`, or the `Constraints` of the
+namespace), and read the new name from it. A numbered name, as `Shape.«swap #1»`,
+the gate `«Decomposition check #1»`, or the cell `«x_a #51»` of a `hash_to_point`
+shape, changes when the number of earlier items of that name changes.
