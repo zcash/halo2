@@ -71,9 +71,28 @@ use crate::plonk::bitz::{
 /// - A recursion step (19.9 million bits) keeps a 10 to 15 MiB smaller peak
 ///   with lazy rows, at the same time within noise.
 ///
-/// `2^24` bits lies between the two sizes. `HALO2_BITZ_LAZY_ROWS=0` or `=1`
-/// overrides the choice.
+/// `2^24` bits lies between the two sizes. A smaller relation with few AND
+/// gates also takes lazy rows (`LAZY_ROWS_BITS_PER_AND`).
+/// `HALO2_BITZ_LAZY_ROWS=0` or `=1` overrides the choice.
 const LAZY_ROWS_MIN_BITS: usize = 1 << 24;
+
+/// A relation with at least this many witness bits for each AND gate takes
+/// lazy rows at each size: its projections are short, so the second run
+/// costs little, and the rows would only add memory.
+///
+/// A sweep on an Apple M5 Pro (14 December 2026, medians of 5 proofs, 1 and
+/// 6 threads) chose this value:
+///
+/// - The hash statement with BLAKE3 as gates has about 1.07 bits for each
+///   AND gate. It keeps the rows (17 to 30 percent faster).
+/// - The hash statement with SHA3 by the Keccak GKR has about 8.8 bits for
+///   each AND gate. Its time and peak do not move either way (within 2
+///   percent).
+/// - A relation of 2.1 million bits with 4,160 AND gates (512 bits for each)
+///   proves in the same time with lazy rows (434 against 446 ms on 1 thread,
+///   219 against 219 to 225 ms on 6 threads), with a peak of 162 MiB
+///   against 177 MiB with rows.
+const LAZY_ROWS_BITS_PER_AND: usize = 4;
 
 /// A compiled circuit relation and opening profile.
 pub struct Key {
@@ -928,19 +947,26 @@ impl Key {
             (evaluation, Fp::ONE, Vec::new(), Some(evaluation))
         };
         let mut binary_operands = Some(binary_operands);
-        // EXPERIMENT (prover memory): for a large relation, the claim of
-        // the bit gates has no rows of 16 bytes for each witness bit
-        // (`pcs::LazyRows`). The prover runs each projection two times. The
-        // second run is short (`pcs::LowRows`). The proof bytes are the
-        // same. A masked profile takes this path too: the lazy rows give the
-        // same clear part of each message of the ring switch, and each
-        // message adds the same mask one time. `LAZY_ROWS_MIN_BITS` gives the
-        // size, and `HALO2_BITZ_LAZY_ROWS=0` or `=1` overrides it.
+        // EXPERIMENT (prover memory): for a large relation, or for one with
+        // few AND gates, the claim of the bit gates has no rows of 16 bytes
+        // for each witness bit (`pcs::LazyRows`). The prover runs each
+        // projection two times. The second run is short (`pcs::LowRows`).
+        // The proof bytes are the same. A masked profile takes this path
+        // too: the lazy rows give the same clear part of each message of the
+        // ring switch, and each message adds the same mask one time. `LAZY_ROWS_MIN_BITS` and
+        // `LAZY_ROWS_BITS_PER_AND` give the rule, and `HALO2_BITZ_LAZY_ROWS=0`
+        // or `=1` overrides it.
         let lazy_rows = match std::env::var_os("HALO2_BITZ_LAZY_ROWS") {
             Some(value) => value != "0",
             // Tests take lazy rows at each size, so that their small circuits
             // cover that path. `tests::KEEP_ROWS` selects the rows.
-            None => cfg!(test) || self.relation.bits >= LAZY_ROWS_MIN_BITS,
+            None => {
+                let bits = self.relation.bits;
+                let and_gates = self.relation.binary.products.len();
+                cfg!(test)
+                    || bits >= LAZY_ROWS_MIN_BITS
+                    || and_gates.saturating_mul(LAZY_ROWS_BITS_PER_AND) <= bits
+            }
         };
         #[cfg(test)]
         let lazy_rows = lazy_rows && !tests::KEEP_ROWS.get();
