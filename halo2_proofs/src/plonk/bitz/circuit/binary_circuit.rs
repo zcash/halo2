@@ -226,20 +226,13 @@ impl BinaryCircuit {
 
     /// The base of the witness wires and the base of the derived wires of
     /// a form. A form reads only the base of a kind that it has.
+    /// The witness and derived bases of a form. Forms with derived wires
+    /// are frequent in hash circuits, so this path is not cold: a call that
+    /// cannot inline cost about 10 percent of the gate projection there.
     #[inline(always)]
     fn bases(&self, affine: &Affine) -> [u32; 2] {
-        // Most forms have no derived wire: one test and no table.
-        if affine.span.kind() == Kind::Witness {
-            return [affine.base, 0];
-        }
-        self.other_bases(affine)
-    }
-
-    /// `bases` for a form with a derived wire.
-    #[cold]
-    #[inline(never)]
-    fn other_bases(&self, affine: &Affine) -> [u32; 2] {
         match affine.span.kind() {
+            Kind::Witness => [affine.base, 0],
             Kind::Mixed => self
                 .mixed_bases
                 .get(affine.base as usize)
