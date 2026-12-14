@@ -360,6 +360,12 @@ impl CompleteCurveConfig {
     }
 
     /// Blind a Sinsemilla hash with `[randomness] r`, by a complete addition.
+    ///
+    /// The distinct-x checks in [`Self::sinsemilla_hash`] apply only to the
+    /// hash steps. [SinsemillaCommit] uses the group sum here, including
+    /// doubling, cancellation and a zero blinding scalar.
+    ///
+    /// [SinsemillaCommit]: https://zips.z.cash/protocol/protocol.pdf#concretesinsemillacommit
     pub fn blind(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
@@ -1080,6 +1086,8 @@ mod tests {
     struct ZeroMessageCircuit {
         q: pallas::Affine,
         message_bits: usize,
+        /// If present, commit with this base and a blinding scalar of one.
+        blinding_base: Option<pallas::Affine>,
     }
 
     impl Circuit<pallas::Base> for ZeroMessageCircuit {
@@ -1116,8 +1124,21 @@ mod tests {
                 reduction.witness_words(&mut layouter, "zero symbol", Value::known([0u64]))?;
             let bits = reduction.limb_bits(layouter.namespace(|| "symbol bits"), &words)?;
             let message = vec![bits[0].clone(); self.message_bits];
-            let point =
-                curve.sinsemilla_hash(layouter.namespace(|| "Sinsemilla"), self.q, &message)?;
+            let point = if let Some(r) = self.blinding_base {
+                let one = reduction.witness_words(&mut layouter, "blinding", Value::known([1]))?;
+                let scalar = reduction.limb_bits(layouter.namespace(|| "blinding bits"), &one)?;
+                layouter.constrain_instance(words[0].cell(), result, 2)?;
+                layouter.constrain_instance(one[0].cell(), result, 3)?;
+                curve.sinsemilla_commit(
+                    layouter.namespace(|| "commit"),
+                    self.q,
+                    r,
+                    &message,
+                    &scalar,
+                )?
+            } else {
+                curve.sinsemilla_hash(layouter.namespace(|| "Sinsemilla"), self.q, &message)?
+            };
             layouter.constrain_instance(point.x().cell(), result, 0)?;
             layouter.constrain_instance(point.y().cell(), result, 1)
         }
@@ -1129,6 +1150,7 @@ mod tests {
         let mut circuit = ZeroMessageCircuit {
             q: domain.Q().to_affine(),
             message_bits: K * C,
+            blinding_base: None,
         };
         let expected = domain
             .hash_to_point(std::iter::repeat_n(false, circuit.message_bits))
@@ -1146,22 +1168,62 @@ mod tests {
     }
 
     #[test]
-    fn sinsemilla_rejects_exceptional_cases() {
+    fn sinsemilla_hash_rejects_exceptional_cases() {
         let (x, y) = SINSEMILLA_S[0];
         let generator = pallas::Affine::from_xy(x, y).unwrap();
         let generator = pallas::Point::from(generator);
         let half = pallas::Scalar::from(2).invert().unwrap();
-        // Identity Q, opposite first addends, and opposite second addends.
-        // In the last case the complete result itself is the identity.
-        for q in [pallas::Point::identity(), -generator, -(generator * half)] {
+        // Identity Q, doubling or cancellation in the first addition, and
+        // cancellation in the second. Each makes the native hash undefined.
+        for q in [
+            pallas::Point::identity(),
+            generator,
+            -generator,
+            -(generator * half),
+        ] {
+            assert!(bool::from(
+                HashDomain::from_Q(q)
+                    .hash_to_point([false; K].into_iter())
+                    .is_none()
+            ));
             let circuit = ZeroMessageCircuit {
                 q: q.to_affine(),
                 message_bits: K,
+                blinding_base: None,
             };
             assert!(matches!(
                 MockProver::run(ROW_LOG, &circuit, vec![vec![pallas::Base::ZERO; 2]]),
                 Err(Error::Synthesis)
             ));
+        }
+    }
+
+    #[test]
+    fn sinsemilla_blinding_constrains_doubling_and_cancellation() {
+        let domain = HashDomain::new(DOMAIN);
+        let hash = domain.hash_to_point([false; K].into_iter()).unwrap();
+        // Choose a synthetic blinding base to force equal x-coordinates in
+        // the final addition. The hash itself uses the usual domain.
+        for r in [hash, -hash] {
+            let circuit = ZeroMessageCircuit {
+                q: domain.Q().to_affine(),
+                message_bits: K,
+                blinding_base: Some(r.to_affine()),
+            };
+            let [x, y] = coordinates((hash + r).to_affine());
+            let public = [x, y, pallas::Base::ZERO, pallas::Base::ONE];
+            MockProver::run(ROW_LOG, &circuit, vec![public.to_vec()])
+                .unwrap()
+                .assert_satisfied();
+
+            for coordinate in 0..2 {
+                let mut wrong = public;
+                wrong[coordinate] += pallas::Base::ONE;
+                assert!(MockProver::run(ROW_LOG, &circuit, vec![wrong.to_vec()])
+                    .unwrap()
+                    .verify()
+                    .is_err());
+            }
         }
     }
 
