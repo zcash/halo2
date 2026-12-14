@@ -16,6 +16,12 @@ pub(super) use self::trace_packing::MASK_WORDS;
 
 const LANES: usize = 1 << PACKING_LOG;
 
+pub(super) fn proof_len(rounds: usize, work_bytes: usize) -> usize {
+    // Two coefficients per round, then the traces and blinded combination.
+    // Trace packing samples two further challenge blocks.
+    (2 * rounds + LANES + 1) * size_of::<F>() + (rounds + 2) * work_bytes
+}
+
 pub(super) fn reduce_masked(
     exchange: &mut Exchange<'_>,
     shape: Shape,

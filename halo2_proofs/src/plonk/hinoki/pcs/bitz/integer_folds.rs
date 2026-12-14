@@ -4,18 +4,12 @@ use std::sync::LazyLock;
 
 use maybe_rayon::prelude::*;
 
-use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG, OPENING_RADIX};
+use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG};
 
 pub(super) fn row_images<const N: usize>(powers: &Powers, weights: &[Vec<u128>; N]) -> [Vec<F>; N] {
     weights.each_ref().map(|rows| {
         rows.into_par_iter()
-            .map(|&value| {
-                if N == 2 {
-                    powers.word_image(u64::try_from(value).expect("two-coordinate row exponent"))
-                } else {
-                    powers.row_image(value)
-                }
-            })
+            .map(|&value| powers.word_image(u64::try_from(value).expect("fp64 row exponent")))
             .collect()
     })
 }
@@ -26,8 +20,8 @@ pub(super) fn row_claim(
     point: &[F],
     target: F,
 ) -> Option<SumClaimGf> {
-    // The terminal leaf is 1 + (g^u - 1) b. The same bit appears in all
-    // three folds, so the fold coordinates join the public row weights.
+    // The terminal leaf is 1 + (g^u - 1) b. The same bit appears in both
+    // folds, so the fold coordinates join the public row weights.
     let (column_point, rest) = point.split_at(shape.columns_log);
     let (fold_point, row_point) = rest.split_at(FOLD_LOG);
     let fold_weights = equality_table(fold_point);
@@ -107,20 +101,28 @@ pub(super) fn integer_folds_prefix<const N: usize>(
         .collect()
 }
 
-/// Decompose a Pallas residue in the radix used by the integer BitZ folds.
-/// Their exact integer row sums can be recombined with these radix powers.
-pub(super) struct Powers([[F; 256]; 16]);
-
 const ROW_POWER_WINDOW: usize = 12;
-const ROW_IMAGE_BITS: usize = OPENING_RADIX.trailing_zeros() as usize;
+const ROW_IMAGE_BITS: usize = u64::BITS as usize;
 const ROW_POWER_WINDOWS: usize = ROW_IMAGE_BITS.div_ceil(ROW_POWER_WINDOW);
 
-// A row exponent is a single limb. Use wider windows for these frequent
-// powers and keep the byte table for full-width exponents.
-static ROW_POWERS: LazyLock<[Vec<F>; ROW_POWER_WINDOWS]> = LazyLock::new(|| {
+/// Use wider windows for frequent row exponents and bytes for full-width
+/// exponents. Build both tables directly on the heap, even on first use.
+pub(super) struct Powers {
+    rows: [Vec<F>; ROW_POWER_WINDOWS],
+    bytes: [Vec<F>; size_of::<u128>()],
+}
+
+pub(super) static POWERS: LazyLock<Powers> = LazyLock::new(|| Powers {
+    rows: power_tables(ROW_IMAGE_BITS, ROW_POWER_WINDOW),
+    bytes: power_tables(u128::BITS as usize, u8::BITS as usize),
+});
+
+fn power_tables<const N: usize>(bits: usize, window_bits: usize) -> [Vec<F>; N] {
+    // X generates the multiplicative group of this polynomial field.
+    // The test below checks all nine prime factors of its order.
     let mut base = F::from_bits(2);
     std::array::from_fn(|window| {
-        let width = (ROW_IMAGE_BITS - window * ROW_POWER_WINDOW).min(ROW_POWER_WINDOW);
+        let width = (bits - window * window_bits).min(window_bits);
         let mut value = F::ONE;
         let table = (0..1 << width)
             .map(|_| {
@@ -132,43 +134,13 @@ static ROW_POWERS: LazyLock<[Vec<F>; ROW_POWER_WINDOWS]> = LazyLock::new(|| {
         base = value;
         table
     })
-});
+}
 
 impl Powers {
-    pub(super) fn new() -> Self {
-        // X generates the multiplicative group of this polynomial field.
-        // The test below checks all nine prime factors of its order.
-        let mut power = F::from_bits(2);
-        Self(std::array::from_fn(|_| {
-            let mut element = F::ONE;
-            std::array::from_fn(|i| {
-                let current = element;
-                element *= power;
-                if i == 255 {
-                    power = element;
-                }
-                current
-            })
-        }))
-    }
-
-    pub(super) fn row_image(&self, exponent: u128) -> F {
-        if exponent >= OPENING_RADIX {
-            return self.at(exponent);
-        }
-        let tables = &*ROW_POWERS;
-        let mask = (1 << ROW_POWER_WINDOW) - 1;
-        let [a, b, c, d, e, f, g, h] = std::array::from_fn(|i| {
-            tables[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
-        });
-        ((a * b) * (c * d)) * ((e * f) * (g * h))
-    }
-
     pub(super) fn word_image(&self, exponent: u64) -> F {
-        let tables = &*ROW_POWERS;
         let mask = (1 << ROW_POWER_WINDOW) - 1;
-        let [a, b, c, d, e, f] = std::array::from_fn(|i| {
-            tables[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
+        let [a, b, c, d, e, f]: [F; ROW_POWER_WINDOWS] = std::array::from_fn(|i| {
+            self.rows[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
         });
         ((a * b) * (c * d)) * (e * f)
     }
@@ -177,7 +149,7 @@ impl Powers {
         exponent
             .to_le_bytes()
             .iter()
-            .zip(&self.0)
+            .zip(&self.bytes)
             .rev()
             .skip_while(|(&byte, _)| byte == 0)
             .fold(F::ONE, |total, (&byte, table)| total * table[byte as usize])
@@ -191,20 +163,14 @@ mod tests {
     #[test]
     fn integer_image_generator() {
         let generator = F::from_bits(2);
-        let powers = Powers::new();
+        let powers = &*POWERS;
         for prime in [3, 5, 17, 257, 641, 65537, 274177, 6700417, 67280421310721] {
             let x = u128::MAX / prime;
             assert_ne!(generator.pow(x), F::ONE);
             assert_eq!(powers.at(x), generator.pow(x));
         }
-        for exponent in [
-            0,
-            1,
-            1 << ROW_POWER_WINDOW,
-            OPENING_RADIX - 1,
-            OPENING_RADIX,
-        ] {
-            assert_eq!(powers.row_image(exponent), generator.pow(exponent));
+        for exponent in [0, 1, 1 << ROW_POWER_WINDOW, u64::MAX] {
+            assert_eq!(powers.word_image(exponent), generator.pow(exponent.into()));
         }
         assert_eq!(powers.at(0), F::ONE);
         assert_eq!(powers.at(u128::MAX), F::ONE);

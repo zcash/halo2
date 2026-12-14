@@ -96,8 +96,22 @@ impl fmt::Debug for HinokiProof {
 
 impl HinokiKey {
     /// The digest of the compiled relation, which every proof's transcript binds.
+    /// It covers neither the domain nor the opening parameters, so it does not
+    /// fix the security level. Use [`Self::key_digest`] to pin a verifier.
     pub fn circuit_digest(&self) -> [u8; 32] {
         self.digest
+    }
+
+    /// A digest of everything verification takes from this key: the domain,
+    /// the compiled relation, the witness grid, and the opening parameters.
+    pub fn key_digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_derive_key("zcash/halo2-hinoki/key/v1");
+        h.update(&(self.domain.len() as u64).to_le_bytes());
+        h.update(self.domain);
+        h.update(&self.digest);
+        h.update(&[self.shape.log_rows() as u8, self.shape.log_bits() as u8]);
+        h.update(&self.beep.frame());
+        *h.finalize().as_bytes()
     }
 
     /// Check the shape and encoding of the public inputs for this circuit.

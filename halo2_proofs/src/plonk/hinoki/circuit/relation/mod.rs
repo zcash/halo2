@@ -287,7 +287,6 @@ enum Step {
         right: Var,
     },
     Packed(Var),
-    LookupCounts(usize),
     Select {
         inputs: Vec<Value>,
         table: Arc<[Vec<Fp>]>,
@@ -340,13 +339,6 @@ impl LookupKind {
     }
 }
 
-pub(in crate::plonk::hinoki) struct IndexedLookup {
-    pub(in crate::plonk::hinoki) kind: LookupKind,
-    pub(in crate::plonk::hinoki) table: Vec<[Fp; 4]>,
-    pub(in crate::plonk::hinoki) inputs: Vec<[Value; 4]>,
-    pub(in crate::plonk::hinoki) counts: Vec<Var>,
-}
-
 /// Recognize either complete ten-bit encoding with its exact declared key positions.
 /// Declarations select a candidate format; every table tuple is still validated.
 fn indexed_table(lookup: &layout::Lookup) -> Option<(LookupKind, Vec<[Fp; 4]>)> {
@@ -387,7 +379,6 @@ pub(crate) struct Relation {
     pub(crate) products: Vec<Product>,
     pub(in crate::plonk::hinoki) bit_products: Vec<BitProduct>,
     pub(crate) factored: bool,
-    pub(in crate::plonk::hinoki) lookups: Vec<IndexedLookup>,
     pub(in crate::plonk::hinoki) selections: Vec<SplitSelection>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) public: Vec<(usize, Cell)>,
@@ -484,7 +475,6 @@ impl Relation {
                 products: Vec::new(),
                 bit_products: Vec::new(),
                 factored: tables.iter().any(Option::is_some),
-                lookups: Vec::new(),
                 selections: Vec::new(),
                 slots: Vec::new(),
                 public: Vec::new(),
@@ -540,7 +530,7 @@ impl Relation {
             }
         }
         for (lookup, table) in layout.lookups.into_iter().zip(tables) {
-            c.lookup(lookup, table, separate_at.is_some())?;
+            c.lookup(lookup, table)?;
         }
         c.bind_packed_public()?;
         match separate_at.filter(|_| c.relation.binary.bits != 0) {
@@ -564,7 +554,7 @@ impl Relation {
     }
 
     pub(in crate::plonk::hinoki) fn compact_opening_work(&self) -> bool {
-        !self.lookups.is_empty() || !self.selections.is_empty()
+        !self.selections.is_empty()
     }
 
     /// Check public-input dimensions and any declared lengths and value bounds.
@@ -675,25 +665,6 @@ impl Relation {
                 }
                 Step::Packed(var) => {
                     values[*var as usize] = self.slots[*var as usize].read(&packed);
-                    continue;
-                }
-                Step::LookupCounts(index) => {
-                    let lookup = &self.lookups[*index];
-                    let mut counts = vec![0u64; lookup.table.len()];
-                    for input in &lookup.inputs {
-                        let row = input.map(|value| value.evaluate(&values));
-                        let index = lookup.kind.row_index(&row).ok_or("invalid lookup index")?;
-                        if lookup.table.get(index) != Some(&row) {
-                            return Err("lookup fails");
-                        }
-                        counts[index] += 1;
-                    }
-                    for (&slot, count) in lookup.counts.iter().zip(counts) {
-                        let slot = slot as usize;
-                        let count = Fp::from(count);
-                        values[slot] = count;
-                        self.slots[slot].write(&mut packed, count)?;
-                    }
                     continue;
                 }
                 Step::Select {
@@ -1066,7 +1037,6 @@ impl Compiler {
         &mut self,
         lookup: layout::Lookup,
         indexed: Option<(LookupKind, Vec<[Fp; 4]>)>,
-        split_indexed: bool,
     ) -> Result<(), &'static str> {
         let widths = lookup.column_widths();
         if let Some((kind, table)) = indexed {
@@ -1083,21 +1053,7 @@ impl Compiler {
                     Ok(fields)
                 })
                 .collect::<Result<_, _>>()?;
-            if split_indexed {
-                return self.split_lookup(kind, &table, inputs);
-            }
-            let width = (usize::BITS - inputs.len().leading_zeros()) as usize;
-            let counts = (0..table.len()).map(|_| self.allocate(width)).collect();
-            self.relation
-                .steps
-                .push(Step::LookupCounts(self.relation.lookups.len()));
-            self.relation.lookups.push(IndexedLookup {
-                kind,
-                table,
-                inputs,
-                counts,
-            });
-            return Ok(());
+            return self.split_lookup(kind, &table, inputs);
         }
         let table: Arc<[Vec<Fp>]> = lookup.table.into();
         let arity = widths.len();

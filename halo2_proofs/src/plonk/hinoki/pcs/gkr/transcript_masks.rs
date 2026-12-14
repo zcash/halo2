@@ -38,6 +38,16 @@ impl Layout {
         self.round_words + TRIPLE_WORDS * self.layers
     }
 
+    pub(in crate::plonk::hinoki::pcs) fn proof_len(self, work_bytes: usize) -> usize {
+        // Each layer sends two children and two sacrifice differences.
+        // Each pair of round fields costs one nonce. The circuit's initial
+        // linear term has no nonce. Each layer also samples the sacrifice
+        // and interpolation challenges, then finish batches all checks.
+        let fields = self.round_words + 4 * self.layers;
+        let nonces = self.round_words / 2 + 2 * self.layers + 1;
+        fields * size_of::<F>() + nonces * work_bytes
+    }
+
     pub(in crate::plonk::hinoki) fn for_circuit(arity: usize) -> Self {
         Self {
             round_words: 1 + 2 * arity,
@@ -95,15 +105,15 @@ impl Affine {
 }
 
 pub(in crate::plonk::hinoki) struct State<'a> {
-    layout: Option<Layout>,
+    layout: Layout,
     pads: Option<&'a [F]>,
     next_word: usize,
     checks: Vec<Affine>,
 }
 
 impl<'a> State<'a> {
-    pub(in crate::plonk::hinoki) fn new(mask: Option<(Layout, Option<&'a [F]>)>) -> Self {
-        let (layout, pads) = mask.map_or((None, None), |(layout, pads)| (Some(layout), pads));
+    /// Only the prover has the pads.
+    pub(in crate::plonk::hinoki) fn new(layout: Layout, pads: Option<&'a [F]>) -> Self {
         Self {
             layout,
             pads,
@@ -115,12 +125,11 @@ impl<'a> State<'a> {
     fn read(
         &self,
         exchange: &mut Exchange<'_>,
-        mask: Option<usize>,
+        mask: usize,
         clear: impl FnOnce() -> F,
     ) -> Option<Affine> {
-        let announced =
-            exchange.field(|| clear() + mask.map_or(F::ZERO, |i| self.pads.unwrap()[i]))?;
-        Some(Affine::check(announced, mask.map(|i| (i, F::ONE))))
+        let announced = exchange.field(|| clear() + self.pads.unwrap()[mask])?;
+        Some(Affine::check(announced, [(mask, F::ONE)]))
     }
 
     pub(in crate::plonk::hinoki) fn round_field(
@@ -130,7 +139,7 @@ impl<'a> State<'a> {
     ) -> Option<Affine> {
         let i = self.next_word;
         self.next_word += 1;
-        self.read(exchange, self.layout.map(|_| i), clear)
+        self.read(exchange, i, clear)
     }
 
     pub(in crate::plonk::hinoki) fn children(
@@ -139,9 +148,9 @@ impl<'a> State<'a> {
         depth: usize,
         clear: Option<[F; 2]>,
     ) -> Option<[Affine; 2]> {
-        let start = self.layout.map(|layout| layout.product(depth));
+        let start = self.layout.product(depth);
         let left = self.read(exchange, start, || clear.unwrap()[0])?;
-        let right = self.read(exchange, start.map(|i| i + 1), || clear.unwrap()[1])?;
+        let right = self.read(exchange, start + 1, || clear.unwrap()[1])?;
         Some([left, right])
     }
 
@@ -153,10 +162,7 @@ impl<'a> State<'a> {
         right: &Affine,
         required: &Affine,
     ) -> Option<()> {
-        let Some(layout) = self.layout else {
-            return (left.announced * right.announced == required.announced).then_some(());
-        };
-        let start = layout.product(depth);
+        let start = self.layout.product(depth);
         let [a, b, c, a_alt, b_alt, c_alt] = std::array::from_fn(|i| start + i);
         let mut product_check = Affine::check(
             left.announced * right.announced,
@@ -195,9 +201,7 @@ impl<'a> State<'a> {
         exchange: &mut Exchange<'_>,
         mut claim: Affine,
     ) -> Option<(F, Vec<F>)> {
-        let Some(layout) = self.layout else {
-            return Some((claim.announced, Vec::new()));
-        };
+        let layout = self.layout;
         if self.next_word != layout.round_words
             || self.checks.len() != PRODUCT_CHECKS * layout.layers
         {
@@ -234,7 +238,7 @@ mod tests {
                 wire,
                 compact_work: false,
             };
-            let mut state = State::new(Some((layout, secrets)));
+            let mut state = State::new(layout, secrets);
             let [left, right] = state
                 .children(&mut exchange, 0, Some([left, right]))
                 .unwrap();

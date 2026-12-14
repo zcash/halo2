@@ -539,6 +539,22 @@ pub(super) fn sibling_count(positions: &[usize], leaves: usize) -> usize {
     count
 }
 
+/// Bounds for distinct queries before their positions are known. If
+/// `A[i]` nodes at height `i` cover queries, the proof supplies
+/// `2 * A[i+1] - A[i]` siblings there. Summing over heights gives
+/// `2 + sum(A[1..height]) - queries` since the root count is one.
+pub(super) fn sibling_bounds(queries: usize, leaves: usize) -> (usize, usize) {
+    debug_assert!(leaves.is_power_of_two() && leaves > 1 && (1..=leaves).contains(&queries));
+    let mut min = 2;
+    let mut max = 2;
+    for i in 1..leaves.ilog2() {
+        // Each active node covers at most 2^i queries.
+        min += queries.div_ceil(1 << i);
+        max += queries.min(leaves >> i);
+    }
+    (min - queries, max - queries)
+}
+
 pub(super) fn verify(
     root: Hash,
     leaves: usize,
@@ -577,6 +593,23 @@ pub(super) fn verify(
 mod tests {
     use super::*;
     use crate::plonk::hinoki::binary_field::dot;
+
+    #[test]
+    fn sibling_bounds_match_all_small_multiproofs() {
+        for leaves in [2, 4, 8] {
+            let mut bounds = vec![(usize::MAX, 0); leaves + 1];
+            for mask in 1..(1usize << leaves) {
+                let positions: Vec<_> = (0..leaves).filter(|i| mask >> i & 1 == 1).collect();
+                let count = sibling_count(&positions, leaves);
+                let (min, max) = &mut bounds[positions.len()];
+                *min = (*min).min(count);
+                *max = (*max).max(count);
+            }
+            for (queries, observed) in bounds.into_iter().enumerate().skip(1) {
+                assert_eq!(sibling_bounds(queries, leaves), observed);
+            }
+        }
+    }
 
     #[test]
     fn encoding_and_multiproofs() {

@@ -43,7 +43,7 @@ pub(in crate::plonk::hinoki) fn masked_circuit(
         exchange.challenge(dimension)?
     };
     let weights = GateWeights::factored(&point);
-    let mut masks = MaskState::new(Some((layout, prover.map(|(_, masks)| masks))));
+    let mut masks = MaskState::new(layout, prover.map(|(_, masks)| masks));
     if prover.is_some_and(|(operands, _)| operands.len() != relation.products.len()) {
         return None;
     }
