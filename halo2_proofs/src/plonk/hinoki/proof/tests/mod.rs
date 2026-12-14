@@ -263,6 +263,7 @@ fn direct_circuit_proof_round_trip_and_invalid_input() {
     let key = keygen(&circuit, b"test circuit", None, profile).unwrap();
     let other_domain_key = keygen(&circuit, b"other test circuit", None, profile).unwrap();
     assert_eq!(key.circuit_digest(), other_domain_key.circuit_digest());
+    assert_ne!(key.key_digest(), other_domain_key.key_digest());
     let proof = key
         .prove_circuit_with_binary(&circuit, instance, &[])
         .unwrap();
@@ -312,6 +313,68 @@ fn direct_circuit_proof_round_trip_and_invalid_input() {
     let mut extra = decoded.to_bytes();
     extra.push(0);
     assert!(HinokiProof::from_bytes(&key, &extra).is_none());
+}
+
+#[test]
+fn key_digest_binds_the_domain_and_opening_parameters() {
+    let profile = OpeningProfile {
+        ladder: "beep-mask-pallas-compact:6-8",
+        row_log: Some(16),
+        recursive_k: 3,
+        query_grinding: 0,
+        final_log: 0,
+    };
+    let key = |domain, profile| keygen(&StaticCircuit, domain, None, profile).unwrap();
+    let pinned = key(b"test circuit", profile);
+    assert_eq!(
+        pinned.key_digest(),
+        key(b"test circuit", profile).key_digest()
+    );
+    // Each change keeps the relation and its digest.
+    let others = [
+        key(b"other test circuit", profile),
+        key(
+            b"test circuit",
+            OpeningProfile {
+                query_grinding: 18,
+                ..profile
+            },
+        ),
+        key(
+            b"test circuit",
+            OpeningProfile {
+                recursive_k: 4,
+                ..profile
+            },
+        ),
+        key(
+            b"test circuit",
+            OpeningProfile {
+                row_log: Some(17),
+                ..profile
+            },
+        ),
+        key(
+            b"test circuit",
+            OpeningProfile {
+                ladder: "beep-mask-pallas-compact:5-8",
+                ..profile
+            },
+        ),
+        key(
+            b"test circuit",
+            OpeningProfile {
+                ladder: "beep-mask-pallas-compact:6-8~14-10",
+                ..profile
+            },
+        ),
+    ];
+    let mut digests = vec![pinned.key_digest()];
+    for other in &others {
+        assert_eq!(other.circuit_digest(), pinned.circuit_digest());
+        assert!(!digests.contains(&other.key_digest()));
+        digests.push(other.key_digest());
+    }
 }
 
 #[test]
