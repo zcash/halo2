@@ -553,7 +553,9 @@ pub(crate) mod tests {
             CircuitVersion, NonIdentityPoint, ScalarFixed,
         },
         sinsemilla::primitives::{self as sinsemilla, K},
-        test_circuits::test_utils::test_against_stored_circuit,
+        test_circuits::test_utils::{
+            test_against_stored_circuit, test_against_stored_transcription,
+        },
         utilities::lookup_range_check::{
             PallasLookupRangeCheck, PallasLookupRangeCheck4_5BConfig, PallasLookupRangeCheckConfig,
         },
@@ -848,6 +850,12 @@ pub(crate) mod tests {
     fn test_sinsemilla_chip_against_stored_circuit() {
         let circuit = MySinsemillaCircuit::<PallasLookupRangeCheckConfig>::new();
         test_against_stored_circuit(circuit, "sinsemilla_chip", 4576);
+    }
+
+    #[test]
+    fn test_sinsemilla_chip_against_stored_transcription() {
+        let circuit = MySinsemillaCircuit::<PallasLookupRangeCheckConfig>::new();
+        test_against_stored_transcription(&circuit, "SinsemillaChip");
     }
 
     #[cfg(feature = "test-dev-graph")]
