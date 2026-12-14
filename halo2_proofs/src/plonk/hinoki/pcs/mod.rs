@@ -20,8 +20,8 @@ use super::{
     transcript::Blake3Transcript,
 };
 
-pub(super) const ARITHMETIC_FOLDS: usize = 3;
-pub(super) const OPENING_RADIX: u128 = 1 << 86;
+/// Each witness column has one integer fold per fp64 extension coordinate.
+const ARITHMETIC_FOLDS: usize = 2;
 const FOLD_LOG: usize = 2;
 const FOLD_LANES: usize = 1 << FOLD_LOG;
 const PACKING_LOG: usize = 7;
@@ -36,15 +36,12 @@ pub(super) struct Shape {
 
 impl Shape {
     pub(super) fn new(rows_log: usize, columns_log: usize) -> Option<Self> {
-        // The integer lifts must fit strictly inside the group order.
-        let rows = 1usize.checked_shl(rows_log.try_into().ok()?)?;
-        (rows_log >= PACKING_LOG
-            && rows_log.checked_add(columns_log)? <= 25
-            && (rows as u128).checked_mul(OPENING_RADIX - 1)? < u128::MAX)
-            .then_some(Self {
-                rows_log,
-                columns_log,
-            })
+        // An integer fold sums at most 2^rows_log 64-bit row weights, so
+        // this bound keeps it strictly inside the group order.
+        (rows_log >= PACKING_LOG && rows_log.checked_add(columns_log)? <= 25).then_some(Self {
+            rows_log,
+            columns_log,
+        })
     }
 
     pub(super) fn log_rows(self) -> usize {
@@ -457,8 +454,8 @@ impl Exchange<'_> {
         if coordinates == 0 {
             return Some(Vec::new());
         }
-        // Match the previous opening's local work for a challenge block.
-        // The optimistic algebraic term is bounded by 3k / 2^128.
+        // Grind ceil(log2(3k)) bits for a block of k coordinates. The
+        // optimistic algebraic term is bounded by 3k / 2^128.
         let bits = (3 * coordinates - 1).ilog2() + 1;
         match &mut self.wire {
             Wire::Prove(bytes) => {

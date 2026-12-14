@@ -1,8 +1,6 @@
 //! Batched GKR for the product trees of the integer folds. Tree tables are
 //! indexed by column, fold, then row, from least to most significant.
 
-use std::ops::Range;
-
 use maybe_rayon::prelude::*;
 
 use crate::multicore::TheBestReduce;
@@ -807,23 +805,14 @@ pub(super) fn reduce_witness_with_auxiliary(
             roots
         });
     let mut layer = FoldedLayer::new(roots.as_deref_mut());
-    let coordinates = 0..point.len();
-    layer.reduce(exchange, masks, &mut claim, &mut point, coordinates, None)?;
+    layer.reduce(exchange, masks, &mut claim, &mut point)?;
     let (joined, coordinate) = finish_layer(exchange, masks, 0, layer.finish(), &claim)?;
     let mut extra = ExtraLanes {
         coordinate,
         trees,
         witness_products,
     };
-    let (point, claim) = reduce_forest(
-        exchange,
-        shape,
-        forest,
-        point,
-        joined,
-        masks,
-        Some(&mut extra),
-    )?;
+    let (point, claim) = reduce_forest(exchange, shape, forest, point, joined, masks, &mut extra)?;
     Some((point, extra.coordinate, claim))
 }
 
@@ -834,7 +823,7 @@ fn reduce_forest(
     mut point: Vec<F>,
     mut claim: Affine,
     masks: &mut MaskState<'_>,
-    mut extra: Option<&mut ExtraLanes>,
+    extra: &mut ExtraLanes,
 ) -> Option<(Vec<F>, Affine)> {
     let column_and_fold = shape.columns_log + FOLD_LOG;
     // The omitted lanes all have constant-one leaves. Only the prover
@@ -844,39 +833,26 @@ fn reduce_forest(
         |forest| forest.lanes,
     );
     let packed_lanes = Some(lanes);
-    let first_depth = usize::from(extra.is_some());
-    let reuse_products = extra
-        .as_ref()
-        .is_some_and(|lanes| matches!(lanes.witness_products, WitnessProducts::Reuse));
+    let reuse_products = matches!(extra.witness_products, WitnessProducts::Reuse);
     for depth in 0..shape.rows_log {
-        let branch = extra.as_ref().map(|e| e.coordinate);
-        let mut auxiliary = extra.as_mut().and_then(|e| {
-            let trees = e.trees.as_deref_mut()?;
+        let branch = extra.coordinate;
+        let mut auxiliary = extra.trees.as_deref_mut().map(|trees| {
             let mut lanes = point[..column_and_fold].to_vec();
-            lanes.push(e.coordinate);
-            Some(auxiliary::Layer::new(
-                trees,
-                depth,
-                depth + 1 == shape.rows_log,
-                &lanes,
-            ))
+            lanes.push(branch);
+            auxiliary::Layer::new(trees, depth, depth + 1 == shape.rows_log, &lanes)
         });
         let mut row_round = |point: &mut [F], i: usize, coefficients: Option<[F; 2]>| {
             let y = point[i];
             let coefficients = coefficients.map(|coefficients| {
-                if let Some(branch) = branch {
-                    let correction = auxiliary
-                        .as_ref()
-                        .unwrap()
-                        .correction(&point[column_and_fold..i], y == F::ZERO);
-                    let weight = F::ONE + branch;
-                    [
-                        coefficients[0] * weight + branch + correction[0],
-                        coefficients[1] * weight + correction[1],
-                    ]
-                } else {
-                    coefficients
-                }
+                let correction = auxiliary
+                    .as_ref()
+                    .unwrap()
+                    .correction(&point[column_and_fold..i], y == F::ZERO);
+                let weight = F::ONE + branch;
+                [
+                    coefficients[0] * weight + branch + correction[0],
+                    coefficients[1] * weight + correction[1],
+                ]
             });
             let at = reduce_round(exchange, masks, &mut claim, y, coefficients)?;
             if let Some(auxiliary) = &mut auxiliary {
@@ -1005,31 +981,13 @@ fn reduce_forest(
             padded = Some(lanes);
         }
         let mut layer = FoldedLayer::new(padded.as_deref_mut());
-        if let Some(extra) = extra.as_deref_mut() {
-            let mut lane_point = point[..column_and_fold].to_vec();
-            lane_point.push(extra.coordinate);
-            layer.reduce(
-                exchange,
-                masks,
-                &mut claim,
-                &mut lane_point,
-                0..column_and_fold + 1,
-                None,
-            )?;
-            extra.coordinate = lane_point[column_and_fold];
-            point[..column_and_fold].copy_from_slice(&lane_point[..column_and_fold]);
-        } else {
-            layer.reduce(
-                exchange,
-                masks,
-                &mut claim,
-                &mut point,
-                0..column_and_fold,
-                packed_lanes,
-            )?;
-        }
-        let (joined, next) =
-            finish_layer(exchange, masks, first_depth + depth, layer.finish(), &claim)?;
+        let mut lane_point = point[..column_and_fold].to_vec();
+        lane_point.push(extra.coordinate);
+        layer.reduce(exchange, masks, &mut claim, &mut lane_point)?;
+        extra.coordinate = lane_point[column_and_fold];
+        point[..column_and_fold].copy_from_slice(&lane_point[..column_and_fold]);
+        // The layer that joined the two blocks of lanes had depth zero.
+        let (joined, next) = finish_layer(exchange, masks, 1 + depth, layer.finish(), &claim)?;
         claim = joined;
         point.push(next);
     }
@@ -1064,18 +1022,17 @@ impl<'a> FoldedLayer<'a> {
         }
     }
 
+    /// Reduce every coordinate of a lane point, from the last to the first.
     fn reduce(
         &mut self,
         exchange: &mut Exchange<'_>,
         masks: &mut MaskState<'_>,
         claim: &mut Affine,
         point: &mut [F],
-        coordinates: Range<usize>,
-        packed_lanes: Option<ActiveLanes>,
     ) -> Option<()> {
-        for i in coordinates.rev() {
+        for i in (0..point.len()).rev() {
             let y = point[i];
-            let coefficients = self.coefficients(&point[..i], y == F::ZERO, packed_lanes);
+            let coefficients = self.coefficients(&point[..i], y == F::ZERO, None);
             let challenge = reduce_round(exchange, masks, claim, y, coefficients)?;
             self.pending = Some(challenge);
             point[i] = challenge;
@@ -1164,12 +1121,9 @@ fn add_round([a, b]: [F; 2], [c, d]: [F; 2]) -> [F; 2] {
 }
 
 fn unit_lane_weight(fold_point: &[F], active_folds: usize) -> F {
-    debug_assert!(matches!(active_folds, 2 | 3));
-    if active_folds == 2 {
-        fold_point[1]
-    } else {
-        fold_point[0] * fold_point[1]
-    }
+    // The upper two of the four fold lanes hold only ones.
+    debug_assert_eq!(active_folds, 2);
+    fold_point[1]
 }
 
 struct RoundWeights {
@@ -1348,7 +1302,13 @@ mod tests {
                     .chain(right)
                     .fold(F::ONE, |product, &v| product * v)
             });
-        let mut masks = MaskState::new(None);
+        // As in the opening, one more layer joins the two blocks of lanes.
+        let layout = MaskLayout::new(shape).with_tree(lane_log + shape.rows_log, 1);
+        let mut pads: Vec<_> = (0..layout.words())
+            .map(|i| F::from_bits((i as u128 + 5) * 0x2f17_93a1_44d5))
+            .collect();
+        layout.prepare(&mut pads);
+        let mut masks = MaskState::new(layout, Some(&pads));
         let (point, branch, reduced) = reduce_witness_with_auxiliary(
             &mut exchange,
             shape,
@@ -1370,7 +1330,9 @@ mod tests {
             .fold(F::ZERO, |sum, (weight, lane)| {
                 sum + weight * super::super::dot(&lane, &row_weights)
             });
-        assert_eq!(masks.finish(&mut exchange, reduced).unwrap().0, expected);
+        // The announced value and the weighted pads give the clear claim.
+        let (announced, weights) = masks.finish(&mut exchange, reduced).unwrap();
+        assert_eq!(announced + super::super::dot(&pads, &weights), expected);
     }
 
     #[test]

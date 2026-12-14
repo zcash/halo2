@@ -4,18 +4,12 @@ use std::sync::LazyLock;
 
 use maybe_rayon::prelude::*;
 
-use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG, OPENING_RADIX};
+use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG};
 
 pub(super) fn row_images<const N: usize>(powers: &Powers, weights: &[Vec<u128>; N]) -> [Vec<F>; N] {
     weights.each_ref().map(|rows| {
         rows.into_par_iter()
-            .map(|&value| {
-                if N == 2 {
-                    powers.word_image(u64::try_from(value).expect("two-coordinate row exponent"))
-                } else {
-                    powers.row_image(value)
-                }
-            })
+            .map(|&value| powers.word_image(u64::try_from(value).expect("fp64 row exponent")))
             .collect()
     })
 }
@@ -26,8 +20,8 @@ pub(super) fn row_claim(
     point: &[F],
     target: F,
 ) -> Option<SumClaimGf> {
-    // The terminal leaf is 1 + (g^u - 1) b. The same bit appears in all
-    // three folds, so the fold coordinates join the public row weights.
+    // The terminal leaf is 1 + (g^u - 1) b. The same bit appears in both
+    // folds, so the fold coordinates join the public row weights.
     let (column_point, rest) = point.split_at(shape.columns_log);
     let (fold_point, row_point) = rest.split_at(FOLD_LOG);
     let fold_weights = equality_table(fold_point);
@@ -108,7 +102,7 @@ pub(super) fn integer_folds_prefix<const N: usize>(
 }
 
 const ROW_POWER_WINDOW: usize = 12;
-const ROW_IMAGE_BITS: usize = OPENING_RADIX.trailing_zeros() as usize;
+const ROW_IMAGE_BITS: usize = u64::BITS as usize;
 const ROW_POWER_WINDOWS: usize = ROW_IMAGE_BITS.div_ceil(ROW_POWER_WINDOW);
 
 /// Use wider windows for frequent row exponents and bytes for full-width
@@ -143,20 +137,9 @@ fn power_tables<const N: usize>(bits: usize, window_bits: usize) -> [Vec<F>; N] 
 }
 
 impl Powers {
-    pub(super) fn row_image(&self, exponent: u128) -> F {
-        if exponent >= OPENING_RADIX {
-            return self.at(exponent);
-        }
-        let mask = (1 << ROW_POWER_WINDOW) - 1;
-        let [a, b, c, d, e, f, g, h] = std::array::from_fn(|i| {
-            self.rows[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
-        });
-        ((a * b) * (c * d)) * ((e * f) * (g * h))
-    }
-
     pub(super) fn word_image(&self, exponent: u64) -> F {
         let mask = (1 << ROW_POWER_WINDOW) - 1;
-        let [a, b, c, d, e, f] = std::array::from_fn(|i| {
+        let [a, b, c, d, e, f]: [F; ROW_POWER_WINDOWS] = std::array::from_fn(|i| {
             self.rows[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
         });
         ((a * b) * (c * d)) * (e * f)
@@ -185,15 +168,6 @@ mod tests {
             let x = u128::MAX / prime;
             assert_ne!(generator.pow(x), F::ONE);
             assert_eq!(powers.at(x), generator.pow(x));
-        }
-        for exponent in [
-            0,
-            1,
-            1 << ROW_POWER_WINDOW,
-            OPENING_RADIX - 1,
-            OPENING_RADIX,
-        ] {
-            assert_eq!(powers.row_image(exponent), generator.pow(exponent));
         }
         for exponent in [0, 1, 1 << ROW_POWER_WINDOW, u64::MAX] {
             assert_eq!(powers.word_image(exponent), generator.pow(exponent.into()));

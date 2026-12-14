@@ -65,7 +65,7 @@ fn ceil_log2(x: usize) -> usize {
 }
 
 impl Policy {
-    /// Select the compact masking profile and check that its mask
+    /// Build the compact masking policy and check that its mask
     /// budget covers the number of disclosed linear functions.
     pub(in crate::plonk::hinoki) fn new(
         packed_log: usize,

@@ -8,7 +8,7 @@ use pasta_curves::pallas::Base as Fp;
 use super::super::{proof_encoding::take, Batch};
 
 use super::{
-    indexed_lookup, pallas_gate_sumcheck,
+    pallas_gate_sumcheck,
     sumcheck::{
         absorb, arity, check_work, dot_round, eq_table, fold_dot_round, grind, sample,
         SumcheckField,
@@ -29,16 +29,9 @@ pub(in crate::plonk::hinoki) struct Layout {
 impl Layout {
     pub(in crate::plonk::hinoki::proof) fn new(relation: &Relation) -> Self {
         let gates = pallas_gate_sumcheck::Layout::new(relation);
-        let mut messages = 1 + gates.degree * gates.rounds + gates.terminals;
-        let mut products = gates.terminal_products();
-        for lookup in &relation.lookups {
-            let (fields, checks) = super::indexed_lookup::masked_counts(lookup);
-            messages += fields;
-            products += checks;
-        }
         Self {
-            messages,
-            products,
+            messages: 1 + gates.degree * gates.rounds + gates.terminals,
+            products: gates.terminal_products(),
             gate_rounds: gates.rounds,
         }
     }
@@ -218,7 +211,7 @@ impl<'a> Exchange<'a> {
         ))
     }
 
-    pub(super) fn challenge(&mut self) -> Fp {
+    fn challenge(&mut self) -> Fp {
         sample(self.transcript)
     }
 
@@ -409,16 +402,11 @@ fn reduce(
     initial.add_scaled(&linear, -Fp::ONE);
     let gates = pallas_gate_sumcheck::Layout::new(relation);
     let (point, factors) = gates.reduce_masked(relation, batch, values, initial, exchange)?;
-    let mut lookups = Vec::with_capacity(relation.lookups.len());
-    for lookup in &relation.lookups {
-        lookups.push(indexed_lookup::reduce_masked(lookup, values, exchange)?);
-    }
     let eta = exchange.grind()?;
     let mut claim = linear;
     gates.project_factors(relation, &point, eta, batch, |i, weight| {
         claim.add_scaled(&factors[i], weight)
     });
-    indexed_lookup::project_masked(&relation.lookups, &lookups, exchange, batch, &mut claim)?;
     exchange.finish(claim)
 }
 
@@ -451,62 +439,6 @@ pub(in crate::plonk::hinoki::proof) fn verify(
     let mut exchange = Exchange::new(transcript, layout, Wire::Verify(bytes), None);
     let claim = reduce(relation, None, batch, &mut exchange)?;
     matches!(exchange.wire, Wire::Verify([])).then_some(claim)
-}
-
-#[cfg(test)]
-pub(super) fn lookup_matches_witness(
-    lookup: &crate::plonk::hinoki::circuit::relation::IndexedLookup,
-    values: &[Fp],
-) -> bool {
-    let (messages, products) = indexed_lookup::masked_counts(lookup);
-    let layout = Layout {
-        messages,
-        products,
-        gate_rounds: 0,
-    };
-    let mut pads = (0..layout.words())
-        .map(|i| Fp::from(i as u64 + 1))
-        .collect::<Vec<_>>();
-    layout.prepare(&mut pads);
-    let reduce = |exchange: &mut Exchange<'_>, values_for_prover| {
-        let mut batch = Batch {
-            coordinate_mix: Fp::ZERO,
-            words: vec![Fp::ZERO; values.len()],
-            equations: Vec::new(),
-            constant: Fp::ZERO,
-        };
-        let lookup_claim = indexed_lookup::reduce_masked(lookup, values_for_prover, exchange)?;
-        let mut claim = Affine::public(Fp::ZERO);
-        indexed_lookup::project_masked(
-            std::slice::from_ref(lookup),
-            &[lookup_claim],
-            exchange,
-            &mut batch,
-            &mut claim,
-        )?;
-        Some((batch.words, exchange.finish(claim)?))
-    };
-    let transcript = || Blake3Transcript::with_domain("indexed lookup projection test");
-    let mut prover_transcript = transcript();
-    let mut prover = Exchange::new(
-        &mut prover_transcript,
-        layout,
-        Wire::Prove(Vec::new()),
-        Some(&pads),
-    );
-    let (prover_weights, prover_claim) = reduce(&mut prover, Some(values)).unwrap();
-    let Wire::Prove(bytes) = prover.wire else {
-        unreachable!();
-    };
-    let mut verifier_transcript = transcript();
-    let mut verifier = Exchange::new(&mut verifier_transcript, layout, Wire::Verify(&bytes), None);
-    let (weights, claim) = reduce(&mut verifier, None).unwrap();
-    assert!(matches!(verifier.wire, Wire::Verify([])));
-    assert_eq!(prover_weights, weights);
-    assert_eq!(prover_claim.announced, claim.announced);
-    assert_eq!(prover_claim.weights, claim.weights);
-    let computed: Fp = weights.iter().zip(values).map(|(w, v)| w * v).sum();
-    computed == claim.evaluate(&pads)
 }
 
 #[cfg(test)]
