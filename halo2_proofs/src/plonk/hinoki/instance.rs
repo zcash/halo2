@@ -76,7 +76,11 @@ pub enum InstanceValue {
     /// A canonical unsigned integer of at most this many bits.
     Unsigned(u8),
     /// A signed integer of this many bits, with negatives encoded by field negation.
-    /// For `n > 0` the range is `[-2^(n-1), 2^(n-1))`; zero bits allow only zero.
+    /// For `n > 0` the range is `[-2^(n-1), 2^(n-1))`. Zero bits allow only zero.
+    ///
+    /// Use at most 254 bits if each accepted field element must represent a
+    /// unique signed integer. `Signed(255)` accepts every Pallas base-field
+    /// element, and some represent two distinct integers in range.
     Signed(u8),
 }
 

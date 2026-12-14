@@ -57,6 +57,11 @@ element, an unsigned integer of at most $n$ bits, or a signed integer in
 $[-2^{n-1}, 2^{n-1})$ with negatives encoded by field negation. A zero-bit
 bound admits only zero. Rows past the end of a column are zero.
 
+The Pallas base field modulus $p$ satisfies $2^{254} < p < 2^{255}$.
+The signed encoding is therefore injective for $n \le 254$. At $n = 255$,
+the signed bound admits every field element. For example, $-2^{254}$ and
+$p - 2^{254}$ are both in range and encode to the same field element.
+
 A proof is the concatenation of the following parts. All integers are
 little-endian.
 
