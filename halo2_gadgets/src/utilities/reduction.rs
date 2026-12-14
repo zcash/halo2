@@ -402,17 +402,15 @@ impl ReductionConfig {
     /// Check that four words encode a 256-bit integer below the base modulus, and
     /// return them as canonical limbs. This checks the input word ranges, then proves
     /// `r + c = p - 1` for a nonnegative, range-checked complement `c`.
+    ///
+    /// Returns [`Error::Synthesis`] if the slice does not contain exactly four limbs.
     pub fn require_base_words<L: Borrow<Cell>>(
         &self,
         mut layouter: impl Layouter<pallas::Base>,
         limbs: &[L],
     ) -> Result<CanonicalWords<pallas::Base>, Error> {
-        let limbs: [Cell; FIELD_WORDS] = limbs
-            .iter()
-            .map(|limb| limb.borrow().clone())
-            .collect::<Vec<_>>()
-            .try_into()
-            .expect("a base field element has four limbs");
+        let limbs: &[L; FIELD_WORDS] = limbs.try_into().map_err(|_| Error::Synthesis)?;
+        let limbs = limbs.each_ref().map(|limb| limb.borrow().clone());
         layouter.assign_region(
             || "range-check base words",
             |mut region| {
@@ -810,17 +808,17 @@ mod tests {
     }
 
     /// A direct test of the base-field canonicity check, with no public output.
-    struct CanonicalCircuit {
-        limbs: [pallas::Base; FIELD_WORDS],
+    struct CanonicalCircuit<const N: usize> {
+        limbs: [pallas::Base; N],
     }
 
-    impl Circuit<pallas::Base> for CanonicalCircuit {
+    impl<const N: usize> Circuit<pallas::Base> for CanonicalCircuit<N> {
         type Config = (ReductionConfig, Column<Advice>);
         type FloorPlanner = SimpleFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
             Self {
-                limbs: [pallas::Base::ZERO; FIELD_WORDS],
+                limbs: [pallas::Base::ZERO; N],
             }
         }
 
@@ -852,6 +850,22 @@ mod tests {
             config.require_base_words(layouter.namespace(|| "canonical"), &limbs)?;
             Ok(())
         }
+    }
+
+    #[test]
+    fn rejects_wrong_base_word_counts_during_synthesis() {
+        fn check<const N: usize>() {
+            let circuit = CanonicalCircuit {
+                limbs: [pallas::Base::ZERO; N],
+            };
+            assert!(matches!(
+                MockProver::run(ROW_LOG, &circuit, vec![]),
+                Err(Error::Synthesis)
+            ));
+        }
+        check::<0>();
+        check::<{ FIELD_WORDS - 1 }>();
+        check::<{ FIELD_WORDS + 1 }>();
     }
 
     #[test]
