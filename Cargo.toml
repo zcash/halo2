@@ -42,7 +42,7 @@ indexmap = "2"
 
 # Performance
 maybe-rayon = { version = "0.1", default-features = false}
-smallvec = { version = "1.13", features = ["union"] }
+smallvec = { version = "1.11", features = ["union"] }
 
 # Developer tooling dependencies
 backtrace = "0.3"

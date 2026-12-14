@@ -220,18 +220,22 @@ impl Chain {
             target_endian = "little"
         )))]
         let batched = None;
+        // The portable search also gives ranges of nonces to the threads of
+        // the pool. The result is the first nonce in rising order.
         let nonce = batched.unwrap_or_else(|| {
-            (0..)
-                .find(|nonce: &u64| {
+            let key = self.state;
+            super::parallel::first_hit(bits, |range| {
+                let mut block = block;
+                range.into_iter().find(|nonce: &u64| {
                     block[at..at + WORK_WORD].copy_from_slice(&nonce.to_le_bytes());
                     let mut word = [0; WORK_WORD];
-                    blake3::Hasher::new_keyed(&self.state)
+                    blake3::Hasher::new_keyed(&key)
                         .update(&block[..len])
                         .finalize_xof()
                         .fill(&mut word);
                     u64::from_le_bytes(word).leading_zeros() >= bits
                 })
-                .unwrap()
+            })
         });
         let valid = self.check_work(nonce, bits);
         assert!(valid, "the nonce search and the work check agree");
@@ -387,10 +391,14 @@ impl Blake3Transcript {
             target_endian = "little"
         )))]
         let batched = None;
+        // The portable search also gives ranges of nonces to the threads of
+        // the pool. The result is the first nonce in rising order.
         let nonce = batched.unwrap_or_else(|| {
-            (0..)
-                .find(|&nonce| Self::valid_work(&seed, nonce, bits))
-                .unwrap()
+            super::parallel::first_hit(bits, |range| {
+                range
+                    .into_iter()
+                    .find(|&nonce| Self::valid_work(&seed, nonce, bits))
+            })
         });
         debug_assert!(Self::valid_work(&seed, nonce, bits));
         self.absorb_slice(&nonce.to_le_bytes());

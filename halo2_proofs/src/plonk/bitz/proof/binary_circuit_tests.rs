@@ -6,7 +6,7 @@ use super::{
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{
-        bitz::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire},
+        bitz::{pcs::FIXED_SEED, BinaryCircuit, BinaryCircuitBuilder, BinaryWire},
         Advice, Circuit, Column, ConstraintSystem, Error, Instance,
     },
 };
@@ -483,4 +483,127 @@ fn separated_layout_requires_the_masked_binary_sumcheck() {
     }
     let profile = word_profile("beep-mask-gkr:6-8", Some(16));
     assert!(Key::from_relation(compile().unwrap(), b"test words", profile, None).is_ok());
+}
+
+/// Run `prove` with fixed random seeds on this thread, so that two runs give
+/// the same proof bytes. A seed drawn on another thread still comes from the
+/// system, so the test also fails when a seed moves to a worker thread.
+fn with_fixed_seeds<T>(key: [u8; 32], prove: impl FnOnce() -> T) -> T {
+    let previous = FIXED_SEED.replace(Some((key, 0)));
+    let result = prove();
+    FIXED_SEED.set(previous);
+    result
+}
+
+const MIXED_INPUTS: usize = 512;
+const MIXED_ROUNDS: usize = 8;
+
+/// The input bits of `mixed_circuit`.
+fn mixed_inputs() -> Vec<bool> {
+    (0..MIXED_INPUTS)
+        .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 11) & 1 != 0)
+        .collect()
+}
+
+/// Rounds of AND gates over 512 input bits, with XOR forms between them.
+/// The first two inputs and their AND are bound to the cells of `Cells`.
+fn mixed_circuit() -> BinaryCircuit {
+    let mut builder = BinaryCircuitBuilder::new();
+    let inputs: Vec<_> = (0..MIXED_INPUTS)
+        .map(|_| builder.input().unwrap())
+        .collect();
+    let mut state = inputs.clone();
+    for round in 0..MIXED_ROUNDS {
+        let previous = state.clone();
+        for (i, bit) in state.iter_mut().enumerate() {
+            let left = &previous[i];
+            let right = &previous[(i + 1 + round) % MIXED_INPUTS];
+            let product = builder.and(left, right).unwrap();
+            *bit = builder
+                .xor(&product, &previous[(i + 7) % MIXED_INPUTS])
+                .unwrap();
+        }
+    }
+    let output = builder.and(&inputs[0], &inputs[1]).unwrap();
+    for (row, bit) in [&inputs[0], &inputs[1], &output].into_iter().enumerate() {
+        builder.bind((0, row), std::slice::from_ref(bit)).unwrap();
+    }
+    builder.build()
+}
+
+/// The prover splits its loops over the threads of the pool. Each split
+/// must give the bytes of one thread, in the clear profile, in the masked
+/// profiles, and with separated binary columns. The masked provers take
+/// fixed random seeds.
+#[test]
+fn proof_bytes_do_not_depend_on_the_thread_count() {
+    let inputs = mixed_inputs();
+    let cells = Cells([inputs[0], inputs[1], inputs[0] & inputs[1]]);
+    let public = [Fp::from(u64::from(inputs[0] & inputs[1]))];
+    let profile = |ladder, row_log| OpeningProfile {
+        ladder,
+        row_log,
+        recursive_k: 3,
+        query_grinding: 8,
+        final_log: 0,
+    };
+    let in_pool = |threads: usize, prove: &(dyn Fn() -> Vec<u8> + Sync)| {
+        maybe_rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| with_fixed_seeds([7; 32], prove))
+    };
+    for ladder in [
+        "beep:6-8",
+        "beep-mask-gkr:6-8",
+        "beep-mask-pallas-compact:6-8",
+    ] {
+        let key = Key::from_circuit_with_binary(
+            4,
+            &Cells::default(),
+            b"test thread count",
+            None,
+            mixed_circuit(),
+            profile(ladder, None),
+        )
+        .unwrap();
+        let prove = || {
+            key.prove_circuit_with_binary(&cells, &[&public], &inputs)
+                .unwrap()
+                .to_bytes()
+        };
+        let bytes = in_pool(1, &prove);
+        let proof = Proof::from_bytes(&key, &bytes).unwrap();
+        assert!(key.verify(&[&public], &proof), "{ladder}");
+        for threads in [2, 4, 7] {
+            assert!(
+                in_pool(threads, &prove) == bytes,
+                "{ladder}, {threads} threads"
+            );
+        }
+    }
+    let key = Fp64Key::from_circuit_with_separated_binary(
+        4,
+        &Cells::default(),
+        b"test thread count",
+        None,
+        mixed_circuit(),
+        profile("beep-mask-pallas-compact:6-8~14-10", Some(16)),
+    )
+    .unwrap();
+    let prove = || {
+        key.prove_circuit_with_binary(&cells, &[&public], &inputs)
+            .unwrap()
+            .to_bytes()
+    };
+    let bytes = in_pool(1, &prove);
+    let proof = Fp64Proof::from_bytes(&key, &bytes).unwrap();
+    assert!(key.verify(&[&public], &proof));
+    for threads in [2, 4, 7] {
+        assert!(
+            in_pool(threads, &prove) == bytes,
+            "separated, {threads} threads"
+        );
+    }
 }

@@ -63,7 +63,7 @@ tracing.workspace = true
 blake2b_simd.workspace = true
 blake3 = { workspace = true, optional = true }
 maybe-rayon.workspace = true
-smallvec.workspace = true
+smallvec = { workspace = true, optional = true }
 
 # Developer tooling dependencies
 plotters = { workspace = true, optional = true }
@@ -109,7 +109,7 @@ unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
-unstable-hinoki = ["dep:blake3", "dep:rand"]
+unstable-hinoki = ["dep:blake3", "dep:rand", "dep:smallvec"]
 # EXPERIMENT (verifier prep): operation counters of the BitZ verifier.
 unstable-bitz-counters = ["unstable-hinoki"]
 # EXPERIMENT (prover memory): the heap probe of `bitz/memprobe.rs`.
