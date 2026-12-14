@@ -355,7 +355,7 @@ fn separated_fp64_sizes_only_the_actual_bridge() {
             profile,
         )
     };
-    // Sizing all columns as Pallas folds rejected even the first of these.
+    // Sizing every column for the arithmetic opening rejected even the first of these.
     for bits in [1_710_337, 1_725_824] {
         let key = compile(bits).unwrap();
         assert_eq!(key.opening_columns(), (1, 32));

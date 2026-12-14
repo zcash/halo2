@@ -5,7 +5,7 @@ use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::{
     hinoki::{
-        circuit::relation::{Relation, Value},
+        circuit::relation::Relation,
         pcs::{BinaryMasks, Policy, Shape},
         BinaryCircuit, InstanceShape,
     },
@@ -182,34 +182,6 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
     for &(equation, cell) in &relation.public {
         number(&mut h, equation);
         h.update(&cell.to_le_bytes());
-    }
-    if !relation.lookups.is_empty() {
-        h.update(b"Pallas indexed LogUp v1");
-        number(&mut h, relation.lookups.len());
-        for lookup in &relation.lookups {
-            let columns = lookup.kind.columns();
-            if columns == 4 {
-                h.update(b"tagged lookup");
-            }
-            number(&mut h, lookup.table.len());
-            for row in &lookup.table {
-                for value in &row[..columns] {
-                    h.update(value.to_repr().as_ref());
-                }
-            }
-            number(&mut h, lookup.inputs.len());
-            for row in &lookup.inputs {
-                for value in &row[..columns] {
-                    match value {
-                        Value::Constant(value) => h.update(&[0]).update(&value.to_repr()),
-                        Value::Var(slot) => h.update(&[1]).update(&slot.to_le_bytes()),
-                    };
-                }
-            }
-            for &slot in &lookup.counts {
-                h.update(&slot.to_le_bytes());
-            }
-        }
     }
     if let Some(instance_shape) = &relation.instance_shape {
         instance_shape.bind(&mut h);
