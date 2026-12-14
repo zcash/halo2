@@ -1218,6 +1218,205 @@ mod tests {
             .collect()
     }
 
+    fn packed_satisfied(relation: &Relation, packed: &Packed, instance: &[&[Fp]]) -> bool {
+        let values = relation
+            .slots
+            .iter()
+            .map(|slot| slot.read(packed))
+            .collect::<Vec<_>>();
+        satisfied(relation, &values, instance)
+    }
+
+    // Search the small fixtures directly. In particular, the honest witness
+    // generator refuses missing lookup rows before it sets the selectors.
+    fn admits_row<const N: usize>(relation: &Relation, row: [u64; N]) -> bool {
+        let column = row.map(Fp::from);
+        let instance = [&column[..]];
+        assert!(relation.accepts_instance(&instance));
+        assert!(relation.bits <= 8, "expected at most one byte of witness");
+        (0..1 << relation.bits)
+            .any(|word| packed_satisfied(relation, &Packed { words: vec![word] }, &instance))
+    }
+
+    #[test]
+    fn elimination_preserves_offsets_and_products() {
+        use crate::plonk::Expression;
+
+        for offset in [false, true] {
+            let mut cs = ConstraintSystem::default();
+            let a = cs.advice_column();
+            let public = cs.instance_column();
+            let q = cs.selector();
+            cs.create_gate("private intermediate", |meta| {
+                let q = meta.query_selector(q);
+                let a = meta.query_advice(a, Rotation::cur());
+                let x = meta.query_instance(public, Rotation::cur());
+                let y = meta.query_instance(public, Rotation::next());
+                let gates = if offset {
+                    [
+                        a.clone() - x - Expression::Constant(Fp::ONE),
+                        a.clone() * a - y,
+                    ]
+                } else {
+                    [a.clone() - x.clone() * x, a - y]
+                };
+                gates.map(|gate| q.clone() * gate)
+            });
+            let mut assembly = Assembly::new(4, &cs).unwrap();
+            assembly.enable_selector(|| "first", &q, 0).unwrap();
+            let data = assembly.finish(cs);
+            for eliminate in [false, true] {
+                let relation =
+                    Relation::compile_with_binary(&data, None, BinaryCircuit::default(), eliminate)
+                        .unwrap();
+                let accepts = |a: u64, y: u64| {
+                    let column = [Fp::from(2), Fp::from(y)];
+                    let instance = [&column[..]];
+                    let (packed, _, _) = relation
+                        .witness_from_advice(&instance, &[], |_| Fp::from(a))
+                        .unwrap();
+                    packed_satisfied(&relation, &packed, &instance)
+                };
+                if offset {
+                    // At x = 2, dropping the offset allows a = 2 instead of 3.
+                    assert!(accepts(3, 9));
+                    assert!(!accepts(2, 4));
+                } else {
+                    // Keeping just the affine prefix of a - x*x gives a = 0.
+                    assert!(accepts(4, 4));
+                    assert!(!accepts(0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_roots_need_not_fill_the_packed_range() {
+        use crate::plonk::Expression;
+
+        // Both root sets fit in two bits. The second also exercises the
+        // Boolean affine check on a - 2, whose constant must be preserved.
+        for lo in [0u64, 2] {
+            let mut cs = ConstraintSystem::default();
+            let a = cs.advice_column();
+            let public = cs.instance_column();
+            let q = cs.selector();
+            cs.create_gate("two roots", |meta| {
+                let q = meta.query_selector(q);
+                let a = meta.query_advice(a, Rotation::cur());
+                let x = meta.query_instance(public, Rotation::cur());
+                let f = a.clone() - Expression::Constant(Fp::from(lo));
+                [
+                    q.clone() * (a.clone() - x),
+                    q * f * (Expression::Constant(Fp::from(3)) - a),
+                ]
+            });
+            let mut assembly = Assembly::new(4, &cs).unwrap();
+            assembly.enable_selector(|| "first", &q, 0).unwrap();
+            let data = assembly.finish(cs);
+            let relation =
+                Relation::compile_with_binary(&data, None, BinaryCircuit::default(), true).unwrap();
+            for x in 0..4 {
+                assert_eq!(
+                    admits_row(&relation, [x]),
+                    x == lo || x == 3,
+                    "lo = {lo}, x = {x}"
+                );
+            }
+        }
+    }
+
+    fn public_lookup<const N: usize>(rows: &[[u64; N]]) -> Relation {
+        use crate::plonk::TableCell;
+
+        let mut cs = ConstraintSystem::default();
+        let public = cs.instance_column();
+        let q = cs.complex_selector();
+        let columns: [_; N] = std::array::from_fn(|_| cs.lookup_table_column());
+        cs.lookup(|meta| {
+            columns
+                .iter()
+                .enumerate()
+                .map(|(i, &column)| {
+                    let input = meta.query_instance(public, Rotation(i as i32));
+                    (meta.query_selector(q) * input, column)
+                })
+                .collect()
+        });
+        let mut assembly = Assembly::new(9, &cs).unwrap();
+        assembly.enable_selector(|| "first", &q, 0).unwrap();
+        for (row, values) in rows.iter().enumerate() {
+            for (&column, &value) in columns.iter().zip(values) {
+                assembly
+                    .assign_table_cell(
+                        &|| "table".to_owned(),
+                        TableCell { column, row },
+                        &mut || crate::circuit::Value::known(Fp::from(value).into()),
+                    )
+                    .unwrap();
+            }
+        }
+        Relation::compile(&assembly.finish(cs), None).unwrap()
+    }
+
+    #[test]
+    fn public_lookup_preserves_the_actual_table() {
+        for table in [[[0], [1]], [[0], [3]]] {
+            let relation = public_lookup(&table);
+            for x in 0..4 {
+                assert_eq!(
+                    admits_row(&relation, [x]),
+                    table.contains(&[x]),
+                    "table {table:?}, x = {x}"
+                );
+            }
+        }
+
+        // Four columns alone do not make an XOR table. Selecting both
+        // nonzero rows would give [1, 1, 1, 1], which is absent.
+        let table = [[0; 4], [1, 0, 0, 1], [0, 1, 1, 0]];
+        let relation = public_lookup(&table);
+        for bits in 0..16u64 {
+            let row = std::array::from_fn(|i| (bits >> i) & 1);
+            assert_eq!(
+                admits_row(&relation, row),
+                table.contains(&row),
+                "row {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xor_lookup_checks_all_result_bits_and_the_high_bit() {
+        let table = (0..256)
+            .map(|i| {
+                let (x, y) = (i >> 4, i & 15);
+                [x, y, x ^ y, (x ^ y) >> 3]
+            })
+            .collect::<Vec<_>>();
+        let relation = public_lookup(&table);
+        for [x, y, z, high] in table {
+            // Include coordinated changes to the result and its high bit.
+            for result in 0..16 {
+                for flag in 0..2 {
+                    let row = [x, y, result, flag];
+                    let column = row.map(Fp::from);
+                    let instance = [&column[..]];
+                    // Every claim fits the slots. Require the equations to
+                    // reject wrong claims, even if witness generation changes.
+                    let (packed, _, _) = relation
+                        .witness_from_advice(&instance, &[], |_| unreachable!())
+                        .unwrap();
+                    assert_eq!(
+                        packed_satisfied(&relation, &packed, &instance),
+                        result == z && flag == high,
+                        "row {row:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn split_index_enforces_both_coordinates_and_the_disabled_row() {
         let mut cs = ConstraintSystem::default();
@@ -1353,6 +1552,40 @@ mod tests {
     }
 
     #[test]
+    fn inverted_word_operand_is_subtracted() {
+        use crate::plonk::hinoki::BinaryWire;
+
+        let mut builder = BinaryCircuit::builder();
+        let x = builder.input().unwrap();
+        let mut word: [_; 32] = std::array::from_fn(|_| BinaryWire::constant(false));
+        word[0] = x.xor(&BinaryWire::constant(true)).unwrap();
+        let one = std::array::from_fn(|i| BinaryWire::constant(i == 0));
+        builder.add_words(&[&word, &one]).unwrap();
+        let relation =
+            Relation::compile_with_binary(&binary_data(false), None, builder.build(), false)
+                .unwrap();
+        let output = WordShape {
+            bit: relation.binary_start + relation.binary.additions[0].output as usize,
+            width: 32,
+        };
+        // (1 - x) + 1 is 1 at x = 1. Losing the minus sign permits 3.
+        for (bit, expected) in [(false, 2), (true, 1)] {
+            let (mut packed, _, _) = relation
+                .witness_from_advice(&[], &[bit], |_| unreachable!())
+                .unwrap();
+            assert_eq!(packed.read(output), expected);
+            for sum in 0..4 {
+                packed.write(output, sum).unwrap();
+                assert_eq!(
+                    packed_satisfied(&relation, &packed, &[]),
+                    sum == expected,
+                    "x = {bit}, sum = {sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn whole_word_overflow_is_checked() {
         const WORD_BITS: usize = u64::BITS as usize;
         let mut builder = BinaryCircuit::builder();
@@ -1406,12 +1639,7 @@ mod tests {
                     1,
                 )
                 .unwrap();
-            let values: Vec<_> = relation
-                .slots
-                .iter()
-                .map(|slot| slot.read(&packed))
-                .collect();
-            assert!(!satisfied(&relation, &values, &[]));
+            assert!(!packed_satisfied(&relation, &packed, &[]));
         }
     }
 
