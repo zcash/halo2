@@ -231,6 +231,50 @@ impl Circuit<Fp> for PublicRangeCircuit {
     }
 }
 
+/// Compiles to no product constraint. The gate is either linear in the advice
+/// or a product that no row enables.
+struct NoProductCircuit<const LINEAR: bool>(Fp);
+
+impl<const LINEAR: bool> Circuit<Fp> for NoProductCircuit<LINEAR> {
+    type Config = (Column<Advice>, Selector);
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn without_witnesses(&self) -> Self {
+        Self(Fp::ZERO)
+    }
+
+    fn configure(cs: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let advice = cs.advice_column();
+        let selector = cs.selector();
+        cs.create_gate("difference or product", |meta| {
+            let q = meta.query_selector(selector);
+            let a = meta.query_advice(advice, Rotation::cur());
+            let b = meta.query_advice(advice, Rotation::next());
+            let one = Expression::Constant(Fp::ONE);
+            [q * if LINEAR { a - b - one } else { a * b - one }]
+        });
+        (advice, selector)
+    }
+
+    fn synthesize(
+        &self,
+        (advice, selector): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        layouter.assign_region(
+            || "difference or product",
+            |mut region| {
+                if LINEAR {
+                    selector.enable(&mut region, 0)?;
+                }
+                region.assign_advice(|| "a", advice, 0, || CircuitValue::known(self.0))?;
+                region.assign_advice(|| "b", advice, 1, || CircuitValue::known(Fp::ONE))?;
+                Ok(())
+            },
+        )
+    }
+}
+
 #[test]
 fn circuit_layout_reports_assigned_advice_locations() {
     let circuit = StaticCircuit;
@@ -313,6 +357,36 @@ fn direct_circuit_proof_round_trip_and_invalid_input() {
     let mut extra = decoded.to_bytes();
     extra.push(0);
     assert!(HinokiProof::from_bytes(&key, &extra).is_none());
+}
+
+#[test]
+fn circuits_without_product_constraints_prove_and_verify() {
+    let profile = OpeningProfile {
+        ladder: "beep-mask-pallas-compact:6-8",
+        row_log: Some(16),
+        recursive_k: 3,
+        query_grinding: 0,
+        final_log: 0,
+    };
+    // A product gate that no row enables leaves no witness at all.
+    let circuit = NoProductCircuit::<false>(Fp::from(5));
+    let key = keygen(&circuit, b"no products", None, profile).unwrap();
+    assert!(key.relation.products.is_empty());
+    assert_eq!(key.relation.bits, 0);
+    let proof = key.prove_circuit_with_binary(&circuit, &[], &[]).unwrap();
+    assert!(key.verify(&[], &proof));
+
+    // A linear gate keeps its witness and still constrains it.
+    let circuit = NoProductCircuit::<true>(Fp::from(2));
+    let key = keygen(&circuit, b"no products", None, profile).unwrap();
+    assert!(key.relation.products.is_empty());
+    assert_ne!(key.relation.bits, 0);
+    let proof = key.prove_circuit_with_binary(&circuit, &[], &[]).unwrap();
+    assert!(key.verify(&[], &proof));
+    let unsatisfied = NoProductCircuit::<true>(Fp::from(3));
+    assert!(key
+        .prove_circuit_with_binary(&unsatisfied, &[], &[])
+        .is_err());
 }
 
 #[test]
