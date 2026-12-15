@@ -109,6 +109,8 @@ impl<F: Field> Assignment<F> for Graph {
         _: Column<Advice>,
         _: usize,
         _: V,
+        _: crate::circuit::Cell,
+        _: Option<crate::circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,

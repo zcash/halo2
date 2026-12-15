@@ -6,6 +6,51 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
+  requires a local cell at a negative offset. This is a region error even if
+  both synthesis passes agree. Exhaustive matches must handle the new variant.
+- `MockProver::run` also synthesizes the circuit directly with and without its
+  witnesses to collect requested region shapes before placement. `verify`
+  reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
+  the region count, assignments, selector enables, or gate reads differ.
+  Reads are derived before selector compression, using signed offsets and
+  treating an ungated constraint as active on each region row. A product with
+  a known zero fixed coefficient does not require the other factor's cells.
+  The checker uses final fixed values (including zero-filled entries), not
+  advice values, and retains reads when their coefficient is unknown.
+  Names, witness values, and assignment order within a region are not compared.
+  Exhaustive matches on `VerifyFailure` must handle the new variant.
+- `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
+  each lookup table column used by a lookup but never assigned. An explicitly
+  loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
+  handle the new variant.
+
+### Changed
+- When a gate reads blinded advice, `MockProver` reports `ConstraintPoisoned`
+  unless the poisoned term is masked independently of advice and instance
+  values. A witness or public input that happens to be zero no longer hides it.
+- `MockProver::verify` checks gate advice reads against assignments by the
+  region using the gate. An adjacent region's write or an implicit zero does
+  not count; a term disabled by a known zero fixed coefficient or selector
+  does not require its advice inputs to be assigned.
+- **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
+  destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
+  column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes
+  `copied_from: Option<Cell>`. Implementations and forwarding wrappers must pass
+  this metadata unchanged; ordinary, constant, and instance assignments use
+  `None`. The gadget-facing `Region` and `AssignedCell` APIs are unchanged, and
+  copy constraints must still be applied separately.
+- `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
+  once per advice or fixed cell written repeatedly within one region, including
+  lookup-table regions and writes of the same value. An explicit
+  `AssignedCell::copy_advice` onto its own cell within the owning region is
+  exempt only when the value is unchanged; the original write is retained.
+  This is a development check only; proof generation and verification are
+  unchanged.
+  It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
+  regions write the same physical cell, even if their values agree.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
 
 ## [0.4.2] - 2026-11-26
 ### Added
