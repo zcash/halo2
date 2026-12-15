@@ -14,7 +14,7 @@ use super::{
     primitives::{Absorbing, Domain, Mds, Spec, Squeezing, State},
     PaddedWord, PoseidonInstructions, PoseidonSpongeInstructions,
 };
-use crate::utilities::Var;
+use crate::utilities::{Gadget, Var};
 
 /// Configuration for a [`Pow5Chip`].
 #[derive(Clone, Debug)]
@@ -232,6 +232,7 @@ impl<F: Field, S: Spec<F, WIDTH, RATE>, const WIDTH: usize, const RATE: usize>
     ) -> Result<State<Self::Word, WIDTH>, Error> {
         let config = self.config();
 
+        let mut layouter = layouter.namespace(|| Gadget::new("poseidon.pow5.permute"));
         layouter.assign_region(
             || "permute state",
             |mut region| {

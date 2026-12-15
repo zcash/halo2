@@ -23,7 +23,7 @@ use crate::{
         },
         utilities::{
             cond_swap::{CondSwapChip, CondSwapConfig, CondSwapInstructions},
-            UtilitiesInstructions,
+            Gadget, UtilitiesInstructions,
         },
     },
 };
@@ -237,6 +237,7 @@ where
         right: Self::Var,
     ) -> Result<Self::Var, Error> {
         let config = self.config().clone();
+        let mut layouter = layouter.namespace(|| Gadget::new("sinsemilla.merkle.hash_layer"));
 
         // We need to hash `l || left || right`, where `l` is a 10-bit value.
         // We allow `left` and `right` to be non-canonical 255-bit encodings.
