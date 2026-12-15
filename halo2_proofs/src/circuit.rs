@@ -124,19 +124,16 @@ impl Cell {
     }
 
     /// The region this cell belongs to.
-    #[cfg(test)]
     pub(crate) fn region_index(&self) -> RegionIndex {
         self.region_index
     }
 
     /// The cell's offset within its region.
-    #[cfg(test)]
     pub(crate) fn row_offset(&self) -> usize {
         self.row_offset
     }
 
     /// The column this cell lives in.
-    #[cfg(test)]
     pub(crate) fn column(&self) -> Column<Any> {
         self.column
     }
