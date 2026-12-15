@@ -8,6 +8,7 @@
 | `Halo2/Proofs/Prelude.lean` | The definitions every transcription is stated with, such as `Region`, `All`, and `IsBool`. It is the one module a transcription imports, and it imports nothing. |
 | `Halo2/Proofs/Axioms.lean` | The command `assert_axioms`, which fails unless each theorem it names depends on no axiom but Lean's three and the one behind the order of the group. |
 | `Halo2/Proofs/Reading.lean` | The tactic `each_field`, which reads a run of fields of a transcription whose names differ in one number. |
+| `Halo2/Proofs/Assigning.lean` | What a proof that a transcription is satisfiable builds a region with: `Region.ofColumns`, `Column.rows`, `Column.cells`, `piecesColumn`, and the tactic `for_fields`, which proves a run of fields of a shape whose names differ in one number. |
 | `Halo2/Gadgets/<Gadget>/` | For each gadget of `halo2_gadgets`, what each of its instructions establishes, and that its honest cells satisfy its gates. |
 | `Halo2/Gadgets/Pasta/` | The Pallas fields and curve, which are those of [CompElliptic](https://github.com/daira/CompElliptic). |
 | `Halo2/CI/<Fixture>/` | The integration tests of the library, one directory per test circuit of `halo2_gadgets`. `Transcription.lean` is the transcription of the circuit (the fixture), and the other modules prove that the fixture satisfies the gadgets' contracts. Nothing outside `Halo2/CI` imports them. |
@@ -343,6 +344,57 @@ rows where none of its selectors is enabled.
 
 State each lemma at the most local type that suffices, a shape and then a component
 or a namespace, so that it applies to every region or call of that type.
+
+## Proving that a transcription is satisfiable
+
+The converse of a check: for every honest input, there are cells that satisfy
+`Circuit c instances` and hold the outputs. The proof has three layers.
+
+1. The gadget. For each instruction the circuit calls, `complete` of the library
+   gives cell values that satisfy its `Gates` (its `Constraints`, where there is no
+   `Gates`), with the outputs as values of the specification. Where the instruction
+   has an `assignment`, `assignment_gates` or `assignment_constraints` states the
+   same of those named cells.
+2. The region. Import `Halo2.Proofs.Assigning`, define the region of each shape from
+   its columns with `Region.ofColumns`, and prove the shape from the gadget's
+   constraints. `Column.rows f` is the column that holds `f i` at the offset `i`,
+   `Column.cells [a, b, c]` the column that holds those cells from offset zero, and
+   `piecesColumn head s n mid tail` the column that holds a run of `n` rows from the
+   offset `s` between two lists of cells. A
+   cell of such a region at a literal column and offset is its value by definition:
+
+   ```lean
+   def rangeCheckRegion (zs : ℕ → Fp) : Region Fp := Region.ofColumns [Column.rows zs] []
+
+   theorem rangeCheckRegion_shape {element : Fp} {f : ℕ → Fp}
+       (h : LookupRangeCheck.RangeCheck.Constraints 10 6 false Table.«table_idx» element f) :
+       Shape.«Witness element #1» (rangeCheckRegion f) := by
+     constructor
+     for_fields k < 6, "lookup0 @ " 0 "" => exact Lookup.lookup0.of_running (h.word k (by decide))
+   ```
+
+   The library has the steps from a gadget's constraints to the form of a gate that
+   do not depend on the circuit: `isBool_of_mul` (`Utilities/Lemmas.lean`) for a
+   Boolean check, `MulFixed.check_of_interp` (`Ecc/MulFixed/Assignment.lean`) for the
+   `x`-coordinate of a window, and `AddWitness` (`Ecc/Add.lean`) with
+   `AddWitness.holds_of_completeAdd` and `Mul.mulAdds_exists` for the cells beside a
+   complete addition.
+
+3. The tree. Build `Circuit.Cells` from the regions, in the order of the structure,
+   and prove `Circuit c instances` from the shapes, the equalities between regions,
+   and the field `«lookup<i> disabled»` of each lookup argument. State the theorem
+   with the hypotheses of the gadgets' `complete` on the inputs, and conclude the
+   cells that hold the inputs and the outputs.
+
+### A run of fields: `for_fields`
+
+After `constructor` on a goal that is a shape, each field is a goal named after it.
+`for_fields k < n, "<before>" lo "<after>" => tac` closes the `n` goals
+`«<before><lo + k><after>»`, running `tac` in each with the numeral `k` in the place
+of the identifier `k`, so that one instance of a statement about every row proves
+each. `lo by s` counts in steps of `s`, as for `each_field`. A name that no goal has
+is an error, and so is a goal that `tac` does not close. Fields that are no such run
+are proved one by one (`case «z_6» => …`).
 
 ## How a gadget is stated
 
