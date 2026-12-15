@@ -11,7 +11,7 @@
 | `Halo2/Proofs/Assigning.lean` | What a proof that a transcription is satisfiable builds a region with: `Region.ofColumns`, `Column.rows`, `Column.cells`, `piecesColumn`, and the tactic `for_fields`, which proves a run of fields of a shape whose names differ in one number. |
 | `Halo2/Gadgets/<Gadget>/` | For each gadget of `halo2_gadgets`, what each of its instructions establishes, and that its honest cells satisfy its gates. |
 | `Halo2/Gadgets/Pasta/` | The Pallas fields and curve, which are those of [CompElliptic](https://github.com/daira/CompElliptic). |
-| `Halo2/CI/<Fixture>/` | The integration tests of the library, one directory per test circuit of `halo2_gadgets`. `Transcription.lean` is the transcription of the circuit (the fixture), and the other modules prove that the fixture satisfies the gadgets' contracts. Nothing outside `Halo2/CI` imports them. |
+| `Halo2/CI/<Fixture>/` | The integration tests of the library, one directory per test circuit of `halo2_gadgets`. `Transcription.lean` is the transcription of the circuit (the fixture), the other modules prove that the fixture satisfies the gadgets' contracts, and `Complete.lean`, where there is one, that the fixture is satisfiable. Nothing outside `Halo2/CI` imports them. |
 | `scripts/ci/` | The scripts that generate some of the modules under `Halo2/CI`. |
 
 ## Building
@@ -348,7 +348,16 @@ or a namespace, so that it applies to every region or call of that type.
 ## Proving that a transcription is satisfiable
 
 The converse of a check: for every honest input, there are cells that satisfy
-`Circuit c instances` and hold the outputs. The proof has three layers.
+`Circuit c instances` and hold the outputs. The proof has three layers, as in
+`Halo2/CI/LookupRangeCheck/Complete.lean` and `Halo2/CI/PoseidonHash/Complete.lean`,
+which are the examples to copy. `Halo2/CI/MerkleChip/Complete.lean` and
+`Halo2/CI/SinsemillaChip/Complete.lean` are the same for circuits of several
+instructions: the regions are in `Regions.lean` beside each, and the modules that
+spell the rows of a `hash_to_point` shape, or one variant of a component for each
+level of a path, are generated (see "The generated modules and their scripts").
+`Halo2/CI/EccChip/Complete.lean` has a module for each namespace of the circuit in
+`Halo2/CI/EccChip/Complete/`, and proves its shapes of several hundred fields with
+`for_fields`, without a generated module.
 
 1. The gadget. For each instruction the circuit calls, `complete` of the library
    gives cell values that satisfy its `Gates` (its `Constraints`, where there is no
@@ -540,12 +549,12 @@ the library makes and the Orchard circuit does. In `Ecc/Mul/Complete.lean`,
 
 Every instruction of the table has `sound` and `complete`.
 
-| Gadget | Instructions | Checked against |
-| --- | --- | --- |
-| `Ecc` | `WitnessPoint`, `WitnessPointNonId`, `Add`, `AddIncomplete`, `ConstrainEqual`, `Mul`, `MulFixed.FullWidth`, `MulFixed.BaseFieldElem`, `MulFixed.Short` | `EccChip` |
-| `Sinsemilla` | `HashToPoint`, `Commit`, `Merkle.HashLayer`, `Merkle.CalculateRoot` | `SinsemillaChip`, `MerkleChip` |
-| `Poseidon` | `Permute`, `Hash` of two elements (P128Pow5T3) | `PoseidonHash` |
-| `Utilities` | `LookupRangeCheck.RangeCheck`, `LookupRangeCheck.ShortRangeCheck`, `RunningSum.Decompose`, `CondSwap.Swap`, `CondSwap.Mux` | `LookupRangeCheck`, `EccChip`, `MerkleChip` |
+| Gadget | Instructions | `sound` checked against | Fixture proved satisfiable |
+| --- | --- | --- | --- |
+| `Ecc` | `WitnessPoint`, `WitnessPointNonId`, `Add`, `AddIncomplete`, `ConstrainEqual`, `Mul`, `MulFixed.FullWidth`, `MulFixed.BaseFieldElem`, `MulFixed.Short` | `EccChip` | `EccChip`, which calls every instruction, and `SinsemillaChip`, which calls `WitnessPointNonId`, `ConstrainEqual`, `Add`, and `MulFixed.FullWidth` |
+| `Sinsemilla` | `HashToPoint`, `Commit`, `Merkle.HashLayer`, `Merkle.CalculateRoot` | `SinsemillaChip`, `MerkleChip` | `SinsemillaChip`, `MerkleChip` |
+| `Poseidon` | `Permute`, `Hash` of two elements (P128Pow5T3) | `PoseidonHash` | `PoseidonHash` |
+| `Utilities` | `LookupRangeCheck.RangeCheck`, `LookupRangeCheck.ShortRangeCheck`, `RunningSum.Decompose`, `CondSwap.Swap`, `CondSwap.Mux` | `LookupRangeCheck`, `EccChip`, `MerkleChip` | `LookupRangeCheck`, and `MerkleChip`, which calls `CondSwap.Swap` and `LookupRangeCheck.ShortRangeCheck` |
 
 Not covered: `mul_sign`, `hash_to_point_with_private_init`, the `4_5B` lookup
 variant, and Poseidon hashes of other lengths. `CondSwap.Mux` has no check, since
@@ -626,14 +635,18 @@ With `POSEIDON_GENERATE_LEAN_CONSTANTS` set to any value, the test writes
 Most checks are written by hand. A module is generated where it spells what only
 the fixture knows: the numbers of a window table, the columns of a chip and the
 numbered names of the cells of a shape, and one theorem for each level of a Merkle
-path, each of which is a component variant of its own.
+path, each of which is a component variant of its own. A proof that a fixture is
+satisfiable has a generated module for the same things, in the other direction.
 
 | Script | Writes | Holds |
 | --- | --- | --- |
 | `scripts/ci/mulfixed_gen_tables.py` | `Halo2/CI/EccChip/MulFixedTables.lean` | The window tables that the shapes of the three fixed-base multiplications fix, as lists of numbers. |
+| `scripts/ci/mulfixed_gen_tables.py` | `Halo2/CI/SinsemillaChip/MulFixedTable.lean` | The window table that the shape of the fixed-base multiplication of the commitment fixes. |
 | `scripts/ci/sinsemilla_gen.py` | `Halo2/CI/SinsemillaChip/HashRows.lean` and `Halo2/CI/SinsemillaChip/CommitHashRows.lean` | For one `hash_to_point` shape each: the columns of its chip (`chip`), the gate, the lookup, and the `q_s2` cell of every row (`gates`, `q_s2`), and `constraints` and `contract`, by `Columns.constraints` and `Columns.contract` of the library. |
 | `scripts/ci/sinsemilla_gen.py` | `Halo2/CI/MerkleChip/HashToPointRows.lean` | The same for the `hash_to_point` shapes of the two chips of the fixture, in the namespaces `Chip1` and `Chip2`. |
+| `scripts/ci/sinsemilla_gen.py` | `Halo2/CI/SinsemillaChip/HashRegion.lean`, `Halo2/CI/SinsemillaChip/CommitHashRegion.lean`, and `Halo2/CI/MerkleChip/HashToPointRegion.lean` | The converse, for the shapes of the module of rows of each: `region`, a region with given cells in the columns of the chip, and `region_shape`, that it has the shape when its columns satisfy `HashToPoint.Gates` of the library. |
 | `scripts/ci/merkle_gen.py` | `Halo2/CI/MerkleChip/Levels.lean` | `layer_<k>`, the contract of the `hash_layer` of each level of the path, and `levels`, `level`, and `level_next`, which state the path as a list of its levels. |
+| `scripts/ci/merkle_gen.py` | `Halo2/CI/MerkleChip/LevelRegions.lean` | The converse: `layerCells_<k>` and `layerCells_<k>_constraints`, the cells of the `hash_layer` of each level and the `Constraints` of its variant from `Merkle.HashLayer.Gates` of the library, and `pathCells` and `pathCells_constraints`, the same of the component of the path. |
 | `scripts/ci/regenerate.py` | Everything above, by running each generator. | |
 | `scripts/ci/common.py` | Nothing: the readers of a transcription that the generators share. It is not run on its own. | |
 
