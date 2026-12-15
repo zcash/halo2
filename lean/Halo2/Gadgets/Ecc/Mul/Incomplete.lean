@@ -30,8 +30,10 @@ row agree with the next, so that the cells of the first row determine the base o
 the run: `Incomplete.Constraints.base`, in `Mul/Sound/Incomplete.lean`. Nothing in
 the gates relates those cells to the base that the rest of the multiplication reads.
 
-That a run reads its bits into the accumulator (`Incomplete.sound`) is in
-`Mul/Sound/Incomplete.lean`.
+This module holds what both directions use. That a run reads its bits into the
+accumulator (`Incomplete.sound`) is in `Mul/Sound/Incomplete.lean`, and that the
+rows that the chip assigns satisfy a run (`Incomplete.complete`) in
+`Mul/Assignment.lean`.
 -/
 
 @[expose] public section

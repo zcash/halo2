@@ -3,6 +3,7 @@ module
 public import Halo2.Gadgets.Poseidon.Pow5.Gates
 public import Halo2.Gadgets.Poseidon.Pow5.Rounds
 public import Halo2.Gadgets.Poseidon.Pow5.Sound
+public import Halo2.Gadgets.Poseidon.Pow5.Assignment
 
 /-!
 # The Pow5 chip computes the Poseidon permutation and hash
@@ -21,11 +22,14 @@ of width 3 and rate 2:
   gate, `permute` permutes the result, and `get_output` reads word 0.
 
 Each instruction has a `Contract` over its input and output cells, `Constraints`
-over the values of the chip's columns by row, and a proof that the constraints imply
-the contract (`sound`). The gates `Pow5.FullRound` and `Pow5.PartialRounds` are in
-`Pow5/Gates.lean`, and the rounds of the permutation (`rounds`) in
-`Pow5/Rounds.lean`. The lemmas of the proofs of `sound`, which compose the
-permutation round by round, are in `Pow5/Sound.lean`.
+over the values of the chip's columns by row, a proof that the constraints imply the
+contract (`sound`), and a proof that for every input there are cells that satisfy
+the constraints and hold the output (`complete`). `Constraints` is what the gates
+state, so there is no separate `Gates`. The gates `Pow5.FullRound` and
+`Pow5.PartialRounds` are in `Pow5/Gates.lean`, and the rounds of the permutation
+(`rounds`) in `Pow5/Rounds.lean`. The lemmas of the proofs of `sound`, which compose
+the permutation round by round, are in `Pow5/Sound.lean`, and the rows that the
+permutation assigns (`Permute.assignment_constraints`) in `Pow5/Assignment.lean`.
 -/
 
 @[expose] public section
@@ -82,6 +86,32 @@ theorem sound {state0 state1 state2 partialSbox rcA0 rcA1 rcA2 rcB0 rcB1 rcB2 : 
   (state_last h.first_full h.first_full_rc h.partial_rounds h.partial_rounds_rc_a
     h.partial_rounds_rc_b h.last_full h.last_full_rc 4 (le_refl 4)).trans
     (permute_eq_rounds _).symm
+
+/-- The rows that `Pow5Chip::permute` assigns for an initial state `s` satisfy the
+constraints of a "permute state" region: the states `rowState s`, the S-box outputs
+`rowSbox s`, and the round constants `rowRc` and `rowRcB` of
+`Pow5/Assignment.lean`. -/
+theorem assignment_constraints (s : State) :
+    Constraints (fun k => (rowState s k)[0]) (fun k => (rowState s k)[1])
+      (fun k => (rowState s k)[2]) (rowSbox s) (fun k => (rowRc k)[0]) (fun k => (rowRc k)[1])
+      (fun k => (rowRc k)[2]) (fun k => (rowRcB k)[0]) (fun k => (rowRcB k)[1])
+      (fun k => (rowRcB k)[2]) :=
+  ⟨row_first_full s, row_first_full_rc, row_partial_rounds s, row_partial_rounds_rc_a,
+    row_partial_rounds_rc_b, row_last_full s, row_last_full_rc⟩
+
+/-- For every initial state there are rows of a "permute state" region that satisfy
+its constraints, start at that state, and end at its permutation: those of
+`assignment_constraints`. There is no exceptional input. -/
+theorem complete {initial0 initial1 initial2 output0 output1 output2 : Fp}
+    (h : Contract initial0 initial1 initial2 output0 output1 output2) :
+    ∃ state0 state1 state2 partialSbox rcA0 rcA1 rcA2 rcB0 rcB1 rcB2 : ℕ → Fp,
+      Constraints state0 state1 state2 partialSbox rcA0 rcA1 rcA2 rcB0 rcB1 rcB2 ∧
+      (state0 0 = initial0 ∧ state1 0 = initial1 ∧ state2 0 = initial2) ∧
+      (state0 36 = output0 ∧ state1 36 = output1 ∧ state2 36 = output2) := by
+  let s : State := #v[initial0, initial1, initial2]
+  have e : rowState s 36 = #v[output0, output1, output2] := (rowState_last s).trans h.symm
+  exact ⟨_, _, _, _, _, _, _, _, _, _, assignment_constraints s,
+    ⟨rfl, rfl, rfl⟩, ⟨congrArg (·[0]) e, congrArg (·[1]) e, congrArg (·[2]) e⟩⟩
 
 end Permute
 
@@ -153,6 +183,27 @@ theorem sound {message0 message1 initial0 initial1 initial2 : Fp}
   rw [e0, e1, e2] at p
   rw [Contract, hash, ← p]
   rfl
+
+/-- For every message of two words there are cells of the three regions of a hash
+that satisfy its constraints and whose output cell holds the hash. There is no
+exceptional input. -/
+theorem complete {message0 message1 output : Fp} (h : Contract message0 message1 output) :
+    ∃ (initial0 initial1 initial2 : Fp)
+      (state0 state1 state2 partialSbox rcA0 rcA1 rcA2 rcB0 rcB1 rcB2 : ℕ → Fp),
+      Constraints message0 message1 initial0 initial1 initial2
+        state0 state1 state2 partialSbox rcA0 rcA1 rcA2 rcB0 rcB1 rcB2 ∧
+      state0 36 = output := by
+  let t : State := Poseidon.permute #v[message0, message1, ((2 ^ 65 : ℕ) : Fp)]
+  obtain ⟨state0, state1, state2, partialSbox, rcA0, rcA1, rcA2, rcB0, rcB1, rcB2, hc,
+      ⟨e0, e1, e2⟩, ⟨o0, -, -⟩⟩ :=
+    Permute.complete (initial0 := message0) (initial1 := message1)
+      (initial2 := ((2 ^ 65 : ℕ) : Fp)) (output0 := t[0]) (output1 := t[1]) (output2 := t[2])
+      (Pow5.vector3_eta t).symm
+  refine ⟨0, 0, ((2 ^ 65 : ℕ) : Fp), state0, state1, state2, partialSbox, rcA0, rcA1, rcA2,
+    rcB0, rcB1, rcB2, ⟨rfl, rfl, rfl, ⟨?_, ?_, ?_⟩, hc⟩, o0.trans h.symm⟩
+  · rw [e0, zero_add, sub_self]
+  · rw [e1, zero_add, sub_self]
+  · rw [e2, sub_self]
 
 end Hash
 

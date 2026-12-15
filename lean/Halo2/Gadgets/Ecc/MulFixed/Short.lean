@@ -4,6 +4,8 @@ public import Halo2.Gadgets.Utilities.Lemmas
 public import Halo2.Gadgets.Ecc.MulFixed.Common
 public import Halo2.Gadgets.Ecc.MulFixed.Sound
 public import Halo2.Gadgets.Ecc.MulFixed.Short.Sound
+public import Halo2.Gadgets.Ecc.MulFixed.Assignment
+import Mathlib.Tactic.Ring
 
 /-!
 # Fixed-base scalar multiplication by a short signed scalar
@@ -28,17 +30,21 @@ It differs from the full-width multiplication in four ways.
 or `-1`, and that the point is `[n] B` or `[-n] B` accordingly. `Constraints` are the
 gates "range check" and "Running sum coordinates check" on the 22 rows, "incomplete
 addition" on rows 1 to 20, "complete addition" for the last window, and "Short
-fixed-base mul gate". `sound` says that the constraints give the contract.
+fixed-base mul gate". `sound` says that the constraints give the contract, and
+`complete` that every magnitude, sign, and point of the contract have cells that
+satisfy the constraints.
 
 `WindowTable`, `Rows`, and `CompleteAdd`, which these statements use, are defined in
-`MulFixed/Defs.lean`, and the lemmas of the proof of `sound` are in
-`MulFixed/Sound.lean` and `Short/Sound.lean`.
+`MulFixed/Defs.lean`, the lemmas of the proof of `sound` are in `MulFixed/Sound.lean`
+and `Short/Sound.lean`, and the rows that the chip assigns in
+`MulFixed/Assignment.lean`.
 -/
 
 @[expose] public section
 
 namespace Halo2.Gadgets.Ecc.MulFixed.Short
 open Halo2 Halo2.Gadgets Halo2.Gadgets.Pasta Halo2.Gadgets.Ecc
+open Halo2.Gadgets.Utilities.RunningSum (sums_eight sums_window_eight sums_window_inRange)
 
 /-- What multiplication of the fixed base `B` by a short signed scalar provides, over
 its roles: `magnitude` and `sign` are the input cells and `out` are the cells of the
@@ -94,5 +100,48 @@ theorem sound {B : Point} {coeff : ℕ → ℕ → Fp} {zt : ℕ → Fp} {z x y 
   have hP : (out.1, y_r) = coords (n • B) :=
     rows_sound T order (by norm_num) (by norm_num) h.rows h.add hn fun w hw21 => hw w (by omega)
   exact ⟨n, hn64, h0, signed_sound h.sign_check hP h.negation_check⟩
+
+/-- Fixed-base scalar multiplication by a short signed scalar is complete: for a base
+of the group's order whose window table the fixed cells hold, every magnitude, sign,
+and point of the contract have cells that satisfy the constraints, whose running sum
+starts at the magnitude. That is every magnitude below `2^64` with either sign,
+zero included: the unsigned product is then the identity, which the complete
+addition of the last window gives, and no incomplete addition of the rows meets
+equal or opposite points or the identity. -/
+theorem complete {B : Point} {coeff : ℕ → ℕ → Fp} {zt : ℕ → Fp} {magnitude sign : Fp}
+    {out : Fp × Fp} (T : WindowTable 21 B coeff zt) (order : q • B = 0)
+    (h : Contract B magnitude sign out) :
+    ∃ (z x y u ax ay : ℕ → Fp) (lam alpha beta gamma delta y_r : Fp),
+      z 0 = magnitude ∧
+      Constraints coeff zt z x y u ax ay lam alpha beta gamma delta y_r sign out := by
+  obtain ⟨n, hn, rfl, hs⟩ := h
+  have hval : (n : Fp).val = n :=
+    ZMod.val_natCast_of_lt (lt_trans hn (by unfold p; norm_num))
+  have hn8 : n < 8 ^ (21 + 1) := lt_trans hn (by norm_num)
+  obtain ⟨x, y, u, ax, ay, lam, alpha, beta, gamma, delta, hrows, hadd⟩ :=
+    ladder_complete
+      (k := fun w => Utilities.RunningSum.sums 3 (n : Fp) w
+        - Utilities.RunningSum.sums 3 (n : Fp) (w + 1) * 8)
+      T order (by norm_num) (by norm_num) hn8
+      fun w _ => by rw [sums_window_eight, hval]
+  have hfinal : Utilities.RunningSum.sums 3 (n : Fp) 22 = 0 := by
+    rw [sums_eight, hval, Nat.div_eq_of_lt hn8, Nat.cast_zero]
+  have hlast : IsBool (Utilities.RunningSum.sums 3 (n : Fp) 21) := by
+    have h2 : n / 8 ^ 21 < 2 := Nat.div_lt_of_lt_mul (lt_of_lt_of_eq hn (by norm_num))
+    have h01 : n / 8 ^ 21 = 0 ∨ n / 8 ^ 21 = 1 := by omega
+    rw [isBool_iff, sums_eight, hval]
+    rcases h01 with e | e <;> rw [e]
+    · exact Or.inl Nat.cast_zero
+    · exact Or.inr Nat.cast_one
+  rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+  · rw [natCast_zsmul]
+    exact ⟨Utilities.RunningSum.sums 3 (n : Fp), x, y, u, ax, ay, lam, alpha, beta, gamma, delta,
+      (coords (n • B)).2, Utilities.RunningSum.sums_zero 3 _, hrows,
+      fun w _ => sums_window_inRange _ w, hfinal, hadd, hlast, by ring, by ring, by ring⟩
+  · rw [neg_zsmul, natCast_zsmul, coords_neg]
+    exact ⟨Utilities.RunningSum.sums 3 (n : Fp), x, y, u, ax, ay, lam, alpha, beta, gamma, delta,
+      (coords (n • B)).2, Utilities.RunningSum.sums_zero 3 _, hrows,
+      fun w _ => sums_window_inRange _ w, hfinal, hadd, hlast, by ring,
+      by dsimp only; ring, by dsimp only; ring⟩
 
 end Halo2.Gadgets.Ecc.MulFixed.Short

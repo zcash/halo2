@@ -3,6 +3,7 @@ module
 public import Halo2.Gadgets.Utilities.Lemmas
 public import Halo2.Gadgets.Utilities.RunningSum.Defs
 public import Halo2.Gadgets.Utilities.RunningSum.Sound
+public import Halo2.Gadgets.Utilities.RunningSum.Assignment
 public import Halo2.Gadgets.Utilities.Sound
 
 /-!
@@ -31,11 +32,11 @@ some representative of `α` modulo `p`, not necessarily the canonical one. In
 non-strict mode nothing bounds `z_n`, hence nothing bounds `α`.
 
 This module is the interface of the gadget: `Decompose.Contract`,
-`Decompose.Constraints`, `Decompose.sound`, the variant `Decompose.contract_of_below`
+`Decompose.Constraints`, `Decompose.sound`, `Decompose.complete`, the variant `Decompose.contract_of_below`
 of `sound` for windows that are range-checked by other means, and the corollaries of
 the contract. The definitions `value` and `window` are in `RunningSum/Defs.lean`: what is
-claimed is in this module and that one. The lemmas of the proof of `sound` are in
-`RunningSum/Sound.lean`.
+claimed is in this module and that one. The lemmas of the proofs of `sound` are in
+`RunningSum/Sound.lean`, and those of `complete` in `RunningSum/Assignment.lean`.
 -/
 
 @[expose] public section
@@ -78,6 +79,13 @@ theorem sound {w n : ℕ} {strict : Bool} {z : ℕ → Fp} (h : Constraints w n 
     Contract w n strict z :=
   contract_of_below (fun i hi => below_of_inRange (Nat.pow_pos (by decide)) (h.window i hi))
     h.final
+
+/-- The running sum of an element satisfies the constraints: of any element when
+not strict, and of an element below `2^(w n)` in strict mode. It starts at the
+element (`sums_zero`). -/
+theorem complete {w n : ℕ} {strict : Bool} {x : Fp}
+    (hx : strict = true → Below ((2 ^ w) ^ n) x) : Constraints w n strict (sums w x) :=
+  ⟨fun i _ => inRange_of_below (sums_window_below w x i), fun hs => sums_eq_zero (hx hs)⟩
 
 namespace Contract
 

@@ -8,10 +8,12 @@ import all Batteries.Data.List.Basic  -- for unfolding `List.toChunks.go`
 /-!
 # Sinsemilla `hash_to_point`: words, bits, and chunks
 
-Lemmas for the proof of `Halo2.Gadgets.Sinsemilla.HashToPoint.sound` that concern
-no cell: the bit strings `i2lebsp` and `lebs2ip` of the specification, and the
-`chunks` of a bit string that is a concatenation of whole words, or of at most one
-word. The value of a sequence of words is in `HashToPoint/Sound/Pieces.lean`.
+Lemmas for the proofs of `sound` and of `complete` of
+`Halo2.Gadgets.Sinsemilla.HashToPoint` that concern no cell: the bit strings
+`i2lebsp` and `lebs2ip` of the specification, and the `chunks` of a bit string that
+is a concatenation of whole words, or of at most one word. The value of a sequence
+of words is in `HashToPoint/Sound/Pieces.lean`, and the words of a number in
+`HashToPoint/Assignment.lean`.
 -/
 
 @[expose] public section

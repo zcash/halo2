@@ -8,11 +8,12 @@ public import Halo2.Gadgets.Sinsemilla.Spec
 
 The definitions that `Contract`, `Constraints`, and `sound` of
 `Halo2.Gadgets.Sinsemilla.HashToPoint` are stated with: the hypothesis on the lookup
-table (`GeneratorTable`), what one row of the chip constrains (`Row`), the message
-and the running sums of pieces that hold given integers (`numWords`, `message`,
-`runningSums`), the layout of the pieces on the rows (`Pieces`, `sumCells`), and the
-hash as an accumulation over words (`hashWords`), with the expression `yA` of the
-chip for the accumulator's `y`-coordinate. This module holds definitions only.
+table (`GeneratorTable`, and `FullGeneratorTable` for `complete`), what one row of
+the chip constrains (`Row`), the message and the running sums of pieces that hold
+given integers (`numWords`, `message`, `runningSums`), the layout of the pieces on
+the rows (`Pieces`, `sumCells`), and the hash as an accumulation over words
+(`hashWords`), with the expression `yA` of the chip for the accumulator's
+`y`-coordinate. This module holds definitions only.
 -/
 
 @[expose] public section
@@ -27,6 +28,13 @@ open Halo2.Gadgets Halo2.Gadgets.Pasta Halo2.Gadgets.Ecc Halo2.Gadgets.Sinsemill
 the identity. -/
 structure GeneratorTable (S : ℕ → Point) (T : List (Fp × Fp × Fp)) : Prop where
   row : ∀ t ∈ T, ∃ j : ℕ, j < 2 ^ 10 ∧ t = ((j : Fp), coords (S j)) ∧ S j ≠ 0
+
+/-- A lookup table holds every Sinsemilla generator `S`: for each 10-bit `j`, the
+row `(j, x, y)` with `(x, y)` the coordinates of `S(j)`. It is what a lookup needs
+of the table to accept every word, where `GeneratorTable` is what it needs to
+accept nothing else. -/
+def FullGeneratorTable (S : ℕ → Point) (T : List (Fp × Fp × Fp)) : Prop :=
+  ∀ j : ℕ, j < 2 ^ 10 → ((j : Fp), coords (S j)) ∈ T
 
 /-! ## One row -/
 

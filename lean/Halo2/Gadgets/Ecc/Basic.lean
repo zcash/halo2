@@ -6,18 +6,21 @@ public import Halo2.Gadgets.Ecc.Spec
 /-!
 # The Pallas curve in the coordinates that a circuit holds a point in
 
-What every statement and proof about the ECC chip uses of the curve: the curve
-equation, the representation of a point by two cells, the group law in those cells,
-and the multiples of a point of the group's order. Nothing here depends on a circuit
-or states a gate.
+What the statements and proofs about the ECC chip use of the curve in both
+directions: the curve equation, the representation of a point by two cells, the
+group law in those cells, and the multiples of a point of the group's order.
+Nothing here depends on a circuit or states a gate.
 
 A circuit holds a point as two cells, with the identity as `(0, 0)`, which is
 `coords`, and is how CompElliptic represents a point. No point of the curve has
 `x = 0`, since `5` is not a square in the base field. No point has `y = 0` either,
 since `-5` is not a cube.
 
-The lemmas that derive the group law from a gate, and those that recover a point
-from its cells, are in `Halo2/Gadgets/Ecc/Sound.lean`.
+What only the proofs of `sound` use, the lemmas that derive the group law from a
+gate and those that recover a point from its cells, is in
+`Halo2/Gadgets/Ecc/Sound.lean`. What only the proofs of `complete` use, the lemmas
+that say the group law satisfies a gate and those about the incomplete addition of
+the specification, is in `Halo2/Gadgets/Ecc/Assignment.lean`.
 -/
 
 @[expose] public section

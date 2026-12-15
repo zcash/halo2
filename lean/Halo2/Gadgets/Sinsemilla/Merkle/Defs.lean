@@ -7,7 +7,8 @@ public import Halo2.Gadgets.Sinsemilla.HashToPoint.Defs
 
 The definitions that the contracts of `Halo2.Gadgets.Sinsemilla.Merkle` are stated
 with: `MerkleCRH` of the Zcash protocol specification (`crh`), one layer of a path
-as the chip constrains it (`MerkleLevel`), and a path of such layers (`MerklePath`).
+as the chip constrains it (`MerkleLevel`), a layer that the chip can assign
+(`MerkleLevelDefined`), and a path of such layers (`MerklePath`).
 This module holds definitions only.
 -/
 
@@ -32,6 +33,16 @@ def MerkleLevel (S : ℕ → Point) (Q : Point) (l : ℕ) (left right out : Fp) 
   ∃ L R : ℕ, L < 2 ^ 255 ∧ R < 2 ^ 255 ∧ (L : Fp) = left ∧ (R : Fp) = right ∧
     ∀ P : Point,
       hashToPoint S Q (i2lebsp 10 l ++ i2lebsp 255 L ++ i2lebsp 255 R) = some P →
+        out = extract P
+
+/-- One layer of a Merkle path whose hash is a point: `out` is the `x`-coordinate of
+the Sinsemilla hash of `l` and of some 255-bit encodings `L` and `R` of `left` and
+`right`, and that hash is not `⊥`. It is the inputs and the output with which the
+chip can assign a layer, and it implies `MerkleLevel`. -/
+def MerkleLevelDefined (S : ℕ → Point) (Q : Point) (l : ℕ) (left right out : Fp) : Prop :=
+  ∃ L R : ℕ, L < 2 ^ 255 ∧ R < 2 ^ 255 ∧ (L : Fp) = left ∧ (R : Fp) = right ∧
+    ∃ P : Point,
+      hashToPoint S Q (i2lebsp 10 l ++ i2lebsp 255 L ++ i2lebsp 255 R) = some P ∧
         out = extract P
 
 /-- A Merkle path from a leaf to a root, as the gadget constrains it: there are
