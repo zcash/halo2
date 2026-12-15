@@ -60,6 +60,16 @@ theorem sound {K n : ℕ} {strict : Bool} {table : List Fp} {element : Fp} {zs :
     Contract K n strict element zs :=
   ⟨h.copy, RunningSum.Decompose.contract_of_below (fun i hi => ht _ (h.word i hi)) h.final⟩
 
+/-- The running sum of an element satisfies the constraints of `range_check`, with a
+table that holds every `K`-bit word: of any element when not strict, and of an
+element below `2^(K n)` in strict mode. -/
+theorem complete {K n : ℕ} {strict : Bool} {table : List Fp} {element : Fp}
+    (ht : FullRangeTable K table) (he : strict = true → Below (2 ^ (K * n)) element) :
+    Constraints K n strict table element (RunningSum.sums K element) :=
+  ⟨RunningSum.sums_zero K element,
+    fun i _ => ht _ (RunningSum.sums_window_below K element i),
+    fun hs => RunningSum.sums_eq_zero (by rw [← pow_mul]; exact he hs)⟩
+
 /-- In strict mode, the element is below `2^(K n)`. -/
 theorem Contract.below {K n : ℕ} {element : Fp} {zs : ℕ → Fp}
     (h : Contract K n true element zs) : Below (2 ^ (K * n)) element := by
@@ -114,6 +124,27 @@ theorem sound {K bits : ℕ} {table : List Fp} {element shifted inv : Fp}
   refine Below.of_mul (s := 2 ^ (K - bits)) ?_ hKp ?_ hx hy
   · exact Nat.le_trans (Nat.mul_le_mul_left _ hle) hK
   · rw [← pow_add, Nat.add_sub_cancel' hk]
+
+/-- An element below `2^bits` satisfies the constraints of `short_range_check`, with
+a table that holds every `K`-bit word and at most `K` bits: the shifted element is
+the element times `2^(K - bits)`, and the fixed cell is the inverse of `2^bits`. -/
+theorem complete {K bits : ℕ} {table : List Fp} {element : Fp}
+    (ht : FullRangeTable K table) (hk : bits ≤ K) (he : Below (2 ^ bits) element) :
+    Constraints K bits table element (element * ((2 ^ (K - bits) : ℕ) : Fp))
+      (((2 ^ bits : ℕ) : Fp)⁻¹) := by
+  have hpow : ((2 ^ K : ℕ) : Fp) = ((2 ^ (K - bits) : ℕ) : Fp) * ((2 ^ bits : ℕ) : Fp) := by
+    rw [← Nat.cast_mul, ← pow_add, Nat.sub_add_cancel hk]
+  have hinv : (((2 ^ bits : ℕ) : Fp))⁻¹ * ((2 ^ bits : ℕ) : Fp) = 1 :=
+    inv_mul_cancel₀ (natCast_two_pow_ne_zero bits)
+  refine ⟨ht _ (he.mono (Nat.pow_le_pow_right (by decide) hk)), ht _ ?_, ?_, hinv⟩
+  · obtain ⟨j, hj, rfl⟩ := he
+    rw [← Nat.cast_mul]
+    refine Below.natCast ?_
+    calc j * 2 ^ (K - bits) < 2 ^ bits * 2 ^ (K - bits) :=
+          Nat.mul_lt_mul_of_pos_right hj (Nat.pow_pos (by decide))
+      _ = 2 ^ K := by rw [← pow_add, Nat.add_sub_cancel' hk]
+  · rw [hpow]
+    linear_combination element * ((2 ^ (K - bits) : ℕ) : Fp) * hinv
 
 /-- Two `10`-bit words shifted against each other do not wrap around the modulus:
 the side condition of `sound` for the table that every halo2 gadget uses. -/

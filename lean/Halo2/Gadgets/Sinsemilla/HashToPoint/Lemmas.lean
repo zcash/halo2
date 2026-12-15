@@ -2,16 +2,22 @@ module
 
 public import Halo2.Gadgets.Ecc.Basic
 public import Halo2.Gadgets.Utilities.Range
+public import Halo2.Gadgets.Utilities.Lemmas
 public import Halo2.Gadgets.Sinsemilla.Spec
 public import Halo2.Gadgets.Sinsemilla.HashToPoint.Defs
 
 /-!
-# Sinsemilla `hash_to_point`: the generator table and the hash over words
+# Sinsemilla `hash_to_point`: lemmas of both directions
 
-Facts that the proofs of `sound` of `Halo2.Gadgets.Sinsemilla.HashToPoint`, and of
-the gadgets that use it, share.
+Facts that the proofs of `sound` and of `complete` of
+`Halo2.Gadgets.Sinsemilla.HashToPoint`, and of the gadgets that use it, share.
 
-- The generator table: its words are 10-bit words (`GeneratorTable.below`).
+- The generator table: its words are 10-bit words (`GeneratorTable.below`), so its
+  first column, which the range checks of the chip look words up in, is a table of
+  10-bit words (`GeneratorTable.rangeTable`), and holds every one when the table
+  holds every generator (`FullGeneratorTable.fullRangeTable`). Conversely, a table
+  of the generators whose first column holds every 10-bit word holds every generator
+  (`fullGeneratorTable_of_words`).
 - `hashWords`: it is `SinsemillaHashToPoint` on the chunks of a message
   (`hashToPoint_eq`), and one more word is one more step
   (`hashWords_append_singleton`).
@@ -36,6 +42,32 @@ theorem GeneratorTable.below {S : ℕ → Point} {T : List (Fp × Fp × Fp)}
 theorem val_lt_of_below {m : Fp} (h : Below (2 ^ 10) m) : m.val < 2 ^ 10 := by
   obtain ⟨j, hj, rfl⟩ := h
   rwa [ZMod.val_natCast_of_lt (Nat.lt_trans hj (by norm_num [p]))]
+
+/-- The first column of a table of the generators is a table of 10-bit words. -/
+theorem GeneratorTable.rangeTable {S : ℕ → Point} {T : List (Fp × Fp × Fp)}
+    (tbl : GeneratorTable S T) : RangeTable 10 (T.map Prod.fst) := by
+  intro t ht
+  obtain ⟨⟨m, x, y⟩, h, rfl⟩ := List.mem_map.1 ht
+  exact tbl.below h
+
+/-- The first column of a table that holds every generator holds every 10-bit
+word. -/
+theorem FullGeneratorTable.fullRangeTable {S : ℕ → Point} {T : List (Fp × Fp × Fp)}
+    (tbl : FullGeneratorTable S T) : FullRangeTable 10 (T.map Prod.fst) := by
+  rintro t ⟨j, hj, rfl⟩
+  exact List.mem_map.2 ⟨_, tbl j hj, rfl⟩
+
+/-- A table of the generators whose first column holds every 10-bit word holds every
+generator: the row of a word is the row of its generator. -/
+theorem fullGeneratorTable_of_words {S : ℕ → Point} {T : List (Fp × Fp × Fp)}
+    (tbl : GeneratorTable S T) (full : FullRangeTable 10 (T.map Prod.fst)) :
+    FullGeneratorTable S T := by
+  intro j hj
+  obtain ⟨t, ht, e⟩ := List.mem_map.1 (full _ ⟨j, hj, rfl⟩)
+  obtain ⟨j', hj', rfl, -⟩ := tbl.row t ht
+  have hp : (2 : ℕ) ^ 10 < p := by norm_num [p]
+  obtain rfl : j' = j := natCast_inj_of_lt (Nat.lt_trans hj' hp) (Nat.lt_trans hj hp) e
+  exact ht
 
 /-! ## The hash over words -/
 

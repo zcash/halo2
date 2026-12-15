@@ -6,17 +6,19 @@ public import Halo2.Gadgets.Ecc.Spec
 /-!
 # The Pallas curve in the coordinates that a circuit holds a point in
 
-What every statement and proof about the ECC chip uses of the curve: the curve
-equation, the representation of a point by two cells, the group law in those cells,
-and the multiples of a point of the group's order. Nothing here depends on a circuit
-or states a gate.
+What every statement and proof about the ECC chip uses of the curve, in either
+direction: the curve equation, the representation of a point by two cells, the
+group law in those cells, the incomplete addition of the specification, and the
+multiples of a point of the group's order. Nothing here depends on a circuit or states a gate.
 
 A circuit holds a point as two cells, with the identity as `(0, 0)`, which is
 `coords`, and is how CompElliptic represents a point. No point of the curve has
 `x = 0`, since `5` is not a square in the base field. No point has `y = 0` either,
-since `-5` is not a cube.
+since `-5` is not a cube, so no point other than the identity is its own negation.
 
-The lemmas that derive the group law from a gate are in `Halo2/Gadgets/Ecc/Sound.lean`.
+The lemmas that derive the group law from a gate are in `Halo2/Gadgets/Ecc/Sound.lean`,
+and those that say the group law satisfies a gate in
+`Halo2/Gadgets/Ecc/Assignment.lean`.
 -/
 
 @[expose] public section
@@ -127,6 +129,16 @@ theorem eq_or_eq_neg_of_coords_fst_eq {P Q : Point} (h : (coords P).1 = (coords 
       exact Or.inl (coords_fst_eq_zero_iff.mp h)
     · exact ShortWeierstrass.SWPoint.eq_pm_of_x_eq hP hQ h
 
+/-- No point other than the identity is its own negation. -/
+theorem ne_neg_self {P : Point} (hP : P ≠ 0) : P ≠ -P := by
+  intro h
+  have e := congrArg (fun R => (coords R).2) h
+  simp only [coords_neg] at e
+  have h2 : (2 : Fp) * (coords P).2 = 0 := by linear_combination e
+  rcases mul_eq_zero.mp h2 with h2 | h2
+  · exact two_ne_zero h2
+  · exact hP (coords_snd_eq_zero_iff.mp h2)
+
 /-! ## The group law in the cells of two points -/
 
 /-- The point of the curve that a line of slope `l` through `p` and `q` meets it in
@@ -166,6 +178,26 @@ theorem coords_add_tangent {P : Point} (hP : P ≠ 0) :
   have h0 := mt coords_eq_zero_iff.mp hP
   rw [ite_eq_right h0, ite_eq_right h0, ite_eq_left rfl, ite_eq_right hy, add_zero]
   rfl
+
+/-! ## The incomplete addition of the specification -/
+
+/-- An incomplete addition that is a point is the sum of its arguments. -/
+theorem incompleteAdd_eq_some {P Q R : Point} (h : incompleteAdd (some P) (some Q) = some R) :
+    R = P + Q := by
+  by_cases c : P = 0 ∨ Q = 0 ∨ P = Q ∨ P = -Q
+  · rw [show incompleteAdd (some P) (some Q) = none from ite_eq_left c] at h
+    cases h
+  · rw [show incompleteAdd (some P) (some Q) = some (P + Q) from ite_eq_right c] at h
+    exact (Option.some.inj h).symm
+
+/-- An incomplete addition that is a point is not the identity. -/
+theorem incompleteAdd_ne_zero {P Q R : Point} (h : incompleteAdd (some P) (some Q) = some R) :
+    R ≠ 0 := by
+  by_cases c : P = 0 ∨ Q = 0 ∨ P = Q ∨ P = -Q
+  · rw [show incompleteAdd (some P) (some Q) = none from ite_eq_left c] at h
+    cases h
+  · obtain rfl := incompleteAdd_eq_some h
+    exact fun e => c (Or.inr (Or.inr (Or.inr (eq_neg_of_add_eq_zero_left e))))
 
 /-! ## Multiples of a point of the group's order -/
 

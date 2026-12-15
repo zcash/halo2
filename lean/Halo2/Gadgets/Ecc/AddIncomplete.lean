@@ -2,6 +2,7 @@ module
 
 public import Halo2.Gadgets.Ecc.Basic
 public import Halo2.Gadgets.Ecc.Sound
+public import Halo2.Gadgets.Ecc.Assignment
 
 /-!
 # Incomplete addition
@@ -21,6 +22,9 @@ the result cells (`Halo2.Gadgets.Ecc.incompleteAdd_of_eq`), so the result is the
 unconstrained, and need not be a point. A caller must rule out equal operands by
 other means. As for `add`, that the operands are non-identity points is a
 precondition.
+
+Conversely, the cells of two points other than the identity that are neither equal
+nor opposite, and of their sum, satisfy the gate (`complete`).
 -/
 
 @[expose] public section
@@ -60,6 +64,21 @@ theorem sound {p q r : Fp × Fp} (h : Constraints p q r) : Contract p q r := by
       rw [hp, hq, coords_neg]
     simp only [incompleteAdd, hP, hQ, h1, h2, or_self, ite_false]
   · exact Or.inl heq
+
+/-- The cells of two points and of their sum satisfy the gate `incomplete addition`,
+for points other than the identity that are neither equal nor opposite: the inputs
+on which `add_incomplete` assigns a region. -/
+theorem complete {P Q : Point} (hP : P ≠ 0) (hQ : Q ≠ 0) (hne : P ≠ Q) (hneg : P ≠ -Q) :
+    Constraints (coords P) (coords Q) (coords (P + Q)) := by
+  have hx : (coords P).1 ≠ (coords Q).1 := fun h =>
+    (eq_or_eq_neg_of_coords_fst_eq h).elim hne hneg
+  obtain ⟨l, hl, hrx, hry, -⟩ := coords_add_of_fst_ne hP hQ hx
+  constructor
+  · rw [hrx]
+    linear_combination (l * ((coords Q).1 - (coords P).1) + ((coords Q).2 - (coords P).2)) * hl
+  · rw [hry, hrx]
+    linear_combination
+      -((coords P).1 - (l * l - (coords P).1 - (coords Q).1)) * hl
 
 /-- For distinct operands, the result is their sum. -/
 theorem Contract.of_ne {p q r : Fp × Fp} (h : Contract p q r) {P Q : Point}

@@ -6,8 +6,8 @@ public import Halo2.Gadgets.Poseidon.Pow5.Gates
 # The Pow5 chip: the permutation, round by round
 
 `rounds n` is the first `n` rounds of the permutation of the specification
-`Halo2.Gadgets.Poseidon`, which the proofs about a "permute state" region use: the
-row that holds the state after `n` rounds is stated with it.
+`Halo2.Gadgets.Poseidon`, which both directions of the proofs about a "permute state"
+region use: the row that holds the state after `n` rounds is stated with it.
 -/
 
 @[expose] public section

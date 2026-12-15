@@ -9,12 +9,13 @@ import Mathlib.Tactic.LinearCombination
 The "full round" and "partial rounds" gates that `Pow5Chip::configure` creates in
 `halo2_gadgets/src/poseidon/pow5.rs`, as predicates over the values of the cells of one
 row and of the state of the next, with the rounds of the specification
-`Halo2.Gadgets.Poseidon` on explicit state words. A "full round" row computes one
-full round. A "partial rounds" row computes two partial rounds: it names the S-box
-output of the first, and constrains the second through the inverse of the MDS
-matrix, which `mix_of_inv` undoes with the entries of the product `mds * mdsInv`.
-That the gates compute the rounds (`FullRound.sound` and `PartialRounds.sound`) is
-in `Pow5/Sound.lean`.
+`Halo2.Gadgets.Poseidon` on explicit state words, which both directions use. A "full
+round" row computes one full round. A "partial rounds" row computes two partial
+rounds: it names the S-box output of the first, and constrains the second through the
+inverse of the MDS matrix, which `mix_of_inv` undoes with the entries of the product
+`mds * mdsInv`. That the gates compute the rounds (`FullRound.sound` and
+`PartialRounds.sound`) is in `Pow5/Sound.lean`, and that the rounds satisfy the gates
+(`FullRound.of_state` and `PartialRounds.of_state`) in `Pow5/Assignment.lean`.
 
 The gates name the entries of the MDS matrix and of its inverse as `mds[i][j]` and
 `mdsInv[i][j]` of `Halo2/Gadgets/Poseidon/Constants.lean`. The polynomials of the chip

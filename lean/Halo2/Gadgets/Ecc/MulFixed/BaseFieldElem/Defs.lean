@@ -7,7 +7,7 @@ public import Halo2.Gadgets.Pasta.Curve
 
 The constant `t_p` of the canonicity checks of
 `halo2_gadgets/src/ecc/chip/mul_fixed/base_field_elem.rs`, which the statement of
-`Halo2.Gadgets.Ecc.MulFixed.BaseFieldElem` and the lemmas of its proof use.
+`Halo2.Gadgets.Ecc.MulFixed.BaseFieldElem` and both directions of its proof use.
 -/
 
 @[expose] public section

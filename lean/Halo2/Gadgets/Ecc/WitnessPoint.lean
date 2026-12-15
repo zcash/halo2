@@ -17,6 +17,9 @@ point `P` of the Pallas curve, which for `witness_point_non_id` is not the
 identity. The point is unique, since `coords` is injective
 (`Halo2.Gadgets.Ecc.coords_injective`). Nothing relates the point to any value
 outside the circuit: it is a witness.
+
+Each contract is exact: the cells of every such point satisfy the gate (`complete`),
+so the gate holds exactly when the contract does (`constraints_iff`).
 -/
 
 @[expose] public section
@@ -42,6 +45,19 @@ theorem sound {p : Fp × Fp} (h : Constraints p) : Contract p := by
   obtain ⟨P, hP⟩ := witnessPoint_exists h.x_zero_or_on_curve h.y_zero_or_on_curve
   exact ⟨P, hP.symm⟩
 
+/-- The cells of any point, the identity included, satisfy the gate `witness point`. -/
+theorem complete {p : Fp × Fp} (h : Contract p) : Constraints p := by
+  obtain ⟨P, rfl⟩ := h
+  by_cases hP : P = 0
+  · subst hP
+    exact ⟨zero_mul _, zero_mul _⟩
+  · have h := onCurve_coords hP
+    simp only [OnCurve] at h
+    exact ⟨by linear_combination (coords P).1 * h, by linear_combination (coords P).2 * h⟩
+
+/-- The gate `witness point` holds exactly of the cells of a point. -/
+theorem constraints_iff {p : Fp × Fp} : Constraints p ↔ Contract p := ⟨sound, complete⟩
+
 end WitnessPoint
 
 namespace WitnessPointNonId
@@ -60,6 +76,18 @@ structure Constraints (p : Fp × Fp) : Prop where
 theorem sound {p : Fp × Fp} (h : Constraints p) : Contract p := by
   obtain ⟨P, hP, e⟩ := witnessNonIdentityPoint_exists h.on_curve
   exact ⟨P, hP, e.symm⟩
+
+/-- The cells of a point other than the identity satisfy the gate
+`witness non-identity point`. -/
+theorem complete {p : Fp × Fp} (h : Contract p) : Constraints p := by
+  obtain ⟨P, hP, rfl⟩ := h
+  have h := onCurve_coords hP
+  simp only [OnCurve] at h
+  exact ⟨by linear_combination h⟩
+
+/-- The gate `witness non-identity point` holds exactly of the cells of a point other
+than the identity. -/
+theorem constraints_iff {p : Fp × Fp} : Constraints p ↔ Contract p := ⟨sound, complete⟩
 
 /-- A non-identity point is in particular a point. -/
 theorem Contract.toWitnessPoint {p : Fp × Fp} (h : Contract p) : WitnessPoint.Contract p :=

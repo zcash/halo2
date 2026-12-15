@@ -8,10 +8,11 @@ import all Batteries.Data.List.Basic  -- for unfolding `List.toChunks.go`
 /-!
 # Sinsemilla `hash_to_point`: words, bits, and chunks
 
-Lemmas for the proof of `Halo2.Gadgets.Sinsemilla.HashToPoint.sound` that concern
-no cell: the value `wordsValue` of a sequence of 10-bit words, the bit strings
-`i2lebsp` and `lebs2ip` of the specification, and the `chunks` of a bit string that
-is a concatenation of whole words.
+Lemmas for the proofs of `sound` and of `complete` of
+`Halo2.Gadgets.Sinsemilla.HashToPoint` that concern no cell: the value `wordsValue`
+of a sequence of 10-bit words, the bit strings `i2lebsp` and `lebs2ip` of the
+specification, and the `chunks` of a bit string that is a concatenation of whole
+words.
 -/
 
 @[expose] public section
@@ -180,5 +181,21 @@ theorem chunks_i2lebsp_wordsValue {ws : List ℕ} (h : ∀ w ∈ ws, w < 2 ^ 10)
     have hmod : (a + 2 ^ 10 * wordsValue as) % 2 ^ 10 = a := by omega
     rw [List.length_cons, Nat.mul_succ, Nat.add_comm, i2lebsp_add, wordsValue_cons,
       chunks_append_word _ _ (i2lebsp_length ..), lebs2ip_i2lebsp, hdiv, hmod, ih]
+
+/-- The chunks of the `10 n` low bits of an integer are its `n` lowest words. -/
+theorem chunks_i2lebsp : ∀ (n N : ℕ),
+    chunks (i2lebsp (10 * n) N) = (List.range n).map fun i => N / 2 ^ (10 * i) % 2 ^ 10
+  | 0, N => by
+    have e : i2lebsp (10 * 0) N = [] := rfl
+    rw [e, chunks_nil]
+    rfl
+  | n + 1, N => by
+    have ih := chunks_i2lebsp n (N / 2 ^ 10)
+    rw [Nat.mul_succ, Nat.add_comm, i2lebsp_add, chunks_append_word _ _ (i2lebsp_length ..),
+      lebs2ip_i2lebsp, ih, List.range_succ_eq_map, List.map_cons, List.map_map]
+    refine congrArg₂ List.cons ?_ (List.map_congr_left fun i _ => ?_)
+    · rw [Nat.mul_zero, Nat.pow_zero, Nat.div_one]
+    · show N / 2 ^ 10 / 2 ^ (10 * i) % 2 ^ 10 = N / 2 ^ (10 * (i + 1)) % 2 ^ 10
+      rw [Nat.div_div_eq_div_mul, ← Nat.pow_add, Nat.mul_succ, Nat.add_comm]
 
 end Halo2.Gadgets.Sinsemilla

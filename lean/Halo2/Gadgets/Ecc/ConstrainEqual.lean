@@ -11,7 +11,9 @@ constraints, between the `x`-coordinate cells and between the `y`-coordinate
 cells of the two points.
 
 What the chip establishes: the two pairs of cells are equal, hence so are the
-points they hold.
+points they hold. The contract is exact: equal cells satisfy the copy constraints
+(`complete`), so the constraints hold exactly when the contract does
+(`constraints_iff`).
 -/
 
 @[expose] public section
@@ -33,6 +35,13 @@ structure Constraints (a b : Fp × Fp) : Prop where
 /-- The copy constraints establish the contract of `constrain_equal`. -/
 theorem sound {a b : Fp × Fp} (h : Constraints a b) : Contract a b :=
   Prod.ext h.x h.y
+
+/-- Equal cells satisfy the copy constraints. -/
+theorem complete {a b : Fp × Fp} (h : Contract a b) : Constraints a b :=
+  ⟨congrArg Prod.fst h, congrArg Prod.snd h⟩
+
+/-- The copy constraints hold exactly of equal cells. -/
+theorem constraints_iff {a b : Fp × Fp} : Constraints a b ↔ Contract a b := ⟨sound, complete⟩
 
 /-- Points held in equal cells are equal. -/
 theorem Contract.point_eq {a b : Fp × Fp} (h : Contract a b) {P Q : Point}
