@@ -8,6 +8,8 @@ public import Halo2.Gadgets.Ecc.Mul.Overflow
 The lemmas of the proof of `Halo2.Gadgets.Ecc.Mul.sound` for the overflow check of
 `Halo2/Gadgets/Ecc/Mul/Overflow.lean`: when the running sums hold the prefixes of a
 255-bit number, that number is the integer `α + t_q` (`Overflow.sound`).
+`Overflow.Gates.constraints` derives the constraints over the contract of the range
+check from those over its lookups, for a table of 10-bit words.
 -/
 
 @[expose] public section
@@ -91,6 +93,22 @@ theorem sound {alpha z0 z130 k254 s eta : Fp} {zs : ℕ → Fp}
   rw [hs]
   push_cast
   ring
+
+/-- With a table of 10-bit words, the constraints over the lookups of the range check
+are those over its contract. -/
+theorem Gates.constraints {table : List Fp} {alpha z0 z130 k254 s eta : Fp} {zs : ℕ → Fp}
+    (ht : RangeTable 10 table) (h : Gates table alpha z0 z130 k254 s eta zs) :
+    Constraints alpha z0 z130 k254 s eta zs :=
+  ⟨h.s_check, h.recovery, h.lo_zero, h.s_minus_lo_130_check, h.canonicity,
+    LookupRangeCheck.RangeCheck.sound ht h.range⟩
+
+/-- `sound` from the gates: with a table of 10-bit words, when the running sums hold
+the prefixes of a 255-bit number `N`, that number is the integer `α + t_q`. -/
+theorem Gates.sound {table : List Fp} {alpha z0 z130 k254 s eta : Fp} {zs : ℕ → Fp}
+    (ht : RangeTable 10 table) (h : Gates table alpha z0 z130 k254 s eta zs) {N : ℕ}
+    (hN : N < 2 ^ 255) (hz0 : z0 = (N : Fp)) (hz130 : z130 = ((N / 2 ^ 130 : ℕ) : Fp))
+    (hk : k254 = ((N / 2 ^ 254 : ℕ) : Fp)) : N = alpha.val + tq :=
+  Overflow.sound (h.constraints ht) hN hz0 hz130 hk
 
 end Overflow
 

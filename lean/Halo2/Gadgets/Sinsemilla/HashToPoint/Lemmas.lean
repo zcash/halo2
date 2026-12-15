@@ -2,18 +2,20 @@ module
 
 public import Halo2.Gadgets.Ecc.Basic
 public import Halo2.Gadgets.Utilities.Range
+public import Halo2.Gadgets.Utilities.Lemmas
 public import Halo2.Gadgets.Sinsemilla.Spec
 public import Halo2.Gadgets.Sinsemilla.HashToPoint.Defs
 
 /-!
-# Sinsemilla `hash_to_point`: the generator table and the hash over words
+# Sinsemilla `hash_to_point`: lemmas of both directions
 
-Facts that the proofs of `sound` of `Halo2.Gadgets.Sinsemilla.HashToPoint`, and of
-the gadgets that use it, share.
+Facts that the proofs of `sound` and of `complete` of
+`Halo2.Gadgets.Sinsemilla.HashToPoint`, and of the gadgets that use it, share.
 
-- The generator table: its words are 10-bit words (`GeneratorTable.below`). What the
-  range checks of the chip use of its first column, which they look words up in, is
-  in `HashToPoint/Sound/Rows.lean`.
+- The generator table: its words are 10-bit words (`GeneratorTable.below`). What
+  only one direction uses of its first column, which the range checks of the chip
+  look words up in, is in `HashToPoint/Sound/Rows.lean` and
+  `HashToPoint/Assignment.lean`.
 - `hashWords`: it is `SinsemillaHashToPoint` on the chunks of a message
   (`hashToPoint_eq`), and one more word is one more step
   (`hashWords_append_singleton`).

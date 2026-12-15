@@ -50,6 +50,19 @@ theorem sound {a b swap a_swapped b_swapped : Fp}
     · linear_combination h.a_check + (b - a) * (hs)
     · linear_combination h.b_check + (a - b) * (hs)
 
+/-- A flag that is a bit, with the pair returned in the order it selects, satisfies
+the gate of the conditional swap. -/
+theorem complete {a b swap a_swapped b_swapped : Fp}
+    (h : Contract a b swap a_swapped b_swapped) : Constraints a b swap a_swapped b_swapped := by
+  rcases h with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+  · exact ⟨by ring, by ring, isBool_iff.mpr (Or.inl rfl)⟩
+  · exact ⟨by ring, by ring, isBool_iff.mpr (Or.inr rfl)⟩
+
+/-- The gate of the conditional swap holds exactly when the contract of `swap` does. -/
+theorem constraints_iff {a b swap a_swapped b_swapped : Fp} :
+    Constraints a b swap a_swapped b_swapped ↔ Contract a b swap a_swapped b_swapped :=
+  ⟨sound, complete⟩
+
 /-- The returned pair, as a function of the flag. -/
 theorem Contract.pair_eq {a b swap a_swapped b_swapped : Fp}
     (h : Contract a b swap a_swapped b_swapped) :
@@ -81,6 +94,19 @@ theorem sound {choice left right out : Fp} (h : Constraints choice left right ou
   rcases Swap.sound h with ⟨hs, ha, -⟩ | ⟨hs, ha, -⟩
   · exact Or.inl ⟨hs, ha⟩
   · exact Or.inr ⟨hs, ha⟩
+
+/-- A choice that is a bit, with the input it selects returned, satisfies the
+constraints of `mux`: the cell of `b_swapped` holds the other input. -/
+theorem complete {choice left right out : Fp} (h : Contract choice left right out) :
+    Constraints choice left right out := by
+  rcases h with ⟨hc, ho⟩ | ⟨hc, ho⟩
+  · exact ⟨right, Swap.complete (Or.inl ⟨hc, ho, rfl⟩)⟩
+  · exact ⟨left, Swap.complete (Or.inr ⟨hc, ho, rfl⟩)⟩
+
+/-- The constraints of `mux` hold exactly when its contract does. -/
+theorem constraints_iff {choice left right out : Fp} :
+    Constraints choice left right out ↔ Contract choice left right out :=
+  ⟨sound, complete⟩
 
 end Mux
 

@@ -14,18 +14,23 @@ columns of the chip (`Columns`), any message, and no transcription, so that a pr
 about a circuit shows only what its transcription says of each row.
 `Columns.constraints` and `Columns.contract` of `Halo2.Gadgets.Sinsemilla.HashToPoint`
 conclude the `Constraints` and the `Contract` of the instruction from these
-definitions and the lemmas of `HashToPoint/Sound/Region.lean`.
+definitions and the lemmas of `HashToPoint/Sound/Region.lean`. This module holds
+what both directions use.
 
 - `Columns.Polys` is the lookup and the two polynomials of the "Sinsemilla gate" on
   one row, as `halo2_gadgets/src/sinsemilla/chip.rs` configures them and so as a
   transcription states them, `Columns.InitialYQ` is the polynomial of the gate
   "Initial y_Q", and `Columns.RowGate` is what a `Polys` says where the selector `q_s1`
-  is enabled (`Columns.Polys.rowGate` of `HashToPoint/Sound/Region.lean`).
+  is enabled (`Columns.Polys.rowGate` of `HashToPoint/Sound/Region.lean`, and
+  `Columns.RowGate.polys` of `HashToPoint/Assignment.lean`, for a proof that a region
+  satisfies its shape).
 - `Columns.qOf` is the value that `hash_to_point` fixes `q_s2` to on each row of a
   message, from the number of words of each of its pieces, and `Columns.piecesOf` is
   the pieces of such a message: the cells of the running sum on the first row of each.
   `Columns.qOf_lt` and `Columns.qOf_last` give the value of `q_s2` on a row before the
-  last and on the last.
+  last and on the last; `Columns.qOf_inner`, `Columns.qOf_piece_last`, and
+  `Columns.qOf_rest`, in `HashToPoint/Assignment.lean`, give it by the place of the
+  row in its piece.
 
 A proof about a circuit gives one lemma for each chip, that its gate and its lookup
 are a `Polys`, and for each shape the gate, the lookup, and the `q_s2` cell of every

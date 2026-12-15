@@ -6,11 +6,12 @@ public import Halo2.Gadgets.Pasta.Curve
 # Range bounds on field elements
 
 `Below n x` says that the field element `x` is a natural number less than `n`.
-The file holds the casts of natural numbers less than the modulus, and the bounds
-of a cast and of the natural number of a field element. The bounds that the range
-constraints of the halo2 gadgets give (a lookup of a 10-bit word, and a running sum
-of such words) are in `Halo2/Gadgets/Utilities/Sound.lean`. Nothing here depends on
-any transcription of a circuit.
+The file holds what the proofs of both `sound` and `complete` use of it: the casts
+of natural numbers less than the modulus, and the bounds of a cast and of the
+natural number of a field element. The bounds that the range constraints of the
+halo2 gadgets give (a lookup of a 10-bit word, and a running sum of such words) are
+for the proofs of `sound`, in `Halo2/Gadgets/Utilities/Sound.lean`. Nothing here
+depends on any transcription of a circuit.
 -/
 
 @[expose] public section

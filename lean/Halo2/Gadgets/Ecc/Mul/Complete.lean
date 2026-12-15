@@ -19,7 +19,9 @@ their gates relates those cells to the base that the other parts read.
 
 This module states the constraints of a round (`CompleteRound.Constraints`) and of
 the last bit (`Lsb.Constraints`). That they read their bits into the accumulator
-(`CompleteRound.sound` and `Lsb.sound`) is in `Mul/Sound/Complete.lean`.
+(`CompleteRound.sound` and `Lsb.sound`) is in `Mul/Sound/Complete.lean`, and that
+the cells that the chip assigns satisfy them (`CompleteRound.complete` and
+`Lsb.complete`) in `Mul/Assignment.lean`.
 -/
 
 @[expose] public section

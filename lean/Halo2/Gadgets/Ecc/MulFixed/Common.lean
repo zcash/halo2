@@ -5,6 +5,7 @@ public import Mathlib.Algebra.BigOperators.Intervals
 import Mathlib.Tactic.LinearCombination
 public import Halo2.Proofs.Prelude
 public import Halo2.Gadgets.Ecc.Basic
+public import Halo2.Gadgets.Ecc.Add
 public import Halo2.Gadgets.Utilities.Range
 public import Halo2.Gadgets.Ecc.MulFixed.Defs
 
@@ -20,12 +21,15 @@ except the last, which contributes `[k * 8^m - Σ_{j < m} 2 * 8^j] B`, so that t
 offsets cancel and the points sum to `[n] B` (`compute_window_table` in
 `ecc/chip/constants.rs`).
 
-This is a module of lemmas that the three instructions share, not the interface of a
-gadget: those are `FullWidth.lean`, `BaseFieldElem.lean`, and `Short.lean`. The
-definitions are in `Defs.lean`. Here are the scalars of the windows and of the
-accumulator (`partialScalar`, `partialScalar_bound`, and `partialScalar_add_last`).
-What the rows establish for a scalar, with what only that uses of a base of prime
-order, is in `Sound.lean`.
+This is a module of lemmas that both directions of the three instructions use, not
+the interface of a gadget: those are `FullWidth.lean`, `BaseFieldElem.lean`, and
+`Short.lean`. The definitions are in `Defs.lean`. Here are the base of a window table,
+which is not the identity (`WindowTable.base_ne_zero`), and the scalars of the windows
+and of the accumulator (`partialScalar`, `partialScalar_bound`, and
+`partialScalar_add_last`). What the rows establish for a scalar, with what only that
+uses of a base of prime order, is in `Sound.lean`. The rows that the chip assigns,
+with the gate `complete addition` on the cells of two points
+(`CompleteAdd.of_points`), are in `Assignment.lean`.
 -/
 
 @[expose] public section
@@ -34,6 +38,17 @@ namespace Halo2.Gadgets.Ecc.MulFixed
 open Halo2.Gadgets Halo2.Gadgets.Pasta Halo2.Gadgets.Ecc
 
 /-! ## Multiples of a base of prime order -/
+
+/-- The base of a window table is not the identity: `z` and `-0 + z` cannot be a
+square and a non-square. -/
+theorem WindowTable.base_ne_zero {m : ℕ} {B : Point} {coeff : ℕ → ℕ → Fp} {z : ℕ → Fp}
+    (T : WindowTable m B coeff z) : B ≠ 0 := by
+  rintro rfl
+  have hs := T.square 0 (Nat.zero_le m) 0 (by norm_num)
+  have hn := T.nonsquare 0 (Nat.zero_le m) 0 (by norm_num)
+  rw [zsmul_zero, coords_zero] at hs hn
+  simp only [neg_zero] at hn
+  exact hn hs
 
 /-! ## The windows of a scalar -/
 

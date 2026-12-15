@@ -15,7 +15,8 @@ These are the lemmas of the proofs of `sound` of `Halo2.Gadgets.Ecc.WitnessPoint
 `Halo2.Gadgets.Ecc.AddIncomplete`, and `Halo2.Gadgets.Ecc.Add`, and of the
 instructions that use those gates. The file starts with what those proofs use of
 the curve alone: that `5` is not a square in the base field, and that cells on the
-curve hold exactly one point.
+curve hold exactly one point. The converses, for the proofs of `complete`, are in
+`Halo2/Gadgets/Ecc/Assignment.lean`.
 -/
 
 @[expose] public section

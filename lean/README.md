@@ -8,7 +8,7 @@
 | `Halo2/Proofs/Prelude.lean` | The definitions every transcription is stated with, such as `Region`, `All`, and `IsBool`. It is the one module a transcription imports, and it imports nothing. |
 | `Halo2/Proofs/Axioms.lean` | The command `assert_axioms`, which fails unless each theorem it names depends on no axiom but Lean's three and the one behind the order of the group. |
 | `Halo2/Proofs/Reading.lean` | The tactic `each_field`, which reads a run of fields of a transcription whose names differ in one number. |
-| `Halo2/Gadgets/<Gadget>/` | For each gadget of `halo2_gadgets`, what each of its instructions establishes. |
+| `Halo2/Gadgets/<Gadget>/` | For each gadget of `halo2_gadgets`, what each of its instructions establishes, and that its honest cells satisfy its gates. |
 | `Halo2/Gadgets/Pasta/` | The Pallas fields and curve, which are those of [CompElliptic](https://github.com/daira/CompElliptic). |
 | `Halo2/CI/<Fixture>/` | The integration tests of the library, one directory per test circuit of `halo2_gadgets`. `Transcription.lean` is the transcription of the circuit (the fixture), and the other modules prove that the fixture satisfies the gadgets' contracts. Nothing outside `Halo2/CI` imports them. |
 | `scripts/ci/` | The scripts that generate some of the modules under `Halo2/CI`. |
@@ -347,7 +347,7 @@ or a namespace, so that it applies to every region or call of that type.
 ## How a gadget is stated
 
 Each instruction `Op` of a gadget has a module `Halo2/Gadgets/<Gadget>/<Op>.lean`
-with three declarations.
+with these declarations.
 
 - `Contract` is a proposition over the values of the instruction's input and output
   cells, named as the Rust API names them: what the caller must supply, and how the
@@ -359,6 +359,23 @@ with three declarations.
   over functions from a row to a cell value. It mentions no region, column index, or
   name of a transcription.
 - `sound : Constraints … → Contract …`.
+- `Gates`, where `Constraints` takes the contract of a part in the place of its
+  gates: the same with the gates and lookups of every part, so that it is what a
+  region of the chip states. `Gates.constraints : Gates … → Constraints …`, and
+  `Gates.sound : Gates … → Contract …`. `Mul`, `Mul.Overflow`,
+  `MulFixed.BaseFieldElem`, `HashToPoint`, `Commit`, `Merkle.HashLayer`, and
+  `Merkle.CalculateRoot` have one. For the other instructions `Constraints` is
+  already what the gates state.
+- `complete` concludes `Gates` (`Constraints`, where there is no `Gates`) for the
+  cells of an honest prover, with the outputs as values of the specification. Its
+  hypotheses are the inputs for which the chip can be satisfied, and say which are
+  excepted: equal or opposite points of an incomplete addition, and a Sinsemilla
+  hash that is `⊥`. Where `Contract` determines the outputs, `complete` takes
+  `Contract` as its hypothesis, and `constraints_iff` states the two directions as
+  one. Cells that are internal to the instruction are either bound by `∃`, or
+  defined as the Rust assigns them (`assignment`, or definitions named after the
+  cells, such as `Add.lambda`), with `assignment_gates` or `assignment_constraints`
+  stating that they satisfy the gates, and `complete` following from it.
 
 A proof about a circuit uses the contracts. For example, complete addition
 (`Halo2/Gadgets/Ecc/Add.lean`):
@@ -387,6 +404,13 @@ CompElliptic. `assert_axioms` (`Halo2/Proofs/Axioms.lean`) fails unless the theo
 it names depend on no other axiom. No file of the library declares an axiom, uses
 `native_decide`, or leaves a proof as `sorry`.
 
+A lookup table has two predicates, one for each direction. `sound` needs every row
+of the table to be valid: `RangeTable K T` (every entry is below `2^K`) and
+`GeneratorTable S T` (every row is a word and the coordinates of its generator).
+`complete` needs the table to hold every row: `FullRangeTable K T` and
+`FullGeneratorTable S T`. The table `rangeTable K` is both a `RangeTable K` and a
+`FullRangeTable K`.
+
 ### The layout of a gadget's modules
 
 `Halo2/Gadgets/<Gadget>/<Op>.lean` is the interface of the instruction. In reading
@@ -394,46 +418,53 @@ order, it has:
 
 1. the description of the instruction;
 2. `Contract`, `Constraints`, and `sound`, with their variants (`AnchoredContract`
-   and `sound_anchored` of `Ecc/Mul.lean`, for example); and
+   and `sound_anchored` of `Ecc/Mul.lean`, for example);
 3. the corollaries of the contract that a user of the gadget applies, such as
-   `Contract.canonical` and `Contract.anchored`.
+   `Contract.canonical` and `Contract.anchored`; and
+4. `Gates`, `Gates.constraints`, and `Gates.sound`, where there is a `Gates`, then
+   `assignment_gates` or `assignment_constraints`, where the honest cells are
+   named, and `complete`.
 
 A module that states several instructions (`Sinsemilla/Merkle.lean`,
 `Utilities/LookupRangeCheck.lean`, and others) has a namespace for each, laid out in
 the same way.
 
 Whatever exists only to state or to prove these is in modules under
-`Halo2/Gadgets/<Gadget>/<Op>/`, which the interface module imports.
+`Halo2/Gadgets/<Gadget>/<Op>/`, which the interface module imports. The path of a
+module says which direction it serves.
 
 | Path | Holds |
 | --- | --- |
-| `<Op>/Defs.lean` | The definitions that the statements of the interface and the lemmas use, each with its description, and nothing else. A small definition that only the interface needs may stay in the interface module. |
-| `<Op>/Lemmas.lean`, `<Op>/<Topic>.lean`, and `Common.lean` | Lemmas about the specification and about the definitions, which are not steps of one proof. A module for a part of an instruction (`Ecc/Mul/{Incomplete,Complete,Overflow}.lean`, `Poseidon/Pow5/Gates.lean`) states the `Constraints` of the part here. |
+| `<Op>/Defs.lean` | The definitions that the statements of the interface and the lemmas of either direction use, each with its description, and nothing else. A small definition that only the interface needs may stay in the interface module. |
+| `<Op>/Lemmas.lean`, `<Op>/<Topic>.lean`, and `Common.lean` | Lemmas that the proofs of both `sound` and `complete` use. A module for a part of an instruction (`Ecc/Mul/{Incomplete,Complete,Overflow}.lean`, `Poseidon/Pow5/Gates.lean`) states the `Constraints` and the `Gates` of the part here. |
 | `<Op>/Sound.lean`, or modules under `<Op>/Sound/` | What only the proof of `sound` uses, with the `sound` of each part. |
+| `<Op>/Assignment.lean` | What only the proof of `complete` uses: the cells that the Rust assigns, as definitions, that they satisfy the gates, and the `complete` of each part. |
 
 A module that several instructions of a gadget share is named in the same way, one
-level up: `Ecc/Sound.lean` beside `Ecc/Basic.lean`, `Ecc/MulFixed/Sound.lean` beside
-`Ecc/MulFixed/{Defs,Common,Table}.lean`, and `Utilities/Sound.lean` beside
-`Utilities/{Lemmas,Range}.lean`. A topic that only one direction uses is under that
-direction's path: the certificates of the fixed tables, `Ecc/MulFixed/Sound/Cert.lean`
-and `Sinsemilla/HashToPoint/Sound/Cert.lean`, discharge hypotheses of `sound` only.
+level up: `Ecc/Sound.lean` and `Ecc/Assignment.lean` beside `Ecc/Basic.lean`,
+`Ecc/MulFixed/{Sound,Assignment}.lean` beside `Ecc/MulFixed/{Defs,Common,Table}.lean`,
+and `Utilities/{Sound,Assignment}.lean` beside `Utilities/{Lemmas,Range}.lean`. A
+topic that only one direction uses is under that direction's path: the certificates
+of the fixed tables, `Ecc/MulFixed/Sound/Cert.lean` and
+`Sinsemilla/HashToPoint/Sound/Cert.lean`, discharge hypotheses of `sound` only.
 A lemma about the fields of `Constraints` is stated over those fields, not over
 `Constraints`.
 
 To know what an instruction claims, read `<Op>.lean` and, when there is one,
-`<Op>/Defs.lean`: nothing in the other modules changes the meaning of `sound`. A
-proof about a circuit imports the interface module, which gives it every name
-beneath.
+`<Op>/Defs.lean`: nothing in the other modules changes the meaning of `sound` or of
+`complete`. A proof about a circuit imports the interface module, which gives it
+every name beneath.
 
 For example, `hash_to_point`:
 
 | Module | Holds |
 | --- | --- |
-| `Sinsemilla/HashToPoint.lean` | `Contract`, `Constraints`, `sound`, and `Contract.canonical`; and `Columns.constraints` and `Columns.contract`, the same of a region over the columns of a chip. |
-| `Sinsemilla/HashToPoint/Defs.lean` | `GeneratorTable`, `Row`, `Pieces`, `sumCells`, `message`, `runningSums`, `numWords`, and `hashWords`. |
-| `Sinsemilla/HashToPoint/{Words,Lemmas}.lean` | The words of a message, the hash as a fold over them, and the words of a generator table. |
-| `Sinsemilla/HashToPoint/Region.lean` | What `Columns.constraints` is stated with: `Columns`, the polynomials of the chip's gates over them (`Columns.Polys`, `Columns.InitialYQ`, and `Columns.RowGate`), the value of `q_s2` on each row of a message (`Columns.qOf`), and its pieces (`Columns.piecesOf`). |
+| `Sinsemilla/HashToPoint.lean` | `Contract`, `Constraints`, `sound`, and `Contract.canonical`; `Columns.constraints` and `Columns.contract`, the same of a region over the columns of a chip; and `Gates`, `Gates.constraints`, `Gates.sound`, `assignment_gates`, and `complete`. |
+| `Sinsemilla/HashToPoint/Defs.lean` | `GeneratorTable`, `FullGeneratorTable`, `Row`, `Pieces`, `sumCells`, `message`, `runningSums`, `numWords`, and `hashWords`. |
+| `Sinsemilla/HashToPoint/{Words,Lemmas}.lean` | Lemmas of both directions: the words of a message, the hash as a fold over them, and the words of a generator table. |
+| `Sinsemilla/HashToPoint/Region.lean` | What `Columns.constraints` and `Gates` are stated with: `Columns`, the polynomials of the chip's gates over them (`Columns.Polys`, `Columns.InitialYQ`, and `Columns.RowGate`), the value of `q_s2` on each row of a message (`Columns.qOf`), and its pieces (`Columns.piecesOf`). |
 | `Sinsemilla/HashToPoint/Sound/{Rows,Pieces,Region}.lean` | The lemmas of the proof of `sound`, and a lemma for each field of `Constraints` from the gates of a region. |
+| `Sinsemilla/HashToPoint/Assignment.lean` | The cells of an honest region (`rowWords`, `rowXA`, `rowXP`, `rowLambda1`, `rowLambda2`, and `rowZ`), and that they satisfy the gates. |
 
 An interface may give a second form of `sound` for the way a circuit lays the
 instruction out. `Columns.constraints` and `Columns.contract` of
@@ -447,11 +478,15 @@ Some modules are not the interface of an instruction, and hold what several gadg
 share: the `Spec.lean` of a gadget, `Ecc/Basic.lean`,
 `Utilities/{Bits,Lemmas,Range}.lean`, `Poseidon/Constants.lean`, and
 `Ecc/MulFixed/{Defs,Common,Table}.lean`, of which `Ecc/MulFixed/Defs.lean` is the
-`Defs` module of the three fixed-base multiplications, with their `Sound` modules.
-`Utilities/Canonical/Sound.lean` holds the canonicity check of a 255-bit
-decomposition, which no gadget of the library makes and the Orchard circuit does.
+`Defs` module of the three fixed-base multiplications, with their `Sound` and
+`Assignment` modules. `Utilities/Canonical/{Sound,Assignment}.lean` hold the two
+directions of the canonicity check of a 255-bit decomposition, which no gadget of
+the library makes and the Orchard circuit does. In `Ecc/Mul/Complete.lean`,
+"complete" is the complete addition of the last rounds of the multiplication.
 
 ### What is covered
+
+Every instruction of the table has `sound` and `complete`.
 
 | Gadget | Instructions | Checked against |
 | --- | --- | --- |
@@ -467,12 +502,14 @@ multiplication as a hypothesis.
 
 ## Adding a gadget or an instruction
 
-1. Write `Halo2/Gadgets/<Gadget>/<Op>.lean` with `Contract`, `Constraints`, and
-   `sound`. Put what only states or proves them in modules under
-   `Halo2/Gadgets/<Gadget>/<Op>/`: the definitions in `Defs.lean`, what only `sound`
-   uses in `Sound.lean` or under `Sound/`, and the other lemmas in `Lemmas.lean` or a
-   module named after its topic (see "The layout of a gadget's modules"). Begin each
-   file as "Modules" shows.
+1. Write `Halo2/Gadgets/<Gadget>/<Op>.lean` with `Contract`, `Constraints`,
+   `sound`, and `complete`, and with `Gates`, `Gates.constraints`, and `Gates.sound`
+   if `Constraints` takes the contract of a part in the place of its gates. Put what
+   only states or proves them in modules under `Halo2/Gadgets/<Gadget>/<Op>/`: what
+   both directions use in `Defs.lean`, `Lemmas.lean`, or a module named after its
+   topic, what only `sound` uses in `Sound.lean` or under `Sound/`, and the honest
+   cells with what only `complete` uses in `Assignment.lean` (see "The layout of a
+   gadget's modules"). Begin each file as "Modules" shows.
 2. If no fixture exercises the instruction, add a stored-transcription test for a
    test circuit that does, next to the tests listed below, and regenerate.
 3. Prove the contract from the fixture's shapes in `Halo2/CI/<Fixture>/<Op>.lean`,
