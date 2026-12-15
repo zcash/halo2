@@ -17,6 +17,9 @@ pub(crate) struct LayoutRecord<F> {
     pub(crate) regions: Vec<RecordedRegion<F>>,
     pub(crate) tables: Vec<RecordedTable<F>>,
     pub(crate) instance_constraints: Vec<RecordedInstanceConstraint>,
+    pub(crate) values: Vec<RecordedValue>,
+    pub(crate) intermediate_values: Vec<RecordedValue>,
+    pub(crate) instance_values: Vec<RecordedInstanceValue>,
 }
 
 impl<F> Default for LayoutRecord<F> {
@@ -25,6 +28,9 @@ impl<F> Default for LayoutRecord<F> {
             regions: vec![],
             tables: vec![],
             instance_constraints: vec![],
+            values: vec![],
+            intermediate_values: vec![],
+            instance_values: vec![],
         }
     }
 }
@@ -169,6 +175,30 @@ pub struct RecordedInstanceConstraint {
     /// The instance column index.
     pub instance_column: usize,
     /// The absolute instance row.
+    pub row: usize,
+}
+
+/// A protocol-level value that a circuit declared some of its cells to hold.
+#[derive(Clone, Debug)]
+pub struct RecordedValue {
+    /// The name of the value.
+    pub name: String,
+    /// The type the annotation declared for the value, if any.
+    pub value_type: Option<String>,
+    /// The cells that hold the value, in the order the circuit gave them.
+    pub cells: Vec<Cell>,
+}
+
+/// A protocol-level value that a circuit declared an instance cell to hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedInstanceValue {
+    /// The name of the value.
+    pub name: String,
+    /// The type the annotation declared for the value, if any.
+    pub value_type: Option<String>,
+    /// The index of the instance column.
+    pub instance_column: usize,
+    /// The absolute row of the instance cell.
     pub row: usize,
 }
 

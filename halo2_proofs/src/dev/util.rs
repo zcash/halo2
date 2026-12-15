@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use group::ff::Field;
+use group::ff::{Field, PrimeField};
 
 use super::{metadata, CellValue, InstanceValue, Value};
 use crate::{
@@ -70,6 +70,32 @@ pub(super) fn format_value<F: Field>(v: F) -> String {
         let s = s.trim_start_matches('0');
         format!("0x{s}")
     }
+}
+
+/// Renders a field element as its canonical decimal representation.
+///
+/// The bytes of the canonical little-endian representation are accumulated into
+/// base-$10^9$ limbs, so no big-integer dependency is needed.
+pub(super) fn field_decimal<F: PrimeField>(value: &F) -> String {
+    const RADIX: u64 = 1_000_000_000;
+    let repr = value.to_repr();
+    let mut limbs = vec![0u32];
+    for &byte in repr.as_ref().iter().rev() {
+        let mut carry = byte as u64;
+        for limb in &mut limbs {
+            let next = (*limb as u64) * 256 + carry;
+            *limb = (next % RADIX) as u32;
+            carry = next / RADIX;
+        }
+        if carry != 0 {
+            limbs.push(carry as u32);
+        }
+    }
+    let mut output = format!("{}", limbs.pop().unwrap());
+    for limb in limbs.iter().rev() {
+        output.push_str(&format!("{limb:09}"));
+    }
+    output
 }
 
 pub(super) fn load<'a, F: Field, T: ColumnType, Q: Into<AnyQuery> + Copy>(

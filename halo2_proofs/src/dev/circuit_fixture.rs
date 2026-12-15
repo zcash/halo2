@@ -7,6 +7,7 @@ use pasta_curves::arithmetic::VartimeField;
 
 use crate::{
     circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
+    dev::util::field_decimal,
     plonk::{
         Advice, Any, Assigned, Assignment, Column, ConstraintSystem, Error, Fixed, Instance,
         Selector, SelectorAssignmentData,
@@ -526,28 +527,6 @@ fn lean_list(items: &[String]) -> String {
     } else {
         format!("[{}]", items.join(",\n      "))
     }
-}
-
-fn field_decimal<F: PrimeField>(value: &F) -> String {
-    const RADIX: u64 = 1_000_000_000;
-    let repr = value.to_repr();
-    let mut limbs = vec![0u32];
-    for &byte in repr.as_ref().iter().rev() {
-        let mut carry = byte as u64;
-        for limb in &mut limbs {
-            let next = (*limb as u64) * 256 + carry;
-            *limb = (next % RADIX) as u32;
-            carry = next / RADIX;
-        }
-        if carry != 0 {
-            limbs.push(carry as u32);
-        }
-    }
-    let mut output = format!("{}", limbs.pop().unwrap());
-    for limb in limbs.iter().rev() {
-        output.push_str(&format!("{limb:09}"));
-    }
-    output
 }
 
 fn json_string(value: &str) -> String {
