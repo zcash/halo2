@@ -30,9 +30,39 @@ and this project adheres to Rust's notion of
   which also returns the element and the flag that a swap witnesses.
 
 ### Changed
+- The chips and gadgets of this crate open a namespace around each of these
+  instructions that identifies it with a `halo2_proofs::circuit::ComponentId`,
+  so that a backend can tell which instruction each part of a layout is a call
+  of. Only annotations change: no cell, constraint, or region does, but every
+  region of such an instruction is one namespace deeper, or is in a namespace
+  that now carries a component.
+  - `ecc::chip::EccChip`: `ecc.add`, `ecc.add_incomplete`, `ecc.mul`,
+    `ecc.mul_sign`, `ecc.mul_fixed.full_width`, `ecc.mul_fixed.short`, and
+    `ecc.mul_fixed.base_field_elem`. The four multiplications tag the namespace
+    they already opened, which keeps its name.
+  - `sinsemilla::chip::SinsemillaChip`: `sinsemilla.hash_to_point` and
+    `sinsemilla.hash_to_point_with_private_init`.
+  - `sinsemilla::CommitDomain::commit`: `sinsemilla.commit`.
+  - `sinsemilla::merkle::chip::MerkleChip::hash_layer`:
+    `sinsemilla.merkle.hash_layer`.
+  - `sinsemilla::merkle::MerklePath::calculate_root`:
+    `sinsemilla.merkle.calculate_root`.
+  - `utilities::cond_swap::CondSwapChip`: `utilities.cond_swap.swap` and
+    `utilities.cond_swap.mux`.
+  - `poseidon::Pow5Chip::permute`: `poseidon.pow5.permute`, and
+    `poseidon::Hash::hash`: `poseidon.hash`.
+  - `utilities::lookup_range_check::LookupRangeCheck`:
+    `utilities.lookup_range_check.copy_check`, `.witness_check`,
+    `.copy_short_check`, and `.witness_short_check`.
 - `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap` is now a
   provided method, implemented with the new required method
   `swap_with_witnesses`. Implementors of the trait must implement the latter.
+- `halo2_gadgets::ecc::chip::EccChip` names the namespace of a fixed-base
+  scalar multiplication after the kind of multiplication and the compressed
+  encoding of its base point in hexadecimal, as `fixed-base mul of <hex>`,
+  `short fixed-base mul of <hex>`, or `base-field elem fixed-base mul of <hex>`.
+  It was named with the `Debug` output of the fixed base, which could include
+  the base's tables.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

@@ -1,6 +1,6 @@
 //! Gadget and chip for conditional swap and mux utilities.
 
-use super::{bool_check, ternary, UtilitiesInstructions};
+use super::{bool_check, ternary, Gadget, UtilitiesInstructions};
 
 use crate::ecc::chip::{EccPoint, NonIdentityEccPoint};
 use group::ff::{Field, PrimeField};
@@ -103,6 +103,7 @@ impl<F: PrimeField> CondSwapInstructions<F> for CondSwapChip<F> {
     ) -> Result<((Self::Var, Self::Var), (Self::Var, Self::Var)), Error> {
         let config = self.config();
 
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.cond_swap.swap"));
         layouter.assign_region(
             || "swap",
             |mut region| {
@@ -156,6 +157,7 @@ impl<F: PrimeField> CondSwapInstructions<F> for CondSwapChip<F> {
     ) -> Result<Self::Var, Error> {
         let config = self.config();
 
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.cond_swap.mux"));
         layouter.assign_region(
             || "mux",
             |mut region| {
