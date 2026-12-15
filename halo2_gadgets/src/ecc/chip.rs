@@ -3,12 +3,12 @@
 use super::{BaseFitsInScalarInstructions, EccInstructions, FixedPoints};
 use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
-    Declared, UtilitiesInstructions,
+    Declared, Gadget, UtilitiesInstructions,
 };
 use arrayvec::ArrayVec;
 
 use ff::PrimeField;
-use group::CurveAffine as _;
+use group::{CurveAffine as _, GroupEncoding};
 use halo2_proofs::{
     circuit::{AssignedCell, Chip, Layouter, Value},
     plonk::{Advice, Assigned, Column, ConstraintSystem, Error, Fixed},
@@ -261,6 +261,20 @@ pub trait FixedPoint<C: CurveAffine>: std::fmt::Debug + Eq + Clone {
     fn lagrange_coeffs(&self) -> Vec<[C::Base; H]> {
         compute_lagrange_coeffs(self.generator(), Self::FixedScalarKind::NUM_WINDOWS)
     }
+}
+
+/// Names the namespace of a fixed-base multiplication after its kind and its base:
+/// the compressed encoding of the base point, in hexadecimal.
+///
+/// The `Debug` output of a fixed base may include its tables, which is too long
+/// for a name.
+fn fixed_base_namespace<FP: FixedPoint<pallas::Affine>>(kind: &str, base: &FP) -> String {
+    let encoding = base.generator().to_bytes();
+    let hex = encoding.iter().fold(String::new(), |mut hex, byte| {
+        hex.push_str(&format!("{byte:02x}"));
+        hex
+    });
+    format!("{kind} of {hex}")
 }
 
 /// An [`EccInstructions`] chip that uses 10 advice columns.
@@ -682,6 +696,7 @@ where
         b: &Self::NonIdentityPoint,
     ) -> Result<Self::NonIdentityPoint, Error> {
         let config = self.config().add_incomplete;
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.add_incomplete"));
         layouter.assign_region(
             || "incomplete point addition",
             |mut region| config.assign_region(a, b, 0, &mut region),
@@ -695,6 +710,7 @@ where
         b: &B,
     ) -> Result<Self::Point, Error> {
         let config = self.config().add;
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.add"));
         layouter.assign_region(
             || "complete point addition",
             |mut region| {
@@ -715,7 +731,7 @@ where
         // This also constrains sign to be in {-1, 1}.
         let config_short = self.config().mul_fixed_short.clone();
         config_short.assign_scalar_sign(
-            layouter.namespace(|| "variable-base sign-scalar mul"),
+            layouter.namespace(|| Gadget::named("ecc.mul_sign", "variable-base sign-scalar mul")),
             sign,
             point,
         )
@@ -730,7 +746,7 @@ where
         let config = self.config().mul;
         match scalar {
             ScalarVar::BaseFieldElem(scalar) => config.assign(
-                layouter.namespace(|| "variable-base scalar mul"),
+                layouter.namespace(|| Gadget::named("ecc.mul", "variable-base scalar mul")),
                 scalar.clone(),
                 base,
                 self.circuit_version,
@@ -749,7 +765,12 @@ where
     ) -> Result<(Self::Point, Self::ScalarFixed), Error> {
         let config = self.config().mul_fixed_full.clone();
         config.assign(
-            layouter.namespace(|| format!("fixed-base mul of {base:?}")),
+            layouter.namespace(|| {
+                Gadget::named(
+                    "ecc.mul_fixed.full_width",
+                    fixed_base_namespace("fixed-base mul", base),
+                )
+            }),
             scalar,
             base,
         )
@@ -763,7 +784,12 @@ where
     ) -> Result<(Self::Point, Self::ScalarFixedShort), Error> {
         let config = self.config().mul_fixed_short.clone();
         config.assign(
-            layouter.namespace(|| format!("short fixed-base mul of {base:?}")),
+            layouter.namespace(|| {
+                Gadget::named(
+                    "ecc.mul_fixed.short",
+                    fixed_base_namespace("short fixed-base mul", base),
+                )
+            }),
             scalar,
             base,
         )
@@ -777,7 +803,12 @@ where
     ) -> Result<Self::Point, Error> {
         let config = self.config().mul_fixed_base_field.clone();
         config.assign(
-            layouter.namespace(|| format!("base-field elem fixed-base mul of {base:?}")),
+            layouter.namespace(|| {
+                Gadget::named(
+                    "ecc.mul_fixed.base_field_elem",
+                    fixed_base_namespace("base-field elem fixed-base mul", base),
+                )
+            }),
             base_field_elem,
             base,
         )

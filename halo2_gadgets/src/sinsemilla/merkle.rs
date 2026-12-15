@@ -9,7 +9,7 @@ use pasta_curves::arithmetic::CurveAffine;
 use super::{HashDomains, SinsemillaInstructions};
 
 use crate::utilities::{
-    cond_swap::CondSwapInstructions, i2lebsp, Declared, UtilitiesInstructions, Var,
+    cond_swap::CondSwapInstructions, i2lebsp, Declared, Gadget, UtilitiesInstructions, Var,
 };
 
 pub mod chip;
@@ -137,6 +137,8 @@ where
         mut layouter: impl Layouter<C::Base>,
         leaf: MerkleChip::Var,
     ) -> Result<MerkleChip::Var, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("sinsemilla.merkle.calculate_root"));
+
         // Each chip processes `ceil(PATH_LENGTH / PAR)` layers.
         let layers_per_chip = PATH_LENGTH.div_ceil(PAR);
 
