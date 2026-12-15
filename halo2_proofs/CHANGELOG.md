@@ -7,6 +7,11 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 ### Added
+- A Lean library in `lean/` of this repository, whose module
+  `Halo2.Proofs.Prelude` holds the declarations that the transcriptions of
+  `halo2_proofs::dev::lean` are stated with, and whose module
+  `Halo2.Proofs.Reading` holds the tactic `each_field`, which reads a run of
+  fields of a transcription. See `lean/README.md`.
 - `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
   requires a local cell at a negative offset. This is a region error even if
   both synthesis passes agree. Exhaustive matches must handle the new variant.
