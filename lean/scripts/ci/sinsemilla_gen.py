@@ -8,7 +8,10 @@ Usage (from any directory; `regenerate.py` runs it):
 For each fixture of `MODULES`, it reads `Halo2/CI/<Fixture>/Transcription.lean` and writes
 the modules listed there, each for one or more `hash_to_point` shapes of the fixture:
 `SinsemillaChip/HashRows.lean` and `SinsemillaChip/CommitHashRows.lean`, of one shape
-each, and `MerkleChip/HashToPointRows.lean`, of the shapes of both chips.
+each, and `MerkleChip/HashToPointRows.lean`, of the shapes of both chips. For each of
+these it also writes the module of the converse, named in `REGIONS`:
+`SinsemillaChip/HashRegion.lean`, `SinsemillaChip/CommitHashRegion.lean`, and
+`MerkleChip/HashToPointRegion.lean`.
 
 What a `hash_to_point` region establishes is proved once in the library, over the columns
 of any chip and any message: `Columns.constraints` and `Columns.contract` of
@@ -30,6 +33,18 @@ transcriber. The gate and the lookup of a row are fields named after the offset 
 row, so `gates` reads them all with one `each_field`. The `q_s2` cell of a row is named
 after its value and its number among the cells of that value, which is no run of names
 that differ in one number, so `q_s2` lists the field of each row.
+
+The module of the converse holds, in the same namespace, what a proof that the fixture is
+satisfiable needs of the shape:
+
+- `yQ`, the `y`-coordinate of `Q` that the shape fixes, and `region`, the region with
+  given cells in the columns of the chip, by row, and `yQ` in the cell of the fixed `y_Q`;
+  and
+- `region_shape`: such a region has the shape, when its columns satisfy
+  `Halo2.Gadgets.Sinsemilla.HashToPoint.Gates` for the numbers of words of the pieces and
+  the coordinates of `Q` that the shape fixes, by `Gates.region` and
+  `Columns.RowGate.polys_enabled` of the library. It proves the field of the `q_s2` cell
+  of each row by its name.
 
 Everything is read from the fixture.
 
@@ -64,6 +79,13 @@ MODULES = [
     ("SinsemillaChip", [("HashRows", ["HashRows"]), ("CommitHashRows", ["CommitHashRows"])]),
     ("MerkleChip", [("HashToPointRows", ["Chip1", "Chip2"])]),
 ]
+
+# For each module of `MODULES`, the module of the converse: the regions of its shapes.
+REGIONS = {
+    "HashRows": "HashRegion",
+    "CommitHashRows": "CommitHashRegion",
+    "HashToPointRows": "HashToPointRegion",
+}
 
 # The inverse of 2 in the Pallas base field, as the lookup's polynomial spells it.
 INV2 = "14474011154664524427946373126085988481681528240970780357977338382174983815169"
@@ -321,6 +343,111 @@ end Halo2.CI.{fixture}
            sections="".join(render_section(tag, d) for tag, d in sections))
 
 
+REGION_SECTION = """
+namespace {tag}
+
+/-- The `y`-coordinate of `Q` that the shape `{shape}` fixes. -/
+abbrev yQ : ℕ :=
+  {yq}
+
+/-- A region of the columns of the chip that lays out the shape `{shape}`: `x_a`,
+`x_p`, the running sum `z`, `λ_1`, and `λ_2` in advice columns {XA}, {XP}, {Z}, {L1}, and {L2},
+and `q_s2` in fixed column {FQ}, each by row, and `yQ` in row 0 of fixed column {FY}. -/
+def region (xa xp l1 l2 z q : ℕ → Fp) : Region Fp :=
+  Region.ofColumns
+{advice}
+{fixed}
+
+/-- Columns that satisfy the gates of `hash_to_point`, for a message of pieces of
+{words} words and the `Q` whose coordinates the shape fixes, make a region of the
+shape `{shape}`. -/
+theorem region_shape {{xa xp l1 l2 z q : ℕ → Fp}}
+    (g : HashToPoint.Gates table [{ns}]
+      (({xq} : ℕ) : Fp)
+      (({yq} : ℕ) : Fp)
+      xa xp l1 l2 z q) :
+    Shape.«{shape}» (region xa xp l1 l2 z q) := by
+  obtain ⟨hx, hinit, hg, -⟩ := g.region (k := chip) (r := region xa xp l1 l2 z q)
+    (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) rfl
+  constructor
+  case «{yq_field}» => rfl
+  case «{xq_field}» => exact hx
+  case «{init_field}» => exact ⟨hinit⟩
+  for_fields k < {rows}, "{gsin} @ " 0 "" =>
+    exact ⟨((hg k (by decide)).polys_enabled (by decide)).secant,
+      ((hg k (by decide)).polys_enabled (by decide)).ycheck⟩
+  for_fields k < {rows}, "{lk} @ " 0 "" =>
+    exact ((hg k (by decide)).polys_enabled (by decide)).lookup
+{q_cases}
+
+end {tag}
+"""
+
+
+def render_region_section(tag, d):
+    """The namespace of the region of one shape."""
+    advice = {d["XA"]: "xa", d["XP"]: "xp", d["Z"]: "z", d["L1"]: "l1", d["L2"]: "l2"}
+    fixed = {d["FQ"]: "Column.rows q", d["FY"]: "Column.cells [(yQ : Fp)]"}
+    expect(len(advice) == 5 and len(fixed) == 2,
+           "the shape `%s` does not keep its cells in columns of their own" % d["shape"])
+
+    def columns(named):
+        return ["Column.rows %s" % named[c] if named.get(c, "").isalnum()
+                else named.get(c, "Column.zero") for c in range(max(named) + 1)]
+
+    def listed_columns(terms):
+        text = common.wrap(terms, "     ")
+        return "    [" + text[5:] + "]"
+
+    return REGION_SECTION.format(
+        tag=tag, ns=", ".join(str(n) for _, n in d["pieces"]),
+        words=listed(n for _, n in d["pieces"]),
+        advice=listed_columns(columns(advice)), fixed=listed_columns(columns(fixed)),
+        q_cases="\n".join("  case «%s» => exact g.q_s2 %d (by decide)" % (name, i)
+                          for i, name in enumerate(d["q_fields"])),
+        **d)
+
+
+def render_region_module(fixture, rows_module, sections):
+    """The text of the module of the converse: the namespaces of the regions of its
+    shapes, as pairs of a tag and what `read_hash_shape` gives."""
+    return """-- Generated by `scripts/ci/sinsemilla_gen.py`. Do not edit.
+module
+
+public import Halo2.CI.{fixture}.{rows_module}
+public import Halo2.Proofs.Assigning
+
+/-!
+# The `{fixture}` fixture: a region of {title}
+
+The converse of `{rows_module}.lean`: a region whose cells are columns that satisfy
+`Halo2.Gadgets.Sinsemilla.HashToPoint.Gates` has the `hash_to_point` shape of its chip,
+which `SinsemillaChip::hash_to_point`
+(`halo2_gadgets/src/sinsemilla/chip/hash_to_point.rs`) lays out. The cells that the
+chip assigns satisfy `Gates` (`HashToPoint.assignment_gates`), so this is the step from
+the instruction to its region in a proof that the fixture is satisfiable.
+
+In the namespace of each shape, beside the `chip` and the `table` of `{rows_module}.lean`,
+`yQ` is the `y`-coordinate of `Q` that the shape fixes, `region` is the region with
+given cells in the columns of the chip and `yQ` in the cell of the fixed `y_Q`, and
+`region_shape` proves the shape of it: the gate and the lookup of every row from
+`Gates.region` and `Columns.RowGate.polys_enabled` of the library, and the `q_s2` cell
+of every row from the field `q_s2` of `Gates`, each by the name of its field.
+-/
+
+@[expose] public section
+
+namespace Halo2.CI.{fixture}
+open Halo2 Halo2.Gadgets Halo2.Gadgets.Pasta Halo2.Gadgets.Ecc Halo2.Gadgets.Sinsemilla
+open Halo2.Gadgets.Sinsemilla.HashToPoint
+{sections}
+end Halo2.CI.{fixture}
+""".format(fixture=fixture, rows_module=rows_module,
+           title=("the shape `%s`" % sections[0][1]["shape"] if len(sections) == 1
+                  else "each `hash_to_point` shape"),
+           sections="".join(render_region_section(tag, d) for tag, d in sections))
+
+
 def read_fixture(fixture):
     """The `hash_to_point` shapes of a fixture, by tag, each as `read_hash_shape` gives it."""
     lines = common.read_fixture(fixture)
@@ -344,6 +471,8 @@ def render():
         for module, module_tags in modules:
             rendered[common.CI / fixture / (module + ".lean")] = render_module(
                 fixture, [(tag, read[tag]) for tag in module_tags])
+            rendered[common.CI / fixture / (REGIONS[module] + ".lean")] = render_region_module(
+                fixture, module, [(tag, read[tag]) for tag in module_tags])
     return rendered
 
 
