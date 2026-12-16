@@ -27,6 +27,11 @@ and this project adheres to Rust's notion of
   and `multiply_variable` of `ecc::chip::CompleteCurveConfig`, and proves that the
   result of each holds the multiple of its base by the integer of its scalar bits
   and that the cells of every such multiplication satisfy it.
+- `Halo2/Gadgets/Ecc/CompleteCurve/Sinsemilla.lean` of the Lean library states
+  `sinsemilla_hash`, `blind`, and `sinsemilla_commit` of
+  `ecc::chip::CompleteCurveConfig`, and proves that the output of each holds the
+  Sinsemilla hash or commitment of its message and that the cells of every
+  message whose hash is a point satisfy it.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it
