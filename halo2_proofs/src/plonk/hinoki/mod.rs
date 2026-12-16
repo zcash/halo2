@@ -10,7 +10,7 @@ mod fp64_field;
 mod instance;
 mod pcs;
 mod proof;
-mod transcript;
+pub(crate) mod transcript;
 
 pub use crate::circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 pub use instance::{InstanceShape, InstanceValue};
