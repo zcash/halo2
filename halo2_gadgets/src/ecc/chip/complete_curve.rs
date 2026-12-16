@@ -8,6 +8,7 @@ use crate::utilities::{
     lookup_range_check::{LookupRangeCheck, PallasLookupRangeCheckConfig},
     reduction::CheckedBit,
     rigidity::{self, Witness},
+    Gadget,
 };
 use ff::{Field, PrimeField};
 use group::{Curve, CurveAffine as _, Group};
@@ -244,6 +245,7 @@ impl CompleteCurveConfig {
         q: pallas::Affine,
         message: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.complete_curve.sinsemilla_hash"));
         if message.len() > K * C {
             return Err(Error::Synthesis);
         }
@@ -373,6 +375,7 @@ impl CompleteCurveConfig {
         r: pallas::Affine,
         randomness: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.complete_curve.blind"));
         let blind = self.multiply(layouter.namespace(|| "Sinsemilla blinding"), r, randomness)?;
         self.add(
             layouter.namespace(|| "blind Sinsemilla commitment"),
@@ -391,6 +394,8 @@ impl CompleteCurveConfig {
         message: &[CheckedBit],
         randomness: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("ecc.complete_curve.sinsemilla_commit"));
         let hash = self.sinsemilla_hash(layouter.namespace(|| "Sinsemilla hash"), q, message)?;
         self.blind(layouter, &hash, r, randomness)
     }
@@ -424,12 +429,17 @@ impl CompleteCurveConfig {
     /// a Pallas base-field cell, using the anchored Orchard scalar-mul gadget.
     pub fn multiply_variable_base_field(
         &self,
-        layouter: impl Layouter<pallas::Base>,
+        mut layouter: impl Layouter<pallas::Base>,
         base: &NonIdentityEccPoint,
         scalar: &AssignedCell<pallas::Base, pallas::Base>,
     ) -> Result<EccPoint, Error> {
         self.mul
-            .assign(layouter, scalar.clone(), base, CircuitVersion::AnchoredBase)
+            .assign(
+                layouter.namespace(|| Gadget::named("ecc.mul", "variable-base scalar mul")),
+                scalar.clone(),
+                base,
+                CircuitVersion::AnchoredBase,
+            )
             .map(|(point, _)| point)
     }
 
@@ -455,6 +465,8 @@ impl CompleteCurveConfig {
         base: &EccPoint,
         bits: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("ecc.complete_curve.multiply_variable"));
         let mut acc = None;
         for bit in bits.iter().rev() {
             let selected = self.point(
@@ -513,6 +525,7 @@ impl CompleteCurveConfig {
         generator: pallas::Affine,
         bits: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.complete_curve.multiply"));
         if generator == pallas::Affine::identity() {
             return self.identity(layouter);
         }
