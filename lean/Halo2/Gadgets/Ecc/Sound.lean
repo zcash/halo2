@@ -235,4 +235,13 @@ theorem completeAdd_sound {x_p y_p x_q y_q lam alpha beta gamma delta x_r y_r : 
     · linear_combination -hx_r
     · linear_combination -hy_r + lam * hx_r
 
+/-- An incomplete addition that `⸭` defines. -/
+theorem incompleteAdd_of_ne {P Q : Point} (hP : P ≠ 0) (hQ : Q ≠ 0) (h1 : P ≠ Q)
+    (h2 : P ≠ -Q) : incompleteAdd (some P) (some Q) = some (P + Q) := by
+  simp [incompleteAdd, hP, hQ, h1, h2]
+
+/-- Points whose `x`-coordinates differ are neither equal nor opposite. -/
+theorem ne_of_fst_ne {P Q : Point} (h : (coords P).1 ≠ (coords Q).1) : P ≠ Q ∧ P ≠ -Q :=
+  ⟨fun e => h (by rw [e]), fun e => h (by rw [e, coords_neg])⟩
+
 end Halo2.Gadgets.Ecc

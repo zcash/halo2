@@ -898,6 +898,12 @@ fixture exercises them:
   `Multiply.Cert.windowTable` (`Ecc/CompleteCurve/Mul/Sound/Cert.lean`) proves it of
   a table of numbers `t` and the generator with the coordinates `b`, if
   `Cert.check b c m t = true` for a certificate `c`.
+- `Ecc/CompleteCurve/Sinsemilla.lean` is the Sinsemilla instructions of
+  `CompleteCurveConfig`: `SinsemillaHash`, `Blind`, and `SinsemillaCommit`.
+  `SinsemillaHash` has `sound` and `complete`. Its contract is not conditional on
+  the hash: the hash of the message is a point, and the output holds it. `Blind` and
+  `SinsemillaCommit` have a `Contract` and `sound` from the contracts of their
+  parts, and neither `Constraints` nor `complete`.
 
 ## Adding a gadget or an instruction
 

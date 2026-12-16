@@ -80,4 +80,10 @@ theorem complete {P Q : Point} (hP : P ≠ 0) (hQ : Q ≠ 0) (hne : P ≠ Q) (hn
     linear_combination
       -((coords P).1 - (l * l - (coords P).1 - (coords Q).1)) * hl
 
+/-- For distinct operands, the result is their sum. -/
+theorem Contract.of_ne {p q r : Fp × Fp} (h : Contract p q r) {P Q : Point}
+    (hP : P ≠ 0) (hQ : Q ≠ 0) (hp : p = coords P) (hq : q = coords Q) (hne : P ≠ Q) :
+    r = coords (P + Q) ∧ P + Q ≠ 0 :=
+  ((h P Q hP hQ hp hq).resolve_left hne).2
+
 end Halo2.Gadgets.Ecc.AddIncomplete
