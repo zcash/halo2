@@ -60,6 +60,15 @@ and this project adheres to Rust's notion of
   - `utilities::lookup_range_check::LookupRangeCheck`:
     `utilities.lookup_range_check.copy_check`, `.witness_check`,
     `.copy_short_check`, and `.witness_short_check`.
+  - `ecc::chip::CompleteAddChip::add`: `ecc.add`, and
+    `ecc::chip::CompleteCurveConfig::multiply_variable_base_field`: `ecc.mul`.
+    Each lays out what the instruction of `EccChip` with the same component
+    does.
+  - `ecc::chip::CompleteCurveConfig`: `ecc.complete_curve.sinsemilla_hash`,
+    `.blind`, `.sinsemilla_commit`, `.multiply`, and `.multiply_variable`.
+  - `utilities::reduction::ReductionConfig`: `utilities.reduction.reduce`,
+    `.base_from_words`, `.base_words`, `.require_base_words`,
+    `.require_nonzero`, `.limb_bits`, and `.witness_words`.
 - `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap` is now a
   provided method, implemented with the new required method
   `swap_with_witnesses`. Implementors of the trait must implement the latter.
