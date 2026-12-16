@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::plonk::{ConstraintSystem, Expression};
 use ff::{Field, PrimeField};
+use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::hinoki::InstanceShape;
@@ -609,18 +610,34 @@ impl Layout {
             .enumerate()
             .flat_map(|(index, region)| (0..region.height).map(move |offset| (index, offset)))
             .collect();
-        for &at in &offsets {
-            for (id, gate) in gate_polys().enumerate() {
-                let expression = specialize(gate, Some(at));
-                match expression.constant_value() {
-                    Some(c) if c == Fp::ZERO => {}
-                    Some(_) => return Err("constant gate fails"),
-                    None => {
-                        check_advice(&expression)?;
-                        gates.push((id, expression));
+        // Offsets are independent. Each block keeps its offsets in order, and
+        // the blocks are joined in order, so the gates and the first error are
+        // those of a single pass.
+        const BLOCK: usize = 256;
+        let blocks: Vec<Result<Vec<(usize, Expr)>, &'static str>> =
+            (0..offsets.len().div_ceil(BLOCK))
+                .into_par_iter()
+                .map(|block| {
+                    let mut kept = Vec::new();
+                    let end = offsets.len().min((block + 1) * BLOCK);
+                    for &at in &offsets[block * BLOCK..end] {
+                        for (id, gate) in gate_polys().enumerate() {
+                            let expression = specialize(gate, Some(at));
+                            match expression.constant_value() {
+                                Some(c) if c == Fp::ZERO => {}
+                                Some(_) => return Err("constant gate fails"),
+                                None => {
+                                    check_advice(&expression)?;
+                                    kept.push((id, expression));
+                                }
+                            }
+                        }
                     }
-                }
-            }
+                    Ok(kept)
+                })
+                .collect();
+        for block in blocks {
+            gates.extend(block?);
         }
 
         let mut groups = BTreeMap::new();
@@ -665,8 +682,11 @@ impl Layout {
             if input_at(None).1.is_some_and(|row| !table.contains(&row)) {
                 return Err("constant lookup fails");
             }
-            for &at in &offsets {
-                let (values, constants) = input_at(Some(at));
+            let input_rows: Vec<_> = (0..offsets.len())
+                .into_par_iter()
+                .map(|index| input_at(Some(offsets[index])))
+                .collect();
+            for (values, constants) in input_rows {
                 if let Some(constants) = constants {
                     if !table.contains(&constants) {
                         return Err("constant lookup fails");
