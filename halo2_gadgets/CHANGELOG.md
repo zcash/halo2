@@ -29,6 +29,10 @@ and this project adheres to Rust's notion of
   `ecc::chip::CompleteCurveConfig`, and proves that the output of each holds the
   Sinsemilla hash or commitment of its message and that the cells of every
   message whose hash is a point satisfy it.
+- `Halo2/Gadgets/Blake2b/` of the Lean library specifies BLAKE2b-512 with a
+  personalization, which the BLAKE2b chip computes, checks it against test
+  vectors, and gives it from the steps and the message words of a transcription
+  of a binary circuit. Nothing is proved of the chip yet.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it

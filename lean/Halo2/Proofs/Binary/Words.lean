@@ -1,6 +1,6 @@
 module
 
-public import Halo2.Gadgets.Utilities.Assignment
+public import Halo2.Gadgets.Utilities.Lemmas
 public import Halo2.Proofs.Binary.Bits
 
 /-!
@@ -14,9 +14,11 @@ with no hash function:
 - a run of the slots of a longer run is a run of slots (`Witness.extractLsb'_slots`);
 - `bitList` is the bit sequence of a word, as a specification takes a message, and a
   word that a specification reads from it is a run of the bits
-  (`ofNat_lebs2ip_bitList`); and
+  (`ofNat_lebs2ip_bitList`);
 - what `Binding` and `BindSlices` say of the cells (`Binding.eq`,
-  `BindSlices.getElem_eq`).
+  `BindSlices.getElem_eq`); and
+- a run of the bits of a word that ends or starts past its end
+  (`BitVec.extractLsb'_eq_join_zero`, `BitVec.extractLsb'_eq_zero_of_le`).
 -/
 
 @[expose] public section
@@ -125,5 +127,36 @@ theorem Binding.eq {F : Type} [NatCast F] {n modulus : Nat} {x : F} {b : BitVec 
 theorem BindSlices.getElem_eq {F : Type} [NatCast F] {m modulus : Nat} {cells : Vector F m}
     {n : Nat} {b : BitVec (m * n)} (h : BindSlices modulus cells n b) (i : Nat) (hi : i < m) :
     cells[i] = ((b.extractLsb' (n * i) n).toNat : F) := (h ⟨i, hi⟩).2
+
+/-- A run of the bits of a word that ends past its end is the bits that it has, then
+zeros. -/
+theorem BitVec.extractLsb'_eq_join_zero {n : Nat} (x : BitVec n) (k a b : Nat)
+    (h : n ≤ k + a) : x.extractLsb' k (a + b) = (x.extractLsb' k a) +++ 0#b := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_extractLsb', getLsbD_join, BitVec.getLsbD_extractLsb']
+  by_cases ha : i < a
+  · simp [ha, hi]
+  · simp [ha, BitVec.getLsbD_of_ge x (k + i) (by omega)]
+
+/-- A run of the bits of a word that starts past its end is zero. -/
+theorem BitVec.extractLsb'_eq_zero_of_le {n : Nat} (x : BitVec n) (k w : Nat) (h : n ≤ k) :
+    x.extractLsb' k w = 0#w := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [BitVec.getLsbD_of_ge x (k + i) (by omega)]
+
+/-- The zeros that follow a run of bits. -/
+theorem extractLsb'_join_zero {a : Nat} (lo : BitVec a) (b : Nat) :
+    (lo +++ 0#b).extractLsb' a b = 0#b := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_extractLsb', getLsbD_join]
+  simp
+
+/-- The words of a run of bits that is stated to be the bits of each word in turn. -/
+theorem words_of_eq_unwords {n w : Nat} {x : BitVec (n * w)} {v : Vector (BitVec w) n}
+    (h : x = unwords v) : words x = v := by
+  rw [h, words_unwords]
 
 end Halo2.Binary
