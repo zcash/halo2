@@ -6,7 +6,15 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
 ### Added
+- Under `unstable-hinoki`, gadgets can require a matching configuration on
+  both sides of a binary binding with
+  `ConstraintSystem::require_binary_binding_with_context` and
+  `BinaryCircuitBuilder::bind_with_context`. Key generation rejects a
+  missing or mismatched context. `ConstraintSystem::require_exact_binary_bindings`
+  also checks for one binding of the specified width per assigned cell and
+  rejects bindings to unassigned cells in that column.
 - `unstable-hinoki-fingerprint` feature flag, gating capture-only tooling that
   records one run of the Hinoki verifier and can export it as a Lean fixture.
   It enables `unstable-hinoki`. Proof acceptance is unaffected: the hooks it
@@ -22,15 +30,6 @@ and this project adheres to Rust's notion of
     `HinokiKey::dump_hinoki_lean_fixture_rejected`, which export a run that the
     verifier accepts or rejects as a term of the PQZcash formalization's
     `PQZcash.Hinoki.Capture`. Each fixture proves its own mode.
-
-### Added
-- Under `unstable-hinoki`, gadgets can require a matching configuration on
-  both sides of a binary binding with
-  `ConstraintSystem::require_binary_binding_with_context` and
-  `BinaryCircuitBuilder::bind_with_context`. Key generation rejects a
-  missing or mismatched context. `ConstraintSystem::require_exact_binary_bindings`
-  also checks for one binding of the specified width per assigned cell and
-  rejects bindings to unassigned cells in that column.
 
 ## [0.4.2] - 2026-11-26
 ### Added
