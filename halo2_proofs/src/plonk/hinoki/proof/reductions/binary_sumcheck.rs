@@ -411,10 +411,14 @@ fn project(
         let mut seed = [0; 32];
         transcript.fill_sampling_bytes(&mut seed);
         let mut weights = blake3::Hasher::new_keyed(&seed).finalize_xof();
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        crate::plonk::hinoki::fingerprint::capture::binding_seed(&seed);
         for binding in &placement.bindings {
             for i in 0..binding.width {
                 let mut weight = [0; 16];
                 weights.fill(&mut weight);
+                #[cfg(feature = "unstable-hinoki-fingerprint")]
+                crate::plonk::hinoki::fingerprint::capture::binding_weight(&weight);
                 let weight = Gf::from_bytes(weight);
                 coefficients.add_bit(placement.address(binding.start + i), weight);
                 match &binding.bits {

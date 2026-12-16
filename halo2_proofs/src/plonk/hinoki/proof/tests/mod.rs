@@ -1,4 +1,6 @@
 mod binary_circuit;
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+mod fingerprint;
 mod indexed_lookup;
 
 use super::{keygen::relation_digest, *};

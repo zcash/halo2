@@ -1,6 +1,8 @@
 //! Domain-separated BLAKE3 transcripts for the circuit and its opening.
 
 use super::binary_field::F128;
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+use super::fingerprint::capture;
 
 #[cfg(all(
     target_arch = "aarch64",
@@ -9,7 +11,12 @@ use super::binary_field::F128;
 ))]
 pub(super) mod blake3_neon;
 
-pub(super) struct Blake3Transcript(blake3::Hasher);
+pub(super) struct Blake3Transcript(
+    blake3::Hasher,
+    /// The handle of this transcript in the capture that is recording, if one is.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    Option<usize>,
+);
 
 impl Blake3Transcript {
     pub(super) fn new() -> Self {
@@ -17,22 +24,41 @@ impl Blake3Transcript {
     }
 
     pub(super) fn with_domain(domain: &str) -> Self {
-        Self(blake3::Hasher::new_derive_key(domain))
+        Self(
+            blake3::Hasher::new_derive_key(domain),
+            #[cfg(feature = "unstable-hinoki-fingerprint")]
+            capture::transcript(domain),
+        )
+    }
+
+    /// Feed the hasher. A capture that is recording gets the same bytes.
+    fn feed(&mut self, bytes: &[u8]) {
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::feed(self.1, bytes);
+        self.0.update(bytes);
     }
 
     pub(super) fn absorb_slice(&mut self, message: &[u8]) {
-        self.0
-            .update(&[0])
-            .update(&(message.len() as u64).to_le_bytes())
-            .update(message);
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::absorb(self.1, message.len());
+        self.feed(&[0]);
+        self.feed(&(message.len() as u64).to_le_bytes());
+        self.feed(message);
     }
 
     pub(super) fn fill_sampling_bytes(&mut self, bytes: &mut [u8]) {
-        self.0
-            .update(&[1])
-            .update(&(bytes.len() as u64).to_le_bytes());
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::sample(self.1, bytes.len());
+        self.feed(&[1]);
+        self.feed(&(bytes.len() as u64).to_le_bytes());
         self.0.finalize_xof().fill(bytes);
-        self.0.update(bytes);
+        self.feed(bytes);
+    }
+
+    /// The handle of this transcript in the capture that is recording, if one is.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    pub(super) fn capture_handle(&self) -> Option<usize> {
+        self.1
     }
 
     pub(super) fn field(&mut self) -> F128 {
@@ -84,8 +110,24 @@ impl Blake3Transcript {
     }
 
     pub(super) fn check_work(&mut self, nonce: u64, bits: u32) -> Option<()> {
-        let seed = Self::work_seed(self.0.finalize().as_bytes(), bits);
-        Self::valid_work(&seed, nonce, bits).then(|| {
+        let digest = self.0.finalize();
+        let seed = Self::work_seed(digest.as_bytes(), bits);
+        let accepted = Self::valid_work(&seed, nonce, bits);
+        // One event stands for the whole check, so the nonce's own event is left out.
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        let _event = capture::work(
+            self.1,
+            bits,
+            nonce,
+            digest.as_bytes(),
+            *seed
+                .clone()
+                .update(&nonce.to_le_bytes())
+                .finalize()
+                .as_bytes(),
+            accepted,
+        );
+        accepted.then(|| {
             self.absorb_slice(&nonce.to_le_bytes());
         })
     }
