@@ -555,6 +555,10 @@ fixture exercises them:
 - `Ecc/Add/Compact.lean` is the gate `complete Pallas addition` that
   `CompleteAddChip` and `CompleteCurveChip` configure for `add`. It has `sound` and
   `complete`, and its contract implies that of `Add`.
+- `Utilities/Reduction.lean` is `ReductionConfig`: `Reduce`, `RequireBaseWords`,
+  `BaseFromWords`, `BaseWords`, and `RequireNonzero`, over `Bits` and `Carries` of
+  `Utilities/Reduction/Words.lean`. Each has `sound`, and `complete` or
+  `assignment_constraints` for the converse.
 
 ## Adding a gadget or an instruction
 

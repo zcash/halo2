@@ -19,6 +19,10 @@ and this project adheres to Rust's notion of
 - `Halo2/Gadgets/Ecc/Add/Compact.lean` of the Lean library states the gate
   `complete Pallas addition`, and proves that it adds the points that its operands
   hold and that every two points satisfy it.
+- `Halo2/Gadgets/Utilities/Reduction.lean` of the Lean library states the
+  instructions of `utilities::reduction::ReductionConfig`, and proves what each
+  establishes of the integers that its limbs encode and that the limbs of those
+  integers satisfy it.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it
