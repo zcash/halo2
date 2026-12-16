@@ -485,15 +485,59 @@ impl BinaryCircuit {
     }
 }
 
+/// A multiply-and-fold hash for the builder's own tables, whose keys are wire
+/// lists that the builder made itself. Each word is mixed in one multiplication.
+#[derive(Clone, Copy, Debug, Default)]
+struct FormHasher(u64);
+
+impl std::hash::Hasher for FormHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        let mixed = u128::from(self.0.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ word)
+            * u128::from(0x2545_f491_4f6c_dd1du64);
+        self.0 = (mixed as u64) ^ ((mixed >> 64) as u64);
+    }
+    #[inline]
+    fn write_u8(&mut self, word: u8) {
+        self.write_u64(word.into());
+    }
+    #[inline]
+    fn write_u32(&mut self, word: u32) {
+        self.write_u64(word.into());
+    }
+    #[inline]
+    fn write_usize(&mut self, word: usize) {
+        self.write_u64(word as u64);
+    }
+    #[inline]
+    fn write_isize(&mut self, word: isize) {
+        self.write_u64(word as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FormBuild = std::hash::BuildHasherDefault<FormHasher>;
+
 /// Constructs a binary circuit while checking every wire's origin and range.
 #[derive(Debug, Default)]
 pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
     owner: Arc<()>,
-    shared_forms: HashMap<u64, Span>,
+    shared_forms: HashMap<u64, Span, FormBuild>,
     fold_constants: bool,
     word_addition_budgets: [usize; 2],
-    word_operands: HashMap<AffineBuilder, u32>,
+    word_operands: HashMap<AffineBuilder, u32, FormBuild>,
 }
 
 impl BinaryCircuitBuilder {
