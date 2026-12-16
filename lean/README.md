@@ -559,6 +559,13 @@ fixture exercises them:
   `BaseFromWords`, `BaseWords`, and `RequireNonzero`, over `Bits` and `Carries` of
   `Utilities/Reduction/Words.lean`. Each has `sound`, and `complete` or
   `assignment_constraints` for the converse.
+- `Ecc/CompleteCurve.lean` is the scalar multiplications of `CompleteCurveConfig`
+  over checked bits: `MultiplyVariable` and `Multiply`, over the gates
+  `SelectVariable` and `Window`. Each has `sound` and `complete`. `Multiply.sound`
+  takes as the hypothesis `WindowTable` what the coefficients that the regions fix
+  say of the generator. `Multiply.Cert.windowTable` (`Ecc/CompleteCurve/Cert.lean`)
+  proves it of a table of numbers `t` and the generator with the coordinates `b`, if
+  `Cert.check b c m t = true` for a certificate `c`.
 
 ## Adding a gadget or an instruction
 

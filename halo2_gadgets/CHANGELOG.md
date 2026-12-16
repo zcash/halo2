@@ -23,6 +23,10 @@ and this project adheres to Rust's notion of
   instructions of `utilities::reduction::ReductionConfig`, and proves what each
   establishes of the integers that its limbs encode and that the limbs of those
   integers satisfy it.
+- `Halo2/Gadgets/Ecc/CompleteCurve.lean` of the Lean library states `multiply`
+  and `multiply_variable` of `ecc::chip::CompleteCurveConfig`, and proves that the
+  result of each holds the multiple of its base by the integer of its scalar bits
+  and that the cells of every such multiplication satisfy it.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it
