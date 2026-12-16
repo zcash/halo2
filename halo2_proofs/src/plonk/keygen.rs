@@ -1,22 +1,17 @@
 #![allow(clippy::int_plus_one)]
 
-use std::ops::Range;
+pub(in crate::plonk) mod assembly;
 
 use ff::{Field, FromUniformBytes};
 use pasta_curves::arithmetic::CurveExt;
 
 use super::{
-    circuit::{
-        Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
-        Selector,
-    },
-    permutation, Assigned, Error, LagrangeCoeff, Polynomial, ProvingKey, VerifyingKey,
+    circuit::{Circuit, ConstraintSystem},
+    Error, ProvingKey, VerifyingKey,
 };
 use crate::{
     arithmetic::CurveAffine,
-    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
     poly::{
-        batch_invert_assigned,
         commitment::{Blind, Params},
         EvaluationDomain,
     },
@@ -43,147 +38,14 @@ where
     (domain, cs, config)
 }
 
-/// Assembly to be used in circuit synthesis.
-#[derive(Debug)]
-struct Assembly<F: Field> {
-    k: u32,
-    fixed: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
-    permutation: permutation::keygen::Assembly,
-    selectors: Vec<Vec<bool>>,
-    // A range of available rows for assignment and copies.
-    usable_rows: Range<usize>,
-    _marker: std::marker::PhantomData<F>,
-}
-
-impl<F: Field> Assignment<F> for Assembly<F> {
-    fn enter_region<NR, N>(&mut self, _: N)
-    where
-        NR: RegionAnnotation,
-        N: FnOnce() -> NR,
-    {
-        // Do nothing; we don't care about regions in this context.
-    }
-
-    fn exit_region(&mut self) {
-        // Do nothing; we don't care about regions in this context.
-    }
-
-    fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
-    where
-        A: FnOnce() -> AR,
-        AR: SelectorAnnotation,
-    {
-        if !self.usable_rows.contains(&row) {
-            return Err(Error::not_enough_rows_available(self.k));
-        }
-
-        self.selectors[selector.0][row] = true;
-
+/// This backend has no binary circuit, so it cannot check the bindings that a
+/// circuit requires.
+#[cfg(feature = "unstable-hinoki")]
+fn reject_binary_bindings<F: Field>(cs: &ConstraintSystem<F>) -> Result<(), Error> {
+    if cs.binary_bound_advice.is_empty() {
         Ok(())
-    }
-
-    fn query_instance(&self, _: Column<Instance>, row: usize) -> Result<Value<F>, Error> {
-        if !self.usable_rows.contains(&row) {
-            return Err(Error::not_enough_rows_available(self.k));
-        }
-
-        // There is no instance in this context.
-        Ok(Value::unknown())
-    }
-
-    fn assign_advice<V, VR, A, AR>(
-        &mut self,
-        _: A,
-        _: Column<Advice>,
-        _: usize,
-        _: V,
-        _: crate::circuit::Cell,
-        _: Option<crate::circuit::Cell>,
-    ) -> Result<(), Error>
-    where
-        V: FnOnce() -> Value<VR>,
-        VR: Into<Assigned<F>>,
-        A: FnOnce() -> AR,
-        AR: CellAnnotation,
-    {
-        // We only care about fixed columns here
-        Ok(())
-    }
-
-    fn assign_fixed<V, VR, A, AR>(
-        &mut self,
-        _: A,
-        column: Column<Fixed>,
-        row: usize,
-        to: V,
-    ) -> Result<(), Error>
-    where
-        V: FnOnce() -> Value<VR>,
-        VR: Into<Assigned<F>>,
-        A: FnOnce() -> AR,
-        AR: CellAnnotation,
-    {
-        if !self.usable_rows.contains(&row) {
-            return Err(Error::not_enough_rows_available(self.k));
-        }
-
-        *self
-            .fixed
-            .get_mut(column.index())
-            .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? = to().into_field().assign()?;
-
-        Ok(())
-    }
-
-    fn copy(
-        &mut self,
-        left_column: Column<Any>,
-        left_row: usize,
-        right_column: Column<Any>,
-        right_row: usize,
-    ) -> Result<(), Error> {
-        if !self.usable_rows.contains(&left_row) || !self.usable_rows.contains(&right_row) {
-            return Err(Error::not_enough_rows_available(self.k));
-        }
-
-        self.permutation
-            .copy(left_column, left_row, right_column, right_row)
-    }
-
-    fn fill_from_row(
-        &mut self,
-        column: Column<Fixed>,
-        from_row: usize,
-        to: Value<Assigned<F>>,
-    ) -> Result<(), Error> {
-        if !self.usable_rows.contains(&from_row) {
-            return Err(Error::not_enough_rows_available(self.k));
-        }
-
-        let col = self
-            .fixed
-            .get_mut(column.index())
-            .ok_or(Error::BoundsFailure)?;
-
-        let filler = to.assign()?;
-        for row in self.usable_rows.clone().skip(from_row) {
-            col[row] = filler;
-        }
-
-        Ok(())
-    }
-
-    fn push_namespace<NR, N>(&mut self, _: N)
-    where
-        NR: NamespaceAnnotation,
-        N: FnOnce() -> NR,
-    {
-        // Do nothing; we don't care about namespaces in this context.
-    }
-
-    fn pop_namespace(&mut self, _: Option<String>) {
-        // Do nothing; we don't care about namespaces in this context.
+    } else {
+        Err(Error::BinaryBindingRequired)
     }
 }
 
@@ -198,39 +60,22 @@ where
     ConcreteCircuit: Circuit<C::Scalar>,
 {
     let (domain, cs, config) = create_domain::<C, ConcreteCircuit>(params);
+    #[cfg(feature = "unstable-hinoki")]
+    reject_binary_bindings(&cs)?;
 
-    if (params.n as usize) < cs.minimum_rows() {
-        return Err(Error::not_enough_rows_available(params.k));
-    }
+    let assembly::Assembled {
+        cs,
+        fixed,
+        permutation,
+        ..
+    } = assembly::assemble(params.k, cs, config, circuit)?;
 
-    let mut assembly: Assembly<C::Scalar> = Assembly {
-        k: params.k,
-        fixed: vec![domain.empty_lagrange_assigned(); cs.num_fixed_columns],
-        permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
-        selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
-        usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
-        _marker: std::marker::PhantomData,
-    };
+    let fixed: Vec<_> = fixed
+        .into_iter()
+        .map(|column| domain.lagrange_from_vec(column))
+        .collect();
 
-    // Synthesize the circuit to obtain URS
-    ConcreteCircuit::FloorPlanner::synthesize(
-        &mut assembly,
-        circuit,
-        config,
-        cs.constants.clone(),
-    )?;
-
-    let mut fixed = batch_invert_assigned(assembly.fixed);
-    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
-    fixed.extend(
-        selector_polys
-            .into_iter()
-            .map(|poly| domain.lagrange_from_vec(poly)),
-    );
-
-    let permutation_vk = assembly
-        .permutation
-        .build_vk(params, &domain, &cs.permutation);
+    let permutation_vk = permutation.build_vk(params, &domain, &cs.permutation);
 
     let fixed_commitments = fixed
         .iter()
@@ -261,37 +106,24 @@ where
 {
     let mut cs = ConstraintSystem::default();
     let config = ConcreteCircuit::configure(&mut cs);
+    #[cfg(feature = "unstable-hinoki")]
+    reject_binary_bindings(&cs)?;
 
     let cs = cs;
 
-    if (params.n as usize) < cs.minimum_rows() {
-        return Err(Error::not_enough_rows_available(params.k));
-    }
+    let assembly::Assembled {
+        cs,
+        fixed,
+        permutation,
+        usable_rows,
+        rows,
+        ..
+    } = assembly::assemble(params.k, cs, config, circuit)?;
 
-    let mut assembly: Assembly<C::Scalar> = Assembly {
-        k: params.k,
-        fixed: vec![vk.domain.empty_lagrange_assigned(); cs.num_fixed_columns],
-        permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
-        selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
-        usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
-        _marker: std::marker::PhantomData,
-    };
-
-    // Synthesize the circuit to obtain URS
-    ConcreteCircuit::FloorPlanner::synthesize(
-        &mut assembly,
-        circuit,
-        config,
-        cs.constants.clone(),
-    )?;
-
-    let mut fixed = batch_invert_assigned(assembly.fixed);
-    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
-    fixed.extend(
-        selector_polys
-            .into_iter()
-            .map(|poly| vk.domain.lagrange_from_vec(poly)),
-    );
+    let fixed: Vec<_> = fixed
+        .into_iter()
+        .map(|column| vk.domain.lagrange_from_vec(column))
+        .collect();
 
     let fixed_polys: Vec<_> = fixed
         .iter()
@@ -303,9 +135,7 @@ where
         .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
         .collect();
 
-    let permutation_pk = assembly
-        .permutation
-        .build_pk(params, &vk.domain, &cs.permutation);
+    let permutation_pk = permutation.build_pk(params, &vk.domain, &cs.permutation);
 
     // Compute l_0(X)
     // TODO: this can be done more efficiently
@@ -326,7 +156,8 @@ where
     // Compute l_last(X) which evaluates to 1 on the first inactive row (just
     // before the blinding factors) and 0 otherwise over the domain
     let mut l_last = vk.domain.empty_lagrange();
-    l_last[params.n as usize - cs.blinding_factors() - 1] = C::Scalar::ONE;
+    l_last[usable_rows.end] = C::Scalar::ONE;
+    debug_assert_eq!(rows, params.n as usize);
     let l_last = vk.domain.lagrange_to_coeff(l_last);
     let l_last = vk.domain.coeff_to_extended(l_last);
 
@@ -340,4 +171,69 @@ where
         fixed_cosets,
         permutation: permutation_pk,
     })
+}
+
+#[cfg(all(test, feature = "unstable-hinoki"))]
+mod tests {
+    use pasta_curves::{pallas, vesta};
+
+    use super::*;
+    use crate::{
+        circuit::{Layouter, SimpleFloorPlanner, Value},
+        plonk::{Advice, Column},
+    };
+
+    /// Assigns one cell of a column that, when `DELEGATED`, only a binary circuit
+    /// constrains.
+    struct Delegated<const DELEGATED: bool>;
+
+    impl<const DELEGATED: bool> Circuit<pallas::Base> for Delegated<DELEGATED> {
+        type Config = Column<Advice>;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            let column = meta.advice_column();
+            if DELEGATED {
+                meta.require_binary_binding(column);
+            }
+            column
+        }
+
+        fn synthesize(
+            &self,
+            column: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            layouter.assign_region(
+                || "delegated",
+                |mut region| {
+                    region.assign_advice(
+                        || "cell",
+                        column,
+                        0,
+                        || Value::known(pallas::Base::ONE),
+                    )?;
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn native_keygen_rejects_cells_that_require_binary_bindings() {
+        let params = Params::<vesta::Affine>::new(4);
+        assert!(matches!(
+            keygen_vk(&params, &Delegated::<true>),
+            Err(Error::BinaryBindingRequired)
+        ));
+        let vk = keygen_vk(&params, &Delegated::<false>).unwrap();
+        assert!(matches!(
+            keygen_pk(&params, vk, &Delegated::<true>),
+            Err(Error::BinaryBindingRequired)
+        ));
+    }
 }

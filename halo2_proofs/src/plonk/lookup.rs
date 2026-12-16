@@ -4,21 +4,45 @@ use ff::Field;
 pub(crate) mod prover;
 pub(crate) mod verifier;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Argument<F: Field> {
     pub input_expressions: Vec<Expression<F>>,
     pub table_expressions: Vec<Expression<F>>,
+    /// Entry positions marked as keys in this lookup, in input order.
+    #[allow(dead_code)] // Native proving does not consume key metadata.
+    pub key_positions: Vec<usize>,
+}
+
+impl<F: Field> std::fmt::Debug for Argument<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Omit key metadata to preserve the pinned debug bytes used by transcripts.
+        f.debug_struct("Argument")
+            .field("input_expressions", &self.input_expressions)
+            .field("table_expressions", &self.table_expressions)
+            .finish()
+    }
 }
 
 impl<F: Field> Argument<F> {
     /// Constructs a new lookup argument.
     ///
-    /// `table_map` is a sequence of `(input, table)` tuples.
-    pub fn new(table_map: Vec<(Expression<F>, Expression<F>)>) -> Self {
-        let (input_expressions, table_expressions) = table_map.into_iter().unzip();
+    /// `table_map` is a sequence of `(input, table, is_key)` tuples.
+    pub fn new(table_map: Vec<(Expression<F>, Expression<F>, bool)>) -> Self {
+        let mut key_positions = Vec::new();
+        let (input_expressions, table_expressions) = table_map
+            .into_iter()
+            .enumerate()
+            .map(|(position, (input, table, is_key))| {
+                if is_key {
+                    key_positions.push(position);
+                }
+                (input, table)
+            })
+            .unzip();
         Argument {
             input_expressions,
             table_expressions,
+            key_positions,
         }
     }
 

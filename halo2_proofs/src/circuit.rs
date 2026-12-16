@@ -107,6 +107,16 @@ pub struct Cell {
 }
 
 impl Cell {
+    /// A cell of region 0, for tests that call a backend directly.
+    #[cfg(test)]
+    pub(crate) fn for_test(column: Column<Advice>, row_offset: usize) -> Self {
+        Cell {
+            region_index: RegionIndex(0),
+            row_offset,
+            column: column.into(),
+        }
+    }
+
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         *self.region_index == *other.region_index
             && self.row_offset == other.row_offset
@@ -360,6 +370,7 @@ impl<'r, F: Field> Region<'r, F> {
 
     /// Assign the value of the instance column's cell at absolute location
     /// `row` to the column `advice` at `offset` within this region.
+    /// Usable rows beyond the supplied instance values contain zero.
     ///
     /// Returns the advice cell, and its value if known.
     pub fn assign_advice_from_instance<A, AR>(
@@ -390,6 +401,7 @@ impl<'r, F: Field> Region<'r, F> {
     }
 
     /// Returns the value of the instance column's cell at absolute location `row`.
+    /// Usable rows beyond the supplied instance values contain zero.
     ///
     /// This method is only provided for convenience; it does not create any constraints.
     /// Callers still need to use [`Self::assign_advice_from_instance`] to constrain the
@@ -403,6 +415,9 @@ impl<'r, F: Field> Region<'r, F> {
     }
 
     /// Assign a fixed value.
+    ///
+    /// Key generation and [`MockProver`](crate::dev::MockProver) reject a second
+    /// assignment to the same fixed cell, even if the values agree.
     ///
     /// Even though `to` has `FnMut` bounds, it is guaranteed to be called at most once.
     pub fn assign_fixed<'v, V, VR, A, AR>(
@@ -512,6 +527,10 @@ pub trait Layouter<F: Field> {
     /// Inside the closure, the chip may freely use relative offsets; the `Layouter` will
     /// treat these assignments as a single "region" within the circuit. Outside this
     /// closure, the `Layouter` is allowed to optimise as it sees fit.
+    ///
+    /// The built-in floor planners measure the region before assigning it.
+    /// Every assignment and selector activation must fit the columns and row
+    /// range measured when the value callbacks were skipped.
     ///
     /// ```ignore
     /// fn assign_region(&mut self, || "region name", |region| {

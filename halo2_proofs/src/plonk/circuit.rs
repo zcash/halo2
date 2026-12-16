@@ -260,10 +260,49 @@ impl TryFrom<Column<Any>> for Column<Instance> {
 ///     Ok(())
 /// }
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Selector(pub(crate) usize, bool);
+#[derive(Clone, Copy)]
+pub struct Selector(pub(crate) usize, bool, usize);
+
+// Allocation tokens distinguish handles created independently after a clone.
+// Only validation uses them. Layout order, hashing and pinned keys must remain
+// independent of the order in which configurations are built.
+fn next_allocation() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("circuit allocation counter exhausted")
+}
+
+impl std::fmt::Debug for Selector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Selector")
+            .field(&self.0)
+            .field(&self.1)
+            .finish()
+    }
+}
+
+impl PartialEq for Selector {
+    fn eq(&self, other: &Self) -> bool {
+        (self.0, self.1) == (other.0, other.1)
+    }
+}
+
+impl Eq for Selector {}
+
+impl std::hash::Hash for Selector {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.0, self.1).hash(state)
+    }
+}
 
 impl Selector {
+    pub(crate) fn is_valid(&self, allocated: &[Self]) -> bool {
+        allocated
+            .get(self.0)
+            .is_some_and(|s| s.1 == self.1 && s.2 == self.2)
+    }
+
     /// Enable this selector at the given offset within the given region.
     pub fn enable<F: Field>(&self, region: &mut Region<F>, offset: usize) -> Result<(), Error> {
         region.enable_selector(|| "", self, offset)
@@ -319,7 +358,7 @@ pub struct InstanceQuery {
 /// they cannot simultaneously be used as general fixed columns.
 ///
 /// [`Layouter::assign_table`]: crate::circuit::Layouter::assign_table
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[derive(Clone, Copy)]
 pub struct TableColumn {
     /// The fixed column that this table column is stored in.
     ///
@@ -329,17 +368,76 @@ pub struct TableColumn {
     /// can load lookup tables into their circuits without default-value-filling the
     /// columns, which can cause soundness bugs.
     inner: Column<Fixed>,
+    // Distinguish allocations made independently after cloning a configuration.
+    // This token is only used for validation. Column identity in layouts,
+    // diagnostics, and pinned keys must remain independent of allocation order.
+    allocation: usize,
+}
+
+impl std::fmt::Debug for TableColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableColumn")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl PartialEq for TableColumn {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for TableColumn {}
+
+impl std::hash::Hash for TableColumn {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner.hash(state)
+    }
+}
+
+impl Ord for TableColumn {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.inner.cmp(&other.inner)
+    }
+}
+
+impl PartialOrd for TableColumn {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl TableColumn {
+    pub(crate) fn is_valid(&self, allocated: &[Self]) -> bool {
+        allocated
+            .binary_search(self)
+            .is_ok_and(|i| allocated[i].allocation == self.allocation)
+    }
+
+    pub(crate) fn is_table(column: Column<Fixed>, tables: &[Self]) -> bool {
+        tables.binary_search_by_key(&column, |t| t.inner).is_ok()
+    }
+
     pub(crate) fn inner(&self) -> Column<Fixed> {
         self.inner
     }
 
     /// Enable equality on this TableColumn.
     pub fn enable_equality<F: Field>(&self, meta: &mut ConstraintSystem<F>) {
+        meta.check_table_column(*self);
         meta.enable_equality(self.inner)
     }
+}
+
+/// An address supplied by the table layouter to an [`Assignment`] backend.
+///
+/// Only the layouter can construct these addresses. This keeps table writes
+/// and default filling together and keeps the underlying fixed column private.
+#[derive(Debug)]
+pub struct TableCell {
+    pub(crate) column: TableColumn,
+    pub(crate) row: usize,
 }
 
 /// This trait allows a [`Circuit`] to direct some backend to assign a witness
@@ -379,7 +477,8 @@ pub trait Assignment<F: Field> {
 
     /// Queries the cell of an instance column at a particular absolute row.
     ///
-    /// Returns the cell's value, if known.
+    /// Returns the cell's value, if known. Usable rows past the end of a
+    /// supplied instance column are padded with zero.
     fn query_instance(&self, column: Column<Instance>, row: usize) -> Result<Value<F>, Error>;
 
     /// Assign an advice column value (witness).
@@ -417,6 +516,23 @@ pub trait Assignment<F: Field> {
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
         AR: CellAnnotation;
+
+    /// Assign a table cell. Wrappers should forward this method so the
+    /// underlying backend can check the table handle before lowering it.
+    fn assign_table_cell<'ann>(
+        &mut self,
+        annotation: &dyn Fn() -> Box<dyn CellAnnotation + 'ann>,
+        cell: TableCell,
+        to: &mut dyn FnMut() -> Value<Assigned<F>>,
+    ) -> Result<(), Error> {
+        self.assign_fixed(annotation, cell.column.inner(), cell.row, to)
+    }
+
+    /// Fill the remaining rows of a table column with its default value.
+    /// Wrappers should forward this together with [`Self::assign_table_cell`].
+    fn fill_table_column(&mut self, start: TableCell, to: Value<Assigned<F>>) -> Result<(), Error> {
+        self.fill_from_row(start.column.inner(), start.row, to)
+    }
 
     /// Assign two cells to have the same value
     fn copy(
@@ -943,6 +1059,14 @@ impl<F: Field> Gate<F> {
     }
 }
 
+#[cfg(feature = "unstable-hinoki")]
+#[derive(Debug, Clone)]
+pub(crate) struct BinaryBindingRequirement {
+    pub(crate) context: Box<[u8]>,
+    // Some(width) requires one binding of this width per assignment and no others.
+    pub(crate) exact_width: Option<usize>,
+}
+
 /// This is a description of the circuit environment, such as the gate, column and
 /// permutation arrangements.
 #[derive(Debug, Clone)]
@@ -950,7 +1074,7 @@ pub struct ConstraintSystem<F: Field> {
     pub(crate) num_fixed_columns: usize,
     pub(crate) num_advice_columns: usize,
     pub(crate) num_instance_columns: usize,
-    pub(crate) num_selectors: usize,
+    pub(crate) selectors: Vec<Selector>,
 
     /// This is a cached vector that maps virtual selectors to the concrete
     /// fixed column that they were compressed into. This is just used by dev
@@ -966,6 +1090,11 @@ pub struct ConstraintSystem<F: Field> {
     pub(crate) instance_queries: Vec<(Column<Instance>, Rotation)>,
     pub(crate) fixed_queries: Vec<(Column<Fixed>, Rotation)>,
 
+    // Configuration is infallible. Remember invalid handles until setup can
+    // return an error, even if the caller discards the resulting expression.
+    invalid_query: bool,
+    pub(crate) table_columns: Vec<TableColumn>,
+
     // Permutation argument for performing equality constraints
     pub(crate) permutation: permutation::Argument,
 
@@ -978,6 +1107,10 @@ pub struct ConstraintSystem<F: Field> {
     pub(crate) constants: Vec<Column<Fixed>>,
 
     pub(crate) minimum_degree: Option<usize>,
+
+    // Advice columns that need binary bindings.
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) binary_bound_advice: std::collections::BTreeMap<usize, BinaryBindingRequirement>,
 }
 
 /// Represents the minimal parameters that determine a `ConstraintSystem`.
@@ -987,7 +1120,7 @@ pub struct PinnedConstraintSystem<'a, F: Field> {
     num_fixed_columns: &'a usize,
     num_advice_columns: &'a usize,
     num_instance_columns: &'a usize,
-    num_selectors: &'a usize,
+    num_selectors: usize,
     gates: PinnedGates<'a, F>,
     advice_queries: &'a Vec<(Column<Advice>, Rotation)>,
     instance_queries: &'a Vec<(Column<Instance>, Rotation)>,
@@ -1014,10 +1147,12 @@ impl<F: Field> Default for ConstraintSystem<F> {
             num_fixed_columns: 0,
             num_advice_columns: 0,
             num_instance_columns: 0,
-            num_selectors: 0,
+            selectors: Vec::new(),
             selector_map: vec![],
             gates: vec![],
             fixed_queries: Vec::new(),
+            invalid_query: false,
+            table_columns: Vec::new(),
             advice_queries: Vec::new(),
             num_advice_queries: Vec::new(),
             instance_queries: Vec::new(),
@@ -1025,6 +1160,8 @@ impl<F: Field> Default for ConstraintSystem<F> {
             lookups: Vec::new(),
             constants: vec![],
             minimum_degree: None,
+            #[cfg(feature = "unstable-hinoki")]
+            binary_bound_advice: Default::default(),
         }
     }
 }
@@ -1038,7 +1175,7 @@ impl<F: Field> ConstraintSystem<F> {
             num_fixed_columns: &self.num_fixed_columns,
             num_advice_columns: &self.num_advice_columns,
             num_instance_columns: &self.num_instance_columns,
-            num_selectors: &self.num_selectors,
+            num_selectors: self.selectors.len(),
             gates: PinnedGates(&self.gates),
             fixed_queries: &self.fixed_queries,
             advice_queries: &self.advice_queries,
@@ -1056,6 +1193,7 @@ impl<F: Field> ConstraintSystem<F> {
     ///
     /// The column will be equality-enabled.
     pub fn enable_constant(&mut self, column: Column<Fixed>) {
+        self.invalid_query |= TableColumn::is_table(column, &self.table_columns);
         if !self.constants.contains(&column) {
             self.constants.push(column);
             self.enable_equality(column);
@@ -1069,6 +1207,75 @@ impl<F: Field> ConstraintSystem<F> {
         self.permutation.add_column(column);
     }
 
+    /// Require a binary circuit to bind every assigned or actively used cell of `column`.
+    ///
+    /// Use this for a column whose cells only a binary circuit constrains, such as
+    /// the digest of a hash that a gadget delegates to Hinoki. Such a circuit
+    /// describes only part of its relation, so [`keygen_vk`], [`keygen_pk`] and
+    /// Hinoki key generation without a binary circuit reject it. With a binary
+    /// circuit, Hinoki checks assignments, copy constraints and reads that remain
+    /// in gates and lookup inputs after specialization, including rotated reads of
+    /// unassigned cells. [`MockProver`] checks only the Halo 2 relation and does
+    /// not report a missing binding.
+    ///
+    /// [`keygen_vk`]: crate::plonk::keygen_vk
+    /// [`keygen_pk`]: crate::plonk::keygen_pk
+    /// [`MockProver`]: crate::dev::MockProver
+    #[cfg(feature = "unstable-hinoki")]
+    pub fn require_binary_binding(&mut self, column: Column<Advice>) {
+        self.require_binary_binding_with_context(column, &[]);
+    }
+
+    /// Require a binary binding with the given configuration for every cell covered by
+    /// [`Self::require_binary_binding`]. For example, a hash gadget can supply its
+    /// personalization here and when binding the hash in the binary circuit.
+    ///
+    /// Key generation checks that the two configurations agree. The binary circuit
+    /// must still implement the operation with that configuration. An empty context
+    /// is equivalent to [`Self::require_binary_binding`].
+    #[cfg(feature = "unstable-hinoki")]
+    pub fn require_binary_binding_with_context(&mut self, column: Column<Advice>, context: &[u8]) {
+        self.register_binary_binding(column, context, None);
+    }
+
+    /// Require exactly one `width`-bit binding for each assigned cell of `column`.
+    ///
+    /// Use this when the assignments define the inputs or outputs of a delegated
+    /// operation. Key generation rejects extra bindings, including bindings to
+    /// unassigned rows. For columns that also bind unassigned cells through
+    /// rotations or copies, use [`Self::require_binary_binding_with_context`].
+    #[cfg(feature = "unstable-hinoki")]
+    pub fn require_exact_binary_bindings(
+        &mut self,
+        column: Column<Advice>,
+        width: usize,
+        context: &[u8],
+    ) where
+        F: ff::PrimeField,
+    {
+        self.invalid_query |= !(1..=F::NUM_BITS as usize).contains(&width);
+        self.register_binary_binding(column, context, Some(width));
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    fn register_binary_binding(
+        &mut self,
+        column: Column<Advice>,
+        context: &[u8],
+        exact_width: Option<usize>,
+    ) {
+        self.invalid_query |= column.index >= self.num_advice_columns;
+        let existing = self
+            .binary_bound_advice
+            .entry(column.index)
+            .or_insert_with(|| BinaryBindingRequirement {
+                context: context.into(),
+                exact_width,
+            });
+        self.invalid_query |=
+            existing.context.as_ref() != context || existing.exact_width != exact_width;
+    }
+
     /// Add a lookup argument for some input expressions and table columns.
     ///
     /// `table_map` returns a map between input expressions and the table columns
@@ -1077,17 +1284,32 @@ impl<F: Field> ConstraintSystem<F> {
         &mut self,
         table_map: impl FnOnce(&mut VirtualCells<'_, F>) -> Vec<(Expression<F>, TableColumn)>,
     ) -> usize {
+        self.lookup_with_key(|cells| {
+            table_map(cells)
+                .into_iter()
+                .map(|(input, table)| (input, table, false))
+                .collect()
+        })
+    }
+
+    /// Add a lookup, marking the columns that together identify a distinct table row.
+    ///
+    /// In each `(input, table, is_key)` entry, `true` marks part of the key. If all
+    /// entries are `false`, no key is declared. The declaration applies only to this
+    /// lookup, even when another lookup uses the same columns. All inputs must still
+    /// match one complete table tuple; the native lookup argument ignores the key.
+    pub fn lookup_with_key(
+        &mut self,
+        table_map: impl FnOnce(&mut VirtualCells<'_, F>) -> Vec<(Expression<F>, TableColumn, bool)>,
+    ) -> usize {
         let mut cells = VirtualCells::new(self);
         let table_map = table_map(&mut cells)
             .into_iter()
-            .map(|(input, table)| {
-                if input.contains_simple_selector() {
-                    panic!("expression containing simple selector supplied to lookup argument");
-                }
-
+            .map(|(input, table, is_key)| {
+                cells.meta.check_table_column(table);
                 let table = cells.query_fixed(table.inner());
 
-                (input, table)
+                (input, table, is_key)
             })
             .collect();
 
@@ -1098,7 +1320,14 @@ impl<F: Field> ConstraintSystem<F> {
         index
     }
 
+    fn check_table_column(&mut self, table: TableColumn) {
+        // Once lowered to a fixed query, a stale table could alias an ordinary
+        // fixed column, a compressed selector, or another table at the same index.
+        self.invalid_query |= !table.is_valid(&self.table_columns);
+    }
+
     fn query_fixed_index(&mut self, column: Column<Fixed>) -> usize {
+        self.invalid_query |= column.index >= self.num_fixed_columns;
         // Return existing query, if it exists
         for (index, fixed_query) in self.fixed_queries.iter().enumerate() {
             if fixed_query == &(column, Rotation::cur()) {
@@ -1124,12 +1353,17 @@ impl<F: Field> ConstraintSystem<F> {
         // Make a new query
         let index = self.advice_queries.len();
         self.advice_queries.push((column, at));
-        self.num_advice_queries[column.index] += 1;
+        if let Some(count) = self.num_advice_queries.get_mut(column.index) {
+            *count += 1;
+        } else {
+            self.invalid_query = true;
+        }
 
         index
     }
 
     fn query_instance_index(&mut self, column: Column<Instance>, at: Rotation) -> usize {
+        self.invalid_query |= column.index >= self.num_instance_columns;
         // Return existing query, if it exists
         for (index, instance_query) in self.instance_queries.iter().enumerate() {
             if instance_query == &(column, at) {
@@ -1242,6 +1476,80 @@ impl<F: Field> ConstraintSystem<F> {
         });
     }
 
+    /// Check the original queries before selector compression can allocate
+    /// fixed columns. With selectors compressed, pass zero for `num_selectors`.
+    pub(crate) fn validate_queries(&self, num_selectors: usize) -> Result<(), Error> {
+        if self.invalid_query
+            || self
+                .fixed_queries
+                .iter()
+                .any(|(c, _)| c.index >= self.num_fixed_columns)
+            || self
+                .advice_queries
+                .iter()
+                .any(|(c, _)| c.index >= self.num_advice_columns)
+            || self
+                .instance_queries
+                .iter()
+                .any(|(c, _)| c.index >= self.num_instance_columns)
+        {
+            return Err(Error::InvalidQuery);
+        }
+        // Halo 2 opens by query index. Specialization uses the column and
+        // rotation, which can disagree for a cached expression from a draft.
+        fn matches<C: ColumnType>(
+            queries: &[(Column<C>, Rotation)],
+            index: usize,
+            column: usize,
+            rotation: Rotation,
+        ) -> bool {
+            queries
+                .get(index)
+                .is_some_and(|(c, at)| c.index == column && *at == rotation)
+        }
+        let gates = self.gates.iter().flat_map(|gate| gate.polynomials());
+        let lookups = self.lookups.iter().flat_map(|lookup| {
+            lookup
+                .input_expressions
+                .iter()
+                .chain(&lookup.table_expressions)
+        });
+        // The public Expression variants can bypass the operator checks. A valid
+        // simple selector factors out of its whole gate and never occurs in a lookup.
+        // None denotes an invalid expression, Some(true) a simple selector factor.
+        let validate = |expr: &Expression<F>| {
+            expr.evaluate(
+                &|_| Some(false),
+                &|s| (s.0 < num_selectors && s.is_valid(&self.selectors)).then_some(s.is_simple()),
+                &|q| {
+                    matches(&self.fixed_queries, q.index, q.column_index, q.rotation)
+                        .then_some(false)
+                },
+                &|q| {
+                    matches(&self.advice_queries, q.index, q.column_index, q.rotation)
+                        .then_some(false)
+                },
+                &|q| {
+                    matches(&self.instance_queries, q.index, q.column_index, q.rotation)
+                        .then_some(false)
+                },
+                &|valid| valid,
+                &|a, b| (a == Some(false) && b == Some(false)).then_some(false),
+                &|a, b| match (a, b) {
+                    (Some(false), other) | (other, Some(false)) => other,
+                    _ => None,
+                },
+                &|valid, _| valid,
+            )
+        };
+        if !gates.map(validate).all(|s| s.is_some())
+            || !lookups.map(validate).all(|s| s == Some(false))
+        {
+            return Err(Error::InvalidQuery);
+        }
+        Ok(())
+    }
+
     /// This will compress selectors together depending on their provided
     /// assignments. This `ConstraintSystem` will then be modified to add new
     /// fixed columns (representing the actual selectors) and will return the
@@ -1252,7 +1560,7 @@ impl<F: Field> ConstraintSystem<F> {
     pub(crate) fn compress_selectors(mut self, selectors: Vec<Vec<bool>>) -> (Self, Vec<Vec<F>>) {
         // The number of provided selector assignments must be the number we
         // counted for this constraint system.
-        assert_eq!(selectors.len(), self.num_selectors);
+        assert_eq!(selectors.len(), self.selectors.len());
 
         // Compute the maximal degree of every selector. We only consider the
         // expressions in gates, as lookup arguments cannot support simple
@@ -1360,26 +1668,32 @@ impl<F: Field> ConstraintSystem<F> {
     /// Allocate a new (simple) selector. Simple selectors cannot be added to
     /// expressions nor multiplied by other expressions containing simple
     /// selectors. Also, simple selectors may not appear in lookup argument
-    /// inputs.
+    /// inputs. Use the returned handle only in this configuration or its clones.
     pub fn selector(&mut self) -> Selector {
-        let index = self.num_selectors;
-        self.num_selectors += 1;
-        Selector(index, true)
+        self.allocate_selector(true)
     }
 
     /// Allocate a new complex selector that can appear anywhere
-    /// within expressions.
+    /// within expressions. Use it only in this configuration or its clones.
     pub fn complex_selector(&mut self) -> Selector {
-        let index = self.num_selectors;
-        self.num_selectors += 1;
-        Selector(index, false)
+        self.allocate_selector(false)
+    }
+
+    fn allocate_selector(&mut self, simple: bool) -> Selector {
+        let selector = Selector(self.selectors.len(), simple, next_allocation());
+        self.selectors.push(selector);
+        selector
     }
 
     /// Allocates a new fixed column that can be used in a lookup table.
+    /// Use the returned handle only in this configuration or its clones.
     pub fn lookup_table_column(&mut self) -> TableColumn {
-        TableColumn {
+        let table = TableColumn {
             inner: self.fixed_column(),
-        }
+            allocation: next_allocation(),
+        };
+        self.table_columns.push(table);
+        table
     }
 
     /// Allocate a new fixed column
@@ -1507,6 +1821,7 @@ impl<'a, F: Field> VirtualCells<'a, F> {
 
     /// Query a selector at the current position.
     pub fn query_selector(&mut self, selector: Selector) -> Expression<F> {
+        self.meta.invalid_query |= !selector.is_valid(&self.meta.selectors);
         self.queried_selectors.push(selector);
         Expression::Selector(selector)
     }
@@ -1558,5 +1873,245 @@ impl<'a, F: Field> VirtualCells<'a, F> {
             }
             Any::Instance => self.query_instance(Column::<Instance>::try_from(column).unwrap(), at),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Assignment, ConstraintSystem, Error, Expression};
+    use ff::Field;
+    use pasta_curves::Fp;
+
+    use crate::{plonk::keygen::assembly::Assembly, poly::Rotation};
+
+    #[test]
+    fn stale_selectors_cannot_change_compression_or_activation() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let first = cs.selector();
+        let stale_simple = cs.clone().selector();
+        let stale_complex = cs.clone().complex_selector();
+        let live = cs.complex_selector();
+        let public = cs.instance_column();
+        cs.create_gate("inactive", |m| [m.query_selector(first) * Fp::ZERO]);
+        cs.create_gate("public must be zero", |m| {
+            let factor = m.query_selector(live) + Expression::Constant(Fp::from(2));
+            [factor * m.query_instance(public, Rotation::cur())]
+        });
+
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assembly.enable_selector(|| "", &live, 0).unwrap();
+        for stale in [stale_simple, stale_complex] {
+            // A zero gate mentioning a stale simple selector used to let
+            // compression replace the enabled complex selector by -2.
+            let mut queried = cs.clone();
+            queried.create_gate("zero", |m| [m.query_selector(stale) * Fp::ZERO]);
+            let mut cached = cs.clone();
+            cached.create_gate("zero", |_| [Expression::Selector(stale) * Fp::ZERO]);
+            for invalid in [queried, cached] {
+                assert!(matches!(
+                    Assembly::new(4, &invalid),
+                    Err(Error::InvalidQuery)
+                ));
+            }
+            assert!(matches!(
+                assembly.enable_selector(|| "", &stale, 0),
+                Err(Error::InvalidQuery)
+            ));
+        }
+
+        let mut valid = cs.clone();
+        valid.create_gate("zero", |m| [m.query_selector(live) * Fp::ZERO]);
+        assert!(Assembly::new(4, &valid).is_ok());
+    }
+
+    #[test]
+    fn explicit_expressions_obey_simple_selector_rules() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let selector = cs.selector();
+        let simple = || Box::new(Expression::Selector(selector));
+        for expr in [
+            Expression::Sum(simple(), Box::new(Expression::Constant(Fp::from(2)))),
+            Expression::Product(simple(), simple()),
+        ] {
+            let mut invalid = cs.clone();
+            invalid.create_gate("invalid", |_| [expr]);
+            assert!(matches!(
+                Assembly::new(4, &invalid),
+                Err(Error::InvalidQuery)
+            ));
+        }
+        let table = cs.lookup_table_column();
+        cs.lookup(|_| vec![(*simple(), table)]);
+        assert!(matches!(Assembly::new(4, &cs), Err(Error::InvalidQuery)));
+    }
+
+    #[test]
+    fn lookup_targets_must_belong_to_the_configuration() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let table = cs.lookup_table_column();
+        let stale = cs.clone().lookup_table_column();
+        let input = cs.instance_column();
+        let mut valid = cs.clone();
+        valid.lookup(|m| vec![(m.query_instance(input, Rotation::cur()), table)]);
+        assert!(Assembly::new(4, &valid).is_ok());
+
+        let mut selector = cs.clone();
+        selector.complex_selector();
+        let mut ordinary = cs.clone();
+        ordinary.fixed_column();
+        let mut other_table = cs.clone();
+        other_table.lookup_table_column();
+        // The same fixed index would address a selector after compression,
+        // an ordinary fixed column, or a different table.
+        for mut invalid in [selector, ordinary, other_table] {
+            invalid.lookup(|m| vec![(m.query_instance(input, Rotation::cur()), stale)]);
+            assert!(matches!(
+                Assembly::new(4, &invalid),
+                Err(Error::InvalidQuery)
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_queries_fail_before_compression_even_when_discarded() {
+        let cs = ConstraintSystem::<Fp>::default();
+        let mut draft = cs.clone();
+        let selector = draft.complex_selector();
+        let advice = draft.advice_column();
+        let fixed = draft.fixed_column();
+        let instance = draft.instance_column();
+        for source in 0..4 {
+            let mut invalid = cs.clone();
+            invalid.create_gate("discarded query", |m| {
+                let _ = match source {
+                    0 => m.query_instance(instance, Rotation::cur()),
+                    1 => m.query_fixed(fixed),
+                    2 => m.query_advice(advice, Rotation::cur()),
+                    _ => m.query_selector(selector),
+                };
+                [Expression::Constant(Fp::ZERO)]
+            });
+            assert!(matches!(
+                Assembly::new(4, &invalid),
+                Err(Error::InvalidQuery)
+            ));
+        }
+        // A cached selector expression bypasses VirtualCells entirely.
+        let mut cached = cs.clone();
+        cached.create_gate("cached", |_| [Expression::Selector(selector)]);
+        assert!(matches!(
+            Assembly::new(4, &cached),
+            Err(Error::InvalidQuery)
+        ));
+        let mut assembly = Assembly::new(4, &cs).unwrap();
+        assert!(matches!(
+            assembly.enable_selector(|| "", &selector, 0),
+            Err(Error::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn lookup_key_positions_survive_selector_compression() {
+        fn configure(keyed: bool) -> ConstraintSystem<Fp> {
+            let mut meta = ConstraintSystem::default();
+            let advice = meta.advice_column();
+            let selector = meta.complex_selector();
+            let tables = [meta.lookup_table_column(), meta.lookup_table_column()];
+
+            for (index, keys) in [
+                [true, false, true],
+                [false, true, false],
+                [false, false, false],
+                [false, false, false],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let table_map = |cells: &mut super::VirtualCells<'_, Fp>| {
+                    let q = cells.query_selector(selector);
+                    let input = cells.query_advice(advice, Rotation::cur());
+                    vec![
+                        (q.clone() * input.clone(), tables[0]),
+                        (input.clone(), tables[1]),
+                        (q * input, tables[0]),
+                    ]
+                };
+                let lookup = if keyed && index != 2 {
+                    meta.lookup_with_key(|cells| {
+                        table_map(cells)
+                            .into_iter()
+                            .zip(keys)
+                            .map(|((input, table), is_key)| (input, table, is_key))
+                            .collect()
+                    })
+                } else {
+                    meta.lookup(table_map)
+                };
+                assert_eq!(lookup, index);
+            }
+            meta
+        }
+
+        let keyed = configure(true);
+        let unkeyed = configure(false);
+        let positions = |meta: &ConstraintSystem<Fp>| {
+            meta.lookups
+                .iter()
+                .map(|lookup| lookup.key_positions.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![vec![0, 2], vec![1], vec![], vec![]];
+        assert_eq!(positions(&keyed), expected);
+        assert_eq!(positions(&keyed.clone()), expected);
+        assert!(positions(&unkeyed).iter().all(Vec::is_empty));
+        assert_eq!(
+            format!("{:?}", keyed.pinned()),
+            format!("{:?}", unkeyed.pinned())
+        );
+        assert_eq!(
+            format!("{:#?}", keyed.pinned()),
+            format!("{:#?}", unkeyed.pinned())
+        );
+
+        let selectors = vec![vec![false, true, false, true]];
+        let (keyed, keyed_polys) = keyed.compress_selectors(selectors.clone());
+        let (unkeyed, unkeyed_polys) = unkeyed.compress_selectors(selectors);
+        assert_eq!(positions(&keyed), expected);
+        assert!(positions(&unkeyed).iter().all(Vec::is_empty));
+        assert_eq!(keyed_polys, unkeyed_polys);
+        assert_eq!(keyed_polys.len(), 1);
+        assert_eq!(
+            format!("{:?}", keyed.pinned()),
+            format!("{:?}", unkeyed.pinned())
+        );
+        assert_eq!(
+            format!("{:#?}", keyed.pinned()),
+            format!("{:#?}", unkeyed.pinned())
+        );
+        assert!(matches!(
+            &keyed.lookups[0].input_expressions[0],
+            Expression::Product(q, _) if matches!(q.as_ref(), Expression::Fixed(_))
+        ));
+    }
+
+    #[test]
+    fn lookup_key_metadata_preserves_native_pinned_debug() {
+        let mut meta = ConstraintSystem::<Fp>::default();
+        let table = meta.lookup_table_column();
+        meta.lookup_with_key(|_| vec![(Expression::Constant(Fp::ONE), table, true)]);
+
+        assert_eq!(
+            format!("{:?}", meta.pinned()),
+            concat!(
+                "PinnedConstraintSystem { num_fixed_columns: 1, num_advice_columns: 0, ",
+                "num_instance_columns: 0, num_selectors: 0, gates: [], advice_queries: [], ",
+                "instance_queries: [], fixed_queries: [(Column { index: 0, ",
+                "column_type: Fixed }, Rotation(0))], permutation: Argument { columns: [] }, ",
+                "lookups: [Argument { input_expressions: [Constant(",
+                "0x0000000000000000000000000000000000000000000000000000000000000001)], ",
+                "table_expressions: [Fixed { query_index: 0, column_index: 0, ",
+                "rotation: Rotation(0) }] }], constants: [], minimum_degree: None }",
+            ),
+        );
     }
 }

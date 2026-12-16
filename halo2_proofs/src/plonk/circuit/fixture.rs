@@ -145,7 +145,7 @@ end {}
             self.num_advice_columns,
             self.num_fixed_columns,
             self.num_instance_columns,
-            self.num_selectors,
+            self.selectors.len(),
             advice_ql.join(", "),
             fixed_ql.join(", "),
             instance_ql.join(", "),
@@ -246,7 +246,7 @@ end {}
             self.num_advice_columns,
             self.num_fixed_columns,
             self.num_instance_columns,
-            self.num_selectors,
+            self.selectors.len(),
         )
     }
 
@@ -262,7 +262,7 @@ end {}
 
     /// Lean-dump helper: number of selectors.
     pub fn lean_dump_num_selectors(&self) -> usize {
-        self.num_selectors
+        self.selectors.len()
     }
 
     /// Lean-dump helper: blinding factors (usable rows = n - (this + 1)).

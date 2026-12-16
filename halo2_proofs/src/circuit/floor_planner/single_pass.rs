@@ -8,14 +8,10 @@ use ff::Field;
 use crate::{
     circuit::{
         layouter::{RegionColumn, RegionLayouter, RegionShape},
-        table_layouter::{compute_table_lengths, SimpleTableLayouter},
-        Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionIndex,
-        RegionStart, SelectorAnnotation, Table, TableLayouter, Value,
+        table_layouter::assign_table,
+        Cell, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionStart, Table, Value,
     },
-    plonk::{
-        Advice, Any, Assigned, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance,
-        Selector, TableColumn,
-    },
+    plonk::{Any, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance, TableColumn},
 };
 
 /// A simple [`FloorPlanner`] that performs minimal optimizations.
@@ -99,22 +95,24 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SingleChipLayouter<'a
         for column in &shape.columns {
             region_start = cmp::max(region_start, self.columns.get(column).cloned().unwrap_or(0));
         }
+        let end = region_start
+            .checked_add(shape.row_count)
+            .ok_or(Error::BoundsFailure)?;
         self.regions.push(region_start.into());
 
         // Update column usage information.
-        for column in shape.columns {
-            self.columns.insert(column, region_start + shape.row_count);
+        for &column in &shape.columns {
+            self.columns.insert(column, end);
         }
 
-        // Assign region cells.
-        self.cs.enter_region(name);
-        let mut region = SingleChipLayouterRegion::new(self, region_index.into());
-        let result = {
-            let region: &mut dyn RegionLayouter<F> = &mut region;
-            assignment(region.into())
-        }?;
-        let constants_to_assign = region.constants;
-        self.cs.exit_region();
+        let mut constants_to_assign = vec![];
+        let result = super::RegionAssignment {
+            cs: self.cs,
+            starts: &self.regions,
+            shape,
+            constants: &mut constants_to_assign,
+        }
+        .assign(name, assignment)?;
 
         // Assign constants. For the simple floor planner, we assign constants in order in
         // the first `constants` column.
@@ -139,50 +137,24 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SingleChipLayouter<'a
                     constants_column.into(),
                     *next_constant_row,
                     advice.column,
-                    *self.regions[*advice.region_index] + advice.row_offset,
+                    advice.absolute_row(&self.regions)?,
                 )?;
-                *next_constant_row += 1;
+                *next_constant_row = next_constant_row
+                    .checked_add(1)
+                    .ok_or(Error::BoundsFailure)?;
             }
         }
 
         Ok(result)
     }
 
-    fn assign_table<A, N, NR>(&mut self, name: N, mut assignment: A) -> Result<(), Error>
+    fn assign_table<A, N, NR>(&mut self, name: N, assignment: A) -> Result<(), Error>
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
-        // Maintenance hazard: there is near-duplicate code in `v1::AssignmentPass::assign_table`.
-        // Assign table cells.
-        self.cs.enter_region(name);
-        let mut table = SimpleTableLayouter::new(self.cs, &self.table_columns);
-        {
-            let table: &mut dyn TableLayouter<F> = &mut table;
-            assignment(table.into())
-        }?;
-        let default_and_assigned = table.default_and_assigned;
-        self.cs.exit_region();
-
-        // Check that all table columns have the same length `first_unused`,
-        // and all cells up to that length are assigned.
-        let first_unused = compute_table_lengths(&default_and_assigned)?;
-
-        // Record these columns so that we can prevent them from being used again.
-        for column in default_and_assigned.keys() {
-            self.table_columns.push(*column);
-        }
-
-        for (col, (default_val, _)) in default_and_assigned {
-            // default_val must be Some because we must have assigned
-            // at least one cell in each column, and in that case we checked
-            // that all cells up to first_unused were assigned.
-            self.cs
-                .fill_from_row(col.inner(), first_unused, default_val.unwrap())?;
-        }
-
-        Ok(())
+        assign_table(self.cs, &mut self.table_columns, name, assignment)
     }
 
     fn constrain_instance(
@@ -193,7 +165,7 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SingleChipLayouter<'a
     ) -> Result<(), Error> {
         self.cs.copy(
             cell.column,
-            *self.regions[*cell.region_index] + cell.row_offset,
+            cell.absolute_row(&self.regions)?,
             instance.into(),
             row,
         )
@@ -213,163 +185,6 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SingleChipLayouter<'a
 
     fn pop_namespace(&mut self, gadget_name: Option<String>) {
         self.cs.pop_namespace(gadget_name)
-    }
-}
-
-struct SingleChipLayouterRegion<'r, 'a, F: Field, CS: Assignment<F> + 'a> {
-    layouter: &'r mut SingleChipLayouter<'a, F, CS>,
-    region_index: RegionIndex,
-    /// Stores the constants to be assigned, and the cells to which they are copied.
-    constants: Vec<(Assigned<F>, Cell)>,
-}
-
-impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> fmt::Debug
-    for SingleChipLayouterRegion<'r, 'a, F, CS>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SingleChipLayouterRegion")
-            .field("layouter", &self.layouter)
-            .field("region_index", &self.region_index)
-            .finish()
-    }
-}
-
-impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> SingleChipLayouterRegion<'r, 'a, F, CS> {
-    fn new(layouter: &'r mut SingleChipLayouter<'a, F, CS>, region_index: RegionIndex) -> Self {
-        SingleChipLayouterRegion {
-            layouter,
-            region_index,
-            constants: vec![],
-        }
-    }
-}
-
-impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F>
-    for SingleChipLayouterRegion<'r, 'a, F, CS>
-{
-    fn enable_selector<'v, 'ann>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
-        selector: &Selector,
-        offset: usize,
-    ) -> Result<(), Error> {
-        self.layouter.cs.enable_selector(
-            annotation,
-            selector,
-            *self.layouter.regions[*self.region_index] + offset,
-        )
-    }
-
-    fn assign_advice<'v, 'ann>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
-        column: Column<Advice>,
-        offset: usize,
-        to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
-        copied_from: Option<Cell>,
-    ) -> Result<Cell, Error> {
-        let cell = Cell {
-            region_index: self.region_index,
-            row_offset: offset,
-            column: column.into(),
-        };
-        self.layouter.cs.assign_advice(
-            annotation,
-            column,
-            *self.layouter.regions[*self.region_index] + offset,
-            to,
-            cell,
-            copied_from,
-        )?;
-
-        Ok(cell)
-    }
-
-    fn assign_advice_from_constant<'v, 'ann>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
-        column: Column<Advice>,
-        offset: usize,
-        constant: Assigned<F>,
-    ) -> Result<Cell, Error> {
-        let advice = self.assign_advice(
-            annotation,
-            column,
-            offset,
-            &mut || Value::known(constant),
-            None,
-        )?;
-        self.constrain_constant(advice, constant)?;
-
-        Ok(advice)
-    }
-
-    fn assign_advice_from_instance<'v, 'ann>(
-        &mut self,
-        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
-        instance: Column<Instance>,
-        row: usize,
-        advice: Column<Advice>,
-        offset: usize,
-    ) -> Result<(Cell, Value<F>), Error> {
-        let value = self.layouter.cs.query_instance(instance, row)?;
-
-        let cell =
-            self.assign_advice(annotation, advice, offset, &mut || value.to_field(), None)?;
-
-        self.layouter.cs.copy(
-            cell.column,
-            *self.layouter.regions[*cell.region_index] + cell.row_offset,
-            instance.into(),
-            row,
-        )?;
-
-        Ok((cell, value))
-    }
-
-    fn instance_value(
-        &mut self,
-        instance: Column<Instance>,
-        row: usize,
-    ) -> Result<Value<F>, Error> {
-        self.layouter.cs.query_instance(instance, row)
-    }
-
-    fn assign_fixed<'v, 'ann>(
-        &'v mut self,
-        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
-        column: Column<Fixed>,
-        offset: usize,
-        to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
-    ) -> Result<Cell, Error> {
-        self.layouter.cs.assign_fixed(
-            annotation,
-            column,
-            *self.layouter.regions[*self.region_index] + offset,
-            to,
-        )?;
-
-        Ok(Cell {
-            region_index: self.region_index,
-            row_offset: offset,
-            column: column.into(),
-        })
-    }
-
-    fn constrain_constant(&mut self, cell: Cell, constant: Assigned<F>) -> Result<(), Error> {
-        self.constants.push((constant, cell));
-        Ok(())
-    }
-
-    fn constrain_equal(&mut self, left: Cell, right: Cell) -> Result<(), Error> {
-        self.layouter.cs.copy(
-            left.column,
-            *self.layouter.regions[*left.region_index] + left.row_offset,
-            right.column,
-            *self.layouter.regions[*right.region_index] + right.row_offset,
-        )?;
-
-        Ok(())
     }
 }
 
