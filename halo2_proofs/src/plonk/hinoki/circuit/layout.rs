@@ -550,51 +550,41 @@ impl Layout {
         // The cells of a region at an offset, or those of a row that nothing was
         // assigned on.
         let specialize = |expr: &Expression<Fp>, at: Option<(usize, usize)>| {
-            expr.evaluate(
-                &Expr::constant,
-                &|selector| {
-                    Expr::constant(
-                        if at.is_some_and(|(region, offset)| {
-                            collected.regions[region]
-                                .selectors
-                                .contains(&(selector.0, offset))
-                        }) {
-                            Fp::ONE
-                        } else {
-                            Fp::ZERO
-                        },
-                    )
-                },
-                &|query| {
-                    Expr::constant(
-                        at.and_then(|(region, offset)| {
-                            let offset = rotated(offset, query.rotation.0)?;
-                            collected.regions[region]
-                                .fixed
-                                .get(&(query.column_index, offset))
-                                .copied()
+            specialize_with(expr, &|leaf| match leaf {
+                Expression::Constant(value) => Expr::constant(*value),
+                Expression::Selector(selector) => Expr::constant(
+                    if at.is_some_and(|(region, offset)| {
+                        collected.regions[region]
+                            .selectors
+                            .contains(&(selector.0, offset))
+                    }) {
+                        Fp::ONE
+                    } else {
+                        Fp::ZERO
+                    },
+                ),
+                Expression::Fixed(query) => Expr::constant(
+                    at.and_then(|(region, offset)| {
+                        let offset = rotated(offset, query.rotation.0)?;
+                        collected.regions[region]
+                            .fixed
+                            .get(&(query.column_index, offset))
+                            .copied()
+                    })
+                    .unwrap_or(Fp::ZERO),
+                ),
+                Expression::Advice(query) => Expr::Atom(
+                    at.and_then(|(region, offset)| {
+                        let key = (query.column_index, rotated(offset, query.rotation.0)?);
+                        Some(match collected.regions[region].advice.get(&key) {
+                            Some(&cell) => aliases.get(cell as usize),
+                            None => Atom::Cell(free[region][&key] as Cell),
                         })
-                        .unwrap_or(Fp::ZERO),
-                    )
-                },
-                &|query| {
-                    Expr::Atom(
-                        at.and_then(|(region, offset)| {
-                            let key = (query.column_index, rotated(offset, query.rotation.0)?);
-                            Some(match collected.regions[region].advice.get(&key) {
-                                Some(&cell) => aliases.get(cell as usize),
-                                None => Atom::Cell(free[region][&key] as Cell),
-                            })
-                        })
-                        .unwrap_or(Atom::Cell(BEFORE_REGION)),
-                    )
-                },
-                &|_| unreachable!("instance queries are rejected"),
-                &Expr::neg,
-                &Expr::add,
-                &Expr::mul,
-                &Expr::scale,
-            )
+                    })
+                    .unwrap_or(Atom::Cell(BEFORE_REGION)),
+                ),
+                _ => unreachable!("instance queries are rejected, and the caller handles the rest"),
+            })
         };
         let check_advice = |expr: &Expr| {
             let mut result = Ok(());
@@ -741,6 +731,24 @@ impl Layout {
 
     pub(crate) fn propagate_widths(&mut self) {
         propagate_narrow_words(&self.gates, &mut self.widths);
+    }
+}
+
+/// A fixed factor disables most gates on most rows. A product whose
+/// left factor is zero is zero without specializing the right one.
+fn specialize_with(expr: &Expression<Fp>, leaf: &impl Fn(&Expression<Fp>) -> Expr) -> Expr {
+    match expr {
+        Expression::Negated(a) => Expr::neg(specialize_with(a, leaf)),
+        Expression::Sum(a, b) => Expr::add(specialize_with(a, leaf), specialize_with(b, leaf)),
+        Expression::Product(a, b) => {
+            let a = specialize_with(a, leaf);
+            if a.constant_value() == Some(Fp::ZERO) {
+                return a;
+            }
+            Expr::mul(a, specialize_with(b, leaf))
+        }
+        Expression::Scaled(a, factor) => Expr::scale(specialize_with(a, leaf), *factor),
+        leaf_expression => leaf(leaf_expression),
     }
 }
 
