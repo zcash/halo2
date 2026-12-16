@@ -8,7 +8,10 @@
 
 use std::{borrow::Borrow, marker::PhantomData};
 
-use super::rigidity::{self, Witness};
+use super::{
+    rigidity::{self, Witness},
+    Gadget,
+};
 use bitvec::view::BitViewSized;
 use ff::{Field, FieldBits, PrimeField, PrimeFieldBits};
 use halo2_proofs::{
@@ -251,6 +254,7 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         digest: &[CheckedWord; WIDE_WORDS],
     ) -> Result<CanonicalWords<P>, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.reduce"));
         let modulus = modulus(P::char_le_bits())?;
         let max = &modulus - 1u8;
         let number = digest
@@ -332,6 +336,8 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         limbs: &CanonicalWords<pallas::Base>,
     ) -> Result<Cell, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.reduction.base_from_words"));
         layouter.assign_region(
             || "pack canonical limbs into pallas::Base",
             |mut region| {
@@ -354,6 +360,8 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         value: &Cell,
     ) -> Result<(), Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.reduction.require_nonzero"));
         layouter.assign_region(
             || "nonzero value",
             |mut region| {
@@ -380,6 +388,7 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         value: &Cell,
     ) -> Result<CanonicalWords<pallas::Base>, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.base_words"));
         let limbs = self.witness_words(
             &mut layouter,
             "canonical limb",
@@ -409,6 +418,8 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         limbs: &[L],
     ) -> Result<CanonicalWords<pallas::Base>, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.reduction.require_base_words"));
         let limbs: &[L; FIELD_WORDS] = limbs.try_into().map_err(|_| Error::Synthesis)?;
         let limbs = limbs.each_ref().map(|limb| limb.borrow().clone());
         layouter.assign_region(
@@ -483,6 +494,7 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         limbs: &[CheckedWord],
     ) -> Result<Vec<CheckedBit>, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.limb_bits"));
         layouter.assign_region(
             || "bits of canonical limbs",
             |mut region| {
@@ -509,6 +521,7 @@ impl ReductionConfig {
         site: &'static str,
         words: Value<[u64; N]>,
     ) -> Result<[CheckedWord; N], Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.witness_words"));
         let words = rigidity::limbs(site, words);
         layouter.assign_region(
             || "range-checked limbs",
