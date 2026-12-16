@@ -27,6 +27,12 @@ and this project adheres to Rust's notion of
   handle the new variant.
 
 ### Changed
+- The Vesta Lean fixture exporter (`dump_vesta_lean_fixture` and
+  `dump_vesta_lean_fixture_match_only`) emits a Lean module: after the header
+  comment it writes `module`, public and `meta` imports of `Zcash.Snark`, and an
+  exposed public section. The header gains a line naming the script that
+  regenerates the captures, and the capture no longer declares an `Inhabited`
+  instance for the group, which the importing library provides.
 - When a gate reads blinded advice, `MockProver` reports `ConstraintPoisoned`
   unless the poisoned term is masked independently of advice and instance
   values. A witness or public input that happens to be zero no longer hides it.
