@@ -14,6 +14,8 @@ use self::{
     commitment::{Hash, Oracle},
 };
 
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+use super::fingerprint::{capture, SumClaim};
 use super::{
     binary_field::{dot, equality_table, F128 as F},
     circuit::relation::Packed,
@@ -90,6 +92,16 @@ impl SumClaimGf {
             target,
             mask_weights: Vec::new(),
         })
+    }
+
+    /// The claim as a capture records it: the terms are counted, not copied.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    fn capture(&self) -> SumClaim {
+        SumClaim {
+            target: self.target.to_bytes(),
+            terms: self.terms.len(),
+            mask_weights: self.mask_weights.iter().map(|w| w.to_bytes()).collect(),
+        }
     }
 
     /// Whether these witness bits satisfy the claim. Mask terms are not included.
@@ -344,7 +356,14 @@ impl Opening<'_> {
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
         opening.transcript.absorb_slice(&proof.reduction);
         let binary = self.masked_binary_claim(&mut opening, None)?;
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::claim(|claims| {
+            claims.arithmetic = Some(arithmetic.capture());
+            claims.binary = binary.as_ref().map(SumClaimGf::capture);
+        });
         let claim = batch(&mut opening, arithmetic, binary);
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::claim(|claims| claims.batched = Some(claim.capture()));
         let (weights, target) =
             ring_switch::reduce_masked(&mut opening, self.shape, claim, self.binary_masks, None)?;
         let claim = PackedClaim {

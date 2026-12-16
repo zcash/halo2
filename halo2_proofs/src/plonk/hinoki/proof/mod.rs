@@ -129,6 +129,22 @@ impl HinokiKey {
         (self.opening.active_columns(), self.shape.columns())
     }
 
+    /// What verification takes from this key, as a fixture records it.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki-fingerprint")))]
+    pub fn capture_key(&self) -> crate::plonk::hinoki::fingerprint::KeyCapture {
+        crate::plonk::hinoki::fingerprint::KeyCapture {
+            domain: self.domain.to_vec(),
+            circuit_digest: self.digest,
+            key_digest: self.key_digest(),
+            log_rows: self.shape.log_rows(),
+            log_bits: self.shape.log_bits(),
+            beep_frame: self.beep.frame(),
+            packed_words: self.beep.packed_words(),
+            data_words: self.beep.data_words(),
+        }
+    }
+
     fn opening<'a>(
         &'a self,
         root: Root,

@@ -292,6 +292,60 @@ fn separated_binary_gates_bind_words_and_reject_tampering() {
     );
 }
 
+/// A circuit with separated bindings draws their weights from a keyed stream. A capture of
+/// the verifier records that stream, and the claim of the binary circuit.
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+#[test]
+fn capture_records_the_binding_weights_and_the_binary_claim() {
+    let key = HinokiKey::from_circuit_with_separated_binary(
+        4,
+        &Words::default(),
+        b"test separated words",
+        None,
+        word_circuit(),
+        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
+    )
+    .unwrap();
+    let (x, y) = (0xb5, 0x6e);
+    let cells = Words {
+        x,
+        y,
+        z: mix(x, y),
+        w: -Fp::from(7),
+    };
+    let public = [Fp::from(u64::from(cells.z))];
+    let inputs = word_inputs(x, y, cells.w.to_repr());
+    let proof = key
+        .prove_circuit_with_binary(&cells, &[&public], &inputs)
+        .unwrap();
+    let capture = key.capture_verifier(&[&public], &proof);
+    assert!(capture.accepted);
+    capture.assert_recomputes();
+    let weights = capture
+        .binding_weights
+        .as_ref()
+        .expect("separated bindings");
+    assert!(!weights.output.is_empty() && weights.output.len().is_multiple_of(16));
+    assert!(capture.claims.binary.is_some());
+
+    // The exporter takes such a run, and its fixture carries the seed of the stream.
+    let fixture = key.dump_hinoki_lean_fixture_honest(
+        "PQZcash.Hinoki.Fixtures.Test",
+        "words",
+        &[&public],
+        &proof.to_bytes(),
+    );
+    assert!(fixture.contains(&format!(
+        "  bindingWeights := some {{ seed := \"{}\", length := {}, ",
+        weights
+            .seed
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        weights.output.len()
+    )));
+}
+
 #[test]
 fn fp64_reserves_bridge_pads_when_the_witness_fills_the_grid() {
     let profile = word_profile("beep-mask-pallas-compact:6-8", Some(16));

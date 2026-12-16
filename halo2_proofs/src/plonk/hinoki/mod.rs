@@ -6,6 +6,9 @@
 
 mod binary_field;
 mod circuit;
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki-fingerprint")))]
+pub mod fingerprint;
 mod fp64_field;
 mod instance;
 mod pcs;
