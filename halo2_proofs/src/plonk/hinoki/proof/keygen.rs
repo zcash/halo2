@@ -134,8 +134,9 @@ fn debug_error(error: impl std::fmt::Debug) -> String {
 }
 
 pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("zcash/halo2-bitz/native-pallas-key/v1");
-    let number = |h: &mut blake3::Hasher, x: usize| {
+    let mut hasher = blake3::Hasher::new_derive_key("zcash/halo2-bitz/native-pallas-key/v1");
+    let mut h = crate::plonk::hinoki::transcript::BufferedHasher::new(&mut hasher);
+    let number = |h: &mut crate::plonk::hinoki::transcript::BufferedHasher<'_>, x: usize| {
         h.update(&(x as u64).to_le_bytes());
     };
     for n in [
@@ -189,7 +190,7 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
         h.update(&cell.to_le_bytes());
     }
     if let Some(instance_shape) = &relation.instance_shape {
-        instance_shape.bind(&mut h);
+        instance_shape.bind(h.hasher());
     } else if relation.instance_columns != 0 {
         // The number of usable rows depends on the original queries, even
         // those eliminated when specializing an always-disabled gate.
@@ -199,9 +200,9 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
     if relation.binary.bits != 0 {
         h.update(b"binary circuit placement v1");
         number(&mut h, relation.binary_start);
-        relation.binary.absorb(&mut h);
+        relation.binary.absorb(h.hasher());
         if let Some(placement) = &relation.separated_binary {
-            placement.absorb(&mut h);
+            placement.absorb(h.hasher());
         }
     }
     if !relation.bit_products.is_empty() {
@@ -218,8 +219,9 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
         h.update(b"shared Pallas point selection v2");
         number(&mut h, relation.selections.len());
         for selection in &relation.selections {
-            selection.absorb(&mut h);
+            selection.absorb(h.hasher());
         }
     }
-    *h.finalize().as_bytes()
+    drop(h);
+    *hasher.finalize().as_bytes()
 }

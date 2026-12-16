@@ -410,8 +410,10 @@ impl BinaryCircuit {
     }
 
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
+        let hash = &mut crate::plonk::hinoki::transcript::BufferedHasher::new(hash);
         let has_derived = !self.derived.is_empty();
-        let affine = |hash: &mut blake3::Hasher, value: &Affine| {
+        let affine = |hash: &mut crate::plonk::hinoki::transcript::BufferedHasher<'_>,
+                      value: &Affine| {
             hash.update(&[u8::from(value.constant())]);
             let wires = self.wires(value);
             hash.update(&(wires.len() as u64).to_le_bytes());
@@ -457,7 +459,7 @@ impl BinaryCircuit {
             hash.update(b"bitz-word-additions-v1");
             hash.update(&(self.additions.len() as u64).to_le_bytes());
             for addition in &self.additions {
-                addition.absorb(hash);
+                addition.absorb(hash.hasher());
             }
         }
         hash.update(&(self.bindings.len() as u64).to_le_bytes());
