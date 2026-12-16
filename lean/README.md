@@ -890,6 +890,14 @@ fixture exercises them:
   `RequireBaseWords`, and `BaseWords` have `complete`; `Bits`, `BaseFromWords`, and
   `RequireNonzero` have `assignment_constraints` in its place, and `RequireNonzero`
   has no `Contract`: its `sound` concludes that the cell is not zero.
+- `Ecc/CompleteCurve/Mul.lean` is the scalar multiplications of `CompleteCurveConfig`
+  over checked bits: `MultiplyVariable` and `Multiply`, over the gates
+  `SelectVariable` and `Window` (`Ecc/CompleteCurve/Mul/{SelectVariable,Window}.lean`).
+  Each has `sound` and `complete`. `Multiply.sound` takes as the hypothesis
+  `WindowTable` what the coefficients that the regions fix say of the generator.
+  `Multiply.Cert.windowTable` (`Ecc/CompleteCurve/Mul/Sound/Cert.lean`) proves it of
+  a table of numbers `t` and the generator with the coordinates `b`, if
+  `Cert.check b c m t = true` for a certificate `c`.
 
 ## Adding a gadget or an instruction
 
