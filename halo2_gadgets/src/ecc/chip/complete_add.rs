@@ -7,6 +7,7 @@ use halo2_proofs::{
 use pasta_curves::pallas;
 
 use super::{add, witness_point, EccPoint};
+use crate::utilities::Gadget;
 
 /// Configuration for [`CompleteAddChip`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +90,7 @@ impl CompleteAddChip {
         a: &EccPoint,
         b: &EccPoint,
     ) -> Result<EccPoint, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.add"));
         layouter.assign_region(
             || "complete point addition",
             |mut region| self.config.add.assign_region(a, b, 0, &mut region),

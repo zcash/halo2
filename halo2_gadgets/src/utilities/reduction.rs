@@ -8,6 +8,7 @@
 
 use std::{array, borrow::Borrow, marker::PhantomData};
 
+use super::Gadget;
 use bitvec::view::BitViewSized;
 use ff::{Field, FieldBits, PrimeField, PrimeFieldBits};
 use halo2_proofs::{
@@ -267,6 +268,7 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         digest: &[CheckedWord; WIDE_WORDS],
     ) -> Result<CanonicalWords<P>, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.reduce"));
         let modulus = modulus(P::char_le_bits())?;
         let max = &modulus - 1u8;
         let number = digest
@@ -348,6 +350,8 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         limbs: &CanonicalWords<pallas::Base>,
     ) -> Result<Cell, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.reduction.base_from_words"));
         layouter.assign_region(
             || "pack canonical limbs into pallas::Base",
             |mut region| {
@@ -370,6 +374,8 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         value: &Cell,
     ) -> Result<(), Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.reduction.require_nonzero"));
         layouter.assign_region(
             || "nonzero value",
             |mut region| {
@@ -396,6 +402,7 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         value: &Cell,
     ) -> Result<CanonicalWords<pallas::Base>, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.base_words"));
         let limbs = self.witness_words(
             &mut layouter,
             "canonical limb",
@@ -425,6 +432,8 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         limbs: &[L],
     ) -> Result<CanonicalWords<pallas::Base>, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.reduction.require_base_words"));
         let limbs: &[L; FIELD_WORDS] = limbs.try_into().map_err(|_| Error::Synthesis)?;
         let limbs = limbs.each_ref().map(|limb| limb.borrow().clone());
         layouter.assign_region(
@@ -499,6 +508,7 @@ impl ReductionConfig {
         mut layouter: impl Layouter<pallas::Base>,
         limbs: &[CheckedWord],
     ) -> Result<Vec<CheckedBit>, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.limb_bits"));
         layouter.assign_region(
             || "bits of canonical limbs",
             |mut region| {
@@ -525,6 +535,7 @@ impl ReductionConfig {
         name: &'static str,
         words: Value<[u64; N]>,
     ) -> Result<[CheckedWord; N], Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("utilities.reduction.witness_words"));
         let offset = |index| index * WORD_BITS.div_ceil(BITS_PER_ROW);
         let annotation = |_| "limb";
         let limb = |words: &[u64; N], index: usize| pallas::Base::from(words[index]);
@@ -843,63 +854,82 @@ pub(crate) mod tests {
             lies::expected(
                 &[
                     (
-                        &[],
+                        &["mod p", "utilities.reduction.reduce", "canonical remainder"],
+                        &[
+                            ("integer equality", "limb carry", Rejected),
+                            ("range-checked carries", "decomposition bit", Rejected),
+                        ]
+                    ),
+                    (
+                        &[
+                            "mod p",
+                            "utilities.reduction.reduce",
+                            "quotient and remainder"
+                        ],
+                        &[
+                            ("integer equality", "limb carry", Rejected),
+                            ("range-checked carries", "decomposition bit", Rejected),
+                        ]
+                    ),
+                    (
+                        &[
+                            "mod p",
+                            "utilities.reduction.reduce",
+                            "utilities.reduction.witness_words"
+                        ],
+                        &[
+                            ("range-checked limbs", "decomposition bit", Rejected),
+                            ("range-checked limbs", "limb", Rejected),
+                        ]
+                    ),
+                    (
+                        &["mod q", "utilities.reduction.reduce", "canonical remainder"],
+                        &[
+                            ("integer equality", "limb carry", Rejected),
+                            ("range-checked carries", "decomposition bit", Rejected),
+                        ]
+                    ),
+                    (
+                        &[
+                            "mod q",
+                            "utilities.reduction.reduce",
+                            "quotient and remainder"
+                        ],
+                        &[
+                            ("integer equality", "limb carry", Rejected),
+                            ("range-checked carries", "decomposition bit", Rejected),
+                        ]
+                    ),
+                    (
+                        &[
+                            "mod q",
+                            "utilities.reduction.reduce",
+                            "utilities.reduction.witness_words"
+                        ],
+                        &[
+                            ("range-checked limbs", "decomposition bit", Rejected),
+                            ("range-checked limbs", "limb", Rejected),
+                        ]
+                    ),
+                    (
+                        &["reduced base bits", "utilities.reduction.limb_bits"],
+                        &[("bits of canonical limbs", "decomposition bit", Rejected),]
+                    ),
+                    (
+                        &["utilities.reduction.witness_words"],
                         &[
                             ("range-checked limbs", "decomposition bit", Rejected),
                             ("range-checked limbs", "limb", Accepted),
                         ]
                     ),
-                    (
-                        &["mod p"],
-                        &[
-                            ("range-checked limbs", "decomposition bit", Rejected),
-                            ("range-checked limbs", "limb", Rejected),
-                        ]
-                    ),
-                    (
-                        &["mod p", "canonical remainder"],
-                        &[
-                            ("integer equality", "limb carry", Rejected),
-                            ("range-checked carries", "decomposition bit", Rejected),
-                        ]
-                    ),
-                    (
-                        &["mod p", "quotient and remainder"],
-                        &[
-                            ("integer equality", "limb carry", Rejected),
-                            ("range-checked carries", "decomposition bit", Rejected),
-                        ]
-                    ),
-                    (
-                        &["mod q"],
-                        &[
-                            ("range-checked limbs", "decomposition bit", Rejected),
-                            ("range-checked limbs", "limb", Rejected),
-                        ]
-                    ),
-                    (
-                        &["mod q", "canonical remainder"],
-                        &[
-                            ("integer equality", "limb carry", Rejected),
-                            ("range-checked carries", "decomposition bit", Rejected),
-                        ]
-                    ),
-                    (
-                        &["mod q", "quotient and remainder"],
-                        &[
-                            ("integer equality", "limb carry", Rejected),
-                            ("range-checked carries", "decomposition bit", Rejected),
-                        ]
-                    ),
-                    (
-                        &["reduced base bits"],
-                        &[("bits of canonical limbs", "decomposition bit", Rejected),]
-                    ),
                 ],
                 &[
-                    (&[], &[("range-checked limbs", "wide limb", Accepted),]),
                     (
-                        &["mod p"],
+                        &[
+                            "mod p",
+                            "utilities.reduction.reduce",
+                            "utilities.reduction.witness_words"
+                        ],
                         &[
                             ("range-checked limbs", "complement limb", Rejected),
                             ("range-checked limbs", "quotient limb", Rejected),
@@ -907,12 +937,20 @@ pub(crate) mod tests {
                         ]
                     ),
                     (
-                        &["mod q"],
+                        &[
+                            "mod q",
+                            "utilities.reduction.reduce",
+                            "utilities.reduction.witness_words"
+                        ],
                         &[
                             ("range-checked limbs", "complement limb", Rejected),
                             ("range-checked limbs", "quotient limb", Rejected),
                             ("range-checked limbs", "remainder limb", Rejected),
                         ]
+                    ),
+                    (
+                        &["utilities.reduction.witness_words"],
+                        &[("range-checked limbs", "wide limb", Accepted),]
                     ),
                 ]
             )
@@ -1029,23 +1067,38 @@ pub(crate) mod tests {
                 &[
                     (&[], &[("candidate base words", "candidate", Accepted),]),
                     (
-                        &["canonical"],
-                        &[
-                            ("range-check base words", "decomposition bit", Rejected),
-                            ("range-checked limbs", "decomposition bit", Rejected),
-                            ("range-checked limbs", "limb", Rejected),
-                        ]
+                        &["canonical", "utilities.reduction.require_base_words"],
+                        &[("range-check base words", "decomposition bit", Rejected),]
                     ),
                     (
-                        &["canonical", "canonical base words"],
+                        &[
+                            "canonical",
+                            "utilities.reduction.require_base_words",
+                            "canonical base words"
+                        ],
                         &[
                             ("integer equality", "limb carry", Rejected),
                             ("range-checked carries", "decomposition bit", Rejected),
                         ]
                     ),
+                    (
+                        &[
+                            "canonical",
+                            "utilities.reduction.require_base_words",
+                            "utilities.reduction.witness_words"
+                        ],
+                        &[
+                            ("range-checked limbs", "decomposition bit", Rejected),
+                            ("range-checked limbs", "limb", Rejected),
+                        ]
+                    ),
                 ],
                 &[(
-                    &["canonical"],
+                    &[
+                        "canonical",
+                        "utilities.reduction.require_base_words",
+                        "utilities.reduction.witness_words"
+                    ],
                     &[("range-checked limbs", "complement limb", Rejected),]
                 ),]
             )

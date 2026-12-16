@@ -7,6 +7,7 @@ use super::{
 use crate::utilities::{
     lookup_range_check::{LookupRangeCheck, PallasLookupRangeCheckConfig},
     reduction::CheckedBit,
+    Gadget,
 };
 use ff::{Field, PrimeField};
 use group::{Curve, CurveAffine as _, Group};
@@ -243,6 +244,7 @@ impl CompleteCurveConfig {
         q: pallas::Affine,
         message: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.complete_curve.sinsemilla_hash"));
         if message.len() > K * C {
             return Err(Error::Synthesis);
         }
@@ -363,6 +365,7 @@ impl CompleteCurveConfig {
         r: pallas::Affine,
         randomness: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.complete_curve.blind"));
         let blind = self.multiply(layouter.namespace(|| "Sinsemilla blinding"), r, randomness)?;
         self.add(
             layouter.namespace(|| "blind Sinsemilla commitment"),
@@ -381,6 +384,8 @@ impl CompleteCurveConfig {
         message: &[CheckedBit],
         randomness: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("ecc.complete_curve.sinsemilla_commit"));
         let hash = self.sinsemilla_hash(layouter.namespace(|| "Sinsemilla hash"), q, message)?;
         self.blind(layouter, &hash, r, randomness)
     }
@@ -414,12 +419,17 @@ impl CompleteCurveConfig {
     /// a Pallas base-field cell, using the anchored Orchard scalar-mul gadget.
     pub fn multiply_variable_base_field(
         &self,
-        layouter: impl Layouter<pallas::Base>,
+        mut layouter: impl Layouter<pallas::Base>,
         base: &NonIdentityEccPoint,
         scalar: &AssignedCell<pallas::Base, pallas::Base>,
     ) -> Result<EccPoint, Error> {
         self.mul
-            .assign(layouter, scalar.clone(), base, CircuitVersion::AnchoredBase)
+            .assign(
+                layouter.namespace(|| Gadget::named("ecc.mul", "variable-base scalar mul")),
+                scalar.clone(),
+                base,
+                CircuitVersion::AnchoredBase,
+            )
             .map(|(point, _)| point)
     }
 
@@ -445,6 +455,8 @@ impl CompleteCurveConfig {
         base: &EccPoint,
         bits: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("ecc.complete_curve.multiply_variable"));
         let mut acc = None;
         for bit in bits.iter().rev() {
             let selected = self.point(
@@ -500,6 +512,7 @@ impl CompleteCurveConfig {
         generator: pallas::Affine,
         bits: &[CheckedBit],
     ) -> Result<EccPoint, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.complete_curve.multiply"));
         if generator == pallas::Affine::identity() {
             return self.identity(layouter);
         }
@@ -1380,13 +1393,6 @@ mod tests {
             lies::expected(
                 &[
                     (
-                        &[],
-                        &[
-                            ("range-checked limbs", "decomposition bit", Rejected),
-                            ("range-checked limbs", "limb", Accepted),
-                        ]
-                    ),
-                    (
                         &["base"],
                         &[
                             ("witness point", "x", NotFollowed),
@@ -1394,24 +1400,12 @@ mod tests {
                         ]
                     ),
                     (
-                        &["commit", "Sinsemilla blinding"],
                         &[
-                            ("incomplete fixed-base addition", "x_r", NotFollowed),
-                            ("incomplete fixed-base addition", "y_r", NotFollowed),
-                            ("select fixed-base window", "selected x", NotFollowed),
-                            ("select fixed-base window", "selected y", NotFollowed),
-                        ]
-                    ),
-                    (
-                        &["commit", "Sinsemilla blinding", "complete scalar addition"],
-                        &[
-                            ("complete point addition", "identity indicator", Rejected),
-                            ("complete point addition", "sum x", NotFollowed),
-                            ("complete point addition", "sum y", NotFollowed),
-                        ]
-                    ),
-                    (
-                        &["commit", "Sinsemilla hash"],
+                            "commit",
+                            "ecc.complete_curve.sinsemilla_commit",
+                            "Sinsemilla hash",
+                            "ecc.complete_curve.sinsemilla_hash"
+                        ],
                         &[
                             ("Sinsemilla additions", "inverse of the product", Rejected),
                             (
@@ -1427,7 +1421,44 @@ mod tests {
                         ]
                     ),
                     (
-                        &["commit", "blind Sinsemilla commitment"],
+                        &[
+                            "commit",
+                            "ecc.complete_curve.sinsemilla_commit",
+                            "ecc.complete_curve.blind",
+                            "Sinsemilla blinding",
+                            "ecc.complete_curve.multiply"
+                        ],
+                        &[
+                            ("incomplete fixed-base addition", "x_r", NotFollowed),
+                            ("incomplete fixed-base addition", "y_r", NotFollowed),
+                            ("select fixed-base window", "selected x", NotFollowed),
+                            ("select fixed-base window", "selected y", NotFollowed),
+                        ]
+                    ),
+                    (
+                        &[
+                            "commit",
+                            "ecc.complete_curve.sinsemilla_commit",
+                            "ecc.complete_curve.blind",
+                            "Sinsemilla blinding",
+                            "ecc.complete_curve.multiply",
+                            "complete scalar addition",
+                            "ecc.add"
+                        ],
+                        &[
+                            ("complete point addition", "identity indicator", Rejected),
+                            ("complete point addition", "sum x", NotFollowed),
+                            ("complete point addition", "sum y", NotFollowed),
+                        ]
+                    ),
+                    (
+                        &[
+                            "commit",
+                            "ecc.complete_curve.sinsemilla_commit",
+                            "ecc.complete_curve.blind",
+                            "blind Sinsemilla commitment",
+                            "ecc.add"
+                        ],
                         &[
                             ("complete point addition", "identity indicator", Rejected),
                             ("complete point addition", "sum x", Rejected),
@@ -1435,11 +1466,16 @@ mod tests {
                         ]
                     ),
                     (
-                        &["message"],
+                        &["message", "utilities.reduction.limb_bits"],
                         &[("bits of canonical limbs", "decomposition bit", Rejected),]
                     ),
                     (
-                        &["multiply", "add"],
+                        &[
+                            "multiply",
+                            "ecc.complete_curve.multiply_variable",
+                            "add",
+                            "ecc.add"
+                        ],
                         &[
                             ("complete point addition", "identity indicator", Rejected),
                             ("complete point addition", "sum x", NotFollowed),
@@ -1447,7 +1483,12 @@ mod tests {
                         ]
                     ),
                     (
-                        &["multiply", "double"],
+                        &[
+                            "multiply",
+                            "ecc.complete_curve.multiply_variable",
+                            "double",
+                            "ecc.add"
+                        ],
                         &[
                             ("complete point addition", "identity indicator", Rejected),
                             ("complete point addition", "sum x", NotFollowed),
@@ -1455,48 +1496,74 @@ mod tests {
                         ]
                     ),
                     (
-                        &["multiply", "select variable base"],
+                        &[
+                            "multiply",
+                            "ecc.complete_curve.multiply_variable",
+                            "select variable base"
+                        ],
                         &[
                             ("witness point", "x", NotFollowed),
                             ("witness point", "y", NotFollowed),
                         ]
                     ),
                     (
-                        &["randomness"],
+                        &["randomness", "utilities.reduction.limb_bits"],
                         &[("bits of canonical limbs", "decomposition bit", Rejected),]
                     ),
                     (
-                        &["scalar"],
+                        &["scalar", "utilities.reduction.limb_bits"],
                         &[("bits of canonical limbs", "decomposition bit", Rejected),]
+                    ),
+                    (
+                        &["utilities.reduction.witness_words"],
+                        &[
+                            ("range-checked limbs", "decomposition bit", Rejected),
+                            ("range-checked limbs", "limb", Accepted),
+                        ]
                     ),
                 ],
                 &[
-                    (
-                        &[],
-                        &[
-                            ("range-checked limbs", "message", Accepted),
-                            ("range-checked limbs", "randomness", Accepted),
-                            ("range-checked limbs", "scalar", Accepted),
-                        ]
-                    ),
                     (&["base"], &[("witness point", "point", Accepted),]),
                     (
-                        &["commit", "Sinsemilla blinding"],
                         &[
-                            ("incomplete fixed-base addition", "sum", Rejected),
-                            ("select fixed-base window", "selected fixed point", Rejected),
-                        ]
-                    ),
-                    (
-                        &["commit", "Sinsemilla hash"],
+                            "commit",
+                            "ecc.complete_curve.sinsemilla_commit",
+                            "Sinsemilla hash",
+                            "ecc.complete_curve.sinsemilla_hash"
+                        ],
                         &[
                             ("Sinsemilla additions", "sum", Rejected),
                             ("Sinsemilla symbol", "Sinsemilla generator", Rejected),
                         ]
                     ),
                     (
-                        &["multiply", "select variable base"],
+                        &[
+                            "commit",
+                            "ecc.complete_curve.sinsemilla_commit",
+                            "ecc.complete_curve.blind",
+                            "Sinsemilla blinding",
+                            "ecc.complete_curve.multiply"
+                        ],
+                        &[
+                            ("incomplete fixed-base addition", "sum", Rejected),
+                            ("select fixed-base window", "selected fixed point", Rejected),
+                        ]
+                    ),
+                    (
+                        &[
+                            "multiply",
+                            "ecc.complete_curve.multiply_variable",
+                            "select variable base"
+                        ],
                         &[("witness point", "point", Rejected),]
+                    ),
+                    (
+                        &["utilities.reduction.witness_words"],
+                        &[
+                            ("range-checked limbs", "message", Accepted),
+                            ("range-checked limbs", "randomness", Accepted),
+                            ("range-checked limbs", "scalar", Accepted),
+                        ]
                     ),
                 ]
             )
