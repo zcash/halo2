@@ -13,6 +13,9 @@ and this project adheres to Rust's notion of
   transcriptions of this crate's test circuits. Tests fail if a stored
   transcription differs from what its test circuit renders to. See
   `lean/README.md`.
+- `Halo2/Gadgets/Ecc/AddCompact.lean` of the Lean library states the gate
+  `complete Pallas addition`, and proves that it adds the points that its operands
+  hold and that every two points satisfy it.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it
