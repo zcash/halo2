@@ -883,6 +883,13 @@ fixture exercises them:
 - `Ecc/AddCompact.lean` is the gate `complete Pallas addition` that
   `CompleteAddChip` and `CompleteCurveChip` configure for `add`. It has `sound` and
   `complete`, and its contract implies that of `Add`.
+- `Utilities/Reduction.lean` is `ReductionConfig`: `Bits`, `Reduce`,
+  `RequireBaseWords`, `BaseFromWords`, `BaseWords`, and `RequireNonzero`, over the
+  parts `Carries` (`Utilities/Reduction/Carries.lean`) and `Canonical`
+  (`Utilities/Reduction/Canonical.lean`). Each has `sound`. `Reduce`,
+  `RequireBaseWords`, and `BaseWords` have `complete`; `Bits`, `BaseFromWords`, and
+  `RequireNonzero` have `assignment_constraints` in its place, and `RequireNonzero`
+  has no `Contract`: its `sound` concludes that the cell is not zero.
 
 ## Adding a gadget or an instruction
 
