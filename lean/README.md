@@ -549,6 +549,13 @@ variant, and Poseidon hashes of other lengths. `CondSwap.Mux` has no check, sinc
 no fixture exercises it. The check of `Commit` takes the contract of its fixed-base
 multiplication as a hypothesis.
 
+Some gadgets of the Hinoki circuits are stated and not yet in the table, since no
+fixture exercises them:
+
+- `Ecc/Add/Compact.lean` is the gate `complete Pallas addition` that
+  `CompleteAddChip` and `CompleteCurveChip` configure for `add`. It has `sound` and
+  `complete`, and its contract implies that of `Add`.
+
 ## Adding a gadget or an instruction
 
 1. Write `Halo2/Gadgets/<Gadget>/<Op>.lean` with `Contract`, `Constraints`,

@@ -16,6 +16,9 @@ and this project adheres to Rust's notion of
 - `Halo2/Gadgets/Blake2b/Spec.lean` of the Lean library defines BLAKE2b-512 with
   a personalization, which the BLAKE2b chip computes, and checks it against test
   vectors. Nothing is proved of the chip yet.
+- `Halo2/Gadgets/Ecc/Add/Compact.lean` of the Lean library states the gate
+  `complete Pallas addition`, and proves that it adds the points that its operands
+  hold and that every two points satisfy it.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it
