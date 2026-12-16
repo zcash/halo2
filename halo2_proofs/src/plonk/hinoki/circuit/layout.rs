@@ -495,25 +495,43 @@ impl Layout {
             }
         }
 
+        // A fixed factor disables most gates on most rows. A product whose
+        // left factor is zero is zero without specializing the right one.
+        fn specialize_with(expr: &Expression<Fp>, leaf: &impl Fn(&Expression<Fp>) -> Expr) -> Expr {
+            match expr {
+                Expression::Negated(a) => Expr::neg(specialize_with(a, leaf)),
+                Expression::Sum(a, b) => {
+                    Expr::add(specialize_with(a, leaf), specialize_with(b, leaf))
+                }
+                Expression::Product(a, b) => {
+                    let a = specialize_with(a, leaf);
+                    if a.constant_value() == Some(Fp::ZERO) {
+                        return a;
+                    }
+                    Expr::mul(a, specialize_with(b, leaf))
+                }
+                Expression::Scaled(a, factor) => Expr::scale(specialize_with(a, leaf), *factor),
+                leaf_expression => leaf(leaf_expression),
+            }
+        }
         let specialize = |expr: &Expression<Fp>, row| {
             let at = |rotation| (row as i64 + i64::from(rotation)).rem_euclid(rows as i64) as usize;
-            expr.evaluate(
-                &Expr::constant,
-                &|_| unreachable!("compressed selectors"),
-                &|query| Expr::constant(data.fixed[query.column_index][at(query.rotation.0)]),
-                &|query| Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0))),
-                &|query| {
-                    Expr::Atom(public_cell(
-                        query.column_index,
-                        at(query.rotation.0),
-                        &widths,
-                    ))
-                },
-                &Expr::neg,
-                &Expr::add,
-                &Expr::mul,
-                &Expr::scale,
-            )
+            specialize_with(expr, &|leaf| match leaf {
+                Expression::Constant(value) => Expr::constant(*value),
+                Expression::Selector(_) => unreachable!("compressed selectors"),
+                Expression::Fixed(query) => {
+                    Expr::constant(data.fixed[query.column_index][at(query.rotation.0)])
+                }
+                Expression::Advice(query) => {
+                    Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0)))
+                }
+                Expression::Instance(query) => Expr::Atom(public_cell(
+                    query.column_index,
+                    at(query.rotation.0),
+                    &widths,
+                )),
+                _ => unreachable!("interior nodes are handled by the caller"),
+            })
         };
         // Check surviving reads after disabled terms have folded away and before
         // linear elimination can remove a cell and its defining gate.
