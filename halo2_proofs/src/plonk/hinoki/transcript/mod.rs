@@ -99,7 +99,7 @@ pub(in crate::plonk::hinoki) struct BufferedHasher<'a> {
 }
 
 impl<'a> BufferedHasher<'a> {
-    const FLUSH_BYTES: usize = 1 << 16;
+    const FLUSH_BYTES: usize = 1 << 22;
 
     pub(in crate::plonk::hinoki) fn new(hash: &'a mut blake3::Hasher) -> Self {
         Self {
@@ -117,6 +117,15 @@ impl<'a> BufferedHasher<'a> {
         self
     }
 
+    /// Write a large block without copying it.
+    pub(in crate::plonk::hinoki) fn update_block(&mut self, bytes: &[u8]) {
+        self.flush();
+        #[cfg(feature = "multicore")]
+        self.hash.update_rayon(bytes);
+        #[cfg(not(feature = "multicore"))]
+        self.hash.update(bytes);
+    }
+
     /// The hasher, with every byte written so far.
     pub(in crate::plonk::hinoki) fn hasher(&mut self) -> &mut blake3::Hasher {
         self.flush();
@@ -124,6 +133,9 @@ impl<'a> BufferedHasher<'a> {
     }
 
     fn flush(&mut self) {
+        #[cfg(feature = "multicore")]
+        self.hash.update_rayon(&self.pending);
+        #[cfg(not(feature = "multicore"))]
         self.hash.update(&self.pending);
         self.pending.clear();
     }

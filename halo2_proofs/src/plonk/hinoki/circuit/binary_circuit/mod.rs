@@ -85,6 +85,23 @@ impl AffineBuilder {
     }
 }
 
+/// Encode consecutive blocks of `items`, on the pool when there is one.
+fn encode_blocks<T: Sync>(
+    items: &[T],
+    block: usize,
+    encode: impl Fn(&[T]) -> Vec<u8> + Sync + Send,
+) -> Vec<Vec<u8>> {
+    #[cfg(feature = "multicore")]
+    {
+        use maybe_rayon::prelude::*;
+        items.par_chunks(block).map(encode).collect()
+    }
+    #[cfg(not(feature = "multicore"))]
+    {
+        items.chunks(block).map(encode).collect()
+    }
+}
+
 /// An affine form over committed bits and earlier derived forms.
 #[derive(Clone, Debug)]
 pub(crate) struct Affine {
@@ -412,27 +429,39 @@ impl BinaryCircuit {
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
         let hash = &mut crate::plonk::hinoki::transcript::BufferedHasher::new(hash);
         let has_derived = !self.derived.is_empty();
-        let affine = |hash: &mut crate::plonk::hinoki::transcript::BufferedHasher<'_>,
-                      value: &Affine| {
-            hash.update(&[u8::from(value.constant())]);
+        let affine = |out: &mut Vec<u8>, value: &Affine| {
+            out.push(u8::from(value.constant()));
             let wires = self.wires(value);
-            hash.update(&(wires.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(wires.len() as u64).to_le_bytes());
             for wire in wires {
                 let (tag, index) = match wire {
                     Wire::Witness(slot) => (0, slot),
                     Wire::Derived(index) => (1, index),
                 };
                 if has_derived {
-                    hash.update(&[tag]);
+                    out.push(tag);
                 }
-                hash.update(&index.to_le_bytes());
+                out.extend_from_slice(&index.to_le_bytes());
             }
         };
+        // Blocks are encoded on the pool and hashed in their order, so the
+        // digest is that of one pass over the same bytes.
+        const BLOCK: usize = 4096;
+        let window = BLOCK * 4 * crate::multicore::current_num_threads().max(1);
         if has_derived {
             hash.update(b"bitz-binary-circuit-v2");
             hash.update(&(self.derived.len() as u64).to_le_bytes());
-            for value in &self.derived {
-                affine(hash, value);
+            for values in self.derived.chunks(window) {
+                let blocks = encode_blocks(values, BLOCK, |values| {
+                    let mut out = Vec::new();
+                    for value in values {
+                        affine(&mut out, value);
+                    }
+                    out
+                });
+                for block in blocks {
+                    hash.update_block(&block);
+                }
             }
         } else {
             hash.update(b"bitz-binary-circuit-v1");
@@ -443,16 +472,26 @@ impl BinaryCircuit {
             hash.update(&slot.to_le_bytes());
         }
         hash.update(&(self.gates.len() as u64).to_le_bytes());
-        for (gate, factors, through) in self.scheduled_gates() {
-            hash.update(&gate.output.to_le_bytes());
-            if has_derived {
-                hash.update(&(through as u64).to_le_bytes());
-            }
-            affine(hash, &gate.linear);
-            hash.update(&[u8::from(factors.is_some())]);
-            if let Some([left, right]) = factors {
-                affine(hash, left);
-                affine(hash, right);
+        let scheduled: Vec<_> = self.scheduled_gates().collect();
+        for gates in scheduled.chunks(window) {
+            let blocks = encode_blocks(gates, BLOCK, |gates| {
+                let mut out = Vec::new();
+                for &(gate, factors, through) in gates {
+                    out.extend_from_slice(&gate.output.to_le_bytes());
+                    if has_derived {
+                        out.extend_from_slice(&(through as u64).to_le_bytes());
+                    }
+                    affine(&mut out, &gate.linear);
+                    out.push(u8::from(factors.is_some()));
+                    if let Some([left, right]) = factors {
+                        affine(&mut out, left);
+                        affine(&mut out, right);
+                    }
+                }
+                out
+            });
+            for block in blocks {
+                hash.update_block(&block);
             }
         }
         if !self.additions.is_empty() {

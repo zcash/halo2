@@ -170,6 +170,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq 0.6.2",
  "cpufeatures",
+ "rayon-core",
 ]
 
 [[package]]
