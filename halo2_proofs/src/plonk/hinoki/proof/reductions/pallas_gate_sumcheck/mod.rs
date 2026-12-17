@@ -156,9 +156,10 @@ impl Layout {
                     .map(|_| Vec::with_capacity(group.terms.len() + group.bit_groups))
                     .collect();
                 for term in &relation.products[group.terms.clone()] {
-                    let weight = batch.equations[term.equation] * term.factors.coefficient;
+                    let weight = batch.equations[term.equation]
+                        * relation.coefficient(term.factors.coefficient);
                     for (i, (form, table)) in term.factors.forms().zip(&mut factors).enumerate() {
-                        let value = linear_value(form, witness);
+                        let value = linear_value(relation.terms(form), witness);
                         table.push(if i + 1 == group.degree {
                             value * weight
                         } else {
@@ -255,10 +256,12 @@ impl Layout {
                 next += 1;
             }
             for (term, &w) in relation.products[group.terms.clone()].iter().zip(&eq) {
-                let last = w * batch.equations[term.equation] * term.factors.coefficient;
+                let last = w
+                    * batch.equations[term.equation]
+                    * relation.coefficient(term.factors.coefficient);
                 for (i, (form, &weight)) in term.factors.forms().zip(&weights).enumerate() {
                     let coefficient = weight * if i + 1 == group.degree { last } else { w };
-                    for &(slot, factor) in form {
+                    for (slot, factor) in relation.terms(form) {
                         batch.words[slot as usize] += coefficient * factor;
                     }
                 }

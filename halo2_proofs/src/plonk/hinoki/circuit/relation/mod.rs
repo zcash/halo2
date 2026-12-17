@@ -6,7 +6,8 @@ mod split_lookup;
 pub(in crate::plonk::hinoki) use separated_binary::{BoundBits, SeparatedBinary};
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
     sync::Arc,
 };
 
@@ -101,28 +102,30 @@ impl Value {
 struct Poly {
     constant: Fp,
     linear: Vec<(Var, Fp)>,
-    products: Vec<FactoredProduct>,
+    products: Vec<FactoredProduct<LinearForm, Fp>>,
 }
 
 type LinearForm = Vec<(Var, Fp)>;
 
 #[derive(Clone)]
-pub(crate) struct FactoredProduct {
-    pub(crate) left: LinearForm,
-    pub(crate) right: LinearForm,
-    extra: Vec<LinearForm>,
-    pub(crate) coefficient: Fp,
+pub(crate) struct FactoredProduct<Form, Scalar> {
+    left: Form,
+    right: Form,
+    extra: Vec<Form>,
+    pub(crate) coefficient: Scalar,
 }
 
-impl FactoredProduct {
+impl<Form, Scalar> FactoredProduct<Form, Scalar> {
     pub(crate) fn len(&self) -> usize {
         2 + self.extra.len()
     }
 
-    pub(crate) fn forms(&self) -> impl Iterator<Item = &LinearForm> {
+    pub(crate) fn forms(&self) -> impl Iterator<Item = &Form> {
         [&self.left, &self.right].into_iter().chain(&self.extra)
     }
+}
 
+impl FactoredProduct<LinearForm, Fp> {
     fn scaled(&self, coefficient: Fp) -> Self {
         let mut result = self.clone();
         result.coefficient *= coefficient;
@@ -142,8 +145,8 @@ impl FactoredProduct {
     }
 }
 
-pub(crate) fn linear_value(terms: &[(Var, Fp)], values: &[Fp]) -> Fp {
-    terms.iter().fold(Fp::ZERO, |sum, &(var, weight)| {
+pub(crate) fn linear_value(terms: impl IntoIterator<Item = (Var, Fp)>, values: &[Fp]) -> Fp {
+    terms.into_iter().fold(Fp::ZERO, |sum, (var, weight)| {
         sum + weight * values[var as usize]
     })
 }
@@ -210,7 +213,7 @@ impl Poly {
         }
         for term in &self.products {
             y += term.forms().fold(term.coefficient, |product, form| {
-                product * linear_value(form, values)
+                product * linear_value(form.iter().copied(), values)
             });
         }
         y
@@ -280,28 +283,29 @@ impl Slot {
 
 enum Step {
     Read(Var, Cell),
-    Evaluate(Var, Poly),
-    BitProduct {
-        output: Var,
-        left: Var,
-        right: Var,
-    },
+    Evaluate(Var, u32),
+    BitProduct { output: Var, left: Var, right: Var },
     Packed(Var),
-    Select {
-        inputs: Vec<Value>,
-        table: Arc<[Vec<Fp>]>,
-        selectors: Vec<Var>,
-    },
+    Select(u32),
 }
 
+struct SelectionWitness {
+    inputs: Vec<Value>,
+    table: Arc<[Vec<Fp>]>,
+    selectors: Vec<Var>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Coefficient(usize);
+
 pub(crate) struct Equation {
-    pub(crate) constant: Fp,
-    pub(crate) linear: Vec<(Var, Fp)>,
+    pub(crate) constant: Coefficient,
+    pub(crate) linear: Range<usize>,
 }
 
 pub(crate) struct Product {
     pub(crate) equation: usize,
-    pub(crate) factors: FactoredProduct,
+    pub(crate) factors: FactoredProduct<Range<usize>, Coefficient>,
 }
 
 /// A Boolean multiplication equation, kept in operand order for the
@@ -377,6 +381,9 @@ fn table_index(value: Fp) -> Option<usize> {
 pub(crate) struct Relation {
     pub(crate) equations: Vec<Equation>,
     pub(crate) products: Vec<Product>,
+    // Equations and product factors are slices of the same term arena.
+    terms: Vec<(Var, Coefficient)>,
+    coefficients: Vec<Fp>,
     pub(in crate::plonk::hinoki) bit_products: Vec<BitProduct>,
     pub(crate) factored: bool,
     pub(in crate::plonk::hinoki) selections: Vec<SplitSelection>,
@@ -392,6 +399,9 @@ pub(crate) struct Relation {
     pub(crate) usable_rows_end: usize,
     pub(crate) advice_len: usize,
     steps: Vec<Step>,
+    // Keep the larger payloads out of the common read and bit-product steps.
+    witness_polys: Vec<Poly>,
+    witness_selections: Vec<SelectionWitness>,
 }
 
 struct Compiler {
@@ -400,6 +410,7 @@ struct Compiler {
     sources: Vec<Option<Var>>,
     views: BTreeMap<usize, Var>,
     materialized: BTreeMap<Vec<u8>, Var>,
+    coefficient_indices: HashMap<<Fp as PrimeField>::Repr, Coefficient>,
     // Public cells whose range checks are discharged by their slot widths.
     packed_public: Vec<Cell>,
 }
@@ -459,11 +470,14 @@ impl Relation {
             sources: vec![None; layout.widths.len()],
             views: BTreeMap::new(),
             materialized: BTreeMap::new(),
+            coefficient_indices: HashMap::new(),
             packed_public: Vec::new(),
             widths: layout.widths,
             relation: Self {
                 equations: Vec::new(),
                 products: Vec::new(),
+                terms: Vec::new(),
+                coefficients: Vec::new(),
                 bit_products: Vec::new(),
                 factored: tables.iter().any(Option::is_some),
                 selections: Vec::new(),
@@ -479,6 +493,8 @@ impl Relation {
                 usable_rows_end: layout.active,
                 advice_len: layout.advice_len,
                 steps: Vec::new(),
+                witness_polys: Vec::new(),
+                witness_selections: Vec::new(),
             },
         };
         for (_, gate) in layout.gates {
@@ -542,8 +558,12 @@ impl Relation {
             );
         }
         c.relation.steps.shrink_to_fit();
+        c.relation.witness_polys.shrink_to_fit();
+        c.relation.witness_selections.shrink_to_fit();
         c.relation.equations.shrink_to_fit();
         c.relation.products.shrink_to_fit();
+        c.relation.terms.shrink_to_fit();
+        c.relation.coefficients.shrink_to_fit();
         c.relation.bit_products.shrink_to_fit();
         c.relation.selections.shrink_to_fit();
         c.relation.slots.shrink_to_fit();
@@ -574,6 +594,19 @@ impl Relation {
             .get(index % self.rows)
             .copied()
             .unwrap_or(Fp::ZERO)
+    }
+
+    pub(crate) fn coefficient(&self, index: Coefficient) -> Fp {
+        self.coefficients[index.0]
+    }
+
+    pub(crate) fn terms(
+        &self,
+        range: &Range<usize>,
+    ) -> impl ExactSizeIterator<Item = (Var, Fp)> + '_ {
+        self.terms[range.clone()]
+            .iter()
+            .map(|&(var, coefficient)| (var, self.coefficient(coefficient)))
     }
 
     /// Physical advice cells read by the compiled witness program.
@@ -641,7 +674,9 @@ impl Relation {
         for step in &self.steps {
             let (var, value) = match step {
                 Step::Read(var, cell) => (*var, cell_value(*cell)),
-                Step::Evaluate(var, poly) => (*var, poly.evaluate(&values)),
+                Step::Evaluate(var, poly) => {
+                    (*var, self.witness_polys[*poly as usize].evaluate(&values))
+                }
                 Step::BitProduct {
                     output,
                     left,
@@ -665,11 +700,12 @@ impl Relation {
                     values[*var as usize] = self.slots[*var as usize].read(&packed);
                     continue;
                 }
-                Step::Select {
-                    inputs,
-                    table,
-                    selectors,
-                } => {
+                Step::Select(selection) => {
+                    let SelectionWitness {
+                        inputs,
+                        table,
+                        selectors,
+                    } = &self.witness_selections[*selection as usize];
                     let candidate: Vec<_> =
                         inputs.iter().map(|value| value.evaluate(&values)).collect();
                     let chosen = table
@@ -980,8 +1016,11 @@ impl Compiler {
     }
 
     fn assign(&mut self, poly: Poly, bits: usize) -> Result<Var, &'static str> {
+        let index = u32::try_from(self.relation.witness_polys.len())
+            .map_err(|_| "too many witness polynomials")?;
         let var = self.allocate(bits);
-        self.relation.steps.push(Step::Evaluate(var, poly.clone()));
+        self.relation.witness_polys.push(poly.clone());
+        self.relation.steps.push(Step::Evaluate(var, index));
         self.emit(poly.add(Poly::value(Value::Var(var)).scale(-Fp::ONE)))?;
         Ok(var)
     }
@@ -1005,16 +1044,45 @@ impl Compiler {
     fn emit(&mut self, mut poly: Poly) -> Result<(), &'static str> {
         poly.normalize();
         let equation = self.relation.equations.len();
-        self.relation.equations.push(Equation {
-            constant: poly.constant,
-            linear: poly.linear,
-        });
-        self.relation.products.extend(
-            poly.products
-                .into_iter()
-                .map(|factors| Product { equation, factors }),
-        );
+        let constant = self.intern_coefficient(poly.constant);
+        let linear = self.store_terms(poly.linear);
+        self.relation.equations.push(Equation { constant, linear });
+        for factors in poly.products {
+            let factors = FactoredProduct {
+                left: self.store_terms(factors.left),
+                right: self.store_terms(factors.right),
+                extra: factors
+                    .extra
+                    .into_iter()
+                    .map(|form| self.store_terms(form))
+                    .collect(),
+                coefficient: self.intern_coefficient(factors.coefficient),
+            };
+            self.relation.products.push(Product { equation, factors });
+        }
         Ok(())
+    }
+
+    fn intern_coefficient(&mut self, value: Fp) -> Coefficient {
+        let coefficients = &mut self.relation.coefficients;
+        *self
+            .coefficient_indices
+            .entry(value.to_repr())
+            .or_insert_with(|| {
+                let index = Coefficient(coefficients.len());
+                coefficients.push(value);
+                index
+            })
+    }
+
+    fn store_terms(&mut self, form: LinearForm) -> Range<usize> {
+        let start = self.relation.terms.len();
+        self.relation.terms.reserve(form.len());
+        for (var, value) in form {
+            let coefficient = self.intern_coefficient(value);
+            self.relation.terms.push((var, coefficient));
+        }
+        start..self.relation.terms.len()
     }
 
     fn lookup_inputs(&mut self, row: Vec<Expr>, widths: &[u8]) -> Result<Vec<Value>, &'static str> {
@@ -1138,11 +1206,14 @@ impl Compiler {
                     };
                     self.emit(selected.add(Poly::value(input).scale(-Fp::ONE)))?;
                 }
-                self.relation.steps.push(Step::Select {
+                let index = u32::try_from(self.relation.witness_selections.len())
+                    .map_err(|_| "too many witness selections")?;
+                self.relation.witness_selections.push(SelectionWitness {
                     inputs,
                     table: Arc::clone(&table),
                     selectors,
                 });
+                self.relation.steps.push(Step::Select(index));
             }
         }
         Ok(())
@@ -1199,18 +1270,19 @@ mod tests {
         let mut equations = relation
             .equations
             .iter()
-            .map(|equation| equation.constant + linear_value(&equation.linear, values))
+            .map(|equation| {
+                relation.coefficient(equation.constant)
+                    + linear_value(relation.terms(&equation.linear), values)
+            })
             .collect::<Vec<_>>();
         for &(equation, cell) in &relation.public {
             equations[equation] -= relation.public_cell(instance, cell);
         }
         for product in &relation.products {
-            equations[product.equation] += product
-                .factors
-                .forms()
-                .fold(product.factors.coefficient, |value, form| {
-                    value * linear_value(form, values)
-                });
+            equations[product.equation] += product.factors.forms().fold(
+                relation.coefficient(product.factors.coefficient),
+                |value, form| value * linear_value(relation.terms(form), values),
+            );
         }
         for product in &relation.bit_products {
             equations[product.equation] += values[product.left as usize]
@@ -1458,6 +1530,7 @@ mod tests {
                 widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
                 views: BTreeMap::new(),
                 materialized: BTreeMap::new(),
+                coefficient_indices: HashMap::new(),
                 packed_public: Vec::new(),
                 relation,
             };
@@ -1504,6 +1577,7 @@ mod tests {
             widths: vec![1; relation.advice_len],
             views: BTreeMap::new(),
             materialized: BTreeMap::new(),
+            coefficient_indices: HashMap::new(),
             packed_public: Vec::new(),
             relation,
         };
@@ -1536,6 +1610,7 @@ mod tests {
             widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
             views: BTreeMap::new(),
             materialized: BTreeMap::new(),
+            coefficient_indices: HashMap::new(),
             packed_public: Vec::new(),
             relation,
         };
@@ -2241,7 +2316,7 @@ mod tests {
                         values[*var as usize] = relation.slots[*var as usize].read(&packed);
                     }
                     Step::Evaluate(var, poly) => {
-                        let value = poly.evaluate(&values);
+                        let value = relation.witness_polys[*poly as usize].evaluate(&values);
                         values[*var as usize] = value;
                         relation.slots[*var as usize]
                             .write(&mut packed, value)
