@@ -10,7 +10,7 @@ use pasta_curves::pallas::Base as Fp;
 use super::super::proof_encoding::{read_rounds, take, write_rounds};
 
 use super::{
-    bit_sumcheck::BitChunks,
+    bit_sumcheck::{BitChunks, Interval},
     masked_pallas,
     sumcheck::{eq_table, eval_round, replay, Round, SumcheckField},
 };
@@ -44,13 +44,9 @@ impl SumcheckField for Fq2 {
     }
 }
 
-struct Limb {
-    slot: u32,
-    digit: u8,
-}
-
 pub(in crate::plonk::hinoki::proof) struct Layout {
-    limbs: Vec<Limb>,
+    // Digits are consecutive within each slot, so only the counts are needed.
+    limb_counts: Vec<u8>,
     chunks: BitChunks,
     column_bits: usize,
 }
@@ -76,24 +72,24 @@ impl Layout {
         shape: Shape,
         pallas: masked_pallas::Layout,
     ) -> Result<(Self, bitz::Layout), &'static str> {
-        let mut limbs = Vec::new();
+        let mut limb_counts = Vec::with_capacity(relation.slots.len());
         let mut words = Vec::new();
-        for (slot, span) in relation.slots.iter().enumerate() {
+        for span in &relation.slots {
             if span.width > LIMBS * LIMB_BITS {
                 return Err("fp64 slot exceeds the limb capacity");
             }
-            for (digit, offset) in (0..span.width).step_by(LIMB_BITS).enumerate() {
-                words.push(WordShape {
-                    bit: span.bit + offset,
-                    width: (span.width - offset).min(LIMB_BITS) as u8,
-                });
-                limbs.push(Limb {
-                    slot: slot.try_into().map_err(|_| "too many fp64 slots")?,
-                    digit: digit.try_into().map_err(|_| "too many fp64 limbs")?,
-                });
+            limb_counts.push(span.width.div_ceil(LIMB_BITS) as u8);
+            for offset in (0..span.width).step_by(LIMB_BITS) {
+                words.push(
+                    Interval::new(WordShape {
+                        bit: span.bit + offset,
+                        width: (span.width - offset).min(LIMB_BITS) as u8,
+                    })
+                    .ok_or("fp64 limb exceeds the packed interval bounds")?,
+                );
             }
         }
-        let bound = limbs.len() as u128 * u128::from(LIMB_MASK).pow(2);
+        let bound = words.len() as u128 * u128::from(LIMB_MASK).pow(2);
         let column_bits = bound.checked_ilog2().map_or(1, |log| log as usize + 1);
         // Both the genuine and opened integer columns must fit below q.
         if column_bits > 63 {
@@ -112,7 +108,7 @@ impl Layout {
         );
         Ok((
             Self {
-                limbs,
+                limb_counts,
                 chunks,
                 column_bits,
             },
@@ -120,13 +116,19 @@ impl Layout {
         ))
     }
 
+    fn limbs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.limb_counts
+            .iter()
+            .enumerate()
+            .flat_map(|(slot, &count)| (0..usize::from(count)).map(move |digit| (slot, digit)))
+    }
+
     fn column_sums(&self, digits: &[[u32; LIMBS]], witness: &Packed) -> [u64; COLUMNS] {
         let mut sums = [0; COLUMNS];
-        for (limb, &word) in self.limbs.iter().zip(self.chunks.intervals()) {
+        for ((slot, digit), word) in self.limbs().zip(self.chunks.intervals()) {
             let value = witness.read(word);
-            let digit = usize::from(limb.digit);
             let columns = &mut sums[digit..digit + LIMBS];
-            for (&digit, sum) in digits[limb.slot as usize].iter().zip(columns) {
+            for (&digit, sum) in digits[slot].iter().zip(columns) {
                 *sum += value * u64::from(digit);
             }
         }
@@ -150,22 +152,15 @@ impl Layout {
         }
         let mixes = columns.map(|_| Fq2::sample(transcript));
         let coordinates = mixes.map(Fq2::coordinates);
-        let weights = self
-            .limbs
-            .iter()
-            .map(|limb| {
-                let mut weighted = [0; 2];
-                let digit = usize::from(limb.digit);
-                for (&digit, mix) in digits[limb.slot as usize]
-                    .iter()
-                    .zip(&coordinates[digit..digit + LIMBS])
-                {
-                    weighted[0] += u128::from(digit) * mix[0];
-                    weighted[1] += u128::from(digit) * mix[1];
-                }
-                Fq2::from_coordinates(weighted)
-            })
-            .collect();
+        let mut weights = Vec::with_capacity(self.chunks.intervals().len());
+        weights.extend(self.limbs().map(|(slot, digit)| {
+            let mut weighted = [0; 2];
+            for (&digit, mix) in digits[slot].iter().zip(&coordinates[digit..digit + LIMBS]) {
+                weighted[0] += u128::from(digit) * mix[0];
+                weighted[1] += u128::from(digit) * mix[1];
+            }
+            Fq2::from_coordinates(weighted)
+        }));
         Some((weights, mixes))
     }
 
@@ -219,7 +214,7 @@ impl Layout {
             suffix[i] = value + suffix[i + 1].double();
         }
         let mut sum = Fq2::ZERO;
-        for (&word, &weight) in self.chunks.intervals().iter().zip(weights) {
+        for (word, &weight) in self.chunks.intervals().zip(weights) {
             if weight == Fq2::ZERO {
                 continue;
             }
