@@ -114,6 +114,23 @@ impl BinaryCircuitBuilder {
                 inputs.push(self.word_operand(wire)?);
             }
         }
+        if self.records_annotations() {
+            // The slots that the addition reads, which hold the words that it is given.
+            // A word that is a constant is in no slot.
+            for (index, word) in inputs.chunks_exact(N).enumerate() {
+                if word.iter().all(|bit| matches!(bit, Bit::Constant(_))) {
+                    continue;
+                }
+                let bits = word
+                    .iter()
+                    .map(|&bit| match bit {
+                        Bit::Constant(value) => (value, Vec::new()),
+                        Bit::Witness { slot, inverted } => (inverted, vec![Wire::Witness(slot)]),
+                    })
+                    .collect();
+                self.annotate_bits(format!("addend[{index}]"), bits, None, false);
+            }
+        }
         let carry_width = words.len() - 1;
         let output = self.slot()?;
         for _ in 1..N + carry_width {

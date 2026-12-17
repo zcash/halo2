@@ -5,8 +5,10 @@ use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 use ff::PrimeField;
 use pasta_curves::Fp;
 
+mod annotations;
 mod span;
 pub(crate) mod word_additions;
+use annotations::Annotations;
 use span::Span;
 
 /// A fixture cell's advice column and row.
@@ -176,6 +178,8 @@ pub struct BinaryCircuit {
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) additions: Vec<word_additions::Addition>,
+    /// The names that the construction gave, if the builder recorded them.
+    pub(crate) annotations: Option<Annotations>,
     // Effective constants after substituting the derived wires, in gate,
     // left-factor and right-factor order. Derived from the hashed circuit.
     projected_constants: [Vec<u64>; 3],
