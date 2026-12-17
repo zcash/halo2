@@ -14,6 +14,17 @@ and this project adheres to Rust's notion of
   fields of a transcription, and whose module `Halo2.Proofs.Assigning` holds
   what a proof that a transcription is satisfiable builds a region with. See
   `lean/README.md`.
+- Under `unstable-binary-circuits`, `dev::lean::transcribe` also builds the
+  binary circuit of the segments that a circuit assigns with
+  `Layouter::assign_segment`, in the same pass. `dev::lean::Transcription::binary`
+  returns it as a `dev::lean::binary::BinaryTranscription`, whose `to_lean`
+  renders it as a Lean module that imports
+  `dev::lean::binary::BINARY_PRELUDE_MODULE`, the module
+  `Halo2.Proofs.BinaryPrelude` of the Lean library. For a circuit with a binary
+  component, `dev::lean::Transcription::to_lean` also declares the structures of
+  the cells that the binary circuit binds, each read by its path through the
+  regions, and `dev::lean::binary::JoinedCircuit` renders the module that states
+  the whole circuit, of the two.
 - `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
   requires a local cell at a negative offset. Exhaustive matches must handle
   the new variant.

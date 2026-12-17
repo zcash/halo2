@@ -228,6 +228,18 @@
 //! into an `Intermediate` structure in the same way, so that what a gadget
 //! computes can be stated over a named value.
 //!
+//! # Binary components
+//!
+//! Under `unstable-binary-circuits`, the same pass builds the binary circuit of
+//! the segments that the circuit assigns with `Layouter::assign_segment`, and
+//! keeps each cell that an input of a segment is read from or that a region
+//! assigns from bits of a segment. `Transcription::binary` is that circuit as the
+//! `binary` module reads it, which renders as a Lean module of its own. For a
+//! circuit with a binary component the rendering of the arithmetic circuit also
+//! declares, under `<definition>.BinaryBound`, a structure of the cells that
+//! each segment binds, and `<definition>.binaryBound`, which reads each of those
+//! cells by its path through the regions.
+//!
 //! [`Layouter::declare_intermediate`]: crate::circuit::Layouter::declare_intermediate
 //! [`Layouter::declare_value`]: crate::circuit::Layouter::declare_value
 //! [`Layouter::declare_instance`]: crate::circuit::Layouter::declare_instance
@@ -267,6 +279,8 @@ use std::{error, fmt};
 
 use ff::Field;
 
+#[cfg(feature = "unstable-binary-circuits")]
+use self::binary::{BinaryError, BinaryTranscription};
 use crate::{
     circuit::{
         footprint::{
@@ -277,6 +291,8 @@ use crate::{
     plonk::{Circuit, ConstraintSystem, Error},
 };
 
+#[cfg(feature = "unstable-binary-circuits")]
+pub mod binary;
 mod constraints;
 mod output;
 
@@ -305,13 +321,27 @@ pub fn transcribe<F: Field, C: Circuit<F>>(circuit: &C) -> Result<Transcription<
     if requests.unusable_offsets().next().is_some() {
         return Err(Error::BoundsFailure);
     }
+    #[cfg(feature = "unstable-binary-circuits")]
+    let binary = {
+        let segments = requests.segments();
+        (!segments.footprints().is_empty())
+            .then(|| BinaryTranscription::new(segments.circuit(), &binary::bindings(segments)))
+    };
     Ok(Transcription {
         reads: requests.reads(&constraint_system),
         unguarded: footprint::unguarded(&constraint_system),
         constraint_system,
         requests,
         layout,
+        #[cfg(feature = "unstable-binary-circuits")]
+        binary_bound: binary
+            .as_ref()
+            .and_then(|binary| binary.as_ref().ok())
+            .map(BinaryTranscription::bound_cells),
+        #[cfg(not(feature = "unstable-binary-circuits"))]
         binary_bound: None,
+        #[cfg(feature = "unstable-binary-circuits")]
+        binary,
     })
 }
 
@@ -334,12 +364,34 @@ pub struct Transcription<F: Field> {
     /// The annotations, the order of the assignments, the tables, and the relations
     /// and values that the circuit declares.
     layout: LayoutRecord<F>,
-    /// The cells that a binary circuit binds, for a circuit that shares cells
-    /// with one.
+    /// The cells that the binary component of the circuit binds, for a circuit
+    /// that has one that was read.
     binary_bound: Option<BinaryBound>,
+    /// The binary component of the circuit, for a circuit that has one, or why
+    /// it cannot be read as the namespaces of its construction.
+    #[cfg(feature = "unstable-binary-circuits")]
+    binary: Option<Result<BinaryTranscription, BinaryError>>,
 }
 
-/// The cells of a circuit that a binary circuit binds, by the
+#[cfg(feature = "unstable-binary-circuits")]
+impl<F: Field> Transcription<F> {
+    /// The binary circuit that the segments of the circuit build, in synthesis
+    /// order, or `None` for a circuit that is only arithmetic.
+    ///
+    /// The rendering of [`Self::to_lean`] declares the structures of the cells
+    /// that the binary circuit binds, which
+    /// [`BinaryTranscription::to_lean`] refers to with
+    /// [`BoundCells`](binary::BoundCells).
+    pub fn binary(&self) -> Result<Option<&BinaryTranscription>, BinaryError> {
+        match &self.binary {
+            None => Ok(None),
+            Some(Ok(binary)) => Ok(Some(binary)),
+            Some(Err(error)) => Err(error.clone()),
+        }
+    }
+}
+
+/// The cells of a circuit that the binary circuit of its segments binds, by the
 /// names that the binary circuit gives them: a value of a structure whose fields
 /// are cells, or are values of other such structures.
 #[derive(Clone, Debug)]
@@ -363,7 +415,7 @@ struct BoundStructure {
 
 /// What a field of a [`BoundStructure`] holds.
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "unstable-binary-circuits")),
     expect(dead_code, reason = "only a circuit with a binary circuit binds cells")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,7 +428,7 @@ enum BoundField {
 
 /// The value of a field of a [`BoundStructure`].
 #[cfg_attr(
-    not(test),
+    not(any(test, feature = "unstable-binary-circuits")),
     expect(dead_code, reason = "only a circuit with a binary circuit binds cells")
 )]
 #[derive(Clone, Debug)]
@@ -475,6 +527,10 @@ pub enum RenderError {
     /// The cells that the binary circuit binds are not a value of the structures
     /// that the binary circuit names them by.
     BinaryBound,
+    /// The binary circuit of the segments cannot be read as the namespaces of its
+    /// construction.
+    #[cfg(feature = "unstable-binary-circuits")]
+    BinaryCircuit(BinaryError),
 }
 
 impl fmt::Display for RenderError {
@@ -536,6 +592,8 @@ impl fmt::Display for RenderError {
                 f,
                 "the cells that the binary circuit binds are not a value of their structures"
             ),
+            #[cfg(feature = "unstable-binary-circuits")]
+            RenderError::BinaryCircuit(error) => write!(f, "{error}"),
             RenderError::ShadowingNamespace { namespace } => write!(
                 f,
                 "the namespace {namespace} hides a name that the structures declared in it refer to"

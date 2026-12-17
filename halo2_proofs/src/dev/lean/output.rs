@@ -259,6 +259,10 @@ impl<F: PrimeFieldBits> Transcription<F> {
 
     /// Renders the definitions of the transcription, which refer to the prelude.
     fn definitions(&self, namespace: &str, definition: &str) -> Result<String, RenderError> {
+        #[cfg(feature = "unstable-binary-circuits")]
+        if let Some(Err(error)) = &self.binary {
+            return Err(RenderError::BinaryCircuit(error.clone()));
+        }
         let regions = &self.layout.regions;
         let constraints = constraints::render(
             &self.constraint_system,

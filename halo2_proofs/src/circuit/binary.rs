@@ -4,7 +4,7 @@ use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 
 use crate::plonk::Error;
 
-mod annotations;
+pub(crate) mod annotations;
 mod segment;
 mod span;
 pub(crate) mod word_additions;
@@ -422,6 +422,15 @@ impl BinaryCircuit {
         }
     }
 
+    /// The factors of the product of the gate at `gate`, if it has one.
+    pub(crate) fn product(&self, gate: usize) -> Option<&[Affine; 2]> {
+        let gate = u32::try_from(gate).ok()?;
+        self.products
+            .binary_search(&gate)
+            .ok()
+            .map(|index| &self.product_factors[index])
+    }
+
     pub(crate) fn gates_with_products(
         &self,
     ) -> impl ExactSizeIterator<Item = (&Gate, Option<&[Affine; 2]>)> {
@@ -459,7 +468,9 @@ impl BinaryCircuit {
         (product_start, gates)
     }
 
-    fn scheduled_gates(&self) -> impl Iterator<Item = (&Gate, Option<&[Affine; 2]>, usize)> {
+    pub(crate) fn scheduled_gates(
+        &self,
+    ) -> impl Iterator<Item = (&Gate, Option<&[Affine; 2]>, usize)> {
         self.scheduled_gates_in(0..self.gates.len())
     }
 
