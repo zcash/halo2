@@ -162,6 +162,14 @@ and this project adheres to Rust's notion of
   instance cell, each with a definition reading its fields from the circuit's
   cells. A value of one cell is a field element, of up to four a tuple, and of
   more a `Vector`.
+- Under `unstable-binary-circuits`, the construction of a binary circuit can
+  name its parts for developer tooling. `BinaryCircuitBuilder::push_namespace`
+  and `BinaryCircuitBuilder::pop_namespace` hold what an operation builds,
+  `BinaryCircuitBuilder::annotate_wires` names a sequence of wires that an
+  operation defines, and `BinaryCircuitBuilder::annotate_input_wires` names
+  one that is an input of an operation. A builder records the names only after
+  `BinaryCircuitBuilder::with_annotations`, and any other builder evaluates
+  none. The circuit, and so its key digest, is the same either way.
 
 ### Changed
 - **Breaking change:** `VerifyFailure::CellNotAssigned` names the gate or the

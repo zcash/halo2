@@ -2,8 +2,10 @@
 
 use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 
+mod annotations;
 mod span;
 pub(crate) mod word_additions;
+use annotations::Annotations;
 use span::Span;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -161,6 +163,8 @@ pub struct BinaryCircuit {
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
     pub(crate) additions: Vec<word_additions::Addition>,
+    /// The names that the construction gave, if the builder recorded them.
+    pub(crate) annotations: Option<Annotations>,
     // Effective constants after substituting the derived wires, in gate,
     // left-factor and right-factor order. Derived from the hashed circuit.
     projected_constants: [Vec<u64>; 3],
