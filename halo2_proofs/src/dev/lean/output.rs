@@ -188,8 +188,12 @@ use super::{
     constraints::{
         self, constant, doc_text, lean_identifier, lean_names, sibling_names, tuple, Constraints,
     },
-    RenderError, Transcription, PRELUDE_MODULE,
+    BinaryBound, BoundField, BoundValue, RenderError, Transcription, PRELUDE_MODULE,
 };
+
+/// The most cells of one `Vector` literal: Lean elaborates a literal by recursion
+/// over its elements, so a longer vector is the concatenation of several.
+const VECTOR_LITERAL_CELLS: usize = 64;
 
 /// The most cells a declared value holds as a tuple; a longer one is a `Vector`.
 const TUPLE_CELLS: usize = 4;
@@ -615,10 +619,76 @@ impl<F: PrimeFieldBits> Transcription<F> {
                     .map(|cell| read(*cell.region_index(), Place::from(*cell), 0))
                     .collect::<Vec<_>>();
                 if cells.len() > TUPLE_CELLS {
-                    writeln!(out, "  {name} := #v[\n    {}\n  ]", cells.join(",\n    ")).unwrap();
+                    writeln!(out, "  {name} := {}", vector(&cells, "  ")).unwrap();
                 } else {
                     writeln!(out, "  {name} := {}", tuple(&cells)).unwrap();
                 }
+            }
+        }
+        if let Some(bound) = self
+            .binary_bound
+            .as_ref()
+            .filter(|bound| !bound.structures.is_empty())
+        {
+            let names: Vec<_> = bound
+                .structures
+                .iter()
+                .map(|structure| {
+                    format!(
+                        "{definition}.BinaryBound.{}",
+                        lean_identifier(&structure.name)
+                    )
+                })
+                .collect();
+            for (structure, name) in bound.structures.iter().zip(&names) {
+                let interface = Structure {
+                    doc: Some(format!(
+                        "The cells that `{}` of the binary circuit binds.",
+                        doc_text(&structure.name)
+                    )),
+                    name: name.clone(),
+                    signature: "(F : Type)".to_owned(),
+                    interface: true,
+                    fields: structure
+                        .fields
+                        .iter()
+                        .map(|(field, holds)| {
+                            Ok(Field {
+                                name: lean_identifier(field),
+                                statement: match *holds {
+                                    BoundField::Cells(1) => "F".to_owned(),
+                                    BoundField::Cells(cells) => format!("Vector F {cells}"),
+                                    BoundField::Structure(index) => format!(
+                                        "{} F",
+                                        names.get(index).ok_or(RenderError::BinaryBound)?
+                                    ),
+                                },
+                                ..Field::default()
+                            })
+                        })
+                        .collect::<Result<_, RenderError>>()?,
+                };
+                out.push('\n');
+                out.push_str(&interface.render(&mut declared)?);
+            }
+            declared.declare(&format!("{definition}.binaryBound"))?;
+            writeln!(
+                out,
+                "\n/-- The cells that the binary circuit binds, read from the cells of each \
+                 region. -/\ndef {definition}.binaryBound ({cells} : {definition}.Cells F) :\n    \
+                 {} F where",
+                names.last().expect("a structure"),
+            )
+            .unwrap();
+            let fields = bound_fields(
+                bound,
+                bound.structures.len() - 1,
+                &bound.cells,
+                &|cell| read(*cell.region_index(), Place::from(cell), 0),
+                "  ",
+            )?;
+            for field in fields {
+                writeln!(out, "  {field}").unwrap();
             }
         }
         if !self.layout.instance_values.is_empty() {
@@ -662,6 +732,63 @@ impl<F: PrimeFieldBits> Transcription<F> {
         writeln!(out, "\nend {namespace}").unwrap();
         Ok(out)
     }
+}
+
+/// A `Vector` of `cells`, whose lines after the first are indented by `indent`.
+fn vector(cells: &[String], indent: &str) -> String {
+    cells
+        .chunks(VECTOR_LITERAL_CELLS)
+        .map(|cells| {
+            format!(
+                "#v[\n{indent}  {}\n{indent}]",
+                cells.join(&format!(",\n{indent}  "))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ++ ")
+}
+
+/// The fields of a value of the structure `structure` of `bound`, each as
+/// `«name» := <value>`, whose lines after the first are indented by `indent`.
+/// `read` is the Lean term of a cell.
+fn bound_fields(
+    bound: &BinaryBound,
+    structure: usize,
+    values: &[BoundValue],
+    read: &dyn Fn(Cell) -> String,
+    indent: &str,
+) -> Result<Vec<String>, RenderError> {
+    let fields = &bound.structures[structure].fields;
+    if fields.len() != values.len() {
+        return Err(RenderError::BinaryBound);
+    }
+    fields
+        .iter()
+        .zip(values)
+        .map(|((name, holds), value)| {
+            let value = match (*holds, value) {
+                (BoundField::Cells(count), BoundValue::Cells(cells)) if count == cells.len() => {
+                    let cells: Vec<_> = cells.iter().map(|&cell| read(cell)).collect();
+                    match &cells[..] {
+                        [cell] => cell.clone(),
+                        cells => vector(cells, indent),
+                    }
+                }
+                (BoundField::Structure(index), BoundValue::Structure(values))
+                    if index < structure =>
+                {
+                    let inner = format!("{indent}  ");
+                    let fields = bound_fields(bound, index, values, read, &inner)?;
+                    format!(
+                        "{{\n{inner}{}\n{indent}}}",
+                        fields.join(&format!(",\n{inner}"))
+                    )
+                }
+                _ => return Err(RenderError::BinaryBound),
+            };
+            Ok(format!("{} := {value}", lean_identifier(name)))
+        })
+        .collect()
 }
 
 /// A cell of a region: a column and an offset within the region.

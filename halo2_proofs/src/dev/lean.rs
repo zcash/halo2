@@ -268,8 +268,11 @@ use std::{error, fmt};
 use ff::Field;
 
 use crate::{
-    circuit::footprint::{
-        self, record::LayoutRecord, Constraint, RegionReads, RegionRequests, Unguarded,
+    circuit::{
+        footprint::{
+            self, record::LayoutRecord, Constraint, RegionReads, RegionRequests, Unguarded,
+        },
+        Cell,
     },
     plonk::{Circuit, ConstraintSystem, Error},
 };
@@ -308,6 +311,7 @@ pub fn transcribe<F: Field, C: Circuit<F>>(circuit: &C) -> Result<Transcription<
         constraint_system,
         requests,
         layout,
+        binary_bound: None,
     })
 }
 
@@ -330,6 +334,57 @@ pub struct Transcription<F: Field> {
     /// The annotations, the order of the assignments, the tables, and the relations
     /// and values that the circuit declares.
     layout: LayoutRecord<F>,
+    /// The cells that a binary circuit binds, for a circuit that shares cells
+    /// with one.
+    binary_bound: Option<BinaryBound>,
+}
+
+/// The cells of a circuit that a binary circuit binds, by the
+/// names that the binary circuit gives them: a value of a structure whose fields
+/// are cells, or are values of other such structures.
+#[derive(Clone, Debug)]
+struct BinaryBound {
+    /// The structures, each after the structures of its fields. The last is the
+    /// structure of the cells that the whole binary circuit binds.
+    structures: Vec<BoundStructure>,
+    /// The cells that the whole binary circuit binds: the value of each field of
+    /// the last structure, in order.
+    cells: Vec<BoundValue>,
+}
+
+/// A structure of cells that a part of a binary circuit binds.
+#[derive(Clone, Debug)]
+struct BoundStructure {
+    /// The name of the part.
+    name: String,
+    /// The name of each field, and what it holds.
+    fields: Vec<(String, BoundField)>,
+}
+
+/// What a field of a [`BoundStructure`] holds.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only a circuit with a binary circuit binds cells")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundField {
+    /// This number of cells.
+    Cells(usize),
+    /// A value of the structure at this index of [`BinaryBound::structures`].
+    Structure(usize),
+}
+
+/// The value of a field of a [`BoundStructure`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only a circuit with a binary circuit binds cells")
+)]
+#[derive(Clone, Debug)]
+enum BoundValue {
+    /// The cells, in order.
+    Cells(Vec<Cell>),
+    /// The value of each field of the structure, in order.
+    Structure(Vec<BoundValue>),
 }
 
 /// A circuit that [`Transcription::to_lean`] cannot state in Lean.
@@ -417,6 +472,9 @@ pub enum RenderError {
         /// The Lean namespace.
         namespace: String,
     },
+    /// The cells that the binary circuit binds are not a value of the structures
+    /// that the binary circuit names them by.
+    BinaryBound,
 }
 
 impl fmt::Display for RenderError {
@@ -473,6 +531,10 @@ impl fmt::Display for RenderError {
             RenderError::ShadowingField { structure, field } => write!(
                 f,
                 "the field {field} of {structure} hides a name the structure refers to"
+            ),
+            RenderError::BinaryBound => write!(
+                f,
+                "the cells that the binary circuit binds are not a value of their structures"
             ),
             RenderError::ShadowingNamespace { namespace } => write!(
                 f,
@@ -1259,11 +1321,76 @@ mod tests {
     }
 
     #[test]
+    fn renders_the_cells_that_a_binary_circuit_binds_as_structures() {
+        let mut transcription = transcribe(&Declares).expect("synthesis succeeds");
+        assert!(!transcription
+            .to_lean("Zcash.Transcription", "sample")
+            .expect("the circuit renders")
+            .contains("BinaryBound"));
+
+        let point = transcription.layout.values[1].cells.clone();
+        let secret = transcription.layout.values[0].cells.clone();
+        transcription.binary_bound = Some(BinaryBound {
+            structures: vec![
+                BoundStructure {
+                    name: "hash".to_owned(),
+                    fields: vec![("preimage".to_owned(), BoundField::Cells(2))],
+                },
+                BoundStructure {
+                    name: "circuit".to_owned(),
+                    fields: vec![
+                        ("hash".to_owned(), BoundField::Structure(0)),
+                        ("root".to_owned(), BoundField::Cells(1)),
+                    ],
+                },
+            ],
+            cells: vec![
+                BoundValue::Structure(vec![BoundValue::Cells(point)]),
+                BoundValue::Cells(secret.clone()),
+            ],
+        });
+        let lean = transcription
+            .to_lean("Zcash.Transcription", "sample")
+            .expect("the circuit renders");
+        assert!(
+            lean.contains(
+                "/-- The cells that `hash` of the binary circuit binds. -/\n\
+                 structure sample.BinaryBound.«hash» (F : Type) where\n  \
+                 «preimage» : Vector F 2\n\n\
+                 /-- The cells that `circuit` of the binary circuit binds. -/\n\
+                 structure sample.BinaryBound.«circuit» (F : Type) where\n  \
+                 «hash» : sample.BinaryBound.«hash» F\n  \
+                 «root» : F\n\n\
+                 /-- The cells that the binary circuit binds, read from the cells of each \
+                 region. -/\n\
+                 def sample.binaryBound (c : sample.Cells F) :\n    \
+                 sample.BinaryBound.«circuit» F where\n  \
+                 «hash» := {\n    \
+                 «preimage» := #v[\n      \
+                 Cell.«load».«point x» c.«load»,\n      \
+                 Cell.«load».«point y» c.«load»\n    \
+                 ]\n  \
+                 }\n  \
+                 «root» := Cell.«load».«secret» c.«load»\n"
+            ),
+            "{lean}"
+        );
+
+        // A value that does not have the fields of its structure.
+        transcription.binary_bound.as_mut().unwrap().cells[1] = BoundValue::Cells(vec![]);
+        assert_eq!(
+            transcription.to_lean("Zcash.Transcription", "sample"),
+            Err(RenderError::BinaryBound)
+        );
+    }
+
+    #[test]
     fn a_circuit_that_declares_nothing_has_no_interface() {
         let lean = render_test_circuit();
         assert!(!lean.contains("Witness"));
         assert!(!lean.contains("Intermediate"));
         assert!(!lean.contains("PublicInputs"));
+        assert!(!lean.contains("BinaryBound"));
     }
 
     /// Writes the module rendered for the declaring circuit to
