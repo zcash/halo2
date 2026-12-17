@@ -133,7 +133,6 @@ impl BinaryWire {
 pub(crate) struct Gate {
     pub(crate) output: u32,
     pub(crate) linear: Affine,
-    pub(crate) product: Option<[Affine; 2]>,
 }
 
 /// A contiguous, little-endian group of bits bound to a field cell.
@@ -153,10 +152,11 @@ pub(crate) struct Binding {
 pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
     pub(crate) products: Vec<u32>,
+    // Only the gates in `products` have factor pairs, in the same order.
+    product_factors: Vec<[Affine; 2]>,
     pub(crate) derived: Vec<Affine>,
-    // Record consecutive groups of derivations once, at the gate where
-    // the evaluated prefix advances.
-    derivation_steps: Vec<(usize, usize)>,
+    // Gate index and inclusive last derived-wire index at each prefix change.
+    derivation_steps: Vec<(u32, u32)>,
     wire_offsets: Vec<PackedWireOffset>,
     wide_wire_offsets: HashMap<usize, Wire>,
     wide_spans: Vec<Range<usize>>,
@@ -256,14 +256,14 @@ impl BinaryCircuit {
             bits[slot as usize] = value;
         }
         let mut additions = self.additions.iter().peekable();
-        for (index, (gate, through)) in self.scheduled_gates().enumerate() {
+        for (index, (gate, factors, through)) in self.scheduled_gates().enumerate() {
             while let Some(addition) = additions.next_if(|add| add.before_gate == index) {
                 addition.evaluate(&mut bits[..self.bits]);
             }
             for affine in &self.derived[bits.len() - self.bits..through] {
                 bits.push(self.evaluate_affine(affine, &bits));
             }
-            let product = gate.product.as_ref().is_some_and(|[a, b]| {
+            let product = factors.is_some_and(|[a, b]| {
                 let a = self.evaluate_affine(a, &bits);
                 let b = self.evaluate_affine(b, &bits);
                 record([a, b]);
@@ -278,15 +278,35 @@ impl BinaryCircuit {
         Ok(bits)
     }
 
-    fn scheduled_gates(&self) -> impl Iterator<Item = (&Gate, usize)> {
+    pub(crate) fn gates_with_products(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&Gate, Option<&[Affine; 2]>)> {
+        assert_eq!(self.products.len(), self.product_factors.len());
+        let mut products = self
+            .products
+            .iter()
+            .copied()
+            .zip(&self.product_factors)
+            .peekable();
+        self.gates.iter().enumerate().map(move |(i, gate)| {
+            let factors = products
+                .next_if(|&(gate, _)| gate as usize == i)
+                .map(|(_, factors)| factors);
+            (gate, factors)
+        })
+    }
+
+    fn scheduled_gates(&self) -> impl Iterator<Item = (&Gate, Option<&[Affine; 2]>, usize)> {
         let mut schedule = self.derivation_steps.iter().copied().peekable();
         let mut through = 0;
-        self.gates.iter().enumerate().map(move |(i, gate)| {
-            if let Some((_, count)) = schedule.next_if(|(gate, _)| *gate == i) {
-                through = count;
-            }
-            (gate, through)
-        })
+        self.gates_with_products()
+            .enumerate()
+            .map(move |(i, (gate, factors))| {
+                if let Some((_, last)) = schedule.next_if(|(gate, _)| *gate as usize == i) {
+                    through = last as usize + 1;
+                }
+                (gate, factors, through)
+            })
     }
 
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
@@ -321,14 +341,14 @@ impl BinaryCircuit {
             hash.update(&slot.to_le_bytes());
         }
         hash.update(&(self.gates.len() as u64).to_le_bytes());
-        for (gate, through) in self.scheduled_gates() {
+        for (gate, factors, through) in self.scheduled_gates() {
             hash.update(&gate.output.to_le_bytes());
             if has_derived {
                 hash.update(&(through as u64).to_le_bytes());
             }
             affine(hash, &gate.linear);
-            hash.update(&[u8::from(gate.product.is_some())]);
-            if let Some([left, right]) = &gate.product {
+            hash.update(&[u8::from(factors.is_some())]);
+            if let Some([left, right]) = factors {
                 affine(hash, left);
                 affine(hash, right);
             }
@@ -370,7 +390,7 @@ impl BinaryCircuit {
 pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
     owner: Arc<()>,
-    shared_forms: HashMap<u64, Range<usize>>,
+    shared_forms: HashMap<u64, Span>,
     fold_constants: bool,
     word_addition_budgets: [usize; 2],
     word_operands: HashMap<AffineBuilder, u32>,
@@ -423,21 +443,22 @@ impl BinaryCircuitBuilder {
         let existing = self
             .shared_forms
             .get(&fingerprint)
-            .filter(|range| {
+            .filter(|span| {
                 self.circuit
-                    .offsets((*range).clone())
+                    .offsets(span.range(&self.circuit.wide_spans))
                     .eq(expression.wires.iter().copied())
             })
-            .cloned();
-        let range = existing.unwrap_or_else(|| {
+            .copied();
+        let span = if let Some(span) = existing {
+            span
+        } else {
             let range = self.circuit.store_wires(expression.wires);
-            self.shared_forms
-                .entry(fingerprint)
-                .or_insert(range.clone());
-            range
-        });
+            let span = Span::new(range, false, &mut self.circuit.wide_spans)?;
+            self.shared_forms.entry(fingerprint).or_insert(span);
+            span
+        };
         Ok(Affine {
-            span: Span::new(range, expression.constant, &mut self.circuit.wide_spans)?,
+            span: span.with_constant(expression.constant),
             bases,
         })
     }
@@ -568,19 +589,22 @@ impl BinaryCircuitBuilder {
         let output = self.slot()?;
         // Each gate allocates a slot, so the gate index also fits u32.
         let gate_index = self.circuit.gates.len();
-        if product.is_some() {
+        if let Some(factors) = product {
             self.circuit.products.push(gate_index as u32);
+            self.circuit.product_factors.push(factors);
         }
-        let through = self.circuit.derived.len();
-        let schedule = &mut self.circuit.derivation_steps;
-        if through != schedule.last().map_or(0, |&(_, count)| count) {
-            schedule.push((gate_index, through));
+        if let Some(last) = self.circuit.derived.len().checked_sub(1) {
+            // `derive` checks each derived-wire index before adding it.
+            let last = last as u32;
+            let schedule = &mut self.circuit.derivation_steps;
+            if schedule
+                .last()
+                .is_none_or(|&(_, previous)| previous != last)
+            {
+                schedule.push((gate_index as u32, last));
+            }
         }
-        self.circuit.gates.push(Gate {
-            output,
-            linear,
-            product,
-        });
+        self.circuit.gates.push(Gate { output, linear });
         Ok(self.wire(output))
     }
 
@@ -622,9 +646,13 @@ impl BinaryCircuitBuilder {
         circuit.gates.shrink_to_fit();
         circuit.derived.shrink_to_fit();
         circuit.products.shrink_to_fit();
+        circuit.product_factors.shrink_to_fit();
         circuit.derivation_steps.shrink_to_fit();
         circuit.wire_offsets.shrink_to_fit();
         circuit.wide_spans.shrink_to_fit();
+        circuit.inputs.shrink_to_fit();
+        circuit.bindings.shrink_to_fit();
+        circuit.additions.shrink_to_fit();
         circuit
     }
 }

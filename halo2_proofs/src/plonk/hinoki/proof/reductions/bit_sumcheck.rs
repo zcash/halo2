@@ -12,6 +12,7 @@ use crate::{
     plonk::hinoki::{
         circuit::relation::{Packed, WordShape},
         fp64_field::Fq2,
+        pcs::MAX_WITNESS_LOG,
         transcript::Blake3Transcript,
     },
 };
@@ -21,30 +22,56 @@ const CHUNK_BITS: usize = 1 << CHUNK_LOG;
 // Fold at most 32 bits per group before building the dense tables.
 const MAX_PACKED_ROUNDS: usize = 5;
 
+/// The witness grid fits in 25 address bits. The remaining bits hold a word width.
+#[derive(Clone, Copy)]
+pub(super) struct Interval(u32);
+
+impl Interval {
+    const ADDRESS_MASK: u32 = (1 << MAX_WITNESS_LOG) - 1;
+
+    pub(super) fn new(word: WordShape) -> Option<Self> {
+        (word.bit <= Self::ADDRESS_MASK as usize && (1..=64).contains(&word.width)).then_some(Self(
+            (word.bit as u32) | (u32::from(word.width) << MAX_WITNESS_LOG),
+        ))
+    }
+
+    fn bit(self) -> usize {
+        (self.0 & Self::ADDRESS_MASK) as usize
+    }
+
+    fn word(self) -> WordShape {
+        WordShape {
+            bit: self.bit(),
+            width: (self.0 >> MAX_WITNESS_LOG) as u8,
+        }
+    }
+}
+
 /// Run the early rounds over packed words, then materialize the smaller
 /// folded tables in independent chunks.
 pub(super) struct BitChunks {
-    words: Vec<WordShape>,
+    words: Vec<Interval>,
     order: Vec<u32>,
     offsets: Vec<std::ops::Range<usize>>,
     log: usize,
 }
 
 impl BitChunks {
-    pub(super) fn from_intervals(words: Vec<WordShape>, bits: usize, log: usize) -> Self {
+    pub(super) fn from_intervals(mut words: Vec<Interval>, bits: usize, log: usize) -> Self {
         let live = bits.max(1 + (1 << (log - 1)));
+        words.shrink_to_fit();
         let mut order: Vec<_> = (0..words.len() as u32).collect();
         #[cfg(feature = "multicore")]
-        order.par_sort_unstable_by_key(|&i| words[i as usize].bit);
+        order.par_sort_unstable_by_key(|&i| words[i as usize].bit());
         #[cfg(not(feature = "multicore"))]
-        order.sort_unstable_by_key(|&i| words[i as usize].bit);
+        order.sort_unstable_by_key(|&i| words[i as usize].bit());
         let offsets = (0..live.div_ceil(CHUNK_BITS))
             .map(|chunk| {
                 let start = chunk * CHUNK_BITS;
                 let end = start + CHUNK_BITS;
                 let preceding = start.saturating_sub(63);
-                let first = order.partition_point(|&i| words[i as usize].bit < preceding);
-                let last = order.partition_point(|&i| words[i as usize].bit < end);
+                let first = order.partition_point(|&i| words[i as usize].bit() < preceding);
+                let last = order.partition_point(|&i| words[i as usize].bit() < end);
                 first..last
             })
             .collect();
@@ -56,8 +83,8 @@ impl BitChunks {
         }
     }
 
-    pub(super) fn intervals(&self) -> &[WordShape] {
-        &self.words
+    pub(super) fn intervals(&self) -> impl ExactSizeIterator<Item = WordShape> + '_ {
+        self.words.iter().copied().map(Interval::word)
     }
 
     fn first_round<S: PackedField>(&self, coefficients: &[S], witness: &Packed) -> [S; 2] {
@@ -73,10 +100,11 @@ impl BitChunks {
         (&self.words)
             .into_par_iter()
             .zip(coefficients)
-            .map(|(&word, &weight)| {
+            .map(|(&interval, &weight)| {
                 if S::SKIP_ZERO && weight == S::SC_ZERO {
                     return [S::SC_ZERO; 2];
                 }
+                let word = interval.word();
                 if word.width == 1 {
                     let bit = witness.bit(word.bit);
                     let adjacent = witness.bit(word.bit ^ 1);
@@ -128,10 +156,11 @@ impl BitChunks {
         (&self.words)
             .into_par_iter()
             .zip(coefficients)
-            .map(|(&word, &coefficient)| {
+            .map(|(&interval, &coefficient)| {
                 if S::SKIP_ZERO && coefficient == S::SC_ZERO {
                     return [S::SC_ZERO; 2];
                 }
+                let word = interval.word();
                 if word.width == 1 {
                     if boundaries.is_some() {
                         let [a, b] = pair_round(word, word.bit & !(pair_width - 1));
@@ -207,7 +236,7 @@ impl BitChunks {
         let width = fold.width;
         for &index in &self.order[self.offsets[chunk].clone()] {
             let index = index as usize;
-            let word = self.words[index];
+            let word = self.words[index].word();
             let lo = word.bit.max(start);
             let hi = (word.bit + usize::from(word.width)).min(end);
             if lo < hi {
@@ -536,10 +565,13 @@ mod tests {
         for bit in 0..64 {
             for width in 1..=64 {
                 let coefficient = S::from_word((bit * 13 + width * 19) as u64);
-                words.push(WordShape {
-                    bit,
-                    width: width as u8,
-                });
+                words.push(
+                    Interval::new(WordShape {
+                        bit,
+                        width: width as u8,
+                    })
+                    .unwrap(),
+                );
                 coefficients.push(coefficient);
                 let mut weight = coefficient;
                 for entry in &mut weights[bit..bit + width] {

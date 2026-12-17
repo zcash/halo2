@@ -350,7 +350,7 @@ fn project(
         *weight *= eta;
     }
     let mut product = 0;
-    for (i, gate) in relation.gates.iter().enumerate() {
+    for (i, (gate, factors)) in relation.gates_with_products().enumerate() {
         let weight = weights.at(i);
         binary_coefficients[gate.output as usize] += weight;
         target += accumulate(
@@ -360,7 +360,7 @@ fn project(
             &gate.linear,
             weight,
         );
-        if let Some([left, right]) = &gate.product {
+        if let Some([left, right]) = factors {
             debug_assert_eq!(relation.products[product] as usize, i);
             let product_weight = product_weights.at(product);
             target += accumulate(

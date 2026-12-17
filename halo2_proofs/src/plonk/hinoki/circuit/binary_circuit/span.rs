@@ -38,6 +38,11 @@ impl Span {
         self.0.get() & Self::CONSTANT != 0
     }
 
+    pub(super) fn with_constant(self, constant: bool) -> Self {
+        let flag = if constant { Self::CONSTANT } else { 0 };
+        Self(NonZeroU32::new((self.0.get() & !Self::CONSTANT) | flag).unwrap())
+    }
+
     pub(super) fn range(self, wide: &[Range<usize>]) -> Range<usize> {
         let packed = self.0.get() & !Self::CONSTANT;
         if packed & Self::WIDE == 0 {
