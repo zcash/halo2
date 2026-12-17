@@ -172,10 +172,11 @@ impl HinokiKey {
         let mut words = vec![Fp::ZERO; relation.slots.len()];
         let mut constant = Fp::ZERO;
         for (equation, &weight) in relation.equations.iter().zip(&equations) {
-            if equation.constant != Fp::ZERO {
-                constant += weight * equation.constant;
+            let value = relation.coefficient(equation.constant);
+            if value != Fp::ZERO {
+                constant += weight * value;
             }
-            for &(slot, coefficient) in &equation.linear {
+            for (slot, coefficient) in relation.terms(&equation.linear) {
                 if coefficient == Fp::ONE {
                     words[slot as usize] += weight;
                 } else if coefficient == -Fp::ONE {
