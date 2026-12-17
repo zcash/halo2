@@ -17,6 +17,36 @@ pub(crate) enum Wire {
     Derived(u32),
 }
 
+/// A relative wire offset with its kind in the high bit.
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+struct PackedWireOffset(u32);
+
+impl PackedWireOffset {
+    const DERIVED: u32 = 1 << (u32::BITS - 1);
+    // Reserve one encoding for offsets stored in the full-width side table.
+    const WIDE: Self = Self(u32::MAX);
+
+    fn pack(wire: Wire) -> Option<Self> {
+        let (tag, offset) = match wire {
+            Wire::Witness(offset) => (0, offset),
+            Wire::Derived(offset) => (Self::DERIVED, offset),
+        };
+        let encoded = tag | offset;
+        (offset < Self::DERIVED && encoded != Self::WIDE.0).then_some(Self(encoded))
+    }
+
+    fn unpack(self) -> Option<Wire> {
+        if self.0 == Self::WIDE.0 {
+            None
+        } else if self.0 & Self::DERIVED != 0 {
+            Some(Wire::Derived(self.0 & !Self::DERIVED))
+        } else {
+            Some(Wire::Witness(self.0))
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 struct AffineBuilder {
     constant: bool,
@@ -127,7 +157,8 @@ pub struct BinaryCircuit {
     // Record consecutive groups of derivations once, at the gate where
     // the evaluated prefix advances.
     derivation_steps: Vec<(usize, usize)>,
-    wire_offsets: Vec<Wire>,
+    wire_offsets: Vec<PackedWireOffset>,
+    wide_wire_offsets: HashMap<usize, Wire>,
     wide_spans: Vec<Range<usize>>,
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
@@ -138,12 +169,28 @@ pub struct BinaryCircuit {
 impl BinaryCircuit {
     fn store_wires(&mut self, wires: Vec<Wire>) -> Range<usize> {
         let start = self.wire_offsets.len();
-        self.wire_offsets.extend(wires);
+        let wide = &mut self.wide_wire_offsets;
+        self.wire_offsets
+            .extend(wires.into_iter().enumerate().map(|(i, wire)| {
+                PackedWireOffset::pack(wire).unwrap_or_else(|| {
+                    wide.insert(start + i, wire);
+                    PackedWireOffset::WIDE
+                })
+            }));
         start..self.wire_offsets.len()
     }
 
     fn offsets(&self, range: Range<usize>) -> impl ExactSizeIterator<Item = Wire> + '_ {
-        self.wire_offsets[range].iter().copied()
+        let start = range.start;
+        self.wire_offsets[range]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(move |(i, offset)| {
+                offset
+                    .unpack()
+                    .unwrap_or_else(|| self.wide_wire_offsets[&(start + i)])
+            })
     }
 
     pub(crate) fn wires(&self, affine: &Affine) -> impl ExactSizeIterator<Item = Wire> + '_ {
@@ -585,6 +632,30 @@ impl BinaryCircuitBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_packed_and_full_width_wire_offsets() {
+        let limit = PackedWireOffset::DERIVED;
+        let wires = [
+            Wire::Witness(0),
+            Wire::Derived(0),
+            Wire::Witness(limit - 1),
+            Wire::Derived(limit - 2),
+            Wire::Derived(limit - 1),
+            Wire::Witness(limit),
+            Wire::Derived(limit),
+            Wire::Witness(u32::MAX),
+            Wire::Derived(u32::MAX),
+        ];
+        let mut circuit = BinaryCircuit::default();
+        circuit.store_wires(vec![Wire::Witness(7)]);
+        let range = circuit.store_wires(wires.to_vec());
+
+        assert_eq!(std::mem::size_of::<PackedWireOffset>(), 4);
+        assert_eq!(circuit.wide_wire_offsets.len(), 5);
+        assert_eq!(range, 1..1 + wires.len());
+        assert!(circuit.offsets(range).eq(wires));
+    }
 
     #[test]
     fn shares_translated_lists_with_committed_and_derived_wires() {
