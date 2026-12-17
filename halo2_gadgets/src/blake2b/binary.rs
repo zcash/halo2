@@ -329,8 +329,15 @@ mod gadget_tests {
                 },
             )?;
             let mut row = 0;
-            for ((lane, personalization, _, _), preimage) in self.messages.iter().zip(&preimages) {
-                let words = lanes[*lane].hash(&mut layouter, personalization, preimage)?;
+            for (index, ((lane, personalization, _, _), preimage)) in
+                self.messages.iter().zip(&preimages).enumerate()
+            {
+                let words = lanes[*lane].hash(
+                    &mut layouter,
+                    || format!("hash {index}"),
+                    personalization,
+                    preimage,
+                )?;
                 for word in &words {
                     layouter.constrain_instance(word.cell(), digests, row)?;
                     row += 1;
@@ -413,7 +420,7 @@ mod gadget_tests {
                 )?;
                 for preimage in [&nibbles[..1], &[]] {
                     assert!(matches!(
-                        lanes[0].hash(&mut layouter, PERSONALIZATION, preimage),
+                        lanes[0].hash(&mut layouter, || "odd", PERSONALIZATION, preimage),
                         Err(Error::Synthesis)
                     ));
                 }
