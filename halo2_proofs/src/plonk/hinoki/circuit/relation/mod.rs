@@ -541,6 +541,13 @@ impl Relation {
                 c.materialized.len(),
             );
         }
+        c.relation.steps.shrink_to_fit();
+        c.relation.equations.shrink_to_fit();
+        c.relation.products.shrink_to_fit();
+        c.relation.bit_products.shrink_to_fit();
+        c.relation.selections.shrink_to_fit();
+        c.relation.slots.shrink_to_fit();
+        c.relation.public.shrink_to_fit();
         Ok(c.relation)
     }
 

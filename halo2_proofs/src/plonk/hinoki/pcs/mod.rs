@@ -25,6 +25,7 @@ const ARITHMETIC_FOLDS: usize = 2;
 const FOLD_LOG: usize = 2;
 const FOLD_LANES: usize = 1 << FOLD_LOG;
 const PACKING_LOG: usize = 7;
+pub(super) const MAX_WITNESS_LOG: usize = 25;
 // This domain string is part of the transcript of existing fp64 proofs.
 const FP64_REDUCTION_DOMAIN: &str = "Halo2 BitZ Akita reduction v1";
 
@@ -38,10 +39,11 @@ impl Shape {
     pub(super) fn new(rows_log: usize, columns_log: usize) -> Option<Self> {
         // An integer fold sums at most 2^rows_log 64-bit row weights, so
         // this bound keeps it strictly inside the group order.
-        (rows_log >= PACKING_LOG && rows_log.checked_add(columns_log)? <= 25).then_some(Self {
-            rows_log,
-            columns_log,
-        })
+        (rows_log >= PACKING_LOG && rows_log.checked_add(columns_log)? <= MAX_WITNESS_LOG)
+            .then_some(Self {
+                rows_log,
+                columns_log,
+            })
     }
 
     pub(super) fn log_rows(self) -> usize {
