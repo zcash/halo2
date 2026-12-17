@@ -8,7 +8,7 @@
 use core::array;
 
 use halo2_proofs::{
-    circuit::binary::{BinaryWire, Segment},
+    circuit::binary::{input, output, BinaryWire, Segment},
     plonk::Error,
 };
 
@@ -49,51 +49,76 @@ pub fn hash(
             "BLAKE2b input must contain whole bytes",
         ));
     }
-
-    let mut h = initial_state(personalization).map(constant_word::<WORD_BITS>);
-    // BLAKE2b compresses one final block even when the message is empty.
-    let blocks = message.len().div_ceil(BLOCK_BITS).max(1);
-    for index in 0..blocks {
-        let end = ((index + 1) * BLOCK_BITS).min(message.len());
-        let bits = &message[index * BLOCK_BITS..end];
-        let block: [Word<WORD_BITS>; BLOCK_WORDS] = array::from_fn(|word| {
-            array::from_fn(|bit| {
-                bits.get(word * WORD_BITS + bit)
-                    .cloned()
-                    .unwrap_or_default()
-            })
-        });
-        let iv = compression_iv(end / u8::BITS as usize, index + 1 == blocks);
-        let mut state: [Word<WORD_BITS>; BLOCK_WORDS] = array::from_fn(|i| {
-            if i < DIGEST_WORDS {
-                h[i].clone()
-            } else {
-                constant_word(iv[i - DIGEST_WORDS])
+    segment.nest(
+        "BLAKE2b-512",
+        input(|| "message", message),
+        |hash, message| {
+            let mut h = initial_state(personalization).map(constant_word::<WORD_BITS>);
+            // BLAKE2b compresses one final block even when the message is empty.
+            let blocks = message.len().div_ceil(BLOCK_BITS).max(1);
+            for index in 0..blocks {
+                let end = ((index + 1) * BLOCK_BITS).min(message.len());
+                let bits = &message[index * BLOCK_BITS..end];
+                let block: [Word<WORD_BITS>; BLOCK_WORDS] = array::from_fn(|word| {
+                    array::from_fn(|bit| {
+                        bits.get(word * WORD_BITS + bit)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                });
+                let iv = compression_iv(end / u8::BITS as usize, index + 1 == blocks);
+                h = compress(hash, &h, &block, iv)?;
             }
-        });
-        for round in 0..ROUNDS {
-            let order = SIGMA[round % SIGMA.len()];
-            for (positions, [x, y]) in MIX_COLUMNS.into_iter().zip(order.as_chunks::<2>().0) {
-                mix(
-                    segment,
-                    &mut state,
-                    positions,
-                    &block[*x],
-                    &block[*y],
-                    BLAKE2B_ROTATIONS,
+            Ok(output(|| "digest", h))
+        },
+    )
+}
+
+/// The chaining value after `block`, from the chaining value `h` before it.
+fn compress(
+    segment: &mut Segment<'_>,
+    h: &[Word<WORD_BITS>; DIGEST_WORDS],
+    block: &[Word<WORD_BITS>; BLOCK_WORDS],
+    iv: [u64; DIGEST_WORDS],
+) -> Result<[Word<WORD_BITS>; DIGEST_WORDS], Error> {
+    segment.nest(
+        "BLAKE2b compression",
+        (input(|| "h", h), input(|| "m", block)),
+        |compression, (h, block)| {
+            let mut state: [Word<WORD_BITS>; BLOCK_WORDS] = array::from_fn(|i| {
+                if i < DIGEST_WORDS {
+                    h[i].clone()
+                } else {
+                    constant_word(iv[i - DIGEST_WORDS])
+                }
+            });
+            for round in 0..ROUNDS {
+                let scheduled = SIGMA[round % SIGMA.len()].map(|word| block[word].clone());
+                state = compression.nest(
+                    "BLAKE2b round",
+                    (input(|| "v", state), input(|| "scheduled m", &scheduled)),
+                    |round, (mut state, scheduled)| {
+                        for (positions, [x, y]) in
+                            MIX_COLUMNS.into_iter().zip(scheduled.as_chunks::<2>().0)
+                        {
+                            mix(round, &mut state, positions, x, y, BLAKE2B_ROTATIONS)?;
+                        }
+                        Ok(output(|| "v'", state))
+                    },
                 )?;
             }
-        }
-        for (i, word) in h.iter_mut().enumerate() {
-            *word = try_word(|bit| {
-                word[bit]
-                    .clone()
-                    .xor(&state[i][bit])?
-                    .xor(&state[i + DIGEST_WORDS][bit])
-            })?;
-        }
-    }
-    Ok(h)
+            let mut next = h.clone();
+            for (i, word) in next.iter_mut().enumerate() {
+                *word = try_word(|bit| {
+                    word[bit]
+                        .clone()
+                        .xor(&state[i][bit])?
+                        .xor(&state[i + DIGEST_WORDS][bit])
+                })?;
+            }
+            Ok(output(|| "h'", next))
+        },
+    )
 }
 
 #[cfg(test)]

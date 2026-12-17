@@ -3,7 +3,7 @@
 use core::array;
 
 use halo2_proofs::{
-    circuit::binary::{BinaryWire, Segment},
+    circuit::binary::{input, output, BinaryWire, Segment},
     plonk::Error,
 };
 
@@ -25,7 +25,8 @@ pub const THREE_OPERAND_ADDITIONS: usize = ROUNDS * MIX_COLUMNS.len() * 2;
 ///
 /// The block is sixteen 32-bit words in message order, with bits least
 /// significant first within each word. The eight output words are in digest
-/// order, in the same bit order.
+/// order, in the same bit order. The hash names the block `m` and the digest
+/// `h`, as the BLAKE3 specification does.
 ///
 /// # Errors
 ///
@@ -35,40 +36,62 @@ pub fn derive_key_block(
     context: &str,
     block: &[[BinaryWire; WORD_BITS]; BLOCK_WORDS],
 ) -> Result<[[BinaryWire; WORD_BITS]; CV_WORDS], Error> {
-    let key = ::blake3::hazmat::hash_derive_key_context(context);
-    let key_words = key.as_chunks::<{ size_of::<u32>() }>().0;
-    let mut state: [Word<WORD_BITS>; BLOCK_WORDS] = array::from_fn(|i| {
-        let word = if i < CV_WORDS {
-            u32::from_le_bytes(key_words[i])
-        } else if i < CV_WORDS + IV.len() {
-            IV[i - CV_WORDS]
-        } else {
-            // Counter low and high, byte length, and flags.
-            let parameters = [
-                0,
-                0,
-                ::blake3::BLOCK_LEN as u32,
-                CHUNK_START | CHUNK_END | ROOT | DERIVE_KEY_MATERIAL,
-            ];
-            parameters[i - CV_WORDS - IV.len()]
-        };
-        constant_word(u64::from(word))
-    });
-    let mut schedule: [usize; BLOCK_WORDS] = array::from_fn(|i| i);
-    for _ in 0..ROUNDS {
-        for (positions, [x, y]) in MIX_COLUMNS.into_iter().zip(schedule.as_chunks::<2>().0) {
-            mix(
-                segment, &mut state, positions, &block[*x], &block[*y], ROTATIONS,
-            )?;
-        }
-        schedule = PERMUTATION.map(|i| schedule[i]);
-    }
+    segment.nest(
+        "BLAKE3 derive-key block",
+        input(|| "m", block),
+        |hash, block| {
+            let key = ::blake3::hazmat::hash_derive_key_context(context);
+            let key_words = key.as_chunks::<{ size_of::<u32>() }>().0;
+            let mut state: [Word<WORD_BITS>; BLOCK_WORDS] = array::from_fn(|i| {
+                let word = if i < CV_WORDS {
+                    u32::from_le_bytes(key_words[i])
+                } else if i < CV_WORDS + IV.len() {
+                    IV[i - CV_WORDS]
+                } else {
+                    // Counter low and high, byte length, and flags.
+                    let parameters = [
+                        0,
+                        0,
+                        ::blake3::BLOCK_LEN as u32,
+                        CHUNK_START | CHUNK_END | ROOT | DERIVE_KEY_MATERIAL,
+                    ];
+                    parameters[i - CV_WORDS - IV.len()]
+                };
+                constant_word(u64::from(word))
+            });
+            let mut schedule: [usize; BLOCK_WORDS] = array::from_fn(|i| i);
+            for _ in 0..ROUNDS {
+                let scheduled = schedule.map(|word| block[word].clone());
+                state = hash.nest(
+                    "BLAKE3 round",
+                    (input(|| "v", state), input(|| "scheduled m", &scheduled)),
+                    |round, (mut state, scheduled)| {
+                        for (positions, [x, y]) in
+                            MIX_COLUMNS.into_iter().zip(scheduled.as_chunks::<2>().0)
+                        {
+                            mix(round, &mut state, positions, x, y, ROTATIONS)?;
+                        }
+                        Ok(output(|| "v'", state))
+                    },
+                )?;
+                schedule = PERMUTATION.map(|i| schedule[i]);
+            }
 
-    let mut digest = array::from_fn(|_| constant_word(0));
-    for (i, word) in digest.iter_mut().enumerate() {
-        *word = xor_rotated_right(&state[i], &state[i + CV_WORDS], 0)?;
-    }
-    Ok(digest)
+            let digest = hash.nest(
+                "BLAKE3 chaining value",
+                input(|| "v", &state),
+                |_, state| {
+                    let mut digest: [Word<WORD_BITS>; CV_WORDS] =
+                        array::from_fn(|_| constant_word(0));
+                    for (i, word) in digest.iter_mut().enumerate() {
+                        *word = xor_rotated_right(&state[i], &state[i + CV_WORDS], 0)?;
+                    }
+                    Ok(output(|| "h", digest))
+                },
+            )?;
+            Ok(output(|| "h", digest))
+        },
+    )
 }
 
 #[cfg(test)]
