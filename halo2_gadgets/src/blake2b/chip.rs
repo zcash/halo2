@@ -216,18 +216,36 @@ impl Blake2bConfig {
     /// A lane in binary mode has a binary circuit compute the hash, as
     /// [`Self::with_binary_hash`] describes. Any other lane hashes in a region
     /// of its own, with [`Blake2bHasher::hash`].
-    pub fn hash(
+    ///
+    /// `annotation` names the call. A lane in binary mode builds the hash as a
+    /// segment of that name, and gives the name to each word of the digest, so
+    /// that one annotation names the hash in both circuits. Any other lane does
+    /// not evaluate it.
+    pub fn hash<A, AR>(
         &self,
         layouter: &mut impl Layouter<pallas::Base>,
+        annotation: A,
         personalization: &[u8; PERSONALIZATION_BYTES],
         preimage: &[CheckedNibble],
-    ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
+    ) -> Result<[CheckedWord; DIGEST_WORDS], Error>
+    where
+        A: Fn() -> AR,
+        AR: Into<String>,
+    {
         if preimage.is_empty() || preimage.len() % NIBBLES_PER_BYTE != 0 {
             return Err(Error::Synthesis);
         }
+        #[cfg(not(feature = "unstable-binary-circuits"))]
+        let _ = annotation;
         #[cfg(feature = "unstable-binary-circuits")]
         if let Some(binary) = self.binary {
-            return self.binary_hash(layouter, binary, personalization, preimage);
+            return self.binary_hash(
+                layouter,
+                || annotation().into(),
+                binary,
+                personalization,
+                preimage,
+            );
         }
         layouter.assign_region(
             || "BLAKE2b-512 hash",
@@ -239,6 +257,7 @@ impl Blake2bConfig {
     fn binary_hash(
         &self,
         layouter: &mut impl Layouter<pallas::Base>,
+        annotation: impl Fn() -> String,
         BinaryHash {
             digest,
             word_additions,
@@ -246,16 +265,14 @@ impl Blake2bConfig {
         personalization: &[u8; PERSONALIZATION_BYTES],
         preimage: &[CheckedNibble],
     ) -> Result<[CheckedWord; DIGEST_WORDS], Error> {
-        let names: Vec<_> = (0..preimage.len())
-            .map(|nibble| move || format!("preimage nibble {nibble}"))
-            .collect();
+        // The nibbles have no name each: the segment names all of their bits, in
+        // order, as the preimage.
         let inputs: Vec<_> = preimage
             .iter()
-            .zip(&names)
-            .map(|(nibble, name)| cell::<NIBBLE_BITS, _>(name, nibble.cell()))
+            .map(|nibble| cell::<NIBBLE_BITS, _>(&String::new, nibble.cell()))
             .collect();
         let words = layouter.assign_segment(
-            || "BLAKE2b-512 hash",
+            &annotation,
             word_additions,
             &inputs,
             |mut segment, nibbles| {
@@ -267,32 +284,19 @@ impl Blake2bConfig {
                     .iter()
                     .flat_map(|nibble| nibble.to_bits(order).to_vec())
                     .collect();
+                segment.annotate(|| "preimage", &message);
                 let message = ByteString::from_bits(&message, order)?;
                 let words = binary::hash(&mut segment, personalization, &message)?;
-                Ok(core::array::from_fn::<_, DIGEST_WORDS, _>(|word| {
-                    placed(move || format!("digest word {word}"), words[word].clone())
-                }))
+                Ok(placed(|| "digest", words))
             },
         )?;
         let words = layouter.assign_region(
             || "BLAKE2b-512 digest",
             |mut region| {
-                let mut cells = vec![];
-                for (word, bits) in words.iter().enumerate() {
-                    // The cell holds the 64 bits of the output.
-                    cells.extend(
-                        region
-                            .assign_advice_from_words(
-                                || format!("digest word {word}"),
-                                digest,
-                                word,
-                                bits,
-                            )?
-                            .into_iter()
-                            .map(CheckedWord),
-                    );
-                }
-                Ok(cells)
+                // Each cell holds a word of the digest.
+                region
+                    .assign_advice_from_words(&annotation, digest, 0, &words)
+                    .map(|cells| cells.into_iter().map(CheckedWord).collect::<Vec<_>>())
             },
         )?;
         Ok(words.try_into().expect("a digest has eight words"))

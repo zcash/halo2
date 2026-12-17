@@ -100,6 +100,10 @@ and this project adheres to Rust's notion of
 - The binary BLAKE2b-512 and BLAKE3 circuits name their parts for developer
   tooling: each hash, compression, round, mix, and addition is a nested
   segment of the binary circuit, and names its inputs and its outputs.
+- `blake2b::chip::Blake2bConfig::hash` takes an annotation that names the call. A lane
+  in binary mode builds the hash as a segment of that name, and gives the name
+  to the digest cells that it assigns, so that one annotation names the hash
+  in both circuits.
 - Dependencies on `num-bigint`, for the witnesses of the reduction, and on
   `blake3`.
 
