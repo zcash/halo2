@@ -6,11 +6,11 @@
 //! [`Blake2bConfig::hash`]: super::Blake2bConfig::hash
 
 use halo2_proofs::{
-    circuit::binary::{ByteOrder, ByteString, Segment, Word},
+    circuit::binary::{input, output, ByteOrder, ByteString, Segment, Word},
     plonk::Error,
 };
 
-use crate::utilities::binary_arx::{constant_words, mix};
+use crate::utilities::binary_arx::{constant_words, mix, try_words};
 
 use super::{
     compression_iv, initial_state, BLAKE2B_ROTATIONS, BLOCK_BYTES, BLOCK_WORDS, DIGEST_WORDS,
@@ -39,38 +39,69 @@ pub fn hash(
     personalization: &[u8; PERSONALIZATION_BYTES],
     message: &ByteString,
 ) -> Result<[Word<WORD_BITS>; DIGEST_WORDS], Error> {
-    let mut h = constant_words::<WORD_BITS, DIGEST_WORDS>(initial_state(personalization))?;
-    // BLAKE2b compresses one final block even when the message is empty.
-    let blocks = message.len().div_ceil(BLOCK_BYTES).max(1);
-    for index in 0..blocks {
-        let end = ((index + 1) * BLOCK_BYTES).min(message.len());
-        let bytes = message
-            .get(index * BLOCK_BYTES..end)
-            .expect("the block is within the message");
-        let padding = ByteString::constant(&vec![0; BLOCK_BYTES - bytes.len()]);
-        let block = ByteString::concat(&[&bytes, &padding])
-            .to_words::<WORD_BITS>(ByteOrder::LittleEndian)?;
-        let iv = constant_words(compression_iv(end, index + 1 == blocks))?;
-        let mut state: Vec<Word<WORD_BITS>> = h.iter().cloned().chain(iv).collect();
-        debug_assert_eq!(state.len(), BLOCK_WORDS);
-        for round in 0..ROUNDS {
-            let order = SIGMA[round % SIGMA.len()];
-            for (positions, [x, y]) in MIX_COLUMNS.into_iter().zip(order.as_chunks::<2>().0) {
-                mix(
-                    segment,
-                    &mut state,
-                    positions,
-                    &block[*x],
-                    &block[*y],
-                    BLAKE2B_ROTATIONS,
+    segment.nest(
+        "BLAKE2b-512",
+        input(|| "message", message),
+        |hash, message| {
+            let mut h = constant_words::<WORD_BITS, DIGEST_WORDS>(initial_state(personalization))?;
+            // BLAKE2b compresses one final block even when the message is empty.
+            let blocks = message.len().div_ceil(BLOCK_BYTES).max(1);
+            for index in 0..blocks {
+                let end = ((index + 1) * BLOCK_BYTES).min(message.len());
+                let bytes = message
+                    .get(index * BLOCK_BYTES..end)
+                    .expect("the block is within the message");
+                let padding = ByteString::constant(&vec![0; BLOCK_BYTES - bytes.len()]);
+                let block: [Word<WORD_BITS>; BLOCK_WORDS] = ByteString::concat(&[&bytes, &padding])
+                    .to_words(ByteOrder::LittleEndian)?
+                    .try_into()
+                    .expect("a block is sixteen words");
+                let iv = compression_iv(end, index + 1 == blocks);
+                h = compress(hash, &h, &block, iv)?;
+            }
+            Ok(output(|| "digest", h))
+        },
+    )
+}
+
+/// The chaining value after `block`, from the chaining value `h` before it.
+fn compress(
+    segment: &mut Segment<'_>,
+    h: &[Word<WORD_BITS>; DIGEST_WORDS],
+    block: &[Word<WORD_BITS>; BLOCK_WORDS],
+    iv: [u64; DIGEST_WORDS],
+) -> Result<[Word<WORD_BITS>; DIGEST_WORDS], Error> {
+    segment.nest(
+        "BLAKE2b compression",
+        (input(|| "h", h), input(|| "m", block)),
+        |compression, (h, block)| {
+            let mut state: [Word<WORD_BITS>; BLOCK_WORDS] = try_words(|i| {
+                if i < DIGEST_WORDS {
+                    Ok(h[i].clone())
+                } else {
+                    Word::constant(iv[i - DIGEST_WORDS])
+                }
+            })?;
+            for round in 0..ROUNDS {
+                let scheduled = SIGMA[round % SIGMA.len()].map(|word| block[word].clone());
+                state = compression.nest(
+                    "BLAKE2b round",
+                    (input(|| "v", state), input(|| "scheduled m", &scheduled)),
+                    |round, (mut state, scheduled)| {
+                        for (positions, [x, y]) in
+                            MIX_COLUMNS.into_iter().zip(scheduled.as_chunks::<2>().0)
+                        {
+                            mix(round, &mut state, positions, x, y, BLAKE2B_ROTATIONS)?;
+                        }
+                        Ok(output(|| "v'", state))
+                    },
                 )?;
             }
-        }
-        for (i, word) in h.iter_mut().enumerate() {
-            *word = word.xor(&state[i])?.xor(&state[i + DIGEST_WORDS])?;
-        }
-    }
-    Ok(h)
+            let next: [Word<WORD_BITS>; DIGEST_WORDS] =
+                try_words(|i| h[i].xor(&state[i])?.xor(&state[i + DIGEST_WORDS]))?;
+            Ok(output(|| "h'", next))
+        },
+    )
 }
 
 #[cfg(test)]

@@ -100,6 +100,9 @@ and this project adheres to Rust's notion of
   gates of BLAKE2b-512 and of the one-block BLAKE3 derive-key function over the
   bits of a segment (`halo2_gadgets::blake2b::binary` and
   `halo2_gadgets::utilities::blake3::binary`).
+- The binary BLAKE2b-512 and BLAKE3 circuits name their parts for developer
+  tooling: each hash, compression, round, mix, and addition is a nested
+  segment of the binary circuit, and names its inputs and its outputs.
 - Dependencies on `num-bigint`, for the witnesses of the reduction, and on
   `blake3`.
 
