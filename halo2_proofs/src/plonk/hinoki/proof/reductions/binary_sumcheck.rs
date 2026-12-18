@@ -25,13 +25,13 @@ fn product_sum(left: &[Gf], right: &[Gf]) -> Gf {
         .unwrap_or(Gf::ZERO)
 }
 
-pub(in crate::plonk::hinoki) fn masked_circuit(
+pub(in crate::plonk::hinoki) fn masked_circuit<'a>(
     exchange: &mut Exchange<'_>,
-    circuit: &MaskedCircuit<'_>,
+    circuit: &MaskedCircuit<'a>,
     shape: &Shape,
     layout: CircuitMasks,
     prover: Option<(&[[bool; 2]], &[Gf])>,
-) -> Option<SumClaimGf> {
+) -> Option<SumClaimGf<'a>> {
     let relation = circuit.relation;
     exchange
         .transcript
@@ -98,6 +98,7 @@ pub(in crate::plonk::hinoki) fn masked_circuit(
         &point,
         eta,
         target,
+        prover.is_none(),
         circuit
             .separated
             .map(|placement| (placement, &mut exchange.transcript)),
@@ -274,6 +275,103 @@ impl ProductTables {
     }
 }
 
+/// The verifier can evaluate these coefficients in slot order at the terminal
+/// point, after all opening sumcheck challenges are known.
+pub(in crate::plonk::hinoki) struct BinaryWeights<'a> {
+    slots: Vec<Gf>,
+    start: usize,
+    bindings: Option<BindingWeights<'a>>,
+    scale: Gf,
+}
+
+impl BinaryWeights<'_> {
+    fn for_each_run(&self, mut visit: impl FnMut(usize, &[Gf])) {
+        if let Some(bindings) = &self.bindings {
+            let mut weights = self.slots.as_slice();
+            for (bit, len) in bindings.placement.address_runs() {
+                let (run, rest) = weights.split_at(len);
+                visit(bit, run);
+                weights = rest;
+            }
+            debug_assert!(weights.is_empty());
+        } else {
+            visit(self.start, &self.slots);
+        }
+    }
+
+    pub(in crate::plonk::hinoki) fn scale(&mut self, scalar: Gf) {
+        self.scale *= scalar;
+    }
+
+    pub(in crate::plonk::hinoki) fn evaluate(&self, rows: &[Gf], columns: &[Gf]) -> Gf {
+        let row_mask = rows.len() - 1;
+        let row_log = rows.len().ilog2();
+        let mut sums = Vec::with_capacity(columns.len());
+        sums.resize_with(columns.len(), ProductSum::default);
+        self.for_each_run(|mut bit, mut coefficients| {
+            while !coefficients.is_empty() {
+                let row = bit & row_mask;
+                let len = coefficients.len().min(rows.len() - row);
+                let sum = &mut sums[bit >> row_log];
+                for (&coefficient, &weight) in coefficients[..len].iter().zip(&rows[row..row + len])
+                {
+                    sum.add(coefficient, weight);
+                }
+                coefficients = &coefficients[len..];
+                bit += len;
+            }
+        });
+        if let Some(bindings) = &self.bindings {
+            bindings.apply(|bit, coefficient| {
+                sums[bit >> row_log].add(coefficient, rows[bit & row_mask]);
+            });
+        }
+        let mut total = ProductSum::default();
+        for (sum, &column) in sums.into_iter().zip(columns) {
+            total.add(sum.sum(), column);
+        }
+        total.sum() * self.scale
+    }
+}
+
+struct BindingWeights<'a> {
+    placement: &'a SeparatedBinary,
+    seed: [u8; 32],
+}
+
+impl<'a> BindingWeights<'a> {
+    fn new(placement: &'a SeparatedBinary, transcript: &mut Blake3Transcript) -> Self {
+        // Draw independent coefficients after the witness commitment.
+        transcript.absorb_slice(b"Halo2 BitZ binary cell bindings v1");
+        let mut seed = [0; 32];
+        transcript.fill_sampling_bytes(&mut seed);
+        Self { placement, seed }
+    }
+
+    /// Add the witness terms of the bitwise equalities and return their public
+    /// constant contribution to the target.
+    fn apply(&self, mut add_bit: impl FnMut(usize, Gf)) -> Gf {
+        let mut constant = Gf::ZERO;
+        let mut weights = blake3::Hasher::new_keyed(&self.seed).finalize_xof();
+        for binding in &self.placement.bindings {
+            for i in 0..binding.width {
+                let mut weight = [0; 16];
+                weights.fill(&mut weight);
+                let weight = Gf::from_bytes(weight);
+                add_bit(self.placement.address(binding.start + i), weight);
+                match &binding.bits {
+                    BoundBits::Cell(slot) if i < slot.width => add_bit(slot.bit + i, weight),
+                    BoundBits::Constant(value) if value[i / 8] >> (i % 8) & 1 != 0 => {
+                        constant += weight;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        constant
+    }
+}
+
 struct Projection {
     rows: Vec<Vec<Gf>>,
     row_log: usize,
@@ -319,7 +417,7 @@ fn accumulate(
     }
 }
 
-fn project(
+fn project<'a>(
     relation: &BinaryCircuit,
     start: usize,
     shape: &Shape,
@@ -327,8 +425,9 @@ fn project(
     point: &[Gf],
     eta: Gf,
     mut target: Gf,
-    separated: Option<(&SeparatedBinary, &mut Blake3Transcript)>,
-) -> Option<SumClaimGf> {
+    verifier: bool,
+    separated: Option<(&'a SeparatedBinary, &mut Blake3Transcript)>,
+) -> Option<SumClaimGf<'a>> {
     let rows = shape.rows();
     let placement = separated.as_ref().map(|&(placement, _)| placement);
     let (first, end) = placement.map_or((start, start.checked_add(relation.bits)?), |placement| {
@@ -391,48 +490,29 @@ fn project(
     }
     drop(derived);
 
+    let binary = BinaryWeights {
+        slots: binary_coefficients,
+        start,
+        bindings: separated
+            .map(|(placement, transcript)| BindingWeights::new(placement, transcript)),
+        scale: Gf::ONE,
+    };
+    if verifier {
+        if let Some(bindings) = &binary.bindings {
+            target += bindings.apply(|_, _| {});
+        }
+        return Some(SumClaimGf::deferred(binary, target));
+    }
+
     let mut coefficients = Projection {
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
         row_log: shape.log_rows(),
         first_bit: columns.start * rows,
     };
-    if let Some(placement) = placement {
-        let mut weights = binary_coefficients.as_slice();
-        for (bit, len) in placement.address_runs() {
-            let (run, remaining) = weights.split_at(len);
-            coefficients.copy_run(bit, run);
-            weights = remaining;
-        }
-        debug_assert!(weights.is_empty());
-    } else {
-        coefficients.copy_run(start, &binary_coefficients);
-    }
-    drop(binary_coefficients);
-    if let Some((placement, transcript)) = separated {
-        // Draw independent coefficients after the witness commitment. The
-        // bitwise equalities have a public zero target, so no additional
-        // witness values are disclosed by this batch.
-        transcript.absorb_slice(b"Halo2 BitZ binary cell bindings v1");
-        let mut seed = [0; 32];
-        transcript.fill_sampling_bytes(&mut seed);
-        let mut weights = blake3::Hasher::new_keyed(&seed).finalize_xof();
-        for binding in &placement.bindings {
-            for i in 0..binding.width {
-                let mut weight = [0; 16];
-                weights.fill(&mut weight);
-                let weight = Gf::from_bytes(weight);
-                coefficients.add_bit(placement.address(binding.start + i), weight);
-                match &binding.bits {
-                    BoundBits::Cell(slot) if i < slot.width => {
-                        coefficients.add_bit(slot.bit + i, weight);
-                    }
-                    BoundBits::Constant(value) if value[i / 8] >> (i % 8) & 1 != 0 => {
-                        target += weight;
-                    }
-                    _ => {}
-                }
-            }
-        }
+    binary.for_each_run(|bit, run| coefficients.copy_run(bit, run));
+    drop(binary.slots);
+    if let Some(bindings) = binary.bindings {
+        target += bindings.apply(|bit, weight| coefficients.add_bit(bit, weight));
     }
 
     // Move the row buffers into the factored opening without copying them.
@@ -449,6 +529,28 @@ fn project(
 mod tests {
     use super::*;
     use crate::plonk::hinoki::BinaryCircuitBuilder;
+
+    #[test]
+    fn deferred_weights_match_dense_evaluation_across_column_boundaries() {
+        let rows = eq_table(&[Gf::from_bits(7); 7]);
+        let columns = eq_table(&[Gf::from_bits(11), Gf::from_bits(19)]);
+        let start = rows.len() - 3;
+        let slots: Vec<_> = (0..260).map(|i| Gf::from_bits(2 * i + 1)).collect();
+        let mut expected = Gf::ZERO;
+        for (i, &coefficient) in slots.iter().enumerate() {
+            let bit = start + i;
+            expected += coefficient * rows[bit % rows.len()] * columns[bit / rows.len()];
+        }
+        let mut weights = BinaryWeights {
+            slots,
+            start,
+            bindings: None,
+            scale: Gf::ONE,
+        };
+        let beta = Gf::from_bits(31);
+        weights.scale(beta);
+        assert_eq!(weights.evaluate(&rows, &columns), expected * beta);
+    }
 
     #[test]
     fn streamed_binary_products_match_dense_rounds() {
@@ -572,6 +674,7 @@ mod tests {
                 &[],
                 Gf::from_bits(7),
                 Gf::ZERO,
+                false,
                 Some((placement, &mut transcript)),
             )
             .unwrap()
