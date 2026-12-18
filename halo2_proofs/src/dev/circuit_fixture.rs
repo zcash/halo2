@@ -2,7 +2,7 @@
 
 use std::{format, string::String, vec, vec::Vec};
 
-use ff::{Field, PrimeField};
+use ff::{Field, PrimeFieldBits};
 use pasta_curves::arithmetic::VartimeField;
 
 use crate::{
@@ -171,7 +171,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
     fn pop_namespace(&mut self, _: Option<String>) {}
 }
 
-impl<F: PrimeField> CircuitFixtureRecorder<F> {
+impl<F: PrimeFieldBits> CircuitFixtureRecorder<F> {
     /// Render the selector-compressed constraint system in Ironwood's compact JSON schema.
     pub fn render_cs_json(&self, meta: &ConstraintSystem<F>, n: usize) -> String {
         let mut activations = vec![vec![false; n]; meta.lean_dump_num_selectors()];
@@ -528,14 +528,17 @@ fn lean_list(items: &[String]) -> String {
     }
 }
 
-fn field_decimal<F: PrimeField>(value: &F) -> String {
+/// Renders a field element as its canonical decimal representation.
+///
+/// The bits of the canonical representative, most significant first, are accumulated
+/// into base-$10^9$ limbs, so no big-integer dependency is needed.
+fn field_decimal<F: PrimeFieldBits>(value: &F) -> String {
     const RADIX: u64 = 1_000_000_000;
-    let repr = value.to_repr();
     let mut limbs = vec![0u32];
-    for &byte in repr.as_ref().iter().rev() {
-        let mut carry = byte as u64;
+    for bit in value.to_le_bits().iter().by_vals().rev() {
+        let mut carry = u64::from(bit);
         for limb in &mut limbs {
-            let next = (*limb as u64) * 256 + carry;
+            let next = (*limb as u64) * 2 + carry;
             *limb = (next % RADIX) as u32;
             carry = next / RADIX;
         }
@@ -611,5 +614,54 @@ impl SigmaAssembly {
         let left_mapping = self.mapping[left_column][left_row];
         self.mapping[left_column][left_row] = self.mapping[right_column][right_row];
         self.mapping[right_column][right_row] = left_mapping;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pasta_curves::Fp;
+
+    use self::{big::Big, little::Little};
+    use super::field_decimal;
+
+    // The derived items of a field are declared beside it, so each needs a module.
+    mod little {
+        use ff::PrimeField;
+
+        #[derive(PrimeField)]
+        #[PrimeFieldModulus = "65537"]
+        #[PrimeFieldGenerator = "3"]
+        #[PrimeFieldReprEndianness = "little"]
+        pub(super) struct Little([u64; 1]);
+    }
+
+    mod big {
+        use ff::PrimeField;
+
+        #[derive(PrimeField)]
+        #[PrimeFieldModulus = "65537"]
+        #[PrimeFieldGenerator = "3"]
+        #[PrimeFieldReprEndianness = "big"]
+        pub(super) struct Big([u64; 1]);
+    }
+
+    #[test]
+    fn decimals_do_not_depend_on_the_order_of_the_representation() {
+        for (value, decimal) in [(0, "0"), (5, "5"), (7, "7"), (65536, "65536")] {
+            assert_eq!(field_decimal(&Little::from(value)), decimal);
+            assert_eq!(field_decimal(&Big::from(value)), decimal);
+        }
+        assert_eq!(field_decimal(&-Little::from(1)), "65536");
+        assert_eq!(field_decimal(&-Big::from(1)), "65536");
+    }
+
+    #[test]
+    fn decimals_span_several_limbs() {
+        assert_eq!(field_decimal(&Fp::from(1_000_000_000)), "1000000000");
+        assert_eq!(field_decimal(&Fp::from(u64::MAX)), "18446744073709551615");
+        assert_eq!(
+            field_decimal(&-Fp::from(1)),
+            "28948022309329048855892746252171976963363056481941560715954676764349967630336"
+        );
     }
 }

@@ -595,6 +595,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
 dependencies = [
  "bitvec",
+ "byteorder",
  "ff_derive",
  "rand_core 0.10.1",
  "subtle",
