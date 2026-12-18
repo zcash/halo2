@@ -304,8 +304,9 @@ fn previous_row_read_before_region_is_a_verification_failure() {
 }
 
 #[test]
-fn before_region_uses_the_final_fixed_coefficient() {
-    struct Guard(Option<Fp>);
+fn before_region_uses_the_coefficient_that_its_region_assigns() {
+    /// The coefficient of the gate, and whether the consumer assigns it itself.
+    struct Guard(Option<Fp>, bool);
 
     impl Circuit<Fp> for Guard {
         type Config = (Column<Fixed>, Column<Advice>);
@@ -321,7 +322,7 @@ fn before_region_uses_the_final_fixed_coefficient() {
         }
 
         fn without_witnesses(&self) -> Self {
-            Self(self.0)
+            Self(self.0, self.1)
         }
 
         fn synthesize(
@@ -329,18 +330,23 @@ fn before_region_uses_the_final_fixed_coefficient() {
             (guard, data): Self::Config,
             mut layouter: impl Layouter<Fp>,
         ) -> Result<(), Error> {
-            // Place the consumer at absolute row one, not row zero. The writer
-            // uses a disjoint column and assigns the coefficient after the consumer.
+            // Place the consumer at absolute row one, not row zero.
             for name in ["preceding row", "consumer"] {
                 layouter.assign_region(
                     || name,
                     |mut region| {
                         region.assign_advice(|| "value", data, 0, || Value::known(Fp::from(0)))?;
+                        if let Some(value) = self.0.filter(|_| self.1 && name == "consumer") {
+                            region.assign_fixed(|| "guard", guard, 0, || Value::known(value))?;
+                        }
                         Ok(())
                     },
                 )?;
             }
-            if let Some(value) = self.0 {
+            // A writer that uses a disjoint column is laid out over the consumer's
+            // rows, which is not a valid layout: a nonzero coefficient there uses
+            // the gate in a region that does not assign the advice cell it reads.
+            if let Some(value) = self.0.filter(|_| !self.1) {
                 layouter.assign_region(
                     || "fixed coefficients",
                     |mut region| {
@@ -353,21 +359,38 @@ fn before_region_uses_the_final_fixed_coefficient() {
         }
     }
 
-    for guard in [None, Some(Fp::from(0))] {
-        MockProver::run(4, &Guard(guard), vec![])
-            .unwrap()
-            .assert_satisfied();
+    for local in [false, true] {
+        for guard in [None, Some(Fp::from(0))] {
+            MockProver::run(4, &Guard(guard, local), vec![])
+                .unwrap()
+                .assert_satisfied();
+        }
     }
-    let failures = MockProver::run(4, &Guard(Some(Fp::from(3))), vec![])
-        .unwrap()
-        .verify()
-        .unwrap_err();
+    let failures = |local| {
+        MockProver::run(4, &Guard(Some(Fp::from(3)), local), vec![])
+            .unwrap()
+            .verify()
+            .unwrap_err()
+    };
+    // The consumer's own coefficient makes its gate read before its origin.
     assert_eq!(
-        failures,
+        failures(true),
         vec![VerifyFailure::CellBeforeRegion {
             region: (1, "consumer".to_owned()).into(),
             column: (Any::Advice, 0).into(),
             offset: -1,
+        }]
+    );
+    // Another region's coefficient is not the consumer's, and that region does
+    // not assign the cell that its gate reads.
+    assert_eq!(
+        failures(false),
+        vec![VerifyFailure::CellNotAssigned {
+            gate: (0, "guarded previous row").into(),
+            region: (2, "fixed coefficients".to_owned()).into(),
+            gate_offset: 1,
+            column: Column::new(0, Any::Advice),
+            offset: 0,
         }]
     );
 }

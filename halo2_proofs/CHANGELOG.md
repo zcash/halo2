@@ -17,8 +17,10 @@ and this project adheres to Rust's notion of
   Reads are derived before selector compression, using signed offsets and
   treating an ungated constraint as active on each region row. A product with
   a known zero fixed coefficient does not require the other factor's cells.
-  The checker uses final fixed values (including zero-filled entries), not
-  advice values, and retains reads when their coefficient is unknown.
+  The checker uses the fixed values that a region assigns, and zero for a
+  fixed cell that the region does not assign, whatever another region writes
+  at that row. It does not use advice values, and retains reads when their
+  coefficient is unknown.
   Names, witness values, and assignment order within a region are not compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
@@ -33,7 +35,9 @@ and this project adheres to Rust's notion of
 - `MockProver::verify` checks gate advice reads against assignments by the
   region using the gate. An adjacent region's write or an implicit zero does
   not count; a term disabled by a known zero fixed coefficient or selector
-  does not require its advice inputs to be assigned.
+  does not require its advice inputs to be assigned. A region that assigns
+  only a nonzero fixed coefficient of a gate uses the gate, and must assign
+  the advice cells that the gate reads there.
 - **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
   destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
   column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes

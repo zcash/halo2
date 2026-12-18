@@ -495,3 +495,83 @@ fn fixed_only_gate_checks_advice_only_when_its_coefficient_is_nonzero() {
         check_fixed_only::<V1>(active);
     }
 }
+
+/// A region that assigns only the coefficient of a gate.
+struct CoefficientOnlyCircuit<P> {
+    coefficient: u64,
+    planner: PhantomData<P>,
+}
+
+impl<P: FloorPlanner> Circuit<Fp> for CoefficientOnlyCircuit<P> {
+    type Config = (Column<Fixed>, Column<Advice>);
+    type FloorPlanner = P;
+
+    fn without_witnesses(&self) -> Self {
+        Self {
+            coefficient: self.coefficient,
+            planner: PhantomData,
+        }
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let fixed = meta.fixed_column();
+        let advice = meta.advice_column();
+        meta.create_gate("fixed-only value", |meta| {
+            vec![meta.query_fixed(fixed) * meta.query_advice(advice, Rotation::cur())]
+        });
+        (fixed, advice)
+    }
+
+    fn synthesize(
+        &self,
+        (fixed, _): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        layouter.assign_region(
+            || "coefficient only",
+            |mut region| {
+                region.assign_fixed(
+                    || "coefficient",
+                    fixed,
+                    0,
+                    || Value::known(Fp::from(self.coefficient)),
+                )?;
+                Ok(())
+            },
+        )
+    }
+}
+
+fn check_coefficient_only<P: FloorPlanner>(coefficient: u64) {
+    let prover = MockProver::run(
+        5,
+        &CoefficientOnlyCircuit::<P> {
+            coefficient,
+            planner: PhantomData,
+        },
+        vec![],
+    )
+    .unwrap();
+    if coefficient == 0 {
+        assert_eq!(prover.verify(), Ok(()));
+    } else {
+        assert_eq!(
+            prover.verify(),
+            Err(vec![VerifyFailure::CellNotAssigned {
+                gate: (0, "fixed-only value").into(),
+                region: (0, "coefficient only".to_owned()).into(),
+                gate_offset: 0,
+                column: Column::new(0, Any::Advice),
+                offset: 0,
+            }]),
+        );
+    }
+}
+
+#[test]
+fn a_region_that_assigns_only_a_nonzero_coefficient_uses_the_gate() {
+    for coefficient in [0, 1] {
+        check_coefficient_only::<SimpleFloorPlanner>(coefficient);
+        check_coefficient_only::<V1>(coefficient);
+    }
+}
