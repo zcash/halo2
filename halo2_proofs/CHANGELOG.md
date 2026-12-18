@@ -15,6 +15,20 @@ and this project adheres to Rust's notion of
   missing or mismatched context. `ConstraintSystem::require_exact_binary_bindings`
   also checks for one binding of the specified width per assigned cell and
   rejects bindings to unassigned cells in that column.
+- `unstable-hinoki-fingerprint` feature flag, gating capture-only tooling that
+  records one run of the Hinoki verifier. It enables `unstable-hinoki`. Proof
+  acceptance is unaffected: the hooks it adds to the verifier do nothing
+  unless a capture is recording.
+- `halo2_proofs::plonk::hinoki::fingerprint` module (behind the
+  `unstable-hinoki-fingerprint` feature flag):
+  - `VerifierCapture`, with the stages that one run entered, its
+    transcripts, its proof-of-work and Merkle checks, the streams that BLAKE3
+    expanded and the claims that each stage handed on, and
+    `VerifierCapture::assert_recomputes`, which checks the recorded hashes
+    against the `blake3` crate.
+  - `Stage`, the stages of the verifier, and `VerifierCapture::rejected_in`,
+    the stage that rejected a run.
+  - `HinokiKey::capture_verifier` and `HinokiKey::capture_key`
 
 ## [0.4.2] - 2026-11-26
 ### Added

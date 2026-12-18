@@ -8,6 +8,8 @@ use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
 use super::super::proof_encoding::take;
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+use crate::plonk::hinoki::fingerprint::capture;
 use crate::{
     multicore::TheBestReduce,
     plonk::hinoki::{binary_field::F128, transcript::Blake3Transcript},
@@ -53,6 +55,8 @@ fn work(transcript: &mut Blake3Transcript) -> blake3::Hasher {
     transcript.fill_sampling_bytes(&mut seed);
     let mut work = blake3::Hasher::new_derive_key("zcash/halo2-blake3-bitz/work/v1");
     work.update(&seed);
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    capture::circuit_work_seed(&seed);
     work
 }
 
@@ -72,7 +76,26 @@ pub(in crate::plonk::hinoki::proof) fn check_work(
     transcript: &mut Blake3Transcript,
     nonce: u64,
 ) -> Option<()> {
-    if !valid_work(&work(transcript), nonce) {
+    // One event stands for the whole check, so the events of its sample and of the nonce
+    // are left out.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    let _events = capture::circuit_work_begin();
+    let work = work(transcript);
+    let accepted = valid_work(&work, nonce);
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    capture::circuit_work(
+        transcript.capture_handle(),
+        nonce,
+        || {
+            *work
+                .clone()
+                .update(&nonce.to_le_bytes())
+                .finalize()
+                .as_bytes()
+        },
+        accepted,
+    );
+    if !accepted {
         return None;
     }
     transcript.absorb_slice(&nonce.to_le_bytes());

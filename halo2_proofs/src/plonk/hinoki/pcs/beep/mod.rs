@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use rand::{rngs::SysRng, TryRng};
 
 use super::commitment::{self, Code, Hash, NovelBasis, Oracle};
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+use crate::plonk::hinoki::fingerprint::{capture, LevelClaim, OpeningCapture};
 use crate::plonk::hinoki::{
     binary_field::{dot, equality_table, interpolate, ProductSum, F128 as F},
     transcript::Blake3Transcript,
@@ -128,6 +130,12 @@ impl Policy {
 
     pub(in crate::plonk::hinoki) fn packed_words(&self) -> usize {
         1 << self.packed_log
+    }
+
+    /// The number of committed words that hold the witness and its masks.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    pub(in crate::plonk::hinoki) fn data_words(&self) -> usize {
+        self.data_words
     }
 
     fn view_count(&self) -> usize {
@@ -669,6 +677,15 @@ fn prove_or_verify(
         mut weights,
         target,
     } = statement;
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    capture::claim(|claims| {
+        claims.packed = Some(crate::plonk::hinoki::fingerprint::PackedClaim {
+            root,
+            context,
+            weights: weights.iter().map(|weight| weight.to_bytes()).collect(),
+            target: target.to_bytes(),
+        })
+    });
     weights = policy
         .mask_layout()
         .extend_weights(&weights, &binding.mixer_seed)?;
@@ -799,6 +816,15 @@ fn prove_or_verify(
 
         transcript.work(policy.query_work, Work::Query)?;
         let indices = transcript.positions(security.queries, security.positions);
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::claim(|claims| {
+            claims.levels.push(LevelClaim {
+                root,
+                fold_point: fold_point.iter().map(|x| x.to_bytes()).collect(),
+                claim: claim.to_bytes(),
+                positions: indices.clone(),
+            })
+        });
         let width = params.lanes();
         let fold_basis = equality_table(&fold_point);
         let query_values = || witness.as_ref().unwrap().oracle().rows(&indices);
@@ -821,7 +847,24 @@ fn prove_or_verify(
             .zip(&salts)
             .map(|(row, salt)| commitment::hash_salted_leaf(row, salt))
             .collect();
-        if !commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings) {
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::opening_begin();
+        let authentic =
+            commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings);
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::opening(|| OpeningCapture {
+            root,
+            leaves: security.positions,
+            positions: indices.clone(),
+            width,
+            rows: opened.iter().map(|value| value.to_bytes()).collect(),
+            salts: salts.clone(),
+            leaf_hashes: leaf_hashes.clone(),
+            siblings: siblings.clone(),
+            node_hashes: Vec::new(),
+            accepted: authentic,
+        });
+        if !authentic {
             return None;
         }
         if final_message.is_some() && witness.is_none() {

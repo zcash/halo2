@@ -14,6 +14,8 @@ use self::{
     commitment::{Hash, Oracle},
 };
 
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+use super::fingerprint::{capture, Stage, SumClaim, SumTerm};
 use super::{
     binary_field::{dot, equality_table, F128 as F},
     circuit::relation::Packed,
@@ -95,6 +97,36 @@ impl<'a> SumClaimGf<'a> {
             target,
             mask_weights: Vec::new(),
         })
+    }
+
+    /// The claim as a capture records it, each field element as its bytes. The evaluation is
+    /// of all the weights at the fixture point, as the ring switch evaluates them where its
+    /// sumcheck ends: the terms, and the weights of the binary circuit if the claim has them.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    fn capture(&self, shape: Shape) -> SumClaim {
+        let bytes = |weights: &[F]| weights.iter().map(|w| w.to_bytes()).collect();
+        let point = super::fingerprint::fixture_point(shape.log_bits());
+        let (row_point, column_point) = point.split_at(shape.log_rows());
+        let (rows, columns) = (equality_table(row_point), equality_table(column_point));
+        let mut evaluation = self.terms.iter().fold(F::ZERO, |sum, (r, c)| {
+            sum + dot(&rows, r) * dot(&columns, c)
+        });
+        if let Some(binary) = &self.binary {
+            evaluation += binary.evaluate(&rows, &columns);
+        }
+        SumClaim {
+            target: self.target.to_bytes(),
+            terms: self
+                .terms
+                .iter()
+                .map(|(rows, columns)| SumTerm {
+                    rows: bytes(rows),
+                    columns: bytes(columns),
+                })
+                .collect(),
+            evaluation: evaluation.to_bytes(),
+            mask_weights: bytes(&self.mask_weights),
+        }
     }
 
     pub(super) fn deferred(binary: BinaryWeights<'a>, target: F) -> Self {
@@ -351,9 +383,16 @@ impl Opening<'_> {
         claim: &bitz::Claim<'_>,
         proof: &PairedProof,
     ) -> Option<SumClaimGf<'static>> {
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::stage(Stage::Fp64Reduction);
         let mut reduction = self.exchange(FP64_REDUCTION_DOMAIN, Wire::Verify(&proof.reduction));
         let arithmetic = bitz::reduce(&mut reduction, layout, claim, None)?;
-        reduction.remaining().is_empty().then_some(arithmetic)
+        if !reduction.remaining().is_empty() {
+            return None;
+        }
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::claim(|claims| claims.arithmetic = Some(arithmetic.capture(self.shape)));
+        Some(arithmetic)
     }
 
     pub(super) fn verify_opening(
@@ -361,10 +400,18 @@ impl Opening<'_> {
         arithmetic: SumClaimGf<'static>,
         proof: &PairedProof,
     ) -> Option<()> {
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::stage(Stage::RingSwitch);
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
         opening.transcript.absorb_slice(&proof.reduction);
         let binary = self.masked_binary_claim(&mut opening, None)?;
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::claim(|claims| {
+            claims.binary = binary.as_ref().map(|binary| binary.capture(self.shape))
+        });
         let claim = batch(&mut opening, arithmetic, binary);
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::claim(|claims| claims.batched = Some(claim.capture(self.shape)));
         let (weights, target) =
             ring_switch::reduce_masked(&mut opening, self.shape, claim, self.binary_masks, None)?;
         let claim = PackedClaim {
@@ -374,6 +421,8 @@ impl Opening<'_> {
             weights,
             target,
         };
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        capture::stage(Stage::Opening);
         beep::verify(self.policy, claim, opening.remaining()).then_some(())
     }
 }

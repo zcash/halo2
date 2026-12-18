@@ -109,6 +109,9 @@ unstable-verifier-fingerprint = []
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
 unstable-hinoki = ["dep:blake3", "dep:rand"]
+# Capture-only tooling that records one run of the Hinoki verifier. Off by default; does not
+# affect proof acceptance.
+unstable-hinoki-fingerprint = ["unstable-hinoki"]
 # Add flags for in-development features above this line.
 
 [lib]

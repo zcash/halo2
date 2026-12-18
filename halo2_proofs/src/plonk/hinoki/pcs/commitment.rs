@@ -405,7 +405,10 @@ fn hash_node(left: &Hash, right: &Hash) -> Hash {
     let mut block = [0; 64];
     block[..32].copy_from_slice(left);
     block[32..].copy_from_slice(right);
-    *NODE_HASHER.clone().update(&block).finalize().as_bytes()
+    let parent = *NODE_HASHER.clone().update(&block).finalize().as_bytes();
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    crate::plonk::hinoki::fingerprint::capture::node_hash(left, right, &parent);
+    parent
 }
 
 #[cfg(test)]

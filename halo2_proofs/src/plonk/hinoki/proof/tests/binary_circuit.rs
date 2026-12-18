@@ -292,6 +292,100 @@ fn separated_binary_gates_bind_words_and_reject_tampering() {
     );
 }
 
+/// A circuit with separated bindings draws their weights from a keyed stream. A capture of
+/// the verifier records that stream, and the claim of the binary circuit.
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+#[test]
+fn capture_records_the_binding_weights_and_the_binary_claim() {
+    let key = HinokiKey::from_circuit_with_separated_binary(
+        4,
+        &Words::default(),
+        b"test separated words",
+        None,
+        word_circuit(),
+        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
+    )
+    .unwrap();
+    let (x, y) = (0xb5, 0x6e);
+    let cells = Words {
+        x,
+        y,
+        z: mix(x, y),
+        w: -Fp::from(7),
+    };
+    let public = [Fp::from(u64::from(cells.z))];
+    let inputs = word_inputs(x, y, cells.w.to_repr());
+    let proof = key
+        .prove_circuit_with_binary(&cells, &[&public], &inputs)
+        .unwrap();
+    let capture = key.capture_verifier(&[&public], &proof);
+    assert!(capture.accepted);
+    capture.assert_recomputes();
+    let weights = capture
+        .binding_weights
+        .as_ref()
+        .expect("separated bindings");
+    assert!(!weights.output.is_empty() && weights.output.len().is_multiple_of(16));
+    assert!(capture.claims.binary.is_some());
+    // The verifier does not hold the weights of the binary circuit as tables, so the evaluations
+    // are what records them. Batching adds the binary claim to the arithmetic one, scaled by
+    // the challenge that the ring switch samples after it absorbs their two targets.
+    {
+        use crate::plonk::hinoki::{binary_field::F128, fingerprint::TranscriptEvent};
+        let claims = &capture.claims;
+        let (arithmetic, binary, batched) = (
+            claims.arithmetic.as_ref().unwrap(),
+            claims.binary.as_ref().unwrap(),
+            claims.batched.as_ref().unwrap(),
+        );
+        let ring_switch = &capture.transcripts[2];
+        let (mut offset, mut absorbed, mut beta) = (0, Vec::new(), None);
+        for event in &ring_switch.events {
+            match *event {
+                TranscriptEvent::Absorb { len } => {
+                    absorbed.push(&ring_switch.stream[offset + 9..offset + 9 + len]);
+                    offset += 9 + len;
+                }
+                TranscriptEvent::Sample { len } => {
+                    if absorbed.ends_with(&[&arithmetic.target[..], &binary.target[..]]) {
+                        beta = Some(&ring_switch.stream[offset + 9..offset + 9 + len]);
+                    }
+                    absorbed.clear();
+                    offset += 9 + len;
+                }
+                TranscriptEvent::Work { accepted, .. } => {
+                    absorbed.clear();
+                    offset += if accepted { 17 } else { 0 };
+                }
+                TranscriptEvent::CircuitWork { .. } => unreachable!("not the circuit transcript"),
+            }
+        }
+        let field = |bytes: &[u8]| F128::from_bytes(bytes.try_into().unwrap());
+        let beta = field(beta.expect("the challenge that batches the two claims"));
+        for (arithmetic, binary, batched) in [
+            (&arithmetic.target, &binary.target, &batched.target),
+            (
+                &arithmetic.evaluation,
+                &binary.evaluation,
+                &batched.evaluation,
+            ),
+        ] {
+            assert!(field(arithmetic) + beta * field(binary) == field(batched));
+        }
+        assert_ne!(binary.evaluation, [0; 16]);
+        assert!(batched.terms == arithmetic.terms);
+    }
+    // The two reductions absorb the tag of compact proofs of work exactly if the key has them.
+    let tag = b"compact opening work v1";
+    for reduction in &capture.transcripts[1..3] {
+        let tagged = reduction
+            .stream
+            .windows(tag.len())
+            .any(|bytes| bytes == tag);
+        assert_eq!(tagged, key.capture_key().compact_work);
+    }
+}
+
 #[test]
 fn fp64_reserves_bridge_pads_when_the_witness_fills_the_grid() {
     let profile = word_profile("beep-mask-pallas-compact:6-8", Some(16));

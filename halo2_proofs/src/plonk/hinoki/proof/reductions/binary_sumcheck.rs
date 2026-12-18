@@ -484,6 +484,8 @@ impl<'a> BindingWeights<'a> {
         transcript.absorb_slice(b"Halo2 BitZ binary cell bindings v1");
         let mut seed = [0; 32];
         transcript.fill_sampling_bytes(&mut seed);
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        crate::plonk::hinoki::fingerprint::capture::binding_seed(&seed);
         Self { placement, seed }
     }
 
@@ -496,6 +498,8 @@ impl<'a> BindingWeights<'a> {
             for i in 0..binding.width {
                 let mut weight = [0; 16];
                 weights.fill(&mut weight);
+                #[cfg(feature = "unstable-hinoki-fingerprint")]
+                crate::plonk::hinoki::fingerprint::capture::binding_weight(&weight);
                 let weight = Gf::from_bytes(weight);
                 add_bit(self.placement.address(binding.start + i), weight);
                 match &binding.bits {
@@ -507,6 +511,10 @@ impl<'a> BindingWeights<'a> {
                 }
             }
         }
+        // The verifier expands the stream again when it evaluates the weights. A capture
+        // records the first expansion only.
+        #[cfg(feature = "unstable-hinoki-fingerprint")]
+        crate::plonk::hinoki::fingerprint::capture::binding_weights_end();
         constant
     }
 }
