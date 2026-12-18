@@ -8,7 +8,10 @@ use std::{
 
 use super::{lookup, permutation, Assigned, Error};
 use crate::{
-    circuit::{Layouter, Region, Value},
+    circuit::{
+        Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation,
+        SelectorAnnotation, Value,
+    },
     poly::Rotation,
 };
 
@@ -449,7 +452,7 @@ pub trait Assignment<F: Field> {
     /// [`Layouter::assign_region`]: crate::circuit::Layouter#method.assign_region
     fn enter_region<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR;
 
     /// Exits the current region.
@@ -470,7 +473,7 @@ pub trait Assignment<F: Field> {
     ) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>;
+        AR: SelectorAnnotation;
 
     /// Queries the cell of an instance column at a particular absolute row.
     ///
@@ -478,19 +481,27 @@ pub trait Assignment<F: Field> {
     /// supplied instance column are padded with zero.
     fn query_instance(&self, column: Column<Instance>, row: usize) -> Result<Value<F>, Error>;
 
-    /// Assign an advice column value (witness)
+    /// Assign an advice column value (witness).
+    ///
+    /// `cell` identifies the logical destination within its region; `column` and `row`
+    /// identify its physical location after floor planning. `copied_from` is the source
+    /// of an explicit advice copy, or `None` for other assignments (including constants
+    /// and instance values). These opaque cells are metadata, not equality constraints:
+    /// the caller must still apply any required copy constraint separately.
     fn assign_advice<V, VR, A, AR>(
         &mut self,
         annotation: A,
         column: Column<Advice>,
         row: usize,
         to: V,
+        cell: Cell,
+        copied_from: Option<Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>;
+        AR: CellAnnotation;
 
     /// Assign a fixed value
     fn assign_fixed<V, VR, A, AR>(
@@ -504,13 +515,13 @@ pub trait Assignment<F: Field> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>;
+        AR: CellAnnotation;
 
     /// Assign a table cell. Wrappers should forward this method so the
     /// underlying backend can check the table handle before lowering it.
-    fn assign_table_cell(
+    fn assign_table_cell<'ann>(
         &mut self,
-        annotation: &dyn Fn() -> String,
+        annotation: &dyn Fn() -> Box<dyn CellAnnotation + 'ann>,
         cell: TableCell,
         to: &mut dyn FnMut() -> Value<Assigned<F>>,
     ) -> Result<(), Error> {
@@ -547,7 +558,7 @@ pub trait Assignment<F: Field> {
     /// [`Layouter::namespace`]: crate::circuit::Layouter#method.namespace
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR;
 
     /// Exits out of the existing namespace.
@@ -1029,6 +1040,10 @@ impl<F: Field> Gate<F> {
 
     pub(crate) fn constraint_name(&self, constraint_index: usize) -> &'static str {
         self.constraint_names[constraint_index]
+    }
+
+    pub(crate) fn constraint_names(&self) -> &[&'static str] {
+        &self.constraint_names
     }
 
     pub(crate) fn polynomials(&self) -> &[Expression<F>] {

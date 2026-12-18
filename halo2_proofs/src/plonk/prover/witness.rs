@@ -5,7 +5,12 @@ use super::super::{
     circuit::{Advice, Any, Assignment, Circuit, Column, Fixed, FloorPlanner, Instance, Selector},
     Error,
 };
-use crate::{circuit::Value, plonk::Assigned};
+use crate::{
+    circuit::{
+        Cell, CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value,
+    },
+    plonk::Assigned,
+};
 
 pub(in crate::plonk) fn synthesize_advice_columns<'a, F, ConcreteCircuit>(
     k: u32,
@@ -171,7 +176,7 @@ where
 impl<'a, F: Field, Storage: AdviceStorage<F>> Assignment<F> for WitnessCollection<'a, F, Storage> {
     fn enter_region<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about regions in this context.
@@ -184,7 +189,7 @@ impl<'a, F: Field, Storage: AdviceStorage<F>> Assignment<F> for WitnessCollectio
     fn enable_selector<A, AR>(&mut self, _: A, _: &Selector, _: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         // We only care about advice columns here
 
@@ -210,12 +215,14 @@ impl<'a, F: Field, Storage: AdviceStorage<F>> Assignment<F> for WitnessCollectio
         column: Column<Advice>,
         row: usize,
         to: V,
+        _: Cell,
+        _: Option<Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -242,7 +249,7 @@ impl<'a, F: Field, Storage: AdviceStorage<F>> Assignment<F> for WitnessCollectio
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         // We only care about advice columns here
 
@@ -266,7 +273,7 @@ impl<'a, F: Field, Storage: AdviceStorage<F>> Assignment<F> for WitnessCollectio
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about namespaces in this context.
@@ -305,11 +312,25 @@ mod tests {
         let column = Column::<Advice>::new(1, Advice);
         for value in [1, 2] {
             witness
-                .assign_advice(|| "", column, 1, || Value::known(Fp::from(value)))
+                .assign_advice(
+                    || "",
+                    column,
+                    1,
+                    || Value::known(Fp::from(value)),
+                    Cell::for_test(column, 1),
+                    None,
+                )
                 .unwrap();
         }
         assert!(matches!(
-            witness.assign_advice(|| "", column, 0, Value::<Fp>::unknown),
+            witness.assign_advice(
+                || "",
+                column,
+                0,
+                Value::<Fp>::unknown,
+                Cell::for_test(column, 0),
+                None
+            ),
             Err(Error::Synthesis)
         ));
         assert_eq!(
@@ -364,15 +385,36 @@ mod tests {
         };
         let column = Column::<Advice>::new(0, Advice);
         assert!(matches!(
-            columns.assign_advice(|| "", column, 2, || Value::known(Fp::ONE)),
+            columns.assign_advice(
+                || "",
+                column,
+                2,
+                || Value::known(Fp::ONE),
+                Cell::for_test(column, 2),
+                None
+            ),
             Err(Error::NotEnoughRowsAvailable { current_k: 2 })
         ));
         columns
-            .assign_advice(|| "", column, 0, || Value::known(Fp::ONE))
+            .assign_advice(
+                || "",
+                column,
+                0,
+                || Value::known(Fp::ONE),
+                Cell::for_test(column, 0),
+                None,
+            )
             .unwrap();
         assert_eq!(columns.advice[0][0].evaluate(), Fp::ONE);
         assert!(matches!(
-            columns.assign_advice(|| "", column, 0, Value::<Fp>::unknown),
+            columns.assign_advice(
+                || "",
+                column,
+                0,
+                Value::<Fp>::unknown,
+                Cell::for_test(column, 0),
+                None
+            ),
             Err(Error::Synthesis)
         ));
         assert!(matches!(
@@ -380,7 +422,9 @@ mod tests {
                 || "",
                 Column::<Advice>::new(1, Advice),
                 0,
-                || Value::known(Fp::ONE)
+                || Value::known(Fp::ONE),
+                Cell::for_test(Column::<Advice>::new(1, Advice), 0),
+                None,
             ),
             Err(Error::BoundsFailure)
         ));
@@ -405,7 +449,9 @@ mod tests {
                 || {
                     called = true;
                     Value::known(Fp::ONE)
-                }
+                },
+                Cell::for_test(column, 1),
+                None,
             ),
             Err(Error::NotEnoughRowsAvailable { current_k: 1 })
         ));
@@ -418,7 +464,9 @@ mod tests {
                 || {
                     called = true;
                     Value::known(Fp::ONE)
-                }
+                },
+                Cell::for_test(Column::<Advice>::new(1, Advice), 0),
+                None,
             ),
             Err(Error::BoundsFailure)
         ));

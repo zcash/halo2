@@ -9,7 +9,7 @@ use crate::{
     circuit::{
         layouter::{RegionColumn, RegionLayouter, RegionShape},
         table_layouter::assign_table,
-        Cell, Layouter, Region, RegionStart, Table, Value,
+        Cell, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionStart, Table, Value,
     },
     plonk::{Any, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance, TableColumn},
 };
@@ -78,7 +78,7 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SingleChipLayouter<'a
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         let region_index = self.regions.len();
 
@@ -152,7 +152,7 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SingleChipLayouter<'a
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         assign_table(self.cs, &mut self.table_columns, name, assignment)
     }
@@ -177,7 +177,7 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SingleChipLayouter<'a
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         self.cs.push_namespace(name_fn)

@@ -6,7 +6,9 @@ use pasta_curves::pallas::Base as Fp;
 
 use super::layout::CellAddress;
 use crate::{
-    circuit::Value,
+    circuit::{
+        Cell, CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value,
+    },
     plonk::{
         keygen::assembly::{Assembled, Assembly},
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
@@ -69,9 +71,10 @@ struct CircuitAssignment<V> {
 }
 
 impl<V: FnMut(usize, &str, CellAddress)> Assignment<Fp> for CircuitAssignment<V> {
-    fn enter_region<NR: Into<String>, N: FnOnce() -> NR>(&mut self, name: N) {
-        let name = name().into();
-        self.assembly.enter_region(|| name.as_str());
+    fn enter_region<NR: RegionAnnotation, N: FnOnce() -> NR>(&mut self, name: N) {
+        let annotation = name();
+        let name = annotation.as_str().to_owned();
+        self.assembly.enter_region(|| annotation);
         self.current = Some((self.next, name));
         self.next += 1;
     }
@@ -87,21 +90,24 @@ impl<V: FnMut(usize, &str, CellAddress)> Assignment<Fp> for CircuitAssignment<V>
         column: Column<Advice>,
         row: usize,
         to: T,
+        cell: Cell,
+        copied_from: Option<Cell>,
     ) -> Result<(), Error>
     where
         T: FnOnce() -> Value<VR>,
         VR: Into<Assigned<Fp>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
-        self.assembly.assign_advice(annotation, column, row, to)?;
+        self.assembly
+            .assign_advice(annotation, column, row, to, cell, copied_from)?;
         if let Some((index, name)) = &self.current {
             (self.visit)(*index, name, (column.index(), row));
         }
         Ok(())
     }
 
-    fn enable_selector<A: FnOnce() -> AR, AR: Into<String>>(
+    fn enable_selector<A: FnOnce() -> AR, AR: SelectorAnnotation>(
         &mut self,
         annotation: A,
         selector: &Selector,
@@ -125,14 +131,14 @@ impl<V: FnMut(usize, &str, CellAddress)> Assignment<Fp> for CircuitAssignment<V>
         T: FnOnce() -> Value<VR>,
         VR: Into<Assigned<Fp>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.assembly.assign_fixed(annotation, column, row, to)
     }
 
-    fn assign_table_cell(
+    fn assign_table_cell<'ann>(
         &mut self,
-        annotation: &dyn Fn() -> String,
+        annotation: &dyn Fn() -> Box<dyn CellAnnotation + 'ann>,
         cell: TableCell,
         to: &mut dyn FnMut() -> Value<Assigned<Fp>>,
     ) -> Result<(), Error> {
@@ -167,7 +173,7 @@ impl<V: FnMut(usize, &str, CellAddress)> Assignment<Fp> for CircuitAssignment<V>
         self.assembly.fill_from_row(column, from_row, to)
     }
 
-    fn push_namespace<NR: Into<String>, N: FnOnce() -> NR>(&mut self, name: N) {
+    fn push_namespace<NR: NamespaceAnnotation, N: FnOnce() -> NR>(&mut self, name: N) {
         self.assembly.push_namespace(name);
     }
 

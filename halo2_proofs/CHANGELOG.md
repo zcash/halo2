@@ -6,6 +6,149 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- A Lean library in `lean/` of this repository, whose module
+  `Halo2.Proofs.Prelude` holds the declarations that the transcriptions of
+  `halo2_proofs::dev::lean` are stated with, and whose module
+  `Halo2.Proofs.Reading` holds the tactic `each_field`, which reads a run of
+  fields of a transcription, and whose module `Halo2.Proofs.Assigning` holds
+  what a proof that a transcription is satisfiable builds a region with. See
+  `lean/README.md`.
+- `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
+  requires a local cell at a negative offset. This is a region error even if
+  both synthesis passes agree. Exhaustive matches must handle the new variant.
+- `MockProver::run` also synthesizes the circuit directly with and without its
+  witnesses to collect requested region shapes before placement. `verify`
+  reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
+  the region count, assignments, selector enables, or gate reads differ.
+  Reads are derived before selector compression, using signed offsets and
+  treating an ungated constraint as active on each region row. A product with
+  a known zero fixed coefficient does not require the other factor's cells.
+  The checker uses final fixed values (including zero-filled entries), not
+  advice values, and retains reads when their coefficient is unknown.
+  Names, witness values, and assignment order within a region are not compared.
+  Exhaustive matches on `VerifyFailure` must handle the new variant.
+- `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
+  each lookup table column used by a lookup but never assigned. An explicitly
+  loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
+  handle the new variant.
+- `circuit::Layouter::{declare_value, declare_instance}` declare which cells
+  and instance cells hold the protocol-level values a statement about the
+  circuit is about. A declaration constrains nothing and places nothing, and
+  both methods do nothing by default, so existing `Layouter` implementations
+  are unaffected. The name and the cells are given as closures that the
+  default implementations never call. `NamespacedLayouter` and `dev::TracingFloorPlanner` forward
+  them.
+- `circuit::Layouter::declare_intermediate` declares which cells hold an
+  intermediate value: one a circuit computes from its witnesses and public
+  inputs, such as the output of a hash. Like `declare_value` it constrains
+  nothing and does nothing by default. `dev::lean::Transcription` records
+  these, and `to_lean` renders them as an `Intermediate` structure.
+- `dev::lean::transcribe` runs a circuit's `configure` and synthesizes it
+  without invoking its floor planner, returning a `Transcription`: the
+  constraint system before selector compression, and the logical layout by
+  region index and offset, with the annotations supplied through the assignment
+  API and the values the circuit fixes. The layout is recorded by the same
+  synthesis pass that collects the logical region footprints `MockProver` uses.
+- `dev::lean::Transcription::to_lean` renders a transcription as a Lean module
+  that imports `dev::lean::PRELUDE_MODULE`, a module of the Lean library in
+  `lean/` of this repository. The rendering is a module of Lean's module system:
+  it begins with `module`, imports the prelude with `public import`, and declares
+  everything in one `@[expose] public section`, so a module that imports it can
+  name every declaration and unfold every definition. Each region has its own
+  cells, so no row exists
+  outside a region. Each gate is a `Prop`-valued structure over a
+  region's cells and an offset, named after the gate, with one field per
+  constraint, named after the constraint, stating that its polynomial is zero.
+  Each table is a list of its rows, and each lookup argument a `Prop` stating
+  that its inputs are in a row of its table. Selectors are not cells: a gate
+  guarded by one simple selector is rendered without it, and any other
+  constraint is given the selector values at the offset it applies at. A
+  constraint that is a Boolean or range check, `x * (1 - x) * ...`, is
+  stated as `IsBool x` or `InRange n x`, which unfold to the same polynomial.
+  Each assigned cell is a function named after its annotation. Everything
+  else the rendering states is a field of a structure, named after what it
+  states, so that a proof reads a fact by name:
+  - Regions that render identically share one shape, a `Prop`-valued structure
+    with a field per value or equality the region gives one of its cells, named
+    after the cell, and a field per gate or lookup argument applied at an
+    offset, named `«<gate> @ <offset>»`.
+  - Gates, constraints, tables, shapes, and the cells of a shape are named
+    after their annotations. The first of a name has it as written and each
+    later one gains a ` #k` suffix, counted from one among the items of that
+    name in the same scope, so that no name depends on an item of another name.
+  - Gates of one name that state the same, as those of a chip configured twice
+    on the same columns do, share one definition, whichever selector enables
+    each; those of one name that differ are numbered as variants. A region
+    applies a shared definition where it enables the selector of any of its
+    gates, so regions of the two configurations share their shapes.
+  - The regions form a tree under the namespaces the circuit entered them in.
+    Each namespace is two structures: `Cells`, with a field per region and per
+    namespace directly in it, named after its annotation, and `Constraints`, a
+    `Prop` over those cells alone with the same fields, each the shape of a
+    region or the `Constraints` of a namespace. Children of one node that share
+    a name gain a ` #k` suffix, counted among them. A namespace that holds
+    exactly one region or namespace has no structures: that child takes its
+    place and its name, so a chain of such namespaces is one field, named after
+    the outermost. A namespace whose annotation gives a `circuit::ComponentId`
+    is named after the component, as `Component.<component>.Cells`, and any
+    other after its own name, as
+    `Namespace.<name>.Cells`. Namespaces of one component, or else of one name,
+    that state the same share one definition, so the calls of a gadget that
+    identifies itself have one type of cells wherever they are; those that
+    differ are numbered as variants, the first with the bare name. The circuit
+    as a whole is the two structures of the root, `D.Cells` and `D`, the second
+    over its cells and the instance cells.
+  - One field is stated for each declared equality, fixed value, or constant
+    that joins two values not already joined, so that one declared more than
+    once, in either direction, or implied by those before it is stated once.
+    The field is for the later of the two cells in synthesis order and states
+    that it equals the earlier, or the constant or instance cell. It is in the
+    shape if the region declares it of its own cells, named after the cell, and
+    otherwise in the lowest namespace that holds both cells, named by the path
+    of the cell from there, as `«<region> / <cell>»`.
+
+  `dev::lean::RenderError` reports a circuit whose logical layout does not
+  determine what a constraint reads, one in which a gate reads an advice cell
+  that its region did not assign, and one whose annotations would give two
+  Lean declarations the same name, or make a field or a namespace hide a name
+  its structures refer to.
+- `dev::lean::RecordedNamespace::entry` numbers each entry of a namespace in
+  synthesis order, so that two namespaces of the same name are told apart and
+  the regions of a circuit form a tree.
+- `dev::lean::Transcription` records the values a circuit declares with
+  `Layouter::{declare_value, declare_instance}`, and `to_lean` renders them as
+  an interface to the circuit: a `Witness` structure with one field per
+  declared value and a `PublicInputs` structure with one field per declared
+  instance cell, each with a definition reading its fields from the circuit's
+  cells. A value of one cell is a field element, of up to four a tuple, and of
+  more a `Vector`.
+
+### Changed
+- When a gate reads blinded advice, `MockProver` reports `ConstraintPoisoned`
+  unless the poisoned term is masked independently of advice and instance
+  values. A witness or public input that happens to be zero no longer hides it.
+- `MockProver::verify` checks gate advice reads against assignments by the
+  region using the gate. An adjacent region's write or an implicit zero does
+  not count; a term disabled by a known zero fixed coefficient or selector
+  does not require its advice inputs to be assigned.
+- **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
+  destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
+  column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes
+  `copied_from: Option<Cell>`. Implementations and forwarding wrappers must pass
+  this metadata unchanged; ordinary, constant, and instance assignments use
+  `None`. The gadget-facing `Region` and `AssignedCell` APIs are unchanged, and
+  copy constraints must still be applied separately.
+- `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
+  once per advice or fixed cell written repeatedly within one region, including
+  lookup-table regions and writes of the same value. An explicit
+  `AssignedCell::copy_advice` onto its own cell within the owning region is
+  exempt only when the value is unchanged; the original write is retained.
+  This is a development check only; proof generation and verification are
+  unchanged.
+  It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
+  regions write the same physical cell, even if their values agree.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
 
 ### Added
 - Under `unstable-hinoki`, gadgets can require a matching configuration on
@@ -111,6 +254,13 @@ and this project adheres to Rust's notion of
     - `Params::new`
     - `{create_proof, verify_proof}`
     - `Guard::compute_g`
+
+### Fixed
+- `halo2_proofs::dev::MockProver::verify` no longer panics when a region enables
+  a selector without assigning any cells; it now returns
+  `VerifyFailure::CellNotAssigned` for the cells the gate requires. The rows on
+  which selectors are enabled are now included in the region's extent, matching
+  how the floor planners measure regions.
 
 ## [0.3.5] - 2026-08-02
 ### Added

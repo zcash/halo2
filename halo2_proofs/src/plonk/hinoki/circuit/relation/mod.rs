@@ -1951,7 +1951,7 @@ mod tests {
         for row in 0..1024 {
             assembly
                 .assign_table_cell(
-                    &|| "index".to_owned(),
+                    &|| Box::new("index"),
                     crate::plonk::TableCell { column: table, row },
                     &mut || Value::known(Fp::from(row as u64).into()),
                 )
@@ -2090,7 +2090,14 @@ mod tests {
         let mut assembly = Assembly::new(4, &cs).unwrap();
         for &row in rows {
             assembly
-                .assign_advice(|| "delegated", advice, row, Value::<Fp>::unknown)
+                .assign_advice(
+                    || "delegated",
+                    advice,
+                    row,
+                    Value::<Fp>::unknown,
+                    crate::circuit::Cell::for_test(advice, row),
+                    None,
+                )
                 .unwrap();
         }
         assembly.finish(cs)
@@ -2138,7 +2145,14 @@ mod tests {
         cs.require_exact_binary_bindings(column, 1, &[]);
         let mut assembly = Assembly::new(4, &cs).unwrap();
         assembly
-            .assign_advice(|| "delegated", column, 0, Value::<Fp>::unknown)
+            .assign_advice(
+                || "delegated",
+                column,
+                0,
+                Value::<Fp>::unknown,
+                crate::circuit::Cell::for_test(column, 0),
+                None,
+            )
             .unwrap();
         let data = assembly.finish(cs);
         let compile = |binary| Relation::compile_with_binary(&data, None, binary, false);
@@ -2159,7 +2173,14 @@ mod tests {
         let mut assembly = Assembly::new(4, &cs).unwrap();
         for row in 0..2 {
             assembly
-                .assign_advice(|| "delegated", column, row, Value::<Fp>::unknown)
+                .assign_advice(
+                    || "delegated",
+                    column,
+                    row,
+                    Value::<Fp>::unknown,
+                    crate::circuit::Cell::for_test(column, row),
+                    None,
+                )
                 .unwrap();
         }
         let data = assembly.finish(cs);
@@ -2207,7 +2228,14 @@ mod tests {
             // addresses, including blinded ones, and need no extra bindings.
             for row in [0, 2] {
                 assembly
-                    .assign_advice(|| "", advice, row, Value::<Fp>::unknown)
+                    .assign_advice(
+                        || "",
+                        advice,
+                        row,
+                        Value::<Fp>::unknown,
+                        crate::circuit::Cell::for_test(advice, row),
+                        None,
+                    )
                     .unwrap();
             }
             let data = assembly.finish(cs);

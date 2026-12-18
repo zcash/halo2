@@ -4,7 +4,10 @@ use ff::Field;
 use tracing::{debug, debug_span, span::EnteredSpan};
 
 use crate::{
-    circuit::{layouter::RegionLayouter, AssignedCell, Cell, Layouter, Region, Table, Value},
+    circuit::{
+        layouter::RegionLayouter, AssignedCell, Cell, CellAnnotation, Layouter,
+        NamespaceAnnotation, Region, RegionAnnotation, SelectorAnnotation, Table, Value,
+    },
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
         FloorPlanner, Instance, Selector, TableCell,
@@ -167,9 +170,9 @@ impl<F: Field, L: Layouter<F>> Layouter<F> for TracingLayouter<F, L> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
-        let _span = debug_span!("region", name = name().into()).entered();
+        let _span = debug_span!("region", name = name().as_str()).entered();
         self.layouter.assign_region(name, |region| {
             let mut region = TracingRegion(region);
             let region: &mut dyn RegionLayouter<F> = &mut region;
@@ -181,9 +184,9 @@ impl<F: Field, L: Layouter<F>> Layouter<F> for TracingLayouter<F, L> {
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
-        let _span = debug_span!("table", name = name().into()).entered();
+        let _span = debug_span!("table", name = name().as_str()).entered();
         self.layouter.assign_table(name, assignment)
     }
 
@@ -196,18 +199,55 @@ impl<F: Field, L: Layouter<F>> Layouter<F> for TracingLayouter<F, L> {
         self.layouter.constrain_instance(cell, column, row)
     }
 
+    fn declare_value<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        self.layouter.declare_value(annotation, cells)
+    }
+
+    fn declare_intermediate<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        self.layouter.declare_intermediate(annotation, cells)
+    }
+
+    fn declare_instance<A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Instance>,
+        row: usize,
+    ) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        self.layouter.declare_instance(annotation, column, row)
+    }
+
     fn get_root(&mut self) -> &mut Self::Root {
         self
     }
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
-        let name = name_fn().into();
-        self.namespace_spans.push(debug_span!("ns", name).entered());
-        self.layouter.push_namespace(|| name);
+        // The span is labelled by name; the annotation is forwarded intact so the
+        // wrapped layouter receives any component it carries.
+        let annotation = name_fn();
+        let span_name = annotation.as_str().to_string();
+        self.namespace_spans
+            .push(debug_span!("ns", name = span_name).entered());
+        self.layouter.push_namespace(|| annotation);
     }
 
     fn pop_namespace(&mut self, gadget_name: Option<String>) {
@@ -228,42 +268,52 @@ fn debug_value_and_return_cell<F: Field, V: fmt::Debug>(value: AssignedCell<V, F
 struct TracingRegion<'r, F: Field>(Region<'r, F>);
 
 impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
-    fn enable_selector<'v>(
+    fn enable_selector<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error> {
-        let _guard = debug_span!("enable_selector", name = annotation(), offset = offset).entered();
+        let _guard = debug_span!(
+            "enable_selector",
+            name = annotation().as_str(),
+            offset = offset
+        )
+        .entered();
         debug!(target: "layouter", "Entered");
         self.0.enable_selector(annotation, selector, offset)
     }
 
-    fn assign_advice<'v>(
+    fn assign_advice<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
+        copied_from: Option<Cell>,
     ) -> Result<Cell, Error> {
-        let _guard =
-            debug_span!("assign_advice", name = annotation(), column = ?column, offset = offset)
-                .entered();
+        let _guard = debug_span!(
+            "assign_advice",
+            name = annotation().as_str(),
+            column = ?column,
+            offset = offset
+        )
+        .entered();
         debug!(target: "layouter", "Entered");
         self.0
-            .assign_advice(annotation, column, offset, to)
+            .assign_advice_with_metadata(annotation, column, offset, to, copied_from)
             .map(debug_value_and_return_cell)
     }
 
-    fn assign_advice_from_constant<'v>(
+    fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         constant: Assigned<F>,
     ) -> Result<Cell, Error> {
         let _guard = debug_span!("assign_advice_from_constant",
-            name = annotation(),
+            name = annotation().as_str(),
             column = ?column,
             offset = offset,
             constant = ?constant,
@@ -275,16 +325,16 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
             .map(debug_value_and_return_cell)
     }
 
-    fn assign_advice_from_instance<'v>(
+    fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         instance: Column<Instance>,
         row: usize,
         advice: Column<Advice>,
         offset: usize,
     ) -> Result<(Cell, Value<F>), Error> {
         let _guard = debug_span!("assign_advice_from_instance",
-            name = annotation(),
+            name = annotation().as_str(),
             instance = ?instance,
             row = row,
             advice = ?advice,
@@ -310,16 +360,20 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         self.0.instance_value(instance, row)
     }
 
-    fn assign_fixed<'v>(
+    fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Fixed>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<Cell, Error> {
-        let _guard =
-            debug_span!("assign_fixed", name = annotation(), column = ?column, offset = offset)
-                .entered();
+        let _guard = debug_span!(
+            "assign_fixed",
+            name = annotation().as_str(),
+            column = ?column,
+            offset = offset
+        )
+        .entered();
         debug!(target: "layouter", "Entered");
         self.0
             .assign_fixed(annotation, column, offset, to)
@@ -357,7 +411,7 @@ impl<'cs, F: Field, CS: Assignment<F>> TracingAssignment<'cs, F, CS> {
 impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, F, CS> {
     fn enter_region<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         self.in_region = true;
@@ -377,13 +431,13 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
     ) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
-        let annotation = annotation().into();
+        let annotation = annotation();
         if self.in_region {
             debug!(target: "position", row = row);
         } else {
-            debug!(target: "enable_selector", name = annotation, row = row);
+            debug!(target: "enable_selector", name = annotation.as_str(), row = row);
         }
         self.cs.enable_selector(|| annotation, selector, row)
     }
@@ -400,20 +454,23 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         column: Column<Advice>,
         row: usize,
         to: V,
+        cell: Cell,
+        copied_from: Option<Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
-        let annotation = annotation().into();
+        let annotation = annotation();
         if self.in_region {
             debug!(target: "position", row = row);
         } else {
-            debug!(target: "assign_advice", name = annotation, column = ?column, row = row);
+            debug!(target: "assign_advice", name = annotation.as_str(), column = ?column, row = row);
         }
-        self.cs.assign_advice(|| annotation, column, row, to)
+        self.cs
+            .assign_advice(|| annotation, column, row, to, cell, copied_from)
     }
 
     fn assign_fixed<V, VR, A, AR>(
@@ -427,20 +484,20 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
-        let annotation = annotation().into();
+        let annotation = annotation();
         if self.in_region {
             debug!(target: "position", row = row);
         } else {
-            debug!(target: "assign_fixed", name = annotation, column = ?column, row = row);
+            debug!(target: "assign_fixed", name = annotation.as_str(), column = ?column, row = row);
         }
         self.cs.assign_fixed(|| annotation, column, row, to)
     }
 
-    fn assign_table_cell(
+    fn assign_table_cell<'ann>(
         &mut self,
-        annotation: &dyn Fn() -> String,
+        annotation: &dyn Fn() -> Box<dyn CellAnnotation + 'ann>,
         cell: TableCell,
         to: &mut dyn FnMut() -> Value<Assigned<F>>,
     ) -> Result<(), Error> {
@@ -485,7 +542,7 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         // We enter namespace spans in TracingLayouter.

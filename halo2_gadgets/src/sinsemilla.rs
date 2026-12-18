@@ -3,7 +3,7 @@
 //! [Sinsemilla]: https://zips.z.cash/protocol/protocol.pdf#concretesinsemillahash
 use crate::{
     ecc::{self, EccInstructions, FixedPoints},
-    utilities::{FieldValue, RangeConstrained, Var},
+    utilities::{FieldValue, Gadget, RangeConstrained, Var},
 };
 use group::ff::{Field, PrimeField};
 use halo2_proofs::{
@@ -509,6 +509,7 @@ where
         Error,
     > {
         assert_eq!(self.M.sinsemilla_chip, message.chip);
+        let mut layouter = layouter.namespace(|| Gadget::new("sinsemilla.commit"));
         let (blind, _) = self.R.mul(layouter.namespace(|| "[r] R"), r)?;
         let (p, zs) = self.M.hash_to_point(layouter.namespace(|| "M"), message)?;
         let commitment = p.add(layouter.namespace(|| "M + [r] R"), &blind)?;
@@ -552,7 +553,9 @@ pub(crate) mod tests {
             CircuitVersion, NonIdentityPoint, ScalarFixed,
         },
         sinsemilla::primitives::{self as sinsemilla, K},
-        test_circuits::test_utils::test_against_stored_circuit,
+        test_circuits::test_utils::{
+            test_against_stored_circuit, test_against_stored_transcription,
+        },
         utilities::lookup_range_check::{
             PallasLookupRangeCheck, PallasLookupRangeCheck4_5BConfig, PallasLookupRangeCheckConfig,
         },
@@ -847,6 +850,12 @@ pub(crate) mod tests {
     fn test_sinsemilla_chip_against_stored_circuit() {
         let circuit = MySinsemillaCircuit::<PallasLookupRangeCheckConfig>::new();
         test_against_stored_circuit(circuit, "sinsemilla_chip", 4576);
+    }
+
+    #[test]
+    fn test_sinsemilla_chip_against_stored_transcription() {
+        let circuit = MySinsemillaCircuit::<PallasLookupRangeCheckConfig>::new();
+        test_against_stored_transcription(&circuit, "SinsemillaChip");
     }
 
     #[cfg(feature = "test-dev-graph")]

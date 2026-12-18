@@ -14,7 +14,7 @@ use ff::Field;
 
 use super::{
     layouter::{RegionColumn, RegionLayouter, RegionShape},
-    Cell, Region, RegionStart, Value,
+    Cell, CellAnnotation, Region, RegionAnnotation, RegionStart, SelectorAnnotation, Value,
 };
 use crate::plonk::{Advice, Any, Assigned, Assignment, Column, Error, Fixed, Instance, Selector};
 
@@ -51,7 +51,7 @@ impl<F: Field, CS: Assignment<F>> RegionAssignment<'_, F, CS> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         self.cs.enter_region(name);
         let region: &mut dyn RegionLayouter<F> = self;
@@ -71,9 +71,9 @@ impl<F: Field, CS: Assignment<F>> RegionAssignment<'_, F, CS> {
 }
 
 impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAssignment<'_, F, CS> {
-    fn enable_selector<'v>(
+    fn enable_selector<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error> {
@@ -81,44 +81,53 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAssignment<'_, F, 
             .enable_selector(annotation, selector, self.row((*selector).into(), offset)?)
     }
 
-    fn assign_advice<'v>(
+    fn assign_advice<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
+        copied_from: Option<Cell>,
     ) -> Result<Cell, Error> {
+        let cell = Cell {
+            region_index: self.shape.region_index,
+            row_offset: offset,
+            column: column.into(),
+        };
         self.cs.assign_advice(
             annotation,
             column,
             self.row(Column::<Any>::from(column).into(), offset)?,
             to,
+            cell,
+            copied_from,
         )?;
 
-        Ok(Cell {
-            region_index: self.shape.region_index,
-            row_offset: offset,
-            column: column.into(),
-        })
+        Ok(cell)
     }
 
-    fn assign_advice_from_constant<'v>(
+    fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         constant: Assigned<F>,
     ) -> Result<Cell, Error> {
-        let advice =
-            self.assign_advice(annotation, column, offset, &mut || Value::known(constant))?;
+        let advice = self.assign_advice(
+            annotation,
+            column,
+            offset,
+            &mut || Value::known(constant),
+            None,
+        )?;
         self.constrain_constant(advice, constant)?;
 
         Ok(advice)
     }
 
-    fn assign_advice_from_instance<'v>(
+    fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         instance: Column<Instance>,
         row: usize,
         advice: Column<Advice>,
@@ -126,7 +135,8 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAssignment<'_, F, 
     ) -> Result<(Cell, Value<F>), Error> {
         let value = self.cs.query_instance(instance, row)?;
 
-        let cell = self.assign_advice(annotation, advice, offset, &mut || value.to_field())?;
+        let cell =
+            self.assign_advice(annotation, advice, offset, &mut || value.to_field(), None)?;
 
         self.cs.copy(
             cell.column,
@@ -146,9 +156,9 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAssignment<'_, F, 
         self.cs.query_instance(instance, row)
     }
 
-    fn assign_fixed<'v>(
+    fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Fixed>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),

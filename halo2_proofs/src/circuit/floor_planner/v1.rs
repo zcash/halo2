@@ -6,7 +6,7 @@ use crate::{
     circuit::{
         layouter::{RegionColumn, RegionLayouter, RegionShape},
         table_layouter::assign_table,
-        Cell, Layouter, Region, RegionStart, Table, Value,
+        Cell, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionStart, Table, Value,
     },
     plonk::{
         Any, Assigned, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance,
@@ -172,7 +172,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for V1Pass<'p, 'a, F,
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         match &mut self.0 {
             Pass::Measurement(pass) => pass.assign_region(assignment),
@@ -184,7 +184,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for V1Pass<'p, 'a, F,
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         match &mut self.0 {
             Pass::Measurement(_) => Ok(()),
@@ -210,7 +210,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for V1Pass<'p, 'a, F,
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         if let Pass::Assignment(pass) = &mut self.0 {
@@ -267,7 +267,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> AssignmentPass<'p, 'a, F, CS> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         super::RegionAssignment {
             cs: self.plan.cs,
@@ -282,7 +282,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> AssignmentPass<'p, 'a, F, CS> {
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         assign_table(self.plan.cs, &mut self.plan.table_columns, name, assignment)
     }

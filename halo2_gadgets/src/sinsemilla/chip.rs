@@ -9,7 +9,10 @@ use crate::{
         chip::{DoubleAndAdd, NonIdentityEccPoint},
         FixedPoints,
     },
-    utilities::lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
+    utilities::{
+        lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
+        Gadget,
+    },
 };
 use std::marker::PhantomData;
 
@@ -346,6 +349,7 @@ where
         Q: pallas::Affine,
         message: Self::Message,
     ) -> Result<(Self::NonIdentityPoint, Vec<Self::RunningSum>), Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("sinsemilla.hash_to_point"));
         layouter.assign_region(
             || "hash_to_point",
             |mut region| self.hash_message(&mut region, Q, &message),
@@ -364,6 +368,8 @@ where
             return Err(Error::IllegalHashFromPrivatePoint);
         }
 
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("sinsemilla.hash_to_point_with_private_init"));
         layouter.assign_region(
             || "hash_to_point",
             |mut region| self.hash_message_with_private_init(&mut region, Q, &message),

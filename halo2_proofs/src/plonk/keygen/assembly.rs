@@ -11,7 +11,9 @@ use super::super::{
     },
     permutation, Assigned, Error,
 };
-use crate::circuit::Value;
+use crate::circuit::{
+    Cell, CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value,
+};
 
 /// Assembly to be used in circuit synthesis.
 #[derive(Debug)]
@@ -172,7 +174,7 @@ impl<F: VartimeField> Assembly<F> {
 impl<F: Field> Assignment<F> for Assembly<F> {
     fn enter_region<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about regions in this context.
@@ -185,7 +187,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -214,12 +216,14 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         column: Column<Advice>,
         row: usize,
         _: V,
+        _: Cell,
+        _: Option<Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -246,7 +250,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         if TableColumn::is_table(column, &self.table_columns) {
             return Err(Error::InvalidQuery);
@@ -254,9 +258,9 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         self.write_fixed(column, row, || to().into_field())
     }
 
-    fn assign_table_cell(
+    fn assign_table_cell<'ann>(
         &mut self,
-        _: &dyn Fn() -> String,
+        _: &dyn Fn() -> Box<dyn CellAnnotation + 'ann>,
         cell: TableCell,
         to: &mut dyn FnMut() -> Value<Assigned<F>>,
     ) -> Result<(), Error> {
@@ -302,7 +306,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about namespaces in this context.
@@ -375,9 +379,11 @@ mod tests {
             Err(Error::InvalidQuery)
         ));
         let mut write = |t| {
-            assembly.assign_table_cell(&String::new, TableCell { column: t, row: 0 }, &mut || {
-                Value::known(Fp::ONE.into())
-            })
+            assembly.assign_table_cell(
+                &|| Box::new(""),
+                TableCell { column: t, row: 0 },
+                &mut || Value::known(Fp::ONE.into()),
+            )
         };
         assert!(matches!(write(stale_table), Err(Error::InvalidQuery)));
         write(live).unwrap();

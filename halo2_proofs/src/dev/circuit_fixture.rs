@@ -6,7 +6,8 @@ use ff::{Field, PrimeField};
 use pasta_curves::arithmetic::VartimeField;
 
 use crate::{
-    circuit::Value,
+    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
+    dev::util::field_decimal,
     plonk::{
         Advice, Any, Assigned, Assignment, Column, ConstraintSystem, Error, Fixed, Instance,
         Selector, SelectorAssignmentData,
@@ -70,11 +71,11 @@ impl<F: Field> CircuitFixtureRecorder<F> {
 impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
     fn enter_region<NR, N>(&mut self, name: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         self.in_region = true;
-        self.regions.push((name().into(), None));
+        self.regions.push((name().as_str().to_owned(), None));
     }
 
     fn exit_region(&mut self) {
@@ -84,7 +85,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         self.touch(row);
         self.selectors.push((selector.0, row));
@@ -101,12 +102,14 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
         _: Column<Advice>,
         row: usize,
         _: V,
+        _: crate::circuit::Cell,
+        _: Option<crate::circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.touch(row);
         Ok(())
@@ -123,7 +126,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.touch(row);
         let mut assigned = F::ZERO;
@@ -161,7 +164,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
     }
@@ -524,28 +527,6 @@ fn lean_list(items: &[String]) -> String {
     } else {
         format!("[{}]", items.join(",\n      "))
     }
-}
-
-fn field_decimal<F: PrimeField>(value: &F) -> String {
-    const RADIX: u64 = 1_000_000_000;
-    let repr = value.to_repr();
-    let mut limbs = vec![0u32];
-    for &byte in repr.as_ref().iter().rev() {
-        let mut carry = byte as u64;
-        for limb in &mut limbs {
-            let next = (*limb as u64) * 256 + carry;
-            *limb = (next % RADIX) as u32;
-            carry = next / RADIX;
-        }
-        if carry != 0 {
-            limbs.push(carry as u32);
-        }
-    }
-    let mut output = format!("{}", limbs.pop().unwrap());
-    for limb in limbs.iter().rev() {
-        output.push_str(&format!("{limb:09}"));
-    }
-    output
 }
 
 fn json_string(value: &str) -> String {

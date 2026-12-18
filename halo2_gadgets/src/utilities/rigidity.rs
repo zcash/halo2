@@ -11,7 +11,7 @@
 //! assignments of a synthesis. Without the feature, every assignment is plain.
 
 use halo2_proofs::{
-    circuit::{AssignedCell, Region, Value},
+    circuit::{AssignedCell, CellAnnotation, Region, Value},
     plonk::{Advice, Column, Error},
 };
 use pasta_curves::pallas;
@@ -60,7 +60,7 @@ pub trait Witness {
     where
         V: FnMut() -> Value<pallas::Base>,
         A: Fn() -> AR,
-        AR: Into<String>;
+        AR: CellAnnotation;
 }
 
 impl Witness for Region<'_, pallas::Base> {
@@ -74,7 +74,7 @@ impl Witness for Region<'_, pallas::Base> {
     where
         V: FnMut() -> Value<pallas::Base>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         #[cfg(feature = "test-dependencies")]
         return lies::witness(self, annotation, column, offset, to);
@@ -90,7 +90,7 @@ mod lies {
     use ff::{Field, PrimeField};
     use group::{Curve, Group};
     use halo2_proofs::{
-        circuit::{Region, Value},
+        circuit::{CellAnnotation, Region, Value},
         plonk::{Advice, Column, Error},
     };
     use pasta_curves::pallas;
@@ -229,12 +229,12 @@ mod lies {
     where
         V: FnMut() -> Value<pallas::Base>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         region.assign_advice(&annotation, column, offset, || {
             // A layouter asks for the value once, when it assigns the cell.
             to().map(|honest| {
-                if !replaces(|| annotation().into()) {
+                if !replaces(|| annotation().as_str().to_owned()) {
                     return honest;
                 }
                 let told = replacement(honest);

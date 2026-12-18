@@ -9,7 +9,7 @@ use ff::Field;
 
 use crate::plonk::{Assigned, Assignment, Error, TableCell, TableColumn, TableError};
 
-use super::{Table, Value};
+use super::{CellAnnotation, RegionAnnotation, Table, Value};
 
 /// Helper trait for implementing a custom [`Layouter`].
 ///
@@ -20,9 +20,9 @@ pub trait TableLayouter<F: Field>: std::fmt::Debug {
     /// Assigns a fixed value to a table cell.
     ///
     /// Returns an error if the table cell has already been assigned to.
-    fn assign_cell<'v>(
+    fn assign_cell<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: TableColumn,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -63,7 +63,7 @@ pub(super) fn assign_table<F: Field, CS: Assignment<F>, N, NR, A>(
 ) -> Result<(), Error>
 where
     N: Fn() -> NR,
-    NR: Into<String>,
+    NR: RegionAnnotation,
     A: FnMut(Table<'_, F>) -> Result<(), Error>,
 {
     cs.enter_region(name);
@@ -92,9 +92,9 @@ where
 impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> TableLayouter<F>
     for SimpleTableLayouter<'r, 'a, F, CS>
 {
-    fn assign_cell<'v>(
+    fn assign_cell<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: TableColumn,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
