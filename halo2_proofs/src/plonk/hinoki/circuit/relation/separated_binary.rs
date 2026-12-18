@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Atom, Compiler, Fp, PrimeField, Slot, Value};
+use super::{word_from_bits, Atom, Compiler, Fp, Packed, PrimeField, Slot, Value, WordShape};
 
 const ARITHMETIC: usize = 0;
 const BOUND_CELL: usize = 1;
@@ -26,6 +26,63 @@ const ADDRESS_BLOCK: usize = u64::BITS as usize;
 struct AddressBlock {
     word_additions: u64,
     starts: [u32; 2],
+}
+
+impl AddressBlock {
+    fn runs(&self, mut remaining: usize) -> impl Iterator<Item = (usize, usize)> {
+        let mut mask = self.word_additions;
+        std::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let lane = (mask & 1) as usize;
+            let consecutive = if lane == 0 {
+                mask.trailing_zeros()
+            } else {
+                mask.trailing_ones()
+            };
+            let len = (consecutive as usize).min(remaining);
+            remaining -= len;
+            mask = mask.checked_shr(len as u32).unwrap_or(0);
+            Some((lane, len))
+        })
+    }
+
+    fn pack(&self, bits: &[bool], packed: &mut Packed) -> Result<(), &'static str> {
+        let width = bits.len();
+        let mut word = word_from_bits(bits);
+        let full = u64::MAX >> (ADDRESS_BLOCK - width);
+        if self.word_additions == 0 || self.word_additions == full {
+            let lane = usize::from(self.word_additions != 0);
+            return packed.write(
+                WordShape {
+                    bit: self.starts[lane] as usize,
+                    width: width as u8,
+                },
+                word,
+            );
+        }
+
+        let mut lanes = [0; 2];
+        let mut widths = [0; 2];
+        for (lane, len) in self.runs(width) {
+            let run = word & (u64::MAX >> (ADDRESS_BLOCK - len));
+            lanes[lane] |= run << widths[lane];
+            widths[lane] += len;
+            // In a mixed block each run is shorter than a full word.
+            word >>= len;
+        }
+        for (lane, value) in lanes.into_iter().enumerate() {
+            packed.write(
+                WordShape {
+                    bit: self.starts[lane] as usize,
+                    width: widths[lane] as u8,
+                },
+                value,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Binary slots are placed, in order, into either the word-addition region
@@ -61,6 +118,18 @@ impl BinaryAddresses {
         }
     }
 
+    fn runs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.blocks.iter().enumerate().flat_map(|(i, block)| {
+            let len = (self.len - i * ADDRESS_BLOCK).min(ADDRESS_BLOCK);
+            let mut next = block.starts;
+            block.runs(len).map(move |(lane, len)| {
+                let start = next[lane];
+                next[lane] += len as u32;
+                (start as usize, len)
+            })
+        })
+    }
+
     fn address(&self, slot: usize) -> u32 {
         assert!(slot < self.len);
         let block = &self.blocks[slot / ADDRESS_BLOCK];
@@ -85,6 +154,25 @@ pub(in crate::plonk::hinoki) struct SeparatedBinary {
 impl SeparatedBinary {
     pub fn address(&self, binary_slot: usize) -> usize {
         self.addresses.address(binary_slot) as usize
+    }
+
+    /// Contiguous packed address ranges in binary slot order.
+    pub(in crate::plonk::hinoki) fn address_runs(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.addresses.runs()
+    }
+
+    pub(super) fn pack_witness(
+        &self,
+        bits: &[bool],
+        packed: &mut Packed,
+    ) -> Result<(), &'static str> {
+        assert_eq!(bits.len(), self.addresses.len);
+        for (block, bits) in self.addresses.blocks.iter().zip(bits.chunks(ADDRESS_BLOCK)) {
+            block.pack(bits, packed)?;
+        }
+        Ok(())
     }
 
     pub fn absorb(&self, hasher: &mut blake3::Hasher) {
@@ -254,6 +342,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packs_every_byte_in_little_endian_order() {
+        for value in 0..=u8::MAX {
+            let bits: [bool; 8] = std::array::from_fn(|i| value & (1 << i) != 0);
+            assert_eq!(word_from_bits(&bits), u64::from(value));
+        }
+    }
+
+    #[test]
     fn binary_addresses_preserve_dense_placement() {
         let mut regions = vec![BINARY_ONLY as u8; ADDRESS_BLOCK];
         regions.extend([WORD_ADDITION as u8; ADDRESS_BLOCK]);
@@ -265,8 +361,16 @@ mod tests {
             }
         }));
         let map = BinaryAddresses::from_regions(&regions, 123, 1024);
+        let addresses = map.runs().flat_map(|(start, len)| start..start + len);
+        assert!(addresses.eq((0..regions.len()).map(|slot| map.address(slot) as usize)));
+        let bits: Vec<_> = (0..regions.len()).map(|i| i % 5 < 2).collect();
+        let mut packed = Packed::new(2048);
+        for (block, bits) in map.blocks.iter().zip(bits.chunks(ADDRESS_BLOCK)) {
+            block.pack(bits, &mut packed).unwrap();
+        }
         let mut next = [1024, 123];
         for (slot, &region) in regions.iter().enumerate() {
+            assert_eq!(packed.bit(map.address(slot) as usize), bits[slot]);
             let lane = usize::from(usize::from(region) == WORD_ADDITION);
             assert_eq!(map.address(slot), next[lane]);
             next[lane] += 1;

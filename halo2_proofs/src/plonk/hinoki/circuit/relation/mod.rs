@@ -30,6 +30,23 @@ type Var = u32;
 const WORD_BITS: usize = u64::BITS as usize;
 const XOR_TABLE_BITS: usize = 4;
 
+fn word_from_bits(bits: &[bool]) -> u64 {
+    debug_assert!(bits.len() <= WORD_BITS);
+    let (bytes, tail) = bits.as_chunks::<8>();
+    let mut word = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let lanes = u64::from_le_bytes(byte.map(u8::from));
+        // Multiplying moves the low bit of each byte into the top byte,
+        // in little-endian bit order.
+        let contiguous = lanes.wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        word |= contiguous << (i * 8);
+    }
+    for (i, &bit) in tail.iter().enumerate() {
+        word |= u64::from(bit) << (bytes.len() * 8 + i);
+    }
+    word
+}
+
 #[derive(Clone, Copy)]
 pub struct WordShape {
     pub bit: usize,
@@ -651,16 +668,18 @@ impl Relation {
         let binary_bits = self
             .binary
             .evaluate_recording_products(inputs, |pair| binary_operands.push(pair))?;
-        // The compiler checked the binary placement. The witness is
-        // still zero, so each evaluated bit can be packed directly.
-        for (index, set) in binary_bits.into_iter().enumerate() {
-            let bit = self
-                .separated_binary
-                .as_ref()
-                .map_or(self.binary_start + index, |placement| {
-                    placement.address(index)
-                });
-            packed.words[bit / u64::BITS as usize] |= u64::from(set) << (bit % u64::BITS as usize);
+        if let Some(placement) = &self.separated_binary {
+            placement.pack_witness(&binary_bits, &mut packed)?;
+        } else {
+            for (i, word) in binary_bits.chunks(WORD_BITS).enumerate() {
+                packed.write(
+                    WordShape {
+                        bit: self.binary_start + i * WORD_BITS,
+                        width: word.len() as u8,
+                    },
+                    word_from_bits(word),
+                )?;
+            }
         }
         let mut values = vec![Fp::ZERO; self.slots.len()];
         let cell_value = |cell: Cell| {

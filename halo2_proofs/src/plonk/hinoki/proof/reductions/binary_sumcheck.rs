@@ -274,23 +274,23 @@ impl ProductTables {
     }
 }
 
-struct Projection<'a> {
+struct Projection {
     rows: Vec<Vec<Gf>>,
     row_log: usize,
     first_bit: usize,
-    binary_start: usize,
-    placement: Option<&'a SeparatedBinary>,
 }
 
-impl Projection<'_> {
-    fn add(&mut self, slot: u32, coefficient: Gf) {
-        let slot = slot as usize;
-        let bit = self
-            .placement
-            .map_or(self.binary_start + slot, |placement| {
-                placement.address(slot)
-            });
-        self.add_bit(bit, coefficient);
+impl Projection {
+    fn copy_run(&mut self, bit: usize, mut coefficients: &[Gf]) {
+        let mut i = bit - self.first_bit;
+        let rows = 1 << self.row_log;
+        while !coefficients.is_empty() {
+            let row = i & (rows - 1);
+            let len = coefficients.len().min(rows - row);
+            self.rows[i >> self.row_log][row..row + len].copy_from_slice(&coefficients[..len]);
+            i += len;
+            coefficients = &coefficients[len..];
+        }
     }
 
     fn add_bit(&mut self, bit: usize, coefficient: Gf) {
@@ -308,12 +308,10 @@ fn accumulate(
     affine: &Affine,
     weight: Gf,
 ) -> Gf {
-    for wire in relation.wires(affine) {
-        match wire {
-            Wire::Witness(slot) => coefficients[slot as usize] += weight,
-            Wire::Derived(index) => derived[index as usize] += weight,
-        }
-    }
+    relation.fold_wires(affine, (), |(), wire| match wire {
+        Wire::Witness(slot) => coefficients[slot as usize] += weight,
+        Wire::Derived(index) => derived[index as usize] += weight,
+    });
     if affine.constant() {
         weight
     } else {
@@ -397,12 +395,19 @@ fn project(
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
         row_log: shape.log_rows(),
         first_bit: columns.start * rows,
-        binary_start: start,
-        placement,
     };
-    for (slot, weight) in binary_coefficients.into_iter().enumerate() {
-        coefficients.add(slot as u32, weight);
+    if let Some(placement) = placement {
+        let mut weights = binary_coefficients.as_slice();
+        for (bit, len) in placement.address_runs() {
+            let (run, remaining) = weights.split_at(len);
+            coefficients.copy_run(bit, run);
+            weights = remaining;
+        }
+        debug_assert!(weights.is_empty());
+    } else {
+        coefficients.copy_run(start, &binary_coefficients);
     }
+    drop(binary_coefficients);
     if let Some((placement, transcript)) = separated {
         // Draw independent coefficients after the witness commitment. The
         // bitwise equalities have a public zero target, so no additional

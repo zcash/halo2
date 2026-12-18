@@ -17,6 +17,15 @@ pub(crate) enum Wire {
     Derived(u32),
 }
 
+impl Wire {
+    fn absolute(self, [witness, derived]: [u32; 2]) -> Self {
+        match self {
+            Self::Witness(index) => Self::Witness(witness + index),
+            Self::Derived(index) => Self::Derived(derived + index),
+        }
+    }
+}
+
 /// A relative wire offset with its kind in the high bit.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
@@ -36,14 +45,16 @@ impl PackedWireOffset {
         (offset < Self::DERIVED && encoded != Self::WIDE.0).then_some(Self(encoded))
     }
 
-    fn unpack(self) -> Option<Wire> {
-        if self.0 == Self::WIDE.0 {
-            None
-        } else if self.0 & Self::DERIVED != 0 {
-            Some(Wire::Derived(self.0 & !Self::DERIVED))
+    fn unpack_inline(self) -> Wire {
+        if self.0 & Self::DERIVED != 0 {
+            Wire::Derived(self.0 & !Self::DERIVED)
         } else {
-            Some(Wire::Witness(self.0))
+            Wire::Witness(self.0)
         }
+    }
+
+    fn unpack(self) -> Option<Wire> {
+        (self.0 != Self::WIDE.0).then(|| self.unpack_inline())
     }
 }
 
@@ -194,25 +205,37 @@ impl BinaryCircuit {
     }
 
     pub(crate) fn wires(&self, affine: &Affine) -> impl ExactSizeIterator<Item = Wire> + '_ {
-        let [witness, derived] = affine.bases;
+        let bases = affine.bases;
         self.offsets(affine.span.range(&self.wide_spans))
-            .map(move |wire| match wire {
-                Wire::Witness(index) => Wire::Witness(witness + index),
-                Wire::Derived(index) => Wire::Derived(derived + index),
+            .map(move |wire| wire.absolute(bases))
+    }
+
+    #[inline]
+    pub(crate) fn fold_wires<B>(
+        &self,
+        affine: &Affine,
+        init: B,
+        mut f: impl FnMut(B, Wire) -> B,
+    ) -> B {
+        if self.wide_wire_offsets.is_empty() {
+            let range = affine.span.range(&self.wide_spans);
+            // With an empty wide-offset table, every entry is inline.
+            self.wire_offsets[range].iter().fold(init, |acc, offset| {
+                f(acc, offset.unpack_inline().absolute(affine.bases))
             })
+        } else {
+            self.wires(affine).fold(init, f)
+        }
     }
 
     fn evaluate_affine(&self, affine: &Affine, values: &[bool]) -> bool {
-        let [witness, derived] = affine.bases;
-        let derived_start = self.bits;
-        self.offsets(affine.span.range(&self.wide_spans))
-            .fold(affine.constant(), |sum, wire| {
-                let index = match wire {
-                    Wire::Witness(index) => (witness + index) as usize,
-                    Wire::Derived(index) => derived_start + (derived + index) as usize,
-                };
-                sum ^ values[index]
-            })
+        self.fold_wires(affine, affine.constant(), |sum, wire| {
+            let index = match wire {
+                Wire::Witness(index) => index as usize,
+                Wire::Derived(index) => self.bits + index as usize,
+            };
+            sum ^ values[index]
+        })
     }
 
     /// Start building a binary circuit.
@@ -282,28 +305,32 @@ impl BinaryCircuit {
         &self,
     ) -> impl ExactSizeIterator<Item = (&Gate, Option<&[Affine; 2]>)> {
         assert_eq!(self.products.len(), self.product_factors.len());
-        let mut products = self
-            .products
-            .iter()
-            .copied()
-            .zip(&self.product_factors)
-            .peekable();
+        let mut products = self.products.iter().copied().zip(&self.product_factors);
+        let mut next = products.next();
         self.gates.iter().enumerate().map(move |(i, gate)| {
-            let factors = products
-                .next_if(|&(gate, _)| gate as usize == i)
-                .map(|(_, factors)| factors);
+            let factors = match next {
+                Some((index, factors)) if index as usize == i => {
+                    next = products.next();
+                    Some(factors)
+                }
+                _ => None,
+            };
             (gate, factors)
         })
     }
 
     fn scheduled_gates(&self) -> impl Iterator<Item = (&Gate, Option<&[Affine; 2]>, usize)> {
-        let mut schedule = self.derivation_steps.iter().copied().peekable();
+        let mut schedule = self.derivation_steps.iter().copied();
+        let mut next = schedule.next();
         let mut through = 0;
         self.gates_with_products()
             .enumerate()
             .map(move |(i, (gate, factors))| {
-                if let Some((_, last)) = schedule.next_if(|(gate, _)| *gate as usize == i) {
-                    through = last as usize + 1;
+                if let Some((index, last)) = next {
+                    if index as usize == i {
+                        through = last as usize + 1;
+                        next = schedule.next();
+                    }
                 }
                 (gate, factors, through)
             })
