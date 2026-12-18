@@ -33,7 +33,9 @@ and this project adheres to Rust's notion of
 - `MockProver::verify` checks gate advice reads against assignments by the
   region using the gate. An adjacent region's write or an implicit zero does
   not count; a term disabled by a known zero fixed coefficient or selector
-  does not require its advice inputs to be assigned.
+  does not require its advice inputs to be assigned. A region that assigns
+  only a nonzero fixed coefficient of a gate uses the gate, and must assign
+  the advice cells that the gate reads there.
 - **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
   destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
   column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes

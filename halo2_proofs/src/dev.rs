@@ -1347,9 +1347,9 @@ mod tests {
                         Ok(())
                     },
                 )?;
-                // This column is assigned only after the target region, and in a
-                // different region. Its row zero and the target's leading holes are
-                // unassigned and therefore zero in the finalized fixed matrix.
+                // This region is laid out over the rows of the target, which is not a
+                // valid layout: it switches the gate on at a row whose advice cells it
+                // does not assign.
                 layouter.assign_region(
                     || "later fixed mask",
                     |mut region| {
@@ -1380,7 +1380,21 @@ mod tests {
             assert!(target.required.contains(&(advice, 1)));
             assert!(target.required.contains(&(advice, 2)));
         }
-        assert_eq!(prover.verify(), Ok(()));
+        // The region that assigns the coefficient uses the gate, so it must assign
+        // the advice cells that the gate reads there.
+        assert_eq!(
+            prover.verify(),
+            Err([4, 5]
+                .into_iter()
+                .map(|offset| VerifyFailure::CellNotAssigned {
+                    gate: (0, "fixed mask").into(),
+                    region: (2, "later fixed mask".to_owned()).into(),
+                    gate_offset: 5,
+                    column: advice,
+                    offset,
+                })
+                .collect())
+        );
     }
 
     #[test]

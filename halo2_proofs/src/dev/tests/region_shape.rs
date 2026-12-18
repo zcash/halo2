@@ -330,7 +330,9 @@ fn before_region_uses_the_final_fixed_coefficient() {
             mut layouter: impl Layouter<Fp>,
         ) -> Result<(), Error> {
             // Place the consumer at absolute row one, not row zero. The writer
-            // uses a disjoint column and assigns the coefficient after the consumer.
+            // uses a disjoint column, so it is laid out over the consumer's rows,
+            // which is not a valid layout: a nonzero coefficient there uses the
+            // gate in a region that does not assign the advice cell it reads.
             for name in ["preceding row", "consumer"] {
                 layouter.assign_region(
                     || name,
@@ -364,11 +366,20 @@ fn before_region_uses_the_final_fixed_coefficient() {
         .unwrap_err();
     assert_eq!(
         failures,
-        vec![VerifyFailure::CellBeforeRegion {
-            region: (1, "consumer".to_owned()).into(),
-            column: (Any::Advice, 0).into(),
-            offset: -1,
-        }]
+        vec![
+            VerifyFailure::CellBeforeRegion {
+                region: (1, "consumer".to_owned()).into(),
+                column: (Any::Advice, 0).into(),
+                offset: -1,
+            },
+            VerifyFailure::CellNotAssigned {
+                gate: (0, "guarded previous row").into(),
+                region: (2, "fixed coefficients".to_owned()).into(),
+                gate_offset: 1,
+                column: Column::new(0, Any::Advice),
+                offset: 0,
+            },
+        ]
     );
 }
 

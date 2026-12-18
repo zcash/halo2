@@ -85,17 +85,6 @@ pub(super) fn required_cells_with_provenance<F: Field>(
     if height == 0 || cs.gates.is_empty() {
         return (BTreeSet::new(), BTreeSet::new());
     }
-    // A coefficient-only region may supply another region's gates. It does not
-    // become an advice consumer merely by assigning the guard.
-    let empty_cells = BTreeSet::new();
-    let local_cells = if local_cells
-        .iter()
-        .any(|(column, _)| column.column_type() == &Any::Advice)
-    {
-        local_cells
-    } else {
-        &empty_cells
-    };
 
     // The input is ordered by selector index, so each row's selector list is sorted.
     let mut selectors_by_row = BTreeMap::<usize, Vec<usize>>::new();
