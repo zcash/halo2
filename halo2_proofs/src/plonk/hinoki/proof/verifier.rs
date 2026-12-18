@@ -33,6 +33,7 @@ impl HinokiKey {
             &proof.bits,
             &mut transcript,
         )?;
+        drop(batch);
         let mut context = [0; 32];
         transcript.fill_sampling_bytes(&mut context);
         let (rows, columns) = opening_weights(self, &terminal);

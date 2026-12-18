@@ -17,6 +17,7 @@ use self::{
 use super::{
     binary_field::{dot, equality_table, F128 as F},
     circuit::relation::Packed,
+    proof::reductions::binary_sumcheck::BinaryWeights,
     transcript::Blake3Transcript,
 };
 
@@ -75,13 +76,14 @@ impl Shape {
 pub(super) struct Root(pub(super) Hash);
 
 type Weights = (Vec<F>, Vec<F>);
-pub(super) struct SumClaimGf {
+pub(super) struct SumClaimGf<'a> {
     terms: Vec<Weights>,
+    binary: Option<BinaryWeights<'a>>,
     target: F,
     pub(super) mask_weights: Vec<F>,
 }
 
-impl SumClaimGf {
+impl<'a> SumClaimGf<'a> {
     pub(super) fn new(shape: Shape, terms: Vec<Weights>, target: F) -> Option<Self> {
         (!terms.is_empty()
             && terms
@@ -89,14 +91,25 @@ impl SumClaimGf {
                 .all(|(rows, cols)| rows.len() == shape.rows() && cols.len() == shape.columns()))
         .then_some(Self {
             terms,
+            binary: None,
             target,
             mask_weights: Vec::new(),
         })
     }
 
+    pub(super) fn deferred(binary: BinaryWeights<'a>, target: F) -> Self {
+        Self {
+            terms: Vec::new(),
+            binary: Some(binary),
+            target,
+            mask_weights: Vec::new(),
+        }
+    }
+
     /// Whether these witness bits satisfy the claim. Mask terms are not included.
     #[cfg(test)]
     pub(super) fn holds(&self, witness: &Packed) -> bool {
+        assert!(self.binary.is_none());
         let mut sum = F::ZERO;
         for (rows, columns) in &self.terms {
             for (column, &weight) in columns.iter().enumerate() {
@@ -248,7 +261,7 @@ impl Opening<'_> {
         &self,
         exchange: &mut Exchange<'_>,
         masks: Option<&[F]>,
-    ) -> Option<Option<SumClaimGf>> {
+    ) -> Option<Option<SumClaimGf<'_>>> {
         let Some(circuit) = &self.binary_circuit else {
             return Some(None);
         };
@@ -362,11 +375,11 @@ impl Opening<'_> {
 
 /// Each term is a factored row-by-column coefficient table. All weights are
 /// derived from earlier challenges, public inputs and already bound messages.
-fn batch(
+fn batch<'a>(
     exchange: &mut Exchange<'_>,
-    mut arithmetic: SumClaimGf,
-    binary: Option<SumClaimGf>,
-) -> SumClaimGf {
+    mut arithmetic: SumClaimGf<'a>,
+    binary: Option<SumClaimGf<'a>>,
+) -> SumClaimGf<'a> {
     if let Some(mut binary) = binary {
         exchange
             .transcript
@@ -385,6 +398,10 @@ fn batch(
             columns.iter_mut().for_each(|col| *col *= beta);
         }
         arithmetic.terms.extend(binary.terms);
+        if let Some(mut weights) = binary.binary {
+            weights.scale(beta);
+            arithmetic.binary = Some(weights);
+        }
     }
     arithmetic
 }
