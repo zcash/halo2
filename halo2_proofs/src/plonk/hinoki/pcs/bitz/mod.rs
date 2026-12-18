@@ -466,7 +466,7 @@ pub(super) fn reduce(
     layout: Layout,
     claim: &Claim<'_>,
     prover: Option<Prover<'_>>,
-) -> Option<SumClaimGf> {
+) -> Option<SumClaimGf<'static>> {
     let timing = prover.is_some() && std::env::var_os("HALO2_BITZ_OPENING_TIMINGS").is_some();
     let start = Instant::now();
     let powers = &*POWERS;

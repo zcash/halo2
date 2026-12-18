@@ -155,9 +155,9 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
         number(&mut h, slot.width);
     }
     for equation in &relation.equations {
-        h.update(equation.constant.to_repr().as_ref());
+        h.update(relation.coefficient(equation.constant).to_repr().as_ref());
         number(&mut h, equation.linear.len());
-        for &(slot, coefficient) in &equation.linear {
+        for (slot, coefficient) in relation.terms(&equation.linear) {
             h.update(&slot.to_le_bytes())
                 .update(coefficient.to_repr().as_ref());
         }
@@ -172,12 +172,17 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
         }
         for form in term.factors.forms() {
             number(&mut h, form.len());
-            for &(slot, coefficient) in form {
+            for (slot, coefficient) in relation.terms(form) {
                 h.update(&slot.to_le_bytes())
                     .update(coefficient.to_repr().as_ref());
             }
         }
-        h.update(term.factors.coefficient.to_repr().as_ref());
+        h.update(
+            relation
+                .coefficient(term.factors.coefficient)
+                .to_repr()
+                .as_ref(),
+        );
     }
     for &(equation, cell) in &relation.public {
         number(&mut h, equation);

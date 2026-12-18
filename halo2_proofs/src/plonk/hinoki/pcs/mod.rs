@@ -17,6 +17,7 @@ use self::{
 use super::{
     binary_field::{dot, equality_table, F128 as F},
     circuit::relation::Packed,
+    proof::reductions::binary_sumcheck::BinaryWeights,
     transcript::Blake3Transcript,
 };
 
@@ -25,6 +26,7 @@ const ARITHMETIC_FOLDS: usize = 2;
 const FOLD_LOG: usize = 2;
 const FOLD_LANES: usize = 1 << FOLD_LOG;
 const PACKING_LOG: usize = 7;
+pub(super) const MAX_WITNESS_LOG: usize = 25;
 // This domain string is part of the transcript of existing fp64 proofs.
 const FP64_REDUCTION_DOMAIN: &str = "Halo2 BitZ Akita reduction v1";
 
@@ -38,10 +40,11 @@ impl Shape {
     pub(super) fn new(rows_log: usize, columns_log: usize) -> Option<Self> {
         // An integer fold sums at most 2^rows_log 64-bit row weights, so
         // this bound keeps it strictly inside the group order.
-        (rows_log >= PACKING_LOG && rows_log.checked_add(columns_log)? <= 25).then_some(Self {
-            rows_log,
-            columns_log,
-        })
+        (rows_log >= PACKING_LOG && rows_log.checked_add(columns_log)? <= MAX_WITNESS_LOG)
+            .then_some(Self {
+                rows_log,
+                columns_log,
+            })
     }
 
     pub(super) fn log_rows(self) -> usize {
@@ -73,13 +76,14 @@ impl Shape {
 pub(super) struct Root(pub(super) Hash);
 
 type Weights = (Vec<F>, Vec<F>);
-pub(super) struct SumClaimGf {
+pub(super) struct SumClaimGf<'a> {
     terms: Vec<Weights>,
+    binary: Option<BinaryWeights<'a>>,
     target: F,
     pub(super) mask_weights: Vec<F>,
 }
 
-impl SumClaimGf {
+impl<'a> SumClaimGf<'a> {
     pub(super) fn new(shape: Shape, terms: Vec<Weights>, target: F) -> Option<Self> {
         (!terms.is_empty()
             && terms
@@ -87,14 +91,25 @@ impl SumClaimGf {
                 .all(|(rows, cols)| rows.len() == shape.rows() && cols.len() == shape.columns()))
         .then_some(Self {
             terms,
+            binary: None,
             target,
             mask_weights: Vec::new(),
         })
     }
 
+    pub(super) fn deferred(binary: BinaryWeights<'a>, target: F) -> Self {
+        Self {
+            terms: Vec::new(),
+            binary: Some(binary),
+            target,
+            mask_weights: Vec::new(),
+        }
+    }
+
     /// Whether these witness bits satisfy the claim. Mask terms are not included.
     #[cfg(test)]
     pub(super) fn holds(&self, witness: &Packed) -> bool {
+        assert!(self.binary.is_none());
         let mut sum = F::ZERO;
         for (rows, columns) in &self.terms {
             for (column, &weight) in columns.iter().enumerate() {
@@ -246,7 +261,7 @@ impl Opening<'_> {
         &self,
         exchange: &mut Exchange<'_>,
         masks: Option<&[F]>,
-    ) -> Option<Option<SumClaimGf>> {
+    ) -> Option<Option<SumClaimGf<'_>>> {
         let Some(circuit) = &self.binary_circuit else {
             return Some(None);
         };
@@ -330,17 +345,22 @@ impl Opening<'_> {
         Some(PairedProof { reduction, opening })
     }
 
-    pub(super) fn verify(
+    pub(super) fn verify_reduction(
         &self,
         layout: bitz::Layout,
         claim: &bitz::Claim<'_>,
         proof: &PairedProof,
-    ) -> Option<()> {
+    ) -> Option<SumClaimGf<'static>> {
         let mut reduction = self.exchange(FP64_REDUCTION_DOMAIN, Wire::Verify(&proof.reduction));
         let arithmetic = bitz::reduce(&mut reduction, layout, claim, None)?;
-        if !reduction.remaining().is_empty() {
-            return None;
-        }
+        reduction.remaining().is_empty().then_some(arithmetic)
+    }
+
+    pub(super) fn verify_opening(
+        &self,
+        arithmetic: SumClaimGf<'static>,
+        proof: &PairedProof,
+    ) -> Option<()> {
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
         opening.transcript.absorb_slice(&proof.reduction);
         let binary = self.masked_binary_claim(&mut opening, None)?;
@@ -360,11 +380,11 @@ impl Opening<'_> {
 
 /// Each term is a factored row-by-column coefficient table. All weights are
 /// derived from earlier challenges, public inputs and already bound messages.
-fn batch(
+fn batch<'a>(
     exchange: &mut Exchange<'_>,
-    mut arithmetic: SumClaimGf,
-    binary: Option<SumClaimGf>,
-) -> SumClaimGf {
+    mut arithmetic: SumClaimGf<'a>,
+    binary: Option<SumClaimGf<'a>>,
+) -> SumClaimGf<'a> {
     if let Some(mut binary) = binary {
         exchange
             .transcript
@@ -383,6 +403,10 @@ fn batch(
             columns.iter_mut().for_each(|col| *col *= beta);
         }
         arithmetic.terms.extend(binary.terms);
+        if let Some(mut weights) = binary.binary {
+            weights.scale(beta);
+            arithmetic.binary = Some(weights);
+        }
     }
     arithmetic
 }
