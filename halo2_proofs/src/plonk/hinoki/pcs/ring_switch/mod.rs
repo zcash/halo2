@@ -8,7 +8,7 @@ use maybe_rayon::prelude::*;
 use crate::multicore::TheBestReduce;
 
 use super::{
-    super::binary_field::{equality_table, interpolate, ProductSum},
+    super::binary_field::{dot, equality_table, interpolate, ProductSum},
     BinaryMasks, BitLinearMap, Exchange, Packed, Shape, SumClaimGf, F, PACKING_LOG,
 };
 
@@ -25,7 +25,7 @@ pub(super) fn proof_len(rounds: usize, work_bytes: usize) -> usize {
 pub(super) fn reduce_masked(
     exchange: &mut Exchange<'_>,
     shape: Shape,
-    mut claim: SumClaimGf,
+    mut claim: SumClaimGf<'_>,
     layout: BinaryMasks,
     prover: Option<(&Packed, &[F])>,
 ) -> Option<(Vec<F>, F)> {
@@ -91,10 +91,13 @@ struct Terminal {
 fn bit_sumcheck(
     exchange: &mut Exchange<'_>,
     shape: Shape,
-    claim: SumClaimGf,
+    claim: SumClaimGf<'_>,
     witness: Option<&Packed>,
     masks: Option<&[F]>,
 ) -> Option<Terminal> {
+    if witness.is_none() {
+        return verify_bit_sumcheck(exchange, shape, claim);
+    }
     let SumClaimGf {
         terms, mut target, ..
     } = claim;
@@ -158,6 +161,37 @@ fn bit_sumcheck(
         point,
         target,
         weight: weights[0],
+    })
+}
+
+fn verify_bit_sumcheck(
+    exchange: &mut Exchange<'_>,
+    shape: Shape,
+    claim: SumClaimGf<'_>,
+) -> Option<Terminal> {
+    let SumClaimGf {
+        terms,
+        binary,
+        mut target,
+        ..
+    } = claim;
+    let mut point = Vec::with_capacity(shape.log_bits());
+    for round in 0..shape.log_bits() {
+        point.push(message_round(exchange, None, None, round, &mut target)?);
+    }
+    let (row_point, column_point) = point.split_at(shape.log_rows());
+    let rows = equality_table(row_point);
+    let columns = equality_table(column_point);
+    let mut weight = terms.into_iter().fold(F::ZERO, |value, (r, c)| {
+        value + dot(&rows, &r) * dot(&columns, &c)
+    });
+    if let Some(binary) = binary {
+        weight += binary.evaluate(&rows, &columns);
+    }
+    Some(Terminal {
+        point,
+        target,
+        weight,
     })
 }
 

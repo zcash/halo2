@@ -19,7 +19,7 @@ pub(super) fn row_claim(
     images: &[Vec<F>],
     point: &[F],
     target: F,
-) -> Option<SumClaimGf> {
+) -> Option<SumClaimGf<'static>> {
     // The terminal leaf is 1 + (g^u - 1) b. The same bit appears in both
     // folds, so the fold coordinates join the public row weights.
     let (column_point, rest) = point.split_at(shape.columns_log);
