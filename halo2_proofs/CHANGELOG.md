@@ -28,6 +28,8 @@ and this project adheres to Rust's notion of
     against the `blake3` crate.
   - `Stage`, the stages of the verifier, and `VerifierCapture::rejected_in`,
     the stage that rejected a run.
+  - `HinokiProof::stage_offset`, the offset in an encoded proof at which a
+    stage starts to read its own part.
   - `HinokiKey::capture_verifier` and `HinokiKey::capture_key`
   - `HinokiKey::export_key` and `KEY_FILE_MAGIC`: the key as a file holding
     what its key digest and circuit digest hash, for a model that loads the

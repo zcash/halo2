@@ -188,6 +188,57 @@ fn capture_of_a_rejected_run_ends_at_the_failed_check() {
     assert!(refused.transcripts.is_empty() && refused.claims == Claims::default());
 }
 
+/// Each stage starts reading its part of the proof at its offset, so a change there stops the
+/// run in that stage: the stages before it see the bytes that they accepted, and the stage
+/// that reads the change rejects it, at once or at a later check of its own.
+#[test]
+fn a_change_at_the_offset_of_a_stage_stops_the_run_there() {
+    let (key, proof) = proved();
+    let instance: &[&[Fp]] = &[&COLUMN];
+    let honest = key.capture_verifier(instance, &proof);
+    assert_eq!(proof.stage_offset(&key, Stage::Instance), None);
+    assert_eq!(proof.stage_offset(&key, Stage::CircuitWork), Some(96));
+    let offsets: Vec<_> = Stage::ALL[1..]
+        .iter()
+        .map(|&stage| proof.stage_offset(&key, stage).unwrap())
+        .collect();
+    assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(offsets
+        .iter()
+        .all(|&offset| offset < proof.to_bytes().len()));
+    for (&stage, offset) in Stage::ALL[1..].iter().zip(offsets) {
+        let capture = key.capture_verifier(instance, &rejected(&key, &proof, offset, stage));
+        capture.assert_recomputes();
+        // The run is the honest one before the stage: the claims that the stages before it
+        // handed on are the honest ones, and the stage itself hands none on.
+        let entered = capture.stages.len();
+        assert_eq!(capture.stages, Stage::ALL[..entered]);
+        let (claims, expected) = (&capture.claims, &honest.claims);
+        assert!(
+            claims.pallas
+                == expected
+                    .pallas
+                    .clone()
+                    .filter(|_| stage > Stage::PallasReduction)
+        );
+        assert!(claims.bits == expected.bits.clone().filter(|_| stage > Stage::BitSumcheck));
+        assert!(
+            claims.arithmetic
+                == expected
+                    .arithmetic
+                    .clone()
+                    .filter(|_| stage > Stage::Fp64Reduction)
+        );
+        assert!(
+            claims.packed
+                == expected
+                    .packed
+                    .clone()
+                    .filter(|_| stage > Stage::RingSwitch)
+        );
+    }
+}
+
 /// The offset just past BEEP's final message in a proof whose run reached it. After the final
 /// message, the proof holds the last level's query nonce, its opened rows without the lane that
 /// the final message determines, their siblings and their salts.

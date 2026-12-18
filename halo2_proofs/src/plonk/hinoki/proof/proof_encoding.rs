@@ -1,5 +1,7 @@
 //! Proof wire encoding, including the framing for the packed-witness opening.
 
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+use crate::plonk::hinoki::fingerprint::Stage;
 use crate::plonk::hinoki::pcs::{Binding, PairedProof, Root};
 
 use super::{
@@ -22,6 +24,44 @@ impl HinokiProof {
         write_stream(&mut bytes, &self.opening.reduction);
         write_stream(&mut bytes, &self.opening.opening);
         bytes
+    }
+
+    /// The offset in [`Self::to_bytes`] at which a stage of the verifier starts to read its own
+    /// part of the proof, or `None` for [`Stage::Instance`], which reads the public inputs
+    /// only. The proof starts with the root and the binding values, which the transcripts
+    /// absorb, and then holds the parts of the stages in order, from the nonce that
+    /// [`Stage::CircuitWork`] checks.
+    ///
+    /// A capture of a run that should stop in a given stage starts from here: a change at this
+    /// offset leaves the stages before it as they were.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki-fingerprint")))]
+    pub fn stage_offset(&self, key: &HinokiKey, stage: Stage) -> Option<usize> {
+        let stream = size_of::<u32>();
+        // The first proof of work takes the nonce, after the root and the two binding values.
+        let nonce = size_of_val(&self.root.0)
+            + size_of_val(&self.binding.mixer_seed)
+            + size_of_val(&self.binding.values);
+        let pallas = nonce + size_of::<u64>() + stream;
+        let bits = pallas + self.pallas.len();
+        let rounds = key.shape.log_bits();
+        let reduction = bits + fp64_bit_sumcheck::Proof::encoded_len(rounds) + stream;
+        // The ring switch reads the start of the second stream, and BEEP the rest of it.
+        let ring_switch = reduction + self.opening.reduction.len() + stream;
+        let (_, prefix) = key.binary_masks.proof_lengths(
+            key.opening,
+            key.relation.binary.gates.len(),
+            key.relation.compact_opening_work(),
+        );
+        match stage {
+            Stage::Instance => None,
+            Stage::CircuitWork => Some(nonce),
+            Stage::PallasReduction => Some(pallas),
+            Stage::BitSumcheck => Some(bits),
+            Stage::Fp64Reduction => Some(reduction),
+            Stage::RingSwitch => Some(ring_switch),
+            Stage::Opening => Some(ring_switch + prefix),
+        }
     }
 
     /// Decode a proof with the stream lengths allowed by this key.

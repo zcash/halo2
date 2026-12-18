@@ -401,6 +401,21 @@ fn capture_records_the_binding_weights_and_the_binary_claim() {
             .collect::<String>(),
         weights.output.len()
     )));
+
+    // With a binary circuit the ring switch reads more of the proof before BEEP does. A change
+    // at the offset of either stage still stops the run in that stage.
+    use crate::plonk::hinoki::fingerprint::Stage;
+    for stage in [Stage::RingSwitch, Stage::Opening] {
+        let offset = proof.stage_offset(&key, stage).unwrap();
+        let stops_there = (0..8).any(|bit| {
+            let mut bytes = proof.to_bytes();
+            bytes[offset] ^= 1 << bit;
+            HinokiProof::from_bytes(&key, &bytes).is_some_and(|tampered| {
+                key.capture_verifier(&[&public], &tampered).rejected_in() == Some(stage)
+            })
+        });
+        assert!(stops_there, "a change at the offset of {stage:?}");
+    }
 }
 
 #[test]
