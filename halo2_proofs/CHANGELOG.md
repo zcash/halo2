@@ -55,6 +55,16 @@ and this project adheres to Rust's notion of
   It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
   regions write the same physical cell, even if their values agree.
   Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
+- **Breaking change:** the rendering methods of
+  `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
+  `unstable-circuit-fixtures` feature flag) now require `F: PrimeFieldBits`
+  instead of `F: PrimeField`.
+
+### Fixed
+- `dev::circuit_fixture::CircuitFixtureRecorder` renders each field element as
+  the decimal of its canonical value. It read the bytes of
+  `PrimeField::to_repr` as little-endian, and so rendered every value of a
+  field whose representation is big-endian as a different number.
 
 ## [0.4.2] - 2026-11-26
 ### Added

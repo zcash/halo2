@@ -72,6 +72,8 @@ halo2_legacy_pdqsort = { workspace = true, optional = true }
 
 [dev-dependencies]
 assert_matches.workspace = true
+# Derives test fields whose representation is big-endian.
+ff = { workspace = true, features = ["derive"] }
 criterion.workspace = true
 gumdrop.workspace = true
 proptest.workspace = true
@@ -105,7 +107,7 @@ nightly = [
 # exports it as a Lean fixture. Off by default; does not affect proof acceptance.
 unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
-unstable-circuit-fixtures = []
+unstable-circuit-fixtures = ["ff/bits"]
 # Add flags for in-development features above this line.
 
 [lib]
