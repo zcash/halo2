@@ -725,8 +725,9 @@ impl<F: VartimeField + Ord> MockProver<F> {
             })
             .collect::<Vec<_>>();
         let fixed_at = |origin: Option<usize>, column: Column<Fixed>, relative: i64| {
-            // An absent mapping is not evidence of a zero cell. Only a globally
-            // uniform finalized column can be evaluated without an absolute origin.
+            // This is asked only of a cell that the region assigned. An absent
+            // mapping is not evidence of its value: only a globally uniform
+            // finalized column can be evaluated without an absolute origin.
             let Some(origin) = origin else {
                 return uniform_fixed.get(column.index()).copied().flatten();
             };
@@ -1276,7 +1277,7 @@ mod tests {
     };
 
     #[test]
-    fn footprint_uses_finalized_fixed_values_after_placement() {
+    fn footprint_uses_only_the_fixed_values_that_its_region_assigns() {
         #[derive(Clone)]
         struct FixedConfig {
             advice: Column<Advice>,
@@ -1349,7 +1350,8 @@ mod tests {
                 )?;
                 // This region is laid out over the rows of the target, which is not a
                 // valid layout: it switches the gate on at a row whose advice cells it
-                // does not assign.
+                // does not assign. The target does not assign the mask, so the mask is
+                // zero in the target whatever this region writes at that row.
                 layouter.assign_region(
                     || "later fixed mask",
                     |mut region| {
@@ -1370,15 +1372,19 @@ mod tests {
             let mut cs = ConstraintSystem::<Fp>::default();
             FixedCircuit::configure(&mut cs).advice.into()
         };
-        // Physical target origin is 3, not the first assigned row 5. Local rows
-        // zero and one see unassigned fixed zero; local row two sees the later one.
+        // The physical origin of the target is 3, and the other region's mask is at
+        // the target's local row two. The gate stays off at every row of the target.
         for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
             let target = &requests[1];
             assert_eq!(target.name, "target with leading holes");
-            assert!(!target.required.contains(&(advice, -1)));
-            assert!(!target.required.contains(&(advice, 0)));
-            assert!(target.required.contains(&(advice, 1)));
-            assert!(target.required.contains(&(advice, 2)));
+            assert!(target.required.iter().all(|(column, _)| *column != advice));
+            // The mask region has leading holes too: its origin is not the row of
+            // its only assignment, where its own coefficient switches the gate on.
+            let mask = &requests[2];
+            assert_eq!(mask.name, "later fixed mask");
+            assert!(mask.required.contains(&(advice, 4)));
+            assert!(mask.required.contains(&(advice, 5)));
+            assert!(!mask.required.contains(&(advice, 3)));
         }
         // The region that assigns the coefficient uses the gate, so it must assign
         // the advice cells that the gate reads there.
@@ -1398,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_footprints_use_only_uniform_finalized_fixed_columns() {
+    fn ambiguous_footprints_keep_reads_that_an_unknown_coefficient_guards() {
         #[derive(Clone)]
         struct FixedConfig {
             marker: Column<crate::plonk::Fixed>,
@@ -1406,7 +1412,7 @@ mod tests {
         }
 
         struct FixedCircuit {
-            nonuniform: bool,
+            mask: Fp,
         }
 
         impl Circuit<Fp> for FixedCircuit {
@@ -1414,16 +1420,14 @@ mod tests {
             type FloorPlanner = SimpleFloorPlanner;
 
             fn without_witnesses(&self) -> Self {
-                Self {
-                    nonuniform: self.nonuniform,
-                }
+                Self { mask: self.mask }
             }
 
             fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
                 let advice = meta.advice_column();
                 let marker = meta.fixed_column();
                 let mask = meta.fixed_column();
-                meta.create_gate("mask without local assignment", |meta| {
+                meta.create_gate("mask", |meta| {
                     vec![meta.query_fixed(mask) * meta.query_advice(advice, Rotation::prev())]
                 });
                 FixedConfig { marker, mask }
@@ -1435,7 +1439,8 @@ mod tests {
                 mut layouter: impl Layouter<Fp>,
             ) -> Result<(), Error> {
                 // The two fixed-only signatures are indistinguishable under a
-                // translation, despite having an otherwise matching call order.
+                // translation, despite having an otherwise matching call order, so
+                // neither region has a known origin to read its own mask at.
                 for _ in 0..2 {
                     layouter.assign_region(
                         || "ambiguous",
@@ -1446,19 +1451,11 @@ mod tests {
                                 0,
                                 || Value::known(Fp::ZERO),
                             )?;
-                            Ok(())
-                        },
-                    )?;
-                }
-                if self.nonuniform {
-                    layouter.assign_region(
-                        || "nonuniform elsewhere",
-                        |mut region| {
                             region.assign_fixed(
-                                || "one",
+                                || "mask",
                                 config.mask,
-                                7,
-                                || Value::known(Fp::ONE),
+                                0,
+                                || Value::known(self.mask),
                             )?;
                             Ok(())
                         },
@@ -1468,8 +1465,11 @@ mod tests {
             }
         }
 
+        // A mask of zero in both regions leaves the column uniform, which is known
+        // without an origin. A mask of one does not, and its read is kept.
         for nonuniform in [false, true] {
-            let prover = MockProver::run(4, &FixedCircuit { nonuniform }, vec![]).unwrap();
+            let mask = Fp::from(u64::from(nonuniform));
+            let prover = MockProver::run(4, &FixedCircuit { mask }, vec![]).unwrap();
             for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
                 for region in &requests[..2] {
                     assert_eq!(

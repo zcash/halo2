@@ -17,8 +17,10 @@ and this project adheres to Rust's notion of
   Reads are derived before selector compression, using signed offsets and
   treating an ungated constraint as active on each region row. A product with
   a known zero fixed coefficient does not require the other factor's cells.
-  The checker uses final fixed values (including zero-filled entries), not
-  advice values, and retains reads when their coefficient is unknown.
+  The checker uses the fixed values that a region assigns, and zero for a
+  fixed cell that the region does not assign, whatever another region writes
+  at that row. It does not use advice values, and retains reads when their
+  coefficient is unknown.
   Names, witness values, and assignment order within a region are not compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
