@@ -386,9 +386,9 @@ fn before_region_uses_the_coefficient_that_its_region_assigns() {
     assert_eq!(
         failures(false),
         vec![VerifyFailure::CellNotAssigned {
-            gate: (0, "guarded previous row").into(),
+            user: (0, "guarded previous row").into(),
             region: (2, "fixed coefficients".to_owned()).into(),
-            gate_offset: 1,
+            user_offset: 1,
             column: Column::new(0, Any::Advice),
             offset: 0,
         }]

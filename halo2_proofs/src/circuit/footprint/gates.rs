@@ -1,31 +1,49 @@
-//! Cell reads of gate polynomials before selector compression.
+//! Cell reads of gate polynomials and lookup input expressions before selector
+//! compression.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter,
+};
 
 use ff::Field;
 
 use crate::plonk::{Any, Column, ConstraintSystem, Expression, Fixed};
 
+/// A constraint whose expressions read cells: a gate, or the input expressions of a
+/// lookup. A lookup's table expressions are fixed table columns, not region cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Constraint {
+    /// The gate at this index of `ConstraintSystem::gates`.
+    Gate(usize),
+    /// The lookup at this index of `ConstraintSystem::lookups`.
+    Lookup(usize),
+}
+
 /// A surviving read and whether its term requires an active selector/fixed guard.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Read {
-    gate_index: usize,
+    constraint: Constraint,
     column: Column<Any>,
     rotation: i64,
     guarded: bool,
     owned: bool,
 }
 
-/// A surviving advice read in a polynomial attributed to this region at this row.
+/// A surviving advice read in a gate polynomial or a lookup's input expressions,
+/// attributed to this region at this row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct GateRead {
-    pub(crate) gate_index: usize,
-    pub(crate) gate_offset: usize,
+pub(crate) struct ConstraintRead {
+    pub(crate) constraint: Constraint,
+    /// The region-local row at which the constraint is applied.
+    pub(crate) constraint_offset: usize,
     pub(crate) column: Column<Any>,
     pub(crate) cell_offset: i64,
 }
 
-/// Returns the region-local cells read by gates over the region's forward extent.
+/// Returns the region-local cells read by gates and lookup inputs over the region's
+/// forward extent. A lookup's input expressions are evaluated as the polynomials of
+/// a gate are, since the lookup argument applies them at every row as a gate does.
 ///
 /// Start with `0..height`, then extend through the furthest surviving read of a term
 /// that requires an enabled selector. Evaluate every gate over that fixed extent,
@@ -72,17 +90,17 @@ pub(super) fn required_cells_with_fixed<F: Field>(
     required_cells_with_provenance(cs, selectors, height, fixed, &BTreeSet::new()).0
 }
 
-/// Retain gate-local provenance only for advice reads anchored by this region's
-/// selectors or by its fixed cells in `local_cells`. The value of any other fixed
-/// cell can suppress reads, but cannot make a domain-wide gate belong to this region.
+/// Retain provenance only for advice reads anchored by this region's selectors or by
+/// its fixed cells in `local_cells`. The value of any other fixed cell can suppress
+/// reads, but cannot make a domain-wide gate or lookup belong to this region.
 pub(super) fn required_cells_with_provenance<F: Field>(
     cs: &ConstraintSystem<F>,
     selectors: &BTreeSet<(usize, usize)>,
     height: usize,
     mut fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
-) -> (BTreeSet<(Column<Any>, i64)>, BTreeSet<GateRead>) {
-    if height == 0 || cs.gates.is_empty() {
+) -> (BTreeSet<(Column<Any>, i64)>, BTreeSet<ConstraintRead>) {
+    if height == 0 || (cs.gates.is_empty() && cs.lookups.is_empty()) {
         return (BTreeSet::new(), BTreeSet::new());
     }
 
@@ -189,20 +207,33 @@ fn row_reads<F: Field>(
     local_cells: &BTreeSet<(Column<Any>, usize)>,
 ) -> Vec<Read> {
     let mut reads = Vec::new();
-    for (gate_index, gate) in cs.gates.iter().enumerate() {
-        for polynomial in gate.polynomials() {
-            let start = reads.len();
-            let _ = evaluate(polynomial, cs, enabled, row, fixed, local_cells, &mut reads);
-            // In q * A[cur] + B[next], q anchors the polynomial, not just A.
-            // Pruning has already removed reads in disabled terms. Do not carry
-            // this attribution into a different polynomial in the same gate.
-            let surviving = &mut reads[start..];
-            let owned = surviving.iter().any(|read| read.owned);
-            for read in surviving {
-                read.gate_index = gate_index;
-                read.owned = owned;
-            }
+    let mut attribute = |constraint, expressions: &mut dyn Iterator<Item = &Expression<F>>| {
+        let start = reads.len();
+        for expression in expressions {
+            let _ = evaluate(expression, cs, enabled, row, fixed, local_cells, &mut reads);
         }
+        let surviving = &mut reads[start..];
+        let owned = surviving.iter().any(|read| read.owned);
+        for read in surviving {
+            read.constraint = constraint;
+            read.owned = owned;
+        }
+    };
+    for (gate_index, gate) in cs.gates.iter().enumerate() {
+        // In q * A[cur] + B[next], q anchors the polynomial, not just A.
+        // Pruning has already removed reads in disabled terms. Do not carry
+        // this attribution into a different polynomial in the same gate.
+        for polynomial in gate.polynomials() {
+            attribute(Constraint::Gate(gate_index), &mut iter::once(polynomial));
+        }
+    }
+    // A lookup constrains its input expressions together, as one tuple in the
+    // table: a guard on one of them anchors the whole tuple.
+    for (lookup_index, lookup) in cs.lookups.iter().enumerate() {
+        attribute(
+            Constraint::Lookup(lookup_index),
+            &mut lookup.input_expressions.iter(),
+        );
     }
     reads.sort_unstable();
     reads.dedup();
@@ -218,7 +249,7 @@ fn append_span<F: Field>(
     template: &[Read],
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
     required: &mut BTreeSet<(Column<Any>, i64)>,
-    owned: &mut BTreeSet<GateRead>,
+    owned: &mut BTreeSet<ConstraintRead>,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
     last_row: &mut i64,
     start: i64,
@@ -256,7 +287,7 @@ fn rotated_row(row: i64, rotation: i64) -> i64 {
 
 fn append_rows(
     required: &mut BTreeSet<(Column<Any>, i64)>,
-    owned: &mut BTreeSet<GateRead>,
+    owned: &mut BTreeSet<ConstraintRead>,
     reads: &[Read],
     start: i64,
     end: i64,
@@ -271,9 +302,10 @@ fn append_rows(
             let cell_offset = rotated_row(row, read.rotation);
             required.insert((read.column, cell_offset));
             if read.owned && read.column.column_type() == &Any::Advice {
-                owned.insert(GateRead {
-                    gate_index: read.gate_index,
-                    gate_offset: usize::try_from(row).expect("gate row does not fit in usize"),
+                owned.insert(ConstraintRead {
+                    constraint: read.constraint,
+                    constraint_offset: usize::try_from(row)
+                        .expect("constraint row does not fit in usize"),
                     column: read.column,
                     cell_offset,
                 });
@@ -339,7 +371,7 @@ fn evaluate<F: Field>(
             let column = cs.fixed_queries[query.index].0;
             let rotation = i64::from(query.rotation.0);
             reads.push(Read {
-                gate_index: 0,
+                constraint: Constraint::Gate(0),
                 column: column.into(),
                 rotation,
                 guarded: false,
@@ -358,7 +390,7 @@ fn evaluate<F: Field>(
         }
         Expression::Advice(query) => {
             reads.push(Read {
-                gate_index: 0,
+                constraint: Constraint::Gate(0),
                 column: cs.advice_queries[query.index].0.into(),
                 rotation: i64::from(query.rotation.0),
                 guarded: false,
@@ -468,10 +500,13 @@ fn evaluate<F: Field>(
 
 #[cfg(test)]
 mod tests {
-    use super::{required_cells, required_cells_with_fixed};
+    use super::{
+        required_cells, required_cells_with_fixed, required_cells_with_provenance, Constraint,
+        ConstraintRead,
+    };
     use crate::{
         pasta::Fp,
-        plonk::{ConstraintSystem, Expression},
+        plonk::{Advice, Column, ConstraintSystem, Expression},
         poly::Rotation,
     };
     use ff::Field;
@@ -1223,5 +1258,41 @@ mod tests {
         assert!(required_cells(&cs, &BTreeSet::from([(q.0, 0)]), 0).is_empty());
         assert!(required_cells(&cs, &BTreeSet::new(), 3).is_empty());
         assert!(required_cells(&cs, &BTreeSet::from([(q.0, 3)]), 3).is_empty());
+    }
+
+    #[test]
+    fn lookup_inputs_are_read_as_gate_polynomials_are() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        let q = cs.complex_selector();
+        let table = cs.lookup_table_column();
+        cs.lookup(|meta| {
+            let q = meta.query_selector(q);
+            let a = meta.query_advice(a, Rotation::next());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![(q * a + b, table)]
+        });
+        let (required, owned) = required_cells_with_provenance(
+            &cs,
+            &BTreeSet::from([(q.0, 0)]),
+            1,
+            |_, _| None,
+            &BTreeSet::new(),
+        );
+        // The guarded read of `a` extends the extent to row 1, where the
+        // unconditional read of `b` is also required.
+        assert_eq!(
+            required,
+            BTreeSet::from([(a.into(), 1), (b.into(), 0), (b.into(), 1)])
+        );
+        // The selector anchors the whole input at row 0 only.
+        let read = |column: Column<Advice>, cell_offset| ConstraintRead {
+            constraint: Constraint::Lookup(0),
+            constraint_offset: 0,
+            column: column.into(),
+            cell_offset,
+        };
+        assert_eq!(owned, BTreeSet::from([read(a, 1), read(b, 0)]));
     }
 }
