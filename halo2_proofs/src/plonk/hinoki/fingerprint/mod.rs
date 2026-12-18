@@ -1,4 +1,4 @@
-//! Capture-only tooling for recording one run of the Hinoki verifier.
+//! Capture-only tooling for exporting one run of the Hinoki verifier.
 //!
 //! [`HinokiKey::capture_verifier`] runs [`HinokiKey::verify`] and records what the verifier did:
 //! every byte that each transcript hashed and every challenge it read back, the proof-of-work
@@ -7,12 +7,17 @@
 //! the part that the assembled MSM plays for the IPA verifier: one linear claim about the
 //! commitment that the whole proof reduces to.
 //!
+//! [`HinokiKey::dump_hinoki_lean_fixture_honest`] and
+//! [`HinokiKey::dump_hinoki_lean_fixture_rejected`] render a capture as a Lean file, so that a
+//! Lean model of the verifier can be checked against this run.
+//!
 //! A run passes through the stages of [`Stage`] in order, and the capture records each stage
 //! that it entered. The verifier stops at the first check that fails, so a rejected run ends
 //! in the stage that rejected it: [`VerifierCapture::rejected_in`].
 //!
 //! [`VerifierCapture::assert_recomputes`] checks a capture against the `blake3` crate: it
-//! hashes the recorded inputs again and compares.
+//! hashes the recorded inputs again and compares. The exporters run it first, so a fixture
+//! exists only for a capture whose hashes BLAKE3 reproduces.
 //!
 //! A capture does not decide anything. It runs the deployed verifier and reports the result in
 //! [`VerifierCapture::accepted`]. Verification callers must keep using [`HinokiKey::verify`].
@@ -23,6 +28,7 @@ use super::{binary_field::F128, HinokiKey, HinokiProof};
 
 pub(super) mod capture;
 mod check;
+mod lean;
 
 /// One run of the Hinoki verifier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

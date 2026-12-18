@@ -384,6 +384,23 @@ fn capture_records_the_binding_weights_and_the_binary_claim() {
             .any(|bytes| bytes == tag);
         assert_eq!(tagged, key.capture_key().compact_work);
     }
+
+    // The exporter takes such a run, and its fixture carries the seed of the stream.
+    let fixture = key.dump_hinoki_lean_fixture_honest(
+        "PQZcash.Hinoki.Fixtures.Test",
+        "words",
+        &[&public],
+        &proof.to_bytes(),
+    );
+    assert!(fixture.contains(&format!(
+        "  bindingWeights := some {{ seed := \"{}\", length := {}, ",
+        weights
+            .seed
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        weights.output.len()
+    )));
 }
 
 #[test]

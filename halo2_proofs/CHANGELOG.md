@@ -16,9 +16,9 @@ and this project adheres to Rust's notion of
   also checks for one binding of the specified width per assigned cell and
   rejects bindings to unassigned cells in that column.
 - `unstable-hinoki-fingerprint` feature flag, gating capture-only tooling that
-  records one run of the Hinoki verifier. It enables `unstable-hinoki`. Proof
-  acceptance is unaffected: the hooks it adds to the verifier do nothing
-  unless a capture is recording.
+  records one run of the Hinoki verifier and can export it as a Lean fixture.
+  It enables `unstable-hinoki`. Proof acceptance is unaffected: the hooks it
+  adds to the verifier do nothing unless a capture is recording.
 - `halo2_proofs::plonk::hinoki::fingerprint` module (behind the
   `unstable-hinoki-fingerprint` feature flag):
   - `VerifierCapture`, with the stages that one run entered, its
@@ -29,6 +29,14 @@ and this project adheres to Rust's notion of
   - `Stage`, the stages of the verifier, and `VerifierCapture::rejected_in`,
     the stage that rejected a run.
   - `HinokiKey::capture_verifier` and `HinokiKey::capture_key`
+  - `HinokiKey::dump_hinoki_lean_fixture_honest` and
+    `HinokiKey::dump_hinoki_lean_fixture_rejected`, which export a run that the
+    verifier accepts or rejects as a term of the PQZcash formalization's
+    `PQZcash.Hinoki.Capture`. Each fixture proves its own mode. The tables of
+    the sum claims are exported by the evaluations of their multilinear
+    extensions at a fixed point, with some of their entries. Each sum claim
+    also carries the evaluation of all its weights at that point, which
+    covers the weights that the verifier does not hold as tables.
 
 ## [0.4.2] - 2026-11-26
 ### Added
