@@ -267,7 +267,7 @@ where
         // Collect the layout details.
         let mut cs = ConstraintSystem::default();
         let config = ConcreteCircuit::configure(&mut cs);
-        let mut layout = Layout::new(k, 1 << k, cs.num_selectors);
+        let mut layout = Layout::new(k, 1 << k, cs.selectors.len());
         ConcreteCircuit::FloorPlanner::synthesize(
             &mut layout,
             circuit,
