@@ -175,9 +175,63 @@ pub struct BinaryCircuit {
     pub(crate) inputs: Vec<u32>,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) additions: Vec<word_additions::Addition>,
+    // Effective constants after substituting the derived wires, in gate,
+    // left-factor and right-factor order. Derived from the hashed circuit.
+    projected_constants: [Vec<u64>; 3],
 }
 
 impl BinaryCircuit {
+    fn project_constants(&self) -> [Vec<u64>; 3] {
+        let mut derived = Vec::with_capacity(self.derived.len());
+        let evaluate = |affine: &Affine, derived: &[bool]| {
+            self.fold_wires(affine, affine.constant(), |value, wire| match wire {
+                Wire::Witness(_) => value,
+                Wire::Derived(i) => value ^ derived[i as usize],
+            })
+        };
+        for affine in &self.derived {
+            derived.push(evaluate(affine, &derived));
+        }
+        let pack = |flags: &mut dyn Iterator<Item = bool>| {
+            let mut words = Vec::new();
+            for (i, flag) in flags.enumerate() {
+                if flag {
+                    if i / 64 >= words.len() {
+                        words.resize(i / 64 + 1, 0);
+                    }
+                    words[i / 64] |= 1 << (i % 64);
+                }
+            }
+            words.shrink_to_fit();
+            words
+        };
+        let gates = pack(&mut self.gates.iter().map(|g| evaluate(&g.linear, &derived)));
+        let [left, right] = [0, 1].map(|factor| {
+            pack(
+                &mut self
+                    .product_factors
+                    .iter()
+                    .map(|f| evaluate(&f[factor], &derived)),
+            )
+        });
+        [gates, left, right]
+    }
+
+    pub(crate) fn projection_constant_indices(&self) -> [impl Iterator<Item = usize> + '_; 3] {
+        self.projected_constants.each_ref().map(|words| {
+            words.iter().copied().enumerate().flat_map(|(i, mut bits)| {
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let position = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(i * 64 + position)
+                })
+            })
+        })
+    }
+
     fn store_wires(&mut self, wires: Vec<Wire>) -> Range<usize> {
         let start = self.wire_offsets.len();
         let wide = &mut self.wide_wire_offsets;
@@ -304,10 +358,28 @@ impl BinaryCircuit {
     pub(crate) fn gates_with_products(
         &self,
     ) -> impl ExactSizeIterator<Item = (&Gate, Option<&[Affine; 2]>)> {
+        self.gates_in(0..self.gates.len()).1
+    }
+
+    /// Iterate over a contiguous block of gates with its first product index.
+    pub(crate) fn gates_in(
+        &self,
+        range: Range<usize>,
+    ) -> (
+        usize,
+        impl ExactSizeIterator<Item = (&Gate, Option<&[Affine; 2]>)>,
+    ) {
         assert_eq!(self.products.len(), self.product_factors.len());
-        let mut products = self.products.iter().copied().zip(&self.product_factors);
+        let gate_start = range.start;
+        let product_start = self
+            .products
+            .partition_point(|&gate| (gate as usize) < gate_start);
+        let mut products = self.products[product_start..]
+            .iter()
+            .copied()
+            .zip(&self.product_factors[product_start..]);
         let mut next = products.next();
-        self.gates.iter().enumerate().map(move |(i, gate)| {
+        let gates = range.clone().zip(&self.gates[range]).map(move |(i, gate)| {
             let factors = match next {
                 Some((index, factors)) if index as usize == i => {
                     next = products.next();
@@ -316,7 +388,8 @@ impl BinaryCircuit {
                 _ => None,
             };
             (gate, factors)
-        })
+        });
+        (product_start, gates)
     }
 
     fn scheduled_gates(&self) -> impl Iterator<Item = (&Gate, Option<&[Affine; 2]>, usize)> {
@@ -670,6 +743,7 @@ impl BinaryCircuitBuilder {
     pub fn build(self) -> BinaryCircuit {
         let mut circuit = self.circuit;
         drop(self.shared_forms);
+        circuit.projected_constants = circuit.project_constants();
         circuit.gates.shrink_to_fit();
         circuit.derived.shrink_to_fit();
         circuit.products.shrink_to_fit();

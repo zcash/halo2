@@ -36,9 +36,14 @@ impl HinokiKey {
         drop(batch);
         let mut context = [0; 32];
         transcript.fill_sampling_bytes(&mut context);
-        let (rows, columns) = opening_weights(self, &terminal);
-        let claim = open_claim(&proof.bits, &terminal, &bridge, &rows, &columns);
-        self.opening(proof.root, &proof.binding, context, None)
-            .verify(self.opening, &claim, &proof.opening)
+        let opening = self.opening(proof.root, &proof.binding, context, None);
+        let arithmetic = {
+            let (rows, columns) = opening_weights(self, &terminal);
+            let claim = open_claim(&proof.bits, &terminal, &bridge, &rows, &columns);
+            opening.verify_reduction(self.opening, &claim, &proof.opening)?
+        };
+        // The binary projection needs only the reduced arithmetic claim.
+        drop((bridge, terminal));
+        opening.verify_opening(arithmetic, &proof.opening)
     }
 }

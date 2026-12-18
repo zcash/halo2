@@ -345,17 +345,22 @@ impl Opening<'_> {
         Some(PairedProof { reduction, opening })
     }
 
-    pub(super) fn verify(
+    pub(super) fn verify_reduction(
         &self,
         layout: bitz::Layout,
         claim: &bitz::Claim<'_>,
         proof: &PairedProof,
-    ) -> Option<()> {
+    ) -> Option<SumClaimGf<'static>> {
         let mut reduction = self.exchange(FP64_REDUCTION_DOMAIN, Wire::Verify(&proof.reduction));
         let arithmetic = bitz::reduce(&mut reduction, layout, claim, None)?;
-        if !reduction.remaining().is_empty() {
-            return None;
-        }
+        reduction.remaining().is_empty().then_some(arithmetic)
+    }
+
+    pub(super) fn verify_opening(
+        &self,
+        arithmetic: SumClaimGf<'static>,
+        proof: &PairedProof,
+    ) -> Option<()> {
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::Verify(&proof.opening));
         opening.transcript.absorb_slice(&proof.reduction);
         let binary = self.masked_binary_claim(&mut opening, None)?;
