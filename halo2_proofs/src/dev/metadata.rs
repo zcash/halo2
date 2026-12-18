@@ -82,6 +82,44 @@ impl fmt::Display for VirtualCell {
     }
 }
 
+// Metadata about the part of a circuit that reads a cell when it is enabled at an
+/// offset of a region: a gate, or the input expressions of a lookup.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CellUser {
+    /// A gate.
+    Gate(Gate),
+    /// The input expressions of a lookup.
+    Lookup(Lookup),
+}
+
+impl fmt::Display for CellUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CellUser::Gate(gate) => gate.fmt(f),
+            CellUser::Lookup(lookup) => lookup.fmt(f),
+        }
+    }
+}
+
+impl From<Gate> for CellUser {
+    fn from(gate: Gate) -> Self {
+        CellUser::Gate(gate)
+    }
+}
+
+impl From<Lookup> for CellUser {
+    fn from(lookup: Lookup) -> Self {
+        CellUser::Lookup(lookup)
+    }
+}
+
+/// The gate with this index and name.
+impl From<(usize, &'static str)> for CellUser {
+    fn from(gate: (usize, &'static str)) -> Self {
+        CellUser::Gate(gate.into())
+    }
+}
+
 /// Metadata about a configured gate within a circuit.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Gate {
@@ -102,6 +140,26 @@ impl fmt::Display for Gate {
 impl From<(usize, &'static str)> for Gate {
     fn from((index, name): (usize, &'static str)) -> Self {
         Gate { index, name }
+    }
+}
+
+/// Metadata about a configured lookup within a circuit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lookup {
+    /// The index of the lookup. These indices are assigned in the order in which
+    /// `ConstraintSystem::lookup` is called during `Circuit::configure`.
+    pub(super) index: usize,
+}
+
+impl fmt::Display for Lookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Lookup {}", self.index)
+    }
+}
+
+impl From<usize> for Lookup {
+    fn from(index: usize) -> Self {
+        Lookup { index }
     }
 }
 

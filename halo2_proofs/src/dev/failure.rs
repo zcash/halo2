@@ -109,7 +109,7 @@ impl FailureLocation {
 /// The reasons why a particular circuit is not satisfied.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyFailure {
-    /// A gate requires a local cell before the start of its region.
+    /// A gate or a lookup input requires a local cell before the start of its region.
     CellBeforeRegion {
         /// The region whose gate requires the cell.
         region: metadata::Region,
@@ -164,15 +164,16 @@ pub enum VerifyFailure {
         /// The absolute row of the cell.
         row: usize,
     },
-    /// A cell used in an active gate was not assigned to.
+    /// A cell used in an active gate, or in the input expressions of an enabled
+    /// lookup, was not assigned to.
     CellNotAssigned {
-        /// The index of the active gate.
-        gate: metadata::Gate,
+        /// The active gate or lookup that queries this cell.
+        user: metadata::CellUser,
         /// The region in which this cell should be assigned.
         region: metadata::Region,
-        /// The offset (relative to the start of the region) at which the active gate
-        /// queries this cell.
-        gate_offset: usize,
+        /// The offset (relative to the start of the region) at which the active gate or
+        /// lookup queries this cell.
+        user_offset: usize,
         /// The column in which this cell should be assigned.
         column: Column<Any>,
         /// The offset (relative to the start of the region) at which this cell should be
@@ -271,15 +272,15 @@ impl fmt::Display for VerifyFailure {
                 "{region} assigned column {column:?} at absolute row {row} more than once."
             ),
             Self::CellNotAssigned {
-                gate,
+                user,
                 region,
-                gate_offset,
+                user_offset,
                 column,
                 offset,
             } => {
                 write!(
                     f,
-                    "{region} uses {gate} at offset {gate_offset}, which requires cell in column {column:?} at offset {offset} to be assigned."
+                    "{region} uses {user} at offset {user_offset}, which requires cell in column {column:?} at offset {offset} to be assigned."
                 )
             }
             Self::InstanceCellNotAssigned {
@@ -326,6 +327,33 @@ impl fmt::Display for VerifyFailure {
     }
 }
 
+/// The cells that an expression queries, with their rotations, in the order of the
+/// expression.
+fn queried_cells<F: Field>(expression: &Expression<F>) -> Vec<(metadata::Column, i32)> {
+    fn cell(query: impl Into<AnyQuery>) -> Vec<(metadata::Column, i32)> {
+        let query = query.into();
+        vec![(
+            (query.column_type, query.column_index).into(),
+            query.rotation.0,
+        )]
+    }
+    let concat = |mut left: Vec<_>, right: Vec<_>| {
+        left.extend(right);
+        left
+    };
+    expression.evaluate(
+        &|_| vec![],
+        &|_| vec![],
+        &cell,
+        &cell,
+        &cell,
+        &|cells| cells,
+        &concat,
+        &concat,
+        &|cells, _| cells,
+    )
+}
+
 /// Renders `VerifyFailure::CellNotAssigned`.
 ///
 /// ```text
@@ -338,29 +366,44 @@ impl fmt::Display for VerifyFailure {
 ///
 ///   Gate 'Equality check' (applied at offset 1) queries these cells.
 /// ```
+///
+/// For the input expressions of a lookup, the last line is
+/// `Lookup 0 (applied at offset 1) queries these cells.`
 fn render_cell_not_assigned<F: Field>(
-    gates: &[Gate<F>],
-    gate: &metadata::Gate,
+    cs: &ConstraintSystem<F>,
+    user: &metadata::CellUser,
     region: &metadata::Region,
-    gate_offset: usize,
+    user_offset: usize,
     column: Column<Any>,
     offset: isize,
 ) {
+    let queried: Vec<(metadata::Column, i32)> = match user {
+        metadata::CellUser::Gate(gate) => cs.gates[gate.index]
+            .queried_cells()
+            .iter()
+            .map(|cell| (cell.column.into(), cell.rotation.0))
+            .collect(),
+        metadata::CellUser::Lookup(lookup) => cs.lookups[lookup.index]
+            .input_expressions
+            .iter()
+            .flat_map(queried_cells)
+            .collect(),
+    };
     // Collect the necessary rendering information:
-    // - The columns involved in this gate.
+    // - The columns involved in this gate or lookup.
     // - How many cells are in each column.
     // - The grid of cell values, indexed by rotation.
     let mut columns = BTreeMap::<metadata::Column, usize>::default();
     let mut layout = BTreeMap::<i32, BTreeMap<metadata::Column, _>>::default();
-    for (i, cell) in gates[gate.index].queried_cells().iter().enumerate() {
-        let cell_column = cell.column.into();
+    let column = metadata::Column::from(column);
+    for (i, &(cell_column, rotation)) in queried.iter().enumerate() {
         *columns.entry(cell_column).or_default() += 1;
         layout
-            .entry(cell.rotation.0)
+            .entry(rotation)
             .or_default()
             .entry(cell_column)
             .or_insert_with(|| {
-                if cell.column == column && gate_offset as i32 + cell.rotation.0 == offset as i32 {
+                if cell_column == column && user_offset as i32 + rotation == offset as i32 {
                     "X".to_string()
                 } else {
                     format!("x{i}")
@@ -373,7 +416,7 @@ fn render_cell_not_assigned<F: Field>(
         "  ",
         &FailureLocation::InRegion {
             region: region.clone(),
-            offset: gate_offset,
+            offset: user_offset,
         },
         &columns,
         &layout,
@@ -384,10 +427,15 @@ fn render_cell_not_assigned<F: Field>(
         },
     );
     eprintln!();
-    eprintln!(
-        "  Gate '{}' (applied at offset {}) queries these cells.",
-        gate.name, gate_offset
-    );
+    match user {
+        metadata::CellUser::Gate(gate) => eprintln!(
+            "  Gate '{}' (applied at offset {}) queries these cells.",
+            gate.name, user_offset
+        ),
+        metadata::CellUser::Lookup(lookup) => {
+            eprintln!("  {lookup} (applied at offset {user_offset}) queries these cells.")
+        }
+    }
 }
 
 /// Renders `VerifyFailure::ConstraintNotSatisfied`.
@@ -614,19 +662,12 @@ impl VerifyFailure {
     pub(super) fn emit<F: Field>(&self, prover: &MockProver<F>) {
         match self {
             Self::CellNotAssigned {
-                gate,
+                user,
                 region,
-                gate_offset,
+                user_offset,
                 column,
                 offset,
-            } => render_cell_not_assigned(
-                &prover.cs.gates,
-                gate,
-                region,
-                *gate_offset,
-                *column,
-                *offset,
-            ),
+            } => render_cell_not_assigned(&prover.cs, user, region, *user_offset, *column, *offset),
             Self::ConstraintNotSatisfied {
                 constraint,
                 location,
