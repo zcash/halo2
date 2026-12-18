@@ -412,9 +412,9 @@ impl BinaryCircuit {
             })
     }
 
-    pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
+    pub(crate) fn absorb<H: crate::plonk::hinoki::DigestInput>(&self, hash: &mut H) {
         let has_derived = !self.derived.is_empty();
-        let affine = |hash: &mut blake3::Hasher, value: &Affine| {
+        let affine = |hash: &mut H, value: &Affine| {
             hash.update(&[u8::from(value.constant())]);
             let wires = self.wires(value);
             hash.update(&(wires.len() as u64).to_le_bytes());

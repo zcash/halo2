@@ -26,7 +26,7 @@ pub(in crate::plonk::hinoki) struct SelectionRow {
 }
 
 impl SplitSelection {
-    pub(in crate::plonk::hinoki) fn absorb(&self, h: &mut blake3::Hasher) {
+    pub(in crate::plonk::hinoki) fn absorb(&self, h: &mut impl crate::plonk::hinoki::DigestInput) {
         h.update(&(self.rows.len() as u64).to_le_bytes());
         for coordinates in &self.coefficients {
             for coefficient in coordinates.iter().flatten() {

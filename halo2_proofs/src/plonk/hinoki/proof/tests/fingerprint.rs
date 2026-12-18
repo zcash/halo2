@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plonk::hinoki::fingerprint::{
-    capture, Claims, Stage, TranscriptCapture, TranscriptEvent, VerifierCapture,
+    capture, Claims, Stage, TranscriptCapture, TranscriptEvent, VerifierCapture, KEY_FILE_MAGIC,
 };
 
 const PROFILE: OpeningProfile<'static> = OpeningProfile {
@@ -339,6 +339,46 @@ fn recomputation_notices_a_changed_capture() {
             events: Vec::new(),
         }
     )));
+}
+
+/// The key file holds what the key's two digests hash, so a model can check a key that it loads
+/// against the digests in a fixture.
+#[test]
+fn key_file_holds_the_inputs_of_both_digests() {
+    let (key, _) = proved();
+    let file = key.export_key();
+    assert!(file == key.export_key());
+    let mut rest = file.strip_prefix(KEY_FILE_MAGIC).expect("the magic");
+    let mut section = || {
+        let (len, tail) = rest.split_at(8);
+        let (bytes, tail) = tail.split_at(u64::from_le_bytes(len.try_into().unwrap()) as usize);
+        rest = tail;
+        bytes
+    };
+    let (key_input, circuit_input) = (section(), section());
+    assert!(rest.is_empty(), "nothing follows the two inputs");
+    assert_eq!(
+        blake3::derive_key("zcash/halo2-hinoki/key/v1", key_input),
+        key.key_digest()
+    );
+    assert_eq!(
+        blake3::derive_key("zcash/halo2-bitz/native-pallas-key/v1", circuit_input),
+        key.circuit_digest()
+    );
+    // The key's input: the domain behind its length, the circuit digest, the grid and the frame.
+    let domain = b"test circuit";
+    let params = key.capture_key();
+    assert_eq!(
+        key_input,
+        [
+            &(domain.len() as u64).to_le_bytes()[..],
+            domain,
+            &key.circuit_digest(),
+            &[params.log_rows as u8, params.log_bits as u8],
+            &params.beep_frame,
+        ]
+        .concat()
+    );
 }
 
 #[test]

@@ -6,6 +6,7 @@
 
 mod binary_field;
 mod circuit;
+mod digest_input;
 #[cfg(feature = "unstable-hinoki-fingerprint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki-fingerprint")))]
 pub mod fingerprint;
@@ -20,3 +21,5 @@ pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
 pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
+
+use digest_input::DigestInput;

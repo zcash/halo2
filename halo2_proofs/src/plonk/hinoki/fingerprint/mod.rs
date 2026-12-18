@@ -19,6 +19,9 @@
 //! hashes the recorded inputs again and compares. The exporters run it first, so a fixture
 //! exists only for a capture whose hashes BLAKE3 reproduces.
 //!
+//! [`HinokiKey::export_key`] writes the key itself, which is too large for a fixture, as a file
+//! that a model can load and check against the digests that a fixture carries.
+//!
 //! A capture does not decide anything. It runs the deployed verifier and reports the result in
 //! [`VerifierCapture::accepted`]. Verification callers must keep using [`HinokiKey::verify`].
 
@@ -28,7 +31,10 @@ use super::{binary_field::F128, HinokiKey, HinokiProof};
 
 pub(super) mod capture;
 mod check;
+mod key;
 mod lean;
+
+pub use key::KEY_FILE_MAGIC;
 
 /// One run of the Hinoki verifier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

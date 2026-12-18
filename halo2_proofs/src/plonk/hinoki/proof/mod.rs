@@ -4,6 +4,8 @@
 //! bridge, the prime fingerprints, and the binary hash constraints.
 
 mod keygen;
+#[cfg(feature = "unstable-hinoki-fingerprint")]
+pub(in crate::plonk::hinoki) use keygen::CIRCUIT_DIGEST_CONTEXT;
 mod proof_encoding;
 mod prover;
 pub(super) mod reductions;
@@ -35,6 +37,9 @@ use self::reductions::{
 
 // This tag is part of the transcript of existing fp64 proofs.
 const TRANSCRIPT_TAG: &[u8] = b"Halo2 BitZ masked Akita bridge v1";
+
+/// The BLAKE3 key derivation context of the key digest.
+pub(in crate::plonk::hinoki) const KEY_DIGEST_CONTEXT: &str = "zcash/halo2-hinoki/key/v1";
 
 /// Parameters for the witness commitment and its opening.
 #[derive(Clone, Copy, Debug)]
@@ -105,13 +110,24 @@ impl HinokiKey {
     /// A digest of everything verification takes from this key: the domain,
     /// the compiled relation, the witness grid, and the opening parameters.
     pub fn key_digest(&self) -> [u8; 32] {
-        let mut h = blake3::Hasher::new_derive_key("zcash/halo2-hinoki/key/v1");
+        let mut h = blake3::Hasher::new_derive_key(KEY_DIGEST_CONTEXT);
+        self.key_input(&mut h);
+        *h.finalize().as_bytes()
+    }
+
+    /// Write what the circuit digest hashes: the compiled circuit.
+    #[cfg(feature = "unstable-hinoki-fingerprint")]
+    pub(in crate::plonk::hinoki) fn circuit_input(&self, h: &mut impl super::DigestInput) {
+        keygen::relation_input(&self.relation, h);
+    }
+
+    /// Write what the key digest hashes.
+    pub(in crate::plonk::hinoki) fn key_input(&self, h: &mut impl super::DigestInput) {
         h.update(&(self.domain.len() as u64).to_le_bytes());
         h.update(self.domain);
         h.update(&self.digest);
         h.update(&[self.shape.log_rows() as u8, self.shape.log_bits() as u8]);
         h.update(&self.beep.frame());
-        *h.finalize().as_bytes()
     }
 
     /// Check the shape and encoding of the public inputs for this circuit.

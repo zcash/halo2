@@ -1,5 +1,6 @@
 //! Place the arithmetic witness in a prefix of the packed commitment.
 
+use crate::plonk::hinoki::DigestInput;
 use std::collections::BTreeSet;
 
 use super::{word_from_bits, Atom, Compiler, Fp, Packed, PrimeField, Slot, Value, WordShape};
@@ -175,9 +176,9 @@ impl SeparatedBinary {
         Ok(())
     }
 
-    pub fn absorb(&self, hasher: &mut blake3::Hasher) {
+    pub fn absorb<H: DigestInput>(&self, hasher: &mut H) {
         hasher.update(b"separated binary witness v1");
-        let number = |h: &mut blake3::Hasher, n: usize| {
+        let number = |h: &mut H, n: usize| {
             h.update(&(n as u64).to_le_bytes());
         };
         number(hasher, self.arithmetic_bits);

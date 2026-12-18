@@ -29,6 +29,9 @@ and this project adheres to Rust's notion of
   - `Stage`, the stages of the verifier, and `VerifierCapture::rejected_in`,
     the stage that rejected a run.
   - `HinokiKey::capture_verifier` and `HinokiKey::capture_key`
+  - `HinokiKey::export_key` and `KEY_FILE_MAGIC`: the key as a file holding
+    what its key digest and circuit digest hash, for a model that loads the
+    key and checks it against the digests in a fixture.
   - `HinokiKey::dump_hinoki_lean_fixture_honest` and
     `HinokiKey::dump_hinoki_lean_fixture_rejected`, which export a run that the
     verifier accepts or rejects as a term of the PQZcash formalization's

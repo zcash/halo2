@@ -7,7 +7,7 @@ use crate::plonk::{
     hinoki::{
         circuit::relation::Relation,
         pcs::{BinaryMasks, Policy, Shape},
-        BinaryCircuit, InstanceShape,
+        BinaryCircuit, DigestInput, InstanceShape,
     },
     keygen::assembly::assemble,
     prover::witness::AdviceSelection,
@@ -133,9 +133,19 @@ fn debug_error(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
 
+/// The BLAKE3 key derivation context of the circuit digest.
+pub(in crate::plonk::hinoki) const CIRCUIT_DIGEST_CONTEXT: &str =
+    "zcash/halo2-bitz/native-pallas-key/v1";
+
 pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("zcash/halo2-bitz/native-pallas-key/v1");
-    let number = |h: &mut blake3::Hasher, x: usize| {
+    let mut h = blake3::Hasher::new_derive_key(CIRCUIT_DIGEST_CONTEXT);
+    relation_input(relation, &mut h);
+    *h.finalize().as_bytes()
+}
+
+/// Write what the circuit digest hashes.
+pub(super) fn relation_input<H: DigestInput>(relation: &Relation, h: &mut H) {
+    let number = |h: &mut H, x: usize| {
         h.update(&(x as u64).to_le_bytes());
     };
     for n in [
@@ -148,15 +158,15 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
         relation.public.len(),
         relation.instance_columns,
     ] {
-        number(&mut h, n);
+        number(h, n);
     }
     for slot in &relation.slots {
-        number(&mut h, slot.bit);
-        number(&mut h, slot.width);
+        number(h, slot.bit);
+        number(h, slot.width);
     }
     for equation in &relation.equations {
         h.update(relation.coefficient(equation.constant).to_repr().as_ref());
-        number(&mut h, equation.linear.len());
+        number(h, equation.linear.len());
         for (slot, coefficient) in relation.terms(&equation.linear) {
             h.update(&slot.to_le_bytes())
                 .update(coefficient.to_repr().as_ref());
@@ -166,12 +176,12 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
         h.update(b"factored Pallas gates v1");
     }
     for term in &relation.products {
-        number(&mut h, term.equation);
+        number(h, term.equation);
         if relation.factored {
-            number(&mut h, term.factors.len());
+            number(h, term.factors.len());
         }
         for form in term.factors.forms() {
-            number(&mut h, form.len());
+            number(h, form.len());
             for (slot, coefficient) in relation.terms(form) {
                 h.update(&slot.to_le_bytes())
                     .update(coefficient.to_repr().as_ref());
@@ -185,30 +195,30 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
         );
     }
     for &(equation, cell) in &relation.public {
-        number(&mut h, equation);
+        number(h, equation);
         h.update(&cell.to_le_bytes());
     }
     if let Some(instance_shape) = &relation.instance_shape {
-        instance_shape.bind(&mut h);
+        instance_shape.bind(h);
     } else if relation.instance_columns != 0 {
         // The number of usable rows depends on the original queries, even
         // those eliminated when specializing an always-disabled gate.
         h.update(b"BitZ instance row limit v1");
-        number(&mut h, relation.usable_rows_end);
+        number(h, relation.usable_rows_end);
     }
     if relation.binary.bits != 0 {
         h.update(b"binary circuit placement v1");
-        number(&mut h, relation.binary_start);
-        relation.binary.absorb(&mut h);
+        number(h, relation.binary_start);
+        relation.binary.absorb(h);
         if let Some(placement) = &relation.separated_binary {
-            placement.absorb(&mut h);
+            placement.absorb(h);
         }
     }
     if !relation.bit_products.is_empty() {
         h.update(b"batched Pallas bit products v1");
-        number(&mut h, relation.bit_products.len());
+        number(h, relation.bit_products.len());
         for product in &relation.bit_products {
-            number(&mut h, product.equation);
+            number(h, product.equation);
             for slot in [product.output, product.left, product.right] {
                 h.update(&slot.to_le_bytes());
             }
@@ -216,10 +226,9 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
     }
     if !relation.selections.is_empty() {
         h.update(b"shared Pallas point selection v2");
-        number(&mut h, relation.selections.len());
+        number(h, relation.selections.len());
         for selection in &relation.selections {
-            selection.absorb(&mut h);
+            selection.absorb(h);
         }
     }
-    *h.finalize().as_bytes()
 }
