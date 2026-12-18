@@ -130,6 +130,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_words: usize,
         strict: bool,
     ) -> Result<RunningSum<F>, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.copy_check"));
         layouter.assign_region(
             || format!("{num_words:?} words range check"),
             |mut region| {
@@ -149,6 +151,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_words: usize,
         strict: bool,
     ) -> Result<RunningSum<F>, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.witness_check"));
         layouter.assign_region(
             || "Witness element",
             |mut region| {
@@ -254,6 +258,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_bits: usize,
     ) -> Result<(), Error> {
         assert!(num_bits < K);
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.copy_short_check"));
         layouter.assign_region(
             || format!("Range check {num_bits:?} bits"),
             |mut region| {
@@ -277,6 +283,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_bits: usize,
     ) -> Result<AssignedCell<F, F>, Error> {
         assert!(num_bits <= K);
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.witness_short_check"));
         layouter.assign_region(
             || format!("Range check {num_bits:?} bits"),
             |mut region| {
@@ -876,7 +884,9 @@ mod tests {
 
     use crate::{
         sinsemilla::primitives::K,
-        test_circuits::test_utils::test_against_stored_circuit,
+        test_circuits::test_utils::{
+            test_against_stored_circuit, test_against_stored_transcription,
+        },
         utilities::lookup_range_check::{
             LookupRangeCheck, PallasLookupRangeCheck, PallasLookupRangeCheck4_5BConfig,
             PallasLookupRangeCheckConfig,
@@ -990,6 +1000,12 @@ mod tests {
     fn test_lookup_range_check_against_stored_circuit() {
         let circuit = MyLookupCircuit::<pallas::Base, PallasLookupRangeCheckConfig>::new(6);
         test_against_stored_circuit(circuit, "lookup_range_check", 1888);
+    }
+
+    #[test]
+    fn test_lookup_range_check_against_stored_transcription() {
+        let circuit = MyLookupCircuit::<pallas::Base, PallasLookupRangeCheckConfig>::new(6);
+        test_against_stored_transcription(&circuit, "LookupRangeCheck");
     }
 
     #[test]

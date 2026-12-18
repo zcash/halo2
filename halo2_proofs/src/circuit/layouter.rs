@@ -9,7 +9,7 @@ use ff::Field;
 #[deprecated(note = "use halo2_proofs::circuit::TableLayouter instead")]
 pub use super::table_layouter::TableLayouter;
 
-use super::{Cell, RegionIndex, Value};
+use super::{Cell, CellAnnotation, RegionIndex, SelectorAnnotation, Value};
 use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Selector};
 
 /// Helper trait for implementing a custom [`Layouter`].
@@ -44,9 +44,9 @@ use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Select
 /// [`Layouter`]: super::Layouter
 pub trait RegionLayouter<F: Field>: fmt::Debug {
     /// Enables a selector at the given offset.
-    fn enable_selector<'v>(
+    fn enable_selector<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error>;
@@ -58,9 +58,9 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
     /// [`Assignment::assign_advice`](crate::plonk::Assignment::assign_advice) along with
     /// the logical destination returned here. It does not apply an equality constraint;
     /// the caller must still constrain the cells separately.
-    fn assign_advice<'v>(
+    fn assign_advice<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -73,9 +73,9 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
     /// configured via `ConstraintSystem::enable_constant`.
     ///
     /// Returns the advice cell that has been equality-constrained to the constant.
-    fn assign_advice_from_constant<'v>(
+    fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         constant: Assigned<F>,
@@ -86,9 +86,9 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
     ///
     /// Returns the advice cell that has been equality-constrained to the
     /// instance cell, and its value if known.
-    fn assign_advice_from_instance<'v>(
+    fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         instance: Column<Instance>,
         row: usize,
         advice: Column<Advice>,
@@ -100,9 +100,9 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
         -> Result<Value<F>, Error>;
 
     /// Assigns a fixed value
-    fn assign_fixed<'v>(
+    fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Fixed>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -194,9 +194,9 @@ impl RegionShape {
 }
 
 impl<F: Field> RegionLayouter<F> for RegionShape {
-    fn enable_selector<'v>(
+    fn enable_selector<'v, 'ann>(
         &'v mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error> {
@@ -206,9 +206,9 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         Ok(())
     }
 
-    fn assign_advice<'v>(
+    fn assign_advice<'v, 'ann>(
         &'v mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         _to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -224,9 +224,9 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         })
     }
 
-    fn assign_advice_from_constant<'v>(
+    fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         constant: Assigned<F>,
@@ -241,9 +241,9 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         )
     }
 
-    fn assign_advice_from_instance<'v>(
+    fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _: Column<Instance>,
         _: usize,
         advice: Column<Advice>,
@@ -270,9 +270,9 @@ impl<F: Field> RegionLayouter<F> for RegionShape {
         Ok(Value::unknown())
     }
 
-    fn assign_fixed<'v>(
+    fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Fixed>,
         offset: usize,
         _to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),

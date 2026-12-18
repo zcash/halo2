@@ -1,0 +1,13 @@
+# Generated Lean files: see lean/README.md for what writes each.
+lean/Halo2/CI/*/Transcription.lean linguist-generated=true
+lean/Halo2/CI/EccChip/MulFixedTables.lean linguist-generated=true
+lean/Halo2/CI/MerkleChip/HashToPointRegion.lean linguist-generated=true
+lean/Halo2/CI/MerkleChip/HashToPointRows.lean linguist-generated=true
+lean/Halo2/CI/MerkleChip/LevelRegions.lean linguist-generated=true
+lean/Halo2/CI/MerkleChip/Levels.lean linguist-generated=true
+lean/Halo2/CI/SinsemillaChip/CommitHashRegion.lean linguist-generated=true
+lean/Halo2/CI/SinsemillaChip/CommitHashRows.lean linguist-generated=true
+lean/Halo2/CI/SinsemillaChip/HashRegion.lean linguist-generated=true
+lean/Halo2/CI/SinsemillaChip/HashRows.lean linguist-generated=true
+lean/Halo2/CI/SinsemillaChip/MulFixedTable.lean linguist-generated=true
+lean/Halo2/Gadgets/Poseidon/Constants.lean linguist-generated=true

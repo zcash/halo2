@@ -5,8 +5,8 @@ use pasta_curves::Fp;
 use super::{MockProver, VerifyFailure};
 use crate::{
     circuit::{
-        floor_planner::V1, layouter::RegionLayouter, layouter::RegionShape, Cell, Layouter,
-        SimpleFloorPlanner, Value,
+        floor_planner::V1, layouter::RegionLayouter, layouter::RegionShape, Cell, CellAnnotation,
+        Layouter, SimpleFloorPlanner, Value,
     },
     dev::TracingFloorPlanner,
     plonk::{
@@ -205,7 +205,7 @@ fn equal_writes_in_different_regions_are_an_error() {
     // do not permit two regions to write the same physical cell.
     let cell = crate::circuit::layouter::RegionLayouter::<Fp>::assign_advice(
         &mut crate::circuit::layouter::RegionShape::new(1.into()),
-        &|| "second writer".to_owned(),
+        &|| Box::new("second writer") as Box<dyn CellAnnotation>,
         column,
         0,
         &mut Value::unknown,
@@ -578,7 +578,7 @@ fn self_copy_preserves_verifying_key_and_shape() {
 fn logical_cell(region: usize, column: Column<Advice>, offset: usize) -> Cell {
     RegionLayouter::<Fp>::assign_advice(
         &mut RegionShape::new(region.into()),
-        &|| "logical cell".to_owned(),
+        &|| Box::new("logical cell") as Box<dyn CellAnnotation>,
         column,
         offset,
         &mut Value::unknown,

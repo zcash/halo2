@@ -6,6 +6,69 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- The Lean library in `lean/` of this repository states, as `Halo2.Gadgets`, what
+  each instruction of the ECC, Sinsemilla, Merkle, Poseidon, and utility gadgets
+  establishes between its input and output cells, and proves it of the
+  transcriptions of this crate's test circuits. Tests fail if a stored
+  transcription differs from what its test circuit renders to. See
+  `lean/README.md`.
+- `halo2_gadgets::ecc`:
+  - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
+    mark a gadget value as a witness to the circuit's statement, declaring it
+    with `halo2_proofs::circuit::Layouter::declare_value`. A value that is not
+    declared is internal to the circuit.
+  - `Point::declare_intermediate` marks a point the circuit computed as an
+    intermediate value of its statement, with
+    `EccInstructions::declare_intermediate_point`, which does nothing by default.
+  - `EccInstructions::{declare_point, declare_point_non_id, declare_scalar_fixed}`,
+    which do nothing by default. `chip::EccChip` declares a point over its
+    coordinates, and a full-width fixed-base scalar over its windows where it
+    assigns them.
+    Each declaration states, as the declared type, how the chip's cells
+    represent the value: a point as affine coordinates and whether it may be
+    the identity, and a scalar as its windows.
+- `halo2_gadgets::sinsemilla::merkle::MerklePath::declare` marks a Merkle path
+  and its leaf position as witnesses to the circuit's statement. They are
+  declared in `calculate_root`, over the sibling and the position bit at each
+  layer from the leaf to the root, which their declared types state.
+- `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap_with_witnesses`,
+  which also returns the element and the flag that a swap witnesses.
+
+### Changed
+- The chips and gadgets of this crate open a namespace around each of these
+  instructions that identifies it with a `halo2_proofs::circuit::ComponentId`,
+  so that a backend can tell which instruction each part of a layout is a call
+  of. Only annotations change: no cell, constraint, or region does, but every
+  region of such an instruction is one namespace deeper, or is in a namespace
+  that now carries a component.
+  - `ecc::chip::EccChip`: `ecc.add`, `ecc.add_incomplete`, `ecc.mul`,
+    `ecc.mul_sign`, `ecc.mul_fixed.full_width`, `ecc.mul_fixed.short`, and
+    `ecc.mul_fixed.base_field_elem`. The four multiplications tag the namespace
+    they already opened, which keeps its name.
+  - `sinsemilla::chip::SinsemillaChip`: `sinsemilla.hash_to_point` and
+    `sinsemilla.hash_to_point_with_private_init`.
+  - `sinsemilla::CommitDomain::commit`: `sinsemilla.commit`.
+  - `sinsemilla::merkle::chip::MerkleChip::hash_layer`:
+    `sinsemilla.merkle.hash_layer`.
+  - `sinsemilla::merkle::MerklePath::calculate_root`:
+    `sinsemilla.merkle.calculate_root`.
+  - `utilities::cond_swap::CondSwapChip`: `utilities.cond_swap.swap` and
+    `utilities.cond_swap.mux`.
+  - `poseidon::Pow5Chip::permute`: `poseidon.pow5.permute`, and
+    `poseidon::Hash::hash`: `poseidon.hash`.
+  - `utilities::lookup_range_check::LookupRangeCheck`:
+    `utilities.lookup_range_check.copy_check`, `.witness_check`,
+    `.copy_short_check`, and `.witness_short_check`.
+- `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap` is now a
+  provided method, implemented with the new required method
+  `swap_with_witnesses`. Implementors of the trait must implement the latter.
+- `halo2_gadgets::ecc::chip::EccChip` names the namespace of a fixed-base
+  scalar multiplication after the kind of multiplication and the compressed
+  encoding of its base point in hexadecimal, as `fixed-base mul of <hex>`,
+  `short fixed-base mul of <hex>`, or `base-field elem fixed-base mul of <hex>`.
+  It was named with the `Debug` output of the fixed base, which could include
+  the base's tables.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

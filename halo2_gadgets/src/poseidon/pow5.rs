@@ -14,7 +14,7 @@ use super::{
     primitives::{Absorbing, Domain, Mds, Spec, Squeezing, State},
     PaddedWord, PoseidonInstructions, PoseidonSpongeInstructions,
 };
-use crate::utilities::Var;
+use crate::utilities::{Gadget, Var};
 
 /// Configuration for a [`Pow5Chip`].
 #[derive(Clone, Debug)]
@@ -232,6 +232,7 @@ impl<F: Field, S: Spec<F, WIDTH, RATE>, const WIDTH: usize, const RATE: usize>
     ) -> Result<State<Self::Word, WIDTH>, Error> {
         let config = self.config();
 
+        let mut layouter = layouter.namespace(|| Gadget::new("poseidon.pow5.permute"));
         layouter.assign_region(
             || "permute state",
             |mut region| {
@@ -606,6 +607,7 @@ mod tests {
         primitives::{self as poseidon, ConstantLength, P128Pow5T3 as OrchardNullifier, Spec},
         Hash,
     };
+    use crate::test_circuits::test_utils::test_against_stored_transcription;
     use std::convert::TryInto;
     use std::marker::PhantomData;
 
@@ -822,6 +824,16 @@ mod tests {
         };
         let prover = MockProver::run(k, &circuit, vec![]).unwrap();
         assert_eq!(prover.verify(), Ok(()))
+    }
+
+    #[test]
+    fn test_poseidon_hash_against_stored_transcription() {
+        let circuit = MyHashCircuit::<OrchardNullifier, 3, 2, 2> {
+            message: Value::unknown(),
+            output: Value::unknown(),
+            _spec: PhantomData,
+        };
+        test_against_stored_transcription(&circuit, "PoseidonHash");
     }
 
     #[test]

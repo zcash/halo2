@@ -7,6 +7,11 @@ use pasta_curves::arithmetic::VartimeField;
 
 use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Selector, TableColumn};
 
+pub mod annotation;
+pub use annotation::{
+    CellAnnotation, ComponentId, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
+};
+
 mod value;
 pub use value::Value;
 
@@ -117,6 +122,21 @@ impl Cell {
             && self.row_offset == other.row_offset
             && self.column == other.column
     }
+
+    /// The region this cell belongs to.
+    pub(crate) fn region_index(&self) -> RegionIndex {
+        self.region_index
+    }
+
+    /// The cell's offset within its region.
+    pub(crate) fn row_offset(&self) -> usize {
+        self.row_offset
+    }
+
+    /// The column this cell lives in.
+    pub(crate) fn column(&self) -> Column<Any> {
+        self.column
+    }
 }
 
 /// An assigned cell.
@@ -206,7 +226,7 @@ where
     ) -> Result<Self, Error>
     where
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let assigned_cell = region.assign_advice_with_metadata(
             annotation,
@@ -253,10 +273,13 @@ impl<'r, F: Field> Region<'r, F> {
     ) -> Result<(), Error>
     where
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
-        self.region
-            .enable_selector(&|| annotation().into(), selector, offset)
+        self.region.enable_selector(
+            &|| Box::new(annotation()) as Box<dyn SelectorAnnotation + '_>,
+            selector,
+            offset,
+        )
     }
 
     /// Assign an advice column value (witness).
@@ -273,7 +296,7 @@ impl<'r, F: Field> Region<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.assign_advice_with_metadata(annotation, column, offset, to, None)
     }
@@ -290,11 +313,11 @@ impl<'r, F: Field> Region<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let mut value = Value::unknown();
         let cell = self.region.assign_advice(
-            &|| annotation().into(),
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
             column,
             offset,
             &mut || {
@@ -329,10 +352,10 @@ impl<'r, F: Field> Region<'r, F> {
     where
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let cell = self.region.assign_advice_from_constant(
-            &|| annotation().into(),
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
             column,
             offset,
             (&constant).into(),
@@ -359,10 +382,10 @@ impl<'r, F: Field> Region<'r, F> {
     ) -> Result<AssignedCell<F, F>, Error>
     where
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let (cell, value) = self.region.assign_advice_from_instance(
-            &|| annotation().into(),
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
             instance,
             row,
             advice,
@@ -403,17 +426,20 @@ impl<'r, F: Field> Region<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         let mut value = Value::unknown();
-        let cell =
-            self.region
-                .assign_fixed(&|| annotation().into(), column, offset, &mut || {
-                    let v = to();
-                    let value_f = v.to_field();
-                    value = v;
-                    value_f
-                })?;
+        let cell = self.region.assign_fixed(
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
+            column,
+            offset,
+            &mut || {
+                let v = to();
+                let value_f = v.to_field();
+                value = v;
+                value_f
+            },
+        )?;
 
         Ok(AssignedCell {
             value,
@@ -470,12 +496,14 @@ impl<'r, F: Field> Table<'r, F> {
         V: FnMut() -> Value<VR> + 'v,
         VR: Into<Assigned<F>>,
         A: Fn() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
-        self.table
-            .assign_cell(&|| annotation().into(), column, offset, &mut || {
-                to().into_field()
-            })
+        self.table.assign_cell(
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
+            column,
+            offset,
+            &mut || to().into_field(),
+        )
     }
 }
 
@@ -505,7 +533,7 @@ pub trait Layouter<F: Field> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>;
+        NR: RegionAnnotation;
 
     /// Assign a table region to an absolute row number.
     ///
@@ -519,7 +547,7 @@ pub trait Layouter<F: Field> {
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>;
+        NR: RegionAnnotation;
 
     /// Constrains a [`Cell`] to equal an instance column's row value at an
     /// absolute position.
@@ -529,6 +557,62 @@ pub trait Layouter<F: Field> {
         column: Column<Instance>,
         row: usize,
     ) -> Result<(), Error>;
+
+    /// Declares that the cells `cells` returns, in order, hold the protocol-level
+    /// value that `annotation` names.
+    ///
+    /// A declaration constrains nothing and places nothing. It tells tooling
+    /// that describes the circuit which cells a statement about the circuit is
+    /// about, as opposed to the cells that only carry intermediate values.
+    ///
+    /// Neither closure is called unless the layouter records declarations, so a
+    /// declaration costs nothing when creating or verifying a proof.
+    fn declare_value<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        let _ = (annotation, cells);
+        Ok(())
+    }
+
+    /// Declares that the cells `cells` returns, in order, hold the intermediate
+    /// value that `annotation` names: one the circuit computes from its witnesses
+    /// and public inputs, and that a statement about the circuit names on the way
+    /// to its conclusion, such as the output of a hash.
+    ///
+    /// Like [`Layouter::declare_value`], a declaration constrains nothing, and
+    /// neither closure is called unless the layouter records declarations.
+    fn declare_intermediate<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        let _ = (annotation, cells);
+        Ok(())
+    }
+
+    /// Declares that the cell of the instance column `column` at the absolute row
+    /// `row` holds the protocol-level value that `annotation` names.
+    ///
+    /// Like [`Layouter::declare_value`], a declaration constrains nothing.
+    fn declare_instance<A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Instance>,
+        row: usize,
+    ) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        let _ = (annotation, column, row);
+        Ok(())
+    }
 
     /// Gets the "root" of this assignment, bypassing the namespacing.
     ///
@@ -540,7 +624,7 @@ pub trait Layouter<F: Field> {
     /// Not intended for downstream consumption; use [`Layouter::namespace`] instead.
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR;
 
     /// Exits out of the existing namespace.
@@ -551,7 +635,7 @@ pub trait Layouter<F: Field> {
     /// Enters into a namespace.
     fn namespace<NR, N>(&mut self, name_fn: N) -> NamespacedLayouter<'_, F, Self::Root>
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         self.get_root().push_namespace(name_fn);
@@ -572,7 +656,7 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         self.0.assign_region(name, assignment)
     }
@@ -581,7 +665,7 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         self.0.assign_table(name, assignment)
     }
@@ -595,13 +679,46 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
         self.0.constrain_instance(cell, column, row)
     }
 
+    fn declare_value<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        self.0.declare_value(annotation, cells)
+    }
+
+    fn declare_intermediate<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        self.0.declare_intermediate(annotation, cells)
+    }
+
+    fn declare_instance<A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Instance>,
+        row: usize,
+    ) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        self.0.declare_instance(annotation, column, row)
+    }
+
     fn get_root(&mut self) -> &mut Self::Root {
         self.0.get_root()
     }
 
     fn push_namespace<NR, N>(&mut self, _name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         panic!("Only the root's push_namespace should be called");

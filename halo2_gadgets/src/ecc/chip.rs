@@ -3,12 +3,12 @@
 use super::{BaseFitsInScalarInstructions, EccInstructions, FixedPoints};
 use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
-    UtilitiesInstructions,
+    Declared, Gadget, UtilitiesInstructions,
 };
 use arrayvec::ArrayVec;
 
 use ff::PrimeField;
-use group::CurveAffine as _;
+use group::{CurveAffine as _, GroupEncoding};
 use halo2_proofs::{
     circuit::{AssignedCell, Chip, Layouter, Value},
     plonk::{Advice, Assigned, Column, ConstraintSystem, Error, Fixed},
@@ -263,6 +263,20 @@ pub trait FixedPoint<C: CurveAffine>: std::fmt::Debug + Eq + Clone {
     }
 }
 
+/// Names the namespace of a fixed-base multiplication after its kind and its base:
+/// the compressed encoding of the base point, in hexadecimal.
+///
+/// The `Debug` output of a fixed base may include its tables, which is too long
+/// for a name.
+fn fixed_base_namespace<FP: FixedPoint<pallas::Affine>>(kind: &str, base: &FP) -> String {
+    let encoding = base.generator().to_bytes();
+    let hex = encoding.iter().fold(String::new(), |mut hex, byte| {
+        hex.push_str(&format!("{byte:02x}"));
+        hex
+    });
+    format!("{kind} of {hex}")
+}
+
 /// An [`EccInstructions`] chip that uses 10 advice columns.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EccChip<
@@ -391,9 +405,26 @@ pub struct EccScalarFixed {
     /// The circuit-assigned windows representing this scalar, or `None` if the scalar has
     /// not been used yet.
     windows: Option<ArrayVec<AssignedCell<pallas::Base, pallas::Base>, { NUM_WINDOWS }>>,
+    /// The protocol-level value this scalar was declared to hold, to be declared over
+    /// its windows once they are assigned.
+    declared: Option<&'static str>,
 }
 
 // TODO: Make V a `u64`
+impl EccScalarFixed {
+    /// The annotation for a scalar declared, over its windows, to hold the
+    /// protocol-level value `name`.
+    fn declared(name: &'static str) -> Declared {
+        Declared {
+            name,
+            representation: format!(
+                "Pallas scalar as {NUM_WINDOWS} little-endian {FIXED_BASE_WINDOW_SIZE}-bit \
+                 windows, not necessarily canonical"
+            ),
+        }
+    }
+}
+
 type MagnitudeCell = AssignedCell<pallas::Base, pallas::Base>;
 // TODO: Make V an enum Sign { Positive, Negative }
 type SignCell = AssignedCell<pallas::Base, pallas::Base>;
@@ -569,7 +600,75 @@ where
             value,
             // This chip uses lazy witnessing.
             windows: None,
+            declared: None,
         })
+    }
+
+    fn declare_point(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        point: &Self::Point,
+    ) -> Result<(), Error> {
+        layouter.declare_value(
+            || Declared {
+                name,
+                representation: "affine Pallas point (x, y), or (0, 0) for the identity".into(),
+            },
+            || [point.x().cell(), point.y().cell()],
+        )
+    }
+
+    fn declare_intermediate_point(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        point: &Self::Point,
+    ) -> Result<(), Error> {
+        layouter.declare_intermediate(
+            || Declared {
+                name,
+                representation: "affine Pallas point (x, y), or (0, 0) for the identity".into(),
+            },
+            || [point.x().cell(), point.y().cell()],
+        )
+    }
+
+    fn declare_point_non_id(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        point: &Self::NonIdentityPoint,
+    ) -> Result<(), Error> {
+        layouter.declare_value(
+            || Declared {
+                name,
+                representation: "affine Pallas point (x, y), not the identity".into(),
+            },
+            || [point.x().cell(), point.y().cell()],
+        )
+    }
+
+    fn declare_scalar_fixed(
+        &self,
+        layouter: &mut impl Layouter<pallas::Base>,
+        name: &'static str,
+        scalar: Self::ScalarFixed,
+    ) -> Result<Self::ScalarFixed, Error> {
+        match &scalar.windows {
+            Some(windows) => {
+                layouter.declare_value(
+                    || EccScalarFixed::declared(name),
+                    || windows.iter().map(|window| window.cell()),
+                )?;
+                Ok(scalar)
+            }
+            // The windows are assigned where the scalar is first used.
+            None => Ok(EccScalarFixed {
+                declared: Some(name),
+                ..scalar
+            }),
+        }
     }
 
     fn scalar_fixed_from_signed_short(
@@ -597,6 +696,7 @@ where
         b: &Self::NonIdentityPoint,
     ) -> Result<Self::NonIdentityPoint, Error> {
         let config = self.config().add_incomplete;
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.add_incomplete"));
         layouter.assign_region(
             || "incomplete point addition",
             |mut region| config.assign_region(a, b, 0, &mut region),
@@ -610,6 +710,7 @@ where
         b: &B,
     ) -> Result<Self::Point, Error> {
         let config = self.config().add;
+        let mut layouter = layouter.namespace(|| Gadget::new("ecc.add"));
         layouter.assign_region(
             || "complete point addition",
             |mut region| {
@@ -630,7 +731,7 @@ where
         // This also constrains sign to be in {-1, 1}.
         let config_short = self.config().mul_fixed_short.clone();
         config_short.assign_scalar_sign(
-            layouter.namespace(|| "variable-base sign-scalar mul"),
+            layouter.namespace(|| Gadget::named("ecc.mul_sign", "variable-base sign-scalar mul")),
             sign,
             point,
         )
@@ -645,7 +746,7 @@ where
         let config = self.config().mul;
         match scalar {
             ScalarVar::BaseFieldElem(scalar) => config.assign(
-                layouter.namespace(|| "variable-base scalar mul"),
+                layouter.namespace(|| Gadget::named("ecc.mul", "variable-base scalar mul")),
                 scalar.clone(),
                 base,
                 self.circuit_version,
@@ -664,7 +765,12 @@ where
     ) -> Result<(Self::Point, Self::ScalarFixed), Error> {
         let config = self.config().mul_fixed_full.clone();
         config.assign(
-            layouter.namespace(|| format!("fixed-base mul of {base:?}")),
+            layouter.namespace(|| {
+                Gadget::named(
+                    "ecc.mul_fixed.full_width",
+                    fixed_base_namespace("fixed-base mul", base),
+                )
+            }),
             scalar,
             base,
         )
@@ -678,7 +784,12 @@ where
     ) -> Result<(Self::Point, Self::ScalarFixedShort), Error> {
         let config = self.config().mul_fixed_short.clone();
         config.assign(
-            layouter.namespace(|| format!("short fixed-base mul of {base:?}")),
+            layouter.namespace(|| {
+                Gadget::named(
+                    "ecc.mul_fixed.short",
+                    fixed_base_namespace("short fixed-base mul", base),
+                )
+            }),
             scalar,
             base,
         )
@@ -692,7 +803,12 @@ where
     ) -> Result<Self::Point, Error> {
         let config = self.config().mul_fixed_base_field.clone();
         config.assign(
-            layouter.namespace(|| format!("base-field elem fixed-base mul of {base:?}")),
+            layouter.namespace(|| {
+                Gadget::named(
+                    "ecc.mul_fixed.base_field_elem",
+                    fixed_base_namespace("base-field elem fixed-base mul", base),
+                )
+            }),
             base_field_elem,
             base,
         )

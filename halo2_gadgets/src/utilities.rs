@@ -2,10 +2,13 @@
 
 use ff::{Field, PrimeField, PrimeFieldBits};
 use halo2_proofs::{
-    circuit::{AssignedCell, Cell, Layouter, Value},
+    circuit::{
+        AssignedCell, Cell, CellAnnotation, ComponentId, Layouter, NamespaceAnnotation, Value,
+    },
     plonk::{Advice, Column, Error, Expression},
 };
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -28,6 +31,64 @@ impl<F: Field> FieldValue<F> for Value<F> {
 impl<F: Field> FieldValue<F> for AssignedCell<F, F> {
     fn value(&self) -> Value<&F> {
         self.value()
+    }
+}
+
+/// The annotation a gadget gives a protocol-level value that it declares: the
+/// name the circuit chose, and how the gadget's cells represent the value.
+#[derive(Debug)]
+pub(crate) struct Declared {
+    pub(crate) name: &'static str,
+    pub(crate) representation: String,
+}
+
+impl CellAnnotation for Declared {
+    fn as_str(&self) -> &str {
+        self.name
+    }
+
+    fn cell_type(&self) -> Option<&str> {
+        Some(&self.representation)
+    }
+}
+
+/// The annotation of the namespace a gadget opens around one of its instructions.
+///
+/// It carries a [`ComponentId`] that names the instruction and not its arguments,
+/// so that a backend can tell which instruction each part of a circuit's layout
+/// is a call of, wherever the call is and whatever its caller named it.
+#[derive(Debug)]
+pub(crate) struct Gadget {
+    name: Cow<'static, str>,
+    component: ComponentId,
+}
+
+impl Gadget {
+    /// The namespace of a call of the instruction `component`, named after it.
+    pub(crate) fn new(component: &'static str) -> Self {
+        Gadget {
+            name: Cow::Borrowed(component),
+            component: ComponentId::new(component),
+        }
+    }
+
+    /// The namespace of a call of the instruction `component`, under a name that
+    /// describes the call.
+    pub(crate) fn named(component: &'static str, name: impl Into<Cow<'static, str>>) -> Self {
+        Gadget {
+            name: name.into(),
+            component: ComponentId::new(component),
+        }
+    }
+}
+
+impl NamespaceAnnotation for Gadget {
+    fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    fn component(&self) -> Option<&ComponentId> {
+        Some(&self.component)
     }
 }
 

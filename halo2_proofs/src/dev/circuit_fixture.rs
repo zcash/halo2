@@ -6,7 +6,8 @@ use ff::{Field, PrimeFieldBits};
 use pasta_curves::arithmetic::VartimeField;
 
 use crate::{
-    circuit::Value,
+    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
+    dev::util::field_decimal,
     plonk::{
         Advice, Any, Assigned, Assignment, Column, ConstraintSystem, Error, Fixed, Instance,
         Selector, SelectorAssignmentData,
@@ -70,11 +71,11 @@ impl<F: Field> CircuitFixtureRecorder<F> {
 impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
     fn enter_region<NR, N>(&mut self, name: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         self.in_region = true;
-        self.regions.push((name().into(), None));
+        self.regions.push((name().as_str().to_owned(), None));
     }
 
     fn exit_region(&mut self) {
@@ -84,7 +85,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         self.touch(row);
         self.selectors.push((selector.0, row));
@@ -108,7 +109,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.touch(row);
         Ok(())
@@ -125,7 +126,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.touch(row);
         let mut assigned = F::ZERO;
@@ -163,7 +164,7 @@ impl<F: VartimeField> Assignment<F> for CircuitFixtureRecorder<F> {
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
     }
@@ -528,31 +529,6 @@ fn lean_list(items: &[String]) -> String {
     }
 }
 
-/// Renders a field element as its canonical decimal representation.
-///
-/// The bits of the canonical representative, most significant first, are accumulated
-/// into base-$10^9$ limbs, so no big-integer dependency is needed.
-fn field_decimal<F: PrimeFieldBits>(value: &F) -> String {
-    const RADIX: u64 = 1_000_000_000;
-    let mut limbs = vec![0u32];
-    for bit in value.to_le_bits().iter().by_vals().rev() {
-        let mut carry = u64::from(bit);
-        for limb in &mut limbs {
-            let next = (*limb as u64) * 2 + carry;
-            *limb = (next % RADIX) as u32;
-            carry = next / RADIX;
-        }
-        if carry != 0 {
-            limbs.push(carry as u32);
-        }
-    }
-    let mut output = format!("{}", limbs.pop().unwrap());
-    for limb in limbs.iter().rev() {
-        output.push_str(&format!("{limb:09}"));
-    }
-    output
-}
-
 fn json_string(value: &str) -> String {
     use std::fmt::Write as _;
 
@@ -614,54 +590,5 @@ impl SigmaAssembly {
         let left_mapping = self.mapping[left_column][left_row];
         self.mapping[left_column][left_row] = self.mapping[right_column][right_row];
         self.mapping[right_column][right_row] = left_mapping;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pasta_curves::Fp;
-
-    use self::{big::Big, little::Little};
-    use super::field_decimal;
-
-    // The derived items of a field are declared beside it, so each needs a module.
-    mod little {
-        use ff::PrimeField;
-
-        #[derive(PrimeField)]
-        #[PrimeFieldModulus = "65537"]
-        #[PrimeFieldGenerator = "3"]
-        #[PrimeFieldReprEndianness = "little"]
-        pub(super) struct Little([u64; 1]);
-    }
-
-    mod big {
-        use ff::PrimeField;
-
-        #[derive(PrimeField)]
-        #[PrimeFieldModulus = "65537"]
-        #[PrimeFieldGenerator = "3"]
-        #[PrimeFieldReprEndianness = "big"]
-        pub(super) struct Big([u64; 1]);
-    }
-
-    #[test]
-    fn decimals_do_not_depend_on_the_order_of_the_representation() {
-        for (value, decimal) in [(0, "0"), (5, "5"), (7, "7"), (65536, "65536")] {
-            assert_eq!(field_decimal(&Little::from(value)), decimal);
-            assert_eq!(field_decimal(&Big::from(value)), decimal);
-        }
-        assert_eq!(field_decimal(&-Little::from(1)), "65536");
-        assert_eq!(field_decimal(&-Big::from(1)), "65536");
-    }
-
-    #[test]
-    fn decimals_span_several_limbs() {
-        assert_eq!(field_decimal(&Fp::from(1_000_000_000)), "1000000000");
-        assert_eq!(field_decimal(&Fp::from(u64::MAX)), "18446744073709551615");
-        assert_eq!(
-            field_decimal(&-Fp::from(1)),
-            "28948022309329048855892746252171976963363056481941560715954676764349967630336"
-        );
     }
 }

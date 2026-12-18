@@ -23,7 +23,7 @@ use crate::{
         },
         utilities::{
             cond_swap::{CondSwapChip, CondSwapConfig, CondSwapInstructions},
-            UtilitiesInstructions,
+            Gadget, UtilitiesInstructions,
         },
     },
 };
@@ -237,6 +237,7 @@ where
         right: Self::Var,
     ) -> Result<Self::Var, Error> {
         let config = self.config().clone();
+        let mut layouter = layouter.namespace(|| Gadget::new("sinsemilla.merkle.hash_layer"));
 
         // We need to hash `l || left || right`, where `l` is a 10-bit value.
         // We allow `left` and `right` to be non-canonical 255-bit encodings.
@@ -457,15 +458,15 @@ where
     Lookup: PallasLookupRangeCheck,
 {
     #[allow(clippy::type_complexity)]
-    fn swap(
+    fn swap_with_witnesses(
         &self,
         layouter: impl Layouter<pallas::Base>,
         pair: (Self::Var, Value<pallas::Base>),
         swap: Value<bool>,
-    ) -> Result<(Self::Var, Self::Var), Error> {
+    ) -> Result<((Self::Var, Self::Var), (Self::Var, Self::Var)), Error> {
         let config = self.config().cond_swap_config.clone();
         let chip = CondSwapChip::<pallas::Base>::construct(config);
-        chip.swap(layouter, pair, swap)
+        chip.swap_with_witnesses(layouter, pair, swap)
     }
 
     fn mux(
