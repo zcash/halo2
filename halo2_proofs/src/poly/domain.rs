@@ -1,10 +1,7 @@
 //! Contains utilities for performing polynomial arithmetic over an evaluation
 //! domain that is of a suitable size for the application.
 
-use crate::{
-    arithmetic::{best_fft, parallelize},
-    plonk::Assigned,
-};
+use crate::arithmetic::{best_fft, parallelize};
 
 use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
 
@@ -184,15 +181,6 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
     pub fn empty_lagrange(&self) -> Polynomial<F, LagrangeCoeff> {
         Polynomial {
             values: vec![F::ZERO; self.n as usize],
-            _marker: PhantomData,
-        }
-    }
-
-    /// Returns an empty (zero) polynomial in the Lagrange coefficient basis, with
-    /// deferred inversions.
-    pub(crate) fn empty_lagrange_assigned(&self) -> Polynomial<Assigned<F>, LagrangeCoeff> {
-        Polynomial {
-            values: vec![F::ZERO.into(); self.n as usize],
             _marker: PhantomData,
         }
     }
