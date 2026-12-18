@@ -130,6 +130,18 @@ jobs:
           --features unstable-hinoki
           --lib
           plonk::hinoki
+      # The capture tooling adds hooks to the verifier. Run the same tests with
+      # the hooks compiled in, and the tests of the captures and the exporters.
+      - name: Run tests with the verifier capture tooling
+        run: >
+          cargo test
+          --verbose
+          --release
+          --package halo2_proofs
+          ${{ matrix.extra_flags }}
+          --features unstable-hinoki-fingerprint
+          --lib
+          plonk::hinoki
       - name: Run gadget tests
         run: >
           cargo test
