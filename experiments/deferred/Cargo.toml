@@ -1,0 +1,22 @@
+[package]
+name = "deferred"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+halo2_proofs = { path = "../../halo2_proofs", default-features = false, features = ["unstable-hinoki", "multicore", "batch", "floor-planner-v1-legacy-pdqsort"] }
+pasta_curves = "0.6.4"
+ff = "0.14"
+blake3 = "1.8"
+libc = "0.2"
+
+[features]
+# EXPERIMENT (verifier prep): operation counters of the verifier. See ../README.md.
+count = ["halo2_proofs/unstable-bitz-counters"]
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[workspace]

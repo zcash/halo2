@@ -921,6 +921,7 @@ dependencies = [
  "proptest",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "smallvec",
  "tabbycat",
  "tracing",
 ]
