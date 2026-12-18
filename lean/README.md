@@ -511,6 +511,13 @@ of the fixed tables, `Ecc/MulFixed/Sound/Cert.lean` and
 A lemma about the fields of `Constraints` is stated over those fields, not over
 `Constraints`.
 
+A module that exists only to prove a circuit unsound, by stating what the gates of an
+instruction allow when the circuit omits a copy constraint that the interface assumes,
+is named for the insecure circuit version and holds its declarations in a namespace of
+the same name: `Ecc/Mul/InsecureUnanchored.lean`, for
+`CircuitVersion::InsecureUnanchoredBase`. It imports the interface module instead of
+being imported by it.
+
 To know what an instruction claims, read `<Op>.lean` and, when there is one,
 `<Op>/Defs.lean`: nothing in the other modules changes the meaning of `sound` or of
 `complete`. A proof about a circuit imports the interface module, which gives it

@@ -32,6 +32,9 @@ copies the base into all seven groups, which gives `AnchoredContract`, the contr
 over the base of the instruction. With `CircuitVersion::InsecureUnanchoredBase`
 the cells of the group `incomplete` are not copies of the base, and the contract
 then says nothing unless the caller shows by other means that they hold it.
+`Mul/InsecureUnanchored.lean`, which exists only to prove such a circuit unsound,
+shows that the gates then hold with the negated base in that group, and a result that
+is not `[alpha.val] B` in general.
 
 What the chip does not establish: that the base is a point, that it is not the
 identity, or that it has order `q` (preconditions the caller supplies; the first two
