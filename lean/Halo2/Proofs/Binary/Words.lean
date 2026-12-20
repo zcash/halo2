@@ -14,11 +14,14 @@ with no hash function:
 - a run of the slots of a longer run is a run of slots (`Witness.extractLsb'_slots`);
 - `bitList` is the bit sequence of a word, as a specification takes a message, and a
   word that a specification reads from it is a run of the bits
-  (`ofNat_lebs2ip_bitList`);
+  (`ofNat_lebs2ip_bitList`), with the converse (`bitList_ofNat_lebs2ip`);
 - what `Binding` and `BindSlices` say of the cells (`Binding.eq`,
-  `BindSlices.getElem_eq`); and
+  `BindSlices.getElem_eq`), and that bits are bound to a cell that holds their integer,
+  when their width keeps them below the modulus (`Binding.of_lt`,
+  `BindSlices.of_getElem`); and
 - a run of the bits of a word that ends or starts past its end
-  (`BitVec.extractLsb'_eq_join_zero`, `BitVec.extractLsb'_eq_zero_of_le`).
+  (`BitVec.extractLsb'_eq_join_zero`, `BitVec.extractLsb'_eq_zero_of_le`), and a run of
+  the bits of each word in turn that is one of the words (`extractLsb'_unwords`).
 -/
 
 @[expose] public section
@@ -158,5 +161,35 @@ theorem extractLsb'_join_zero {a : Nat} (lo : BitVec a) (b : Nat) :
 theorem words_of_eq_unwords {n w : Nat} {x : BitVec (n * w)} {v : Vector (BitVec w) n}
     (h : x = unwords v) : words x = v := by
   rw [h, words_unwords]
+
+/-- The bit sequence of the word of the integer that a bit sequence encodes is that bit
+sequence. -/
+theorem bitList_ofNat_lebs2ip (L : List Bool) {n : Nat} (h : L.length = n) :
+    bitList (BitVec.ofNat n (lebs2ip L)) = L := by
+  subst h
+  apply List.ext_getElem
+  · simp [bitList]
+  · intro i _ hi
+    simp only [bitList, List.getElem_map, List.getElem_range]
+    rw [BitVec.getLsbD_ofNat, testBit_lebs2ip]
+    simp [hi]
+
+/-- A run of the bits of each word in turn that is the bits of one word is that word. -/
+theorem extractLsb'_unwords {n w : Nat} (v : Vector (BitVec w) n) (i : Nat) (hi : i < n) :
+    (unwords v).extractLsb' (w * i) w = v[i] := by
+  rw [← getElem_words _ _ hi, words_unwords]
+
+/-- Bits whose integer is below the modulus are bound to the cell that holds the
+integer. -/
+theorem Binding.of_lt {F : Type} [NatCast F] {n modulus : Nat} {x : F} {b : BitVec n}
+    (hlt : b.toNat < modulus) (h : x = (b.toNat : F)) : Binding modulus x b := ⟨hlt, h⟩
+
+/-- Runs of bits that are too short to reach the modulus are bound to the cells of a
+vector, each of which holds the integer of its run. -/
+theorem BindSlices.of_getElem {F : Type} [NatCast F] {m modulus : Nat} {cells : Vector F m}
+    {n : Nat} {b : BitVec (m * n)} (hn : 2 ^ n ≤ modulus)
+    (h : ∀ (i : Nat) (hi : i < m), cells[i] = ((b.extractLsb' (n * i) n).toNat : F)) :
+    BindSlices modulus cells n b :=
+  fun i => ⟨Nat.lt_of_lt_of_le (BitVec.isLt _) hn, h i.val i.isLt⟩
 
 end Halo2.Binary
