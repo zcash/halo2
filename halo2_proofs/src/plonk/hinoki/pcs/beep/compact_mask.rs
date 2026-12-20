@@ -11,6 +11,7 @@
 //! pad, so the words below the first data word in its block are mixed too.
 
 use super::{random_fields, Hash, F};
+use std::io::{BufReader, Read};
 
 pub(super) const PAD_WORDS: usize = 2048;
 
@@ -31,7 +32,9 @@ impl Layout {
         }
         let mut hash = blake3::Hasher::new_derive_key("Halo2 BEEP compact mixer v1");
         hash.update(seed);
-        let mut stream = hash.finalize_xof();
+        // Read the same byte stream in large chunks so the XOF can fill multiple
+        // blocks at once. Keep any unused bytes across lanes and scale retries.
+        let mut stream = BufReader::new(hash.finalize_xof());
         let mut available = Vec::with_capacity(PAD_WORDS);
         for lane in 0..self.final_lanes {
             available.clear();
@@ -40,12 +43,12 @@ impl Layout {
             for (i, pos) in (first..self.words).step_by(self.final_lanes).enumerate() {
                 let remaining = available.len().checked_sub(i).filter(|&n| n > 0)?;
                 let mut bytes = [0; 8];
-                stream.fill(&mut bytes);
+                stream.read_exact(&mut bytes).ok()?;
                 let j = i + (u64::from_le_bytes(bytes) % remaining as u64) as usize;
                 available.swap(i, j);
                 let scale = loop {
                     let mut bytes = [0; size_of::<F>()];
-                    stream.fill(&mut bytes);
+                    stream.read_exact(&mut bytes).ok()?;
                     let scale = F::from_bytes(bytes);
                     if scale != F::ZERO {
                         break scale;
