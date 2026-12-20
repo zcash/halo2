@@ -198,6 +198,24 @@ mod tests {
         assert_eq!(transcript.0.finalize(), expected.finalize());
     }
 
+    // Captured at e450c865 by absorbing 513 individual little-endian fields.
+    #[test]
+    fn batched_fields_match_original_challenges() {
+        let mut transcript = Blake3Transcript::new();
+        let fields: Vec<_> = (0..513).map(F128::from_bits).collect();
+        transcript.absorb_fields(&fields);
+        assert_eq!(
+            transcript.fields(4),
+            [
+                0xf6bbf69fd8265d55f1dc4701a9e93a3e,
+                0x944fcccc2fde56154315f73e5d831db8,
+                0x9f4629c21bb3f2842353a73a9376c4a7,
+                0xa2783f282b2f97d471af07edc476f4ef,
+            ]
+            .map(F128::from_bits)
+        );
+    }
+
     #[test]
     fn batched_fields_preserve_individual_frames_and_challenges() {
         let batch = FIELDS_PER_BATCH;
