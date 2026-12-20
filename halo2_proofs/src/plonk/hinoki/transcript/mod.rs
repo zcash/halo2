@@ -11,6 +11,9 @@ pub(super) mod blake3_neon;
 
 pub(super) struct Blake3Transcript(blake3::Hasher);
 
+// Keep the staging buffer at 12.5 KiB even for large opening weight tables.
+const FIELDS_PER_BATCH: usize = 512;
+
 impl Blake3Transcript {
     pub(super) fn new() -> Self {
         Self::with_domain("Halo2 BitZ circuit proof v1")
@@ -25,6 +28,30 @@ impl Blake3Transcript {
             .update(&[0])
             .update(&(message.len() as u64).to_le_bytes())
             .update(message);
+    }
+
+    /// Equivalent to a separate `absorb_slice` for each field, in order.
+    pub(super) fn absorb_fields(&mut self, fields: &[F128]) {
+        if fields.len() < FIELDS_PER_BATCH {
+            for field in fields {
+                self.absorb_slice(&field.to_bytes());
+            }
+            return;
+        }
+
+        // Reuse each field's absorb marker and length across batches. Only the
+        // payload changes. Hash just the populated frames of the final batch.
+        const HEADER: usize = 1 + size_of::<u64>();
+        let mut frame = [0; HEADER + size_of::<F128>()];
+        frame[1..HEADER].copy_from_slice(&(size_of::<F128>() as u64).to_le_bytes());
+        let mut frames = vec![frame; FIELDS_PER_BATCH];
+        for chunk in fields.chunks(FIELDS_PER_BATCH) {
+            let used = &mut frames[..chunk.len()];
+            for (frame, field) in used.iter_mut().zip(chunk) {
+                frame[HEADER..].copy_from_slice(&field.to_bytes());
+            }
+            self.0.update(used.as_flattened());
+        }
     }
 
     pub(super) fn fill_sampling_bytes(&mut self, bytes: &mut [u8]) {
@@ -144,5 +171,41 @@ impl<'a> BufferedHasher<'a> {
 impl Drop for BufferedHasher<'_> {
     fn drop(&mut self) {
         self.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_fields_preserve_individual_frames_and_challenges() {
+        let batch = FIELDS_PER_BATCH;
+        for len in [
+            0,
+            1,
+            batch - 1,
+            batch,
+            batch + 1,
+            2 * batch,
+            2 * batch + 7,
+            1 << 17,
+        ] {
+            let fields: Vec<_> = (0..len)
+                .map(|i| F128::from_bits((i as u128).wrapping_mul(u128::MAX / 37)))
+                .collect();
+            let mut individual = Blake3Transcript::new();
+            let mut batched = Blake3Transcript::new();
+            individual.absorb_slice(b"before");
+            batched.absorb_slice(b"before");
+            for field in &fields {
+                individual.absorb_slice(&field.to_bytes());
+            }
+            batched.absorb_fields(&fields);
+            assert_eq!(individual.0.finalize(), batched.0.finalize());
+            individual.absorb_slice(b"after");
+            batched.absorb_slice(b"after");
+            assert_eq!(individual.fields(4), batched.fields(4));
+        }
     }
 }
