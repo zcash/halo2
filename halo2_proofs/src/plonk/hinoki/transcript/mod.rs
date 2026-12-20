@@ -14,6 +14,16 @@ pub(super) struct Blake3Transcript(blake3::Hasher);
 // Keep the staging buffer at 12.5 KiB even for large opening weight tables.
 const FIELDS_PER_BATCH: usize = 512;
 
+const HEADER_LEN: usize = 1 + size_of::<u64>();
+
+// Each absorbed value starts with the absorb marker and its byte length.
+// The batched path can reuse the same header for every field.
+fn absorb_header(len: usize) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
+    header[1..].copy_from_slice(&(len as u64).to_le_bytes());
+    header
+}
+
 impl Blake3Transcript {
     pub(super) fn new() -> Self {
         Self::with_domain("Halo2 BitZ circuit proof v1")
@@ -24,10 +34,7 @@ impl Blake3Transcript {
     }
 
     pub(super) fn absorb_slice(&mut self, message: &[u8]) {
-        self.0
-            .update(&[0])
-            .update(&(message.len() as u64).to_le_bytes())
-            .update(message);
+        self.0.update(&absorb_header(message.len())).update(message);
     }
 
     /// Equivalent to a separate `absorb_slice` for each field, in order.
@@ -41,14 +48,14 @@ impl Blake3Transcript {
 
         // Reuse each field's absorb marker and length across batches. Only the
         // payload changes. Hash just the populated frames of the final batch.
-        const HEADER: usize = 1 + size_of::<u64>();
-        let mut frame = [0; HEADER + size_of::<F128>()];
-        frame[1..HEADER].copy_from_slice(&(size_of::<F128>() as u64).to_le_bytes());
+        const FIELD_LEN: usize = size_of::<F128>();
+        let mut frame = [0; HEADER_LEN + FIELD_LEN];
+        frame[..HEADER_LEN].copy_from_slice(&absorb_header(FIELD_LEN));
         let mut frames = vec![frame; FIELDS_PER_BATCH];
         for chunk in fields.chunks(FIELDS_PER_BATCH) {
             let used = &mut frames[..chunk.len()];
             for (frame, field) in used.iter_mut().zip(chunk) {
-                frame[HEADER..].copy_from_slice(&field.to_bytes());
+                frame[HEADER_LEN..].copy_from_slice(&field.to_bytes());
             }
             self.0.update(used.as_flattened());
         }
@@ -177,6 +184,19 @@ impl Drop for BufferedHasher<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn individual_absorption_keeps_marker_and_little_endian_byte_length() {
+        let mut transcript = Blake3Transcript::with_domain("test absorption");
+        let mut expected = blake3::Hasher::new_derive_key("test absorption");
+        for message in [&[][..], &[7; 16], &[9; 257]] {
+            transcript.absorb_slice(message);
+            expected.update(&[0]);
+            expected.update(&(message.len() as u64).to_le_bytes());
+            expected.update(message);
+        }
+        assert_eq!(transcript.0.finalize(), expected.finalize());
+    }
 
     #[test]
     fn batched_fields_preserve_individual_frames_and_challenges() {
