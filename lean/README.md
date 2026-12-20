@@ -904,14 +904,15 @@ fixture exercises them:
   the hash: the hash of the message is a point, and the output holds it. `Blind` and
   `SinsemillaCommit` have a `Contract` and `sound` from the contracts of their
   parts, and neither `Constraints` nor `complete`.
-- `Blake2b/` is the hash function that the BLAKE2b chip computes in a binary
-  circuit. It has no interface module, `Contract`, `sound`, or `complete`.
-  `Spec.lean` is the specification, and `Words.lean` the same functions over
-  machine words, with the operations in the order in which a circuit computes
-  them. `Steps.lean` gives the functions of `Words.lean` from the equations of the
-  steps that a binary transcription names, and `Message.lean` gives the blocks and
-  the hash of the specification from the word in which the circuit holds the
-  message. `Range.lean` bounds the words and the hash.
+- `Blake2b/` and `Blake3/` are the hash functions that the BLAKE2b chip and the
+  BLAKE3 gadget compute in a binary circuit. Neither has an interface module, a
+  `Contract`, `sound`, or `complete`. `Spec.lean` is the specification, and
+  `Words.lean` the same functions over machine words, with the operations in the
+  order in which a circuit computes them. `Steps.lean` gives the functions of
+  `Words.lean` from the equations of the steps that a binary transcription names,
+  and `Message.lean` gives the blocks and the hash of the specification from the
+  words in which the circuit holds the message. `Blake2b/Range.lean` bounds the
+  words and the hash of BLAKE2b.
 
 ## Adding a gadget or an instruction
 
