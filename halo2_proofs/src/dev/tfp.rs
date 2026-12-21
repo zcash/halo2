@@ -245,13 +245,14 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
+        copied_from: Option<Cell>,
     ) -> Result<Cell, Error> {
         let _guard =
             debug_span!("assign_advice", name = annotation(), column = ?column, offset = offset)
                 .entered();
         debug!(target: "layouter", "Entered");
         self.0
-            .assign_advice(annotation, column, offset, to)
+            .assign_advice_with_metadata(annotation, column, offset, to, copied_from)
             .map(debug_value_and_return_cell)
     }
 
@@ -400,6 +401,8 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         column: Column<Advice>,
         row: usize,
         to: V,
+        cell: Cell,
+        copied_from: Option<Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,
@@ -413,7 +416,8 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         } else {
             debug!(target: "assign_advice", name = annotation, column = ?column, row = row);
         }
-        self.cs.assign_advice(|| annotation, column, row, to)
+        self.cs
+            .assign_advice(|| annotation, column, row, to, cell, copied_from)
     }
 
     fn assign_fixed<V, VR, A, AR>(

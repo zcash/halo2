@@ -87,19 +87,23 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAssignment<'_, F, 
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
+        copied_from: Option<Cell>,
     ) -> Result<Cell, Error> {
+        let cell = Cell {
+            region_index: self.shape.region_index,
+            row_offset: offset,
+            column: column.into(),
+        };
         self.cs.assign_advice(
             annotation,
             column,
             self.row(Column::<Any>::from(column).into(), offset)?,
             to,
+            cell,
+            copied_from,
         )?;
 
-        Ok(Cell {
-            region_index: self.shape.region_index,
-            row_offset: offset,
-            column: column.into(),
-        })
+        Ok(cell)
     }
 
     fn assign_advice_from_constant<'v>(
@@ -109,8 +113,13 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAssignment<'_, F, 
         offset: usize,
         constant: Assigned<F>,
     ) -> Result<Cell, Error> {
-        let advice =
-            self.assign_advice(annotation, column, offset, &mut || Value::known(constant))?;
+        let advice = self.assign_advice(
+            annotation,
+            column,
+            offset,
+            &mut || Value::known(constant),
+            None,
+        )?;
         self.constrain_constant(advice, constant)?;
 
         Ok(advice)
@@ -126,7 +135,8 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAssignment<'_, F, 
     ) -> Result<(Cell, Value<F>), Error> {
         let value = self.cs.query_instance(instance, row)?;
 
-        let cell = self.assign_advice(annotation, advice, offset, &mut || value.to_field())?;
+        let cell =
+            self.assign_advice(annotation, advice, offset, &mut || value.to_field(), None)?;
 
         self.cs.copy(
             cell.column,

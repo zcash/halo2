@@ -214,6 +214,8 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         column: Column<Advice>,
         row: usize,
         _: V,
+        _: crate::circuit::Cell,
+        _: Option<crate::circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,

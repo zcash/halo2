@@ -6,7 +6,7 @@ use pasta_curves::pallas::Base as Fp;
 
 use super::layout::CellAddress;
 use crate::{
-    circuit::Value,
+    circuit::{Cell, Value},
     plonk::{
         keygen::assembly::{Assembled, Assembly},
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
@@ -78,6 +78,8 @@ impl<V: FnMut(usize, &str, CellAddress)> Assignment<Fp> for CircuitAssignment<V>
         column: Column<Advice>,
         row: usize,
         to: T,
+        cell: Cell,
+        copied_from: Option<Cell>,
     ) -> Result<(), Error>
     where
         T: FnOnce() -> Value<VR>,
@@ -85,7 +87,8 @@ impl<V: FnMut(usize, &str, CellAddress)> Assignment<Fp> for CircuitAssignment<V>
         A: FnOnce() -> AR,
         AR: Into<String>,
     {
-        self.assembly.assign_advice(annotation, column, row, to)?;
+        self.assembly
+            .assign_advice(annotation, column, row, to, cell, copied_from)?;
         if let Some((index, name)) = &self.current {
             (self.visit)(*index, name, (column.index(), row));
         }
