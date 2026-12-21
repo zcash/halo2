@@ -22,6 +22,8 @@ halo2_gadgets = { version = "0.6", path = "halo2_gadgets", default-features = fa
 # Cryptography
 bitvec = { version = "1", default-features = false }
 blake2b_simd = "1"
+blake3 = "1.8"
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 ff = { version = "0.14", default-features = false, features = ["alloc"] }
 group = "0.14"
 pasta_curves = { version = "0.6.4", default-features = false, features = ["bits", "sqrt-table"] }

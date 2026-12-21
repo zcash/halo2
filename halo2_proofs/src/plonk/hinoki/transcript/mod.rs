@@ -1,0 +1,148 @@
+//! Domain-separated BLAKE3 transcripts for the circuit and its opening.
+
+use super::binary_field::F128;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+pub(super) mod blake3_neon;
+
+pub(super) struct Blake3Transcript(blake3::Hasher);
+
+impl Blake3Transcript {
+    pub(super) fn new() -> Self {
+        Self::with_domain("Halo2 BitZ circuit proof v1")
+    }
+
+    pub(super) fn with_domain(domain: &str) -> Self {
+        Self(blake3::Hasher::new_derive_key(domain))
+    }
+
+    pub(super) fn absorb_slice(&mut self, message: &[u8]) {
+        self.0
+            .update(&[0])
+            .update(&(message.len() as u64).to_le_bytes())
+            .update(message);
+    }
+
+    pub(super) fn fill_sampling_bytes(&mut self, bytes: &mut [u8]) {
+        self.0
+            .update(&[1])
+            .update(&(bytes.len() as u64).to_le_bytes());
+        self.0.finalize_xof().fill(bytes);
+        self.0.update(bytes);
+    }
+
+    pub(super) fn field(&mut self) -> F128 {
+        let mut bytes = [0; 16];
+        self.fill_sampling_bytes(&mut bytes);
+        F128::from_bytes(bytes)
+    }
+
+    pub(super) fn fields(&mut self, count: usize) -> Vec<F128> {
+        (0..count).map(|_| self.field()).collect()
+    }
+
+    fn work_seed(digest: &[u8; 32], bits: u32) -> blake3::Hasher {
+        let mut seed = blake3::Hasher::new_derive_key("Halo2 BitZ opening proof of work v1");
+        seed.update(digest).update(&bits.to_le_bytes());
+        seed
+    }
+
+    fn valid_work(seed: &blake3::Hasher, nonce: u64, bits: u32) -> bool {
+        let hash = seed.clone().update(&nonce.to_le_bytes()).finalize();
+        u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()).leading_zeros() >= bits
+    }
+
+    pub(super) fn grind(&mut self, bits: u32) -> u64 {
+        let digest = self.0.finalize();
+        let seed = Self::work_seed(digest.as_bytes(), bits);
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let batched = (12..=32)
+            .contains(&bits)
+            .then(|| blake3_neon::first_nonce(digest.as_bytes(), bits));
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )))]
+        let batched = None;
+        let nonce = batched.unwrap_or_else(|| {
+            (0..)
+                .find(|&nonce| Self::valid_work(&seed, nonce, bits))
+                .unwrap()
+        });
+        debug_assert!(Self::valid_work(&seed, nonce, bits));
+        self.absorb_slice(&nonce.to_le_bytes());
+        nonce
+    }
+
+    pub(super) fn check_work(&mut self, nonce: u64, bits: u32) -> Option<()> {
+        let seed = Self::work_seed(self.0.finalize().as_bytes(), bits);
+        Self::valid_work(&seed, nonce, bits).then(|| {
+            self.absorb_slice(&nonce.to_le_bytes());
+        })
+    }
+}
+
+/// Gathers short writes so that the hasher compresses whole blocks at a time.
+/// The digest is that of the same bytes written directly.
+pub(in crate::plonk::hinoki) struct BufferedHasher<'a> {
+    hash: &'a mut blake3::Hasher,
+    pending: Vec<u8>,
+}
+
+impl<'a> BufferedHasher<'a> {
+    const FLUSH_BYTES: usize = 1 << 22;
+
+    pub(in crate::plonk::hinoki) fn new(hash: &'a mut blake3::Hasher) -> Self {
+        Self {
+            hash,
+            pending: Vec::with_capacity(Self::FLUSH_BYTES + 64),
+        }
+    }
+
+    #[inline]
+    pub(in crate::plonk::hinoki) fn update(&mut self, bytes: &[u8]) -> &mut Self {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= Self::FLUSH_BYTES {
+            self.flush();
+        }
+        self
+    }
+
+    /// Write a large block without copying it.
+    pub(in crate::plonk::hinoki) fn update_block(&mut self, bytes: &[u8]) {
+        self.flush();
+        #[cfg(feature = "multicore")]
+        self.hash.update_rayon(bytes);
+        #[cfg(not(feature = "multicore"))]
+        self.hash.update(bytes);
+    }
+
+    /// The hasher, with every byte written so far.
+    pub(in crate::plonk::hinoki) fn hasher(&mut self) -> &mut blake3::Hasher {
+        self.flush();
+        self.hash
+    }
+
+    fn flush(&mut self) {
+        #[cfg(feature = "multicore")]
+        self.hash.update_rayon(&self.pending);
+        #[cfg(not(feature = "multicore"))]
+        self.hash.update(&self.pending);
+        self.pending.clear();
+    }
+}
+
+impl Drop for BufferedHasher<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
