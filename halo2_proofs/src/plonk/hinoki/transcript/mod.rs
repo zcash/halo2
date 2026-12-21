@@ -90,3 +90,59 @@ impl Blake3Transcript {
         })
     }
 }
+
+/// Gathers short writes so that the hasher compresses whole blocks at a time.
+/// The digest is that of the same bytes written directly.
+pub(in crate::plonk::hinoki) struct BufferedHasher<'a> {
+    hash: &'a mut blake3::Hasher,
+    pending: Vec<u8>,
+}
+
+impl<'a> BufferedHasher<'a> {
+    const FLUSH_BYTES: usize = 1 << 22;
+
+    pub(in crate::plonk::hinoki) fn new(hash: &'a mut blake3::Hasher) -> Self {
+        Self {
+            hash,
+            pending: Vec::with_capacity(Self::FLUSH_BYTES + 64),
+        }
+    }
+
+    #[inline]
+    pub(in crate::plonk::hinoki) fn update(&mut self, bytes: &[u8]) -> &mut Self {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= Self::FLUSH_BYTES {
+            self.flush();
+        }
+        self
+    }
+
+    /// Write a large block without copying it.
+    pub(in crate::plonk::hinoki) fn update_block(&mut self, bytes: &[u8]) {
+        self.flush();
+        #[cfg(feature = "multicore")]
+        self.hash.update_rayon(bytes);
+        #[cfg(not(feature = "multicore"))]
+        self.hash.update(bytes);
+    }
+
+    /// The hasher, with every byte written so far.
+    pub(in crate::plonk::hinoki) fn hasher(&mut self) -> &mut blake3::Hasher {
+        self.flush();
+        self.hash
+    }
+
+    fn flush(&mut self) {
+        #[cfg(feature = "multicore")]
+        self.hash.update_rayon(&self.pending);
+        #[cfg(not(feature = "multicore"))]
+        self.hash.update(&self.pending);
+        self.pending.clear();
+    }
+}
+
+impl Drop for BufferedHasher<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}

@@ -210,6 +210,8 @@ impl<'a, F: Field, Storage: AdviceStorage<F>> Assignment<F> for WitnessCollectio
         column: Column<Advice>,
         row: usize,
         to: V,
+        _: crate::circuit::Cell,
+        _: Option<crate::circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> Value<VR>,
@@ -282,6 +284,7 @@ mod tests {
     use pasta_curves::pallas::Base as Fp;
 
     use super::*;
+    use crate::circuit::Cell;
 
     #[cfg(feature = "unstable-hinoki")]
     #[test]
@@ -305,11 +308,25 @@ mod tests {
         let column = Column::<Advice>::new(1, Advice);
         for value in [1, 2] {
             witness
-                .assign_advice(|| "", column, 1, || Value::known(Fp::from(value)))
+                .assign_advice(
+                    || "",
+                    column,
+                    1,
+                    || Value::known(Fp::from(value)),
+                    Cell::for_test(column, 1),
+                    None,
+                )
                 .unwrap();
         }
         assert!(matches!(
-            witness.assign_advice(|| "", column, 0, Value::<Fp>::unknown),
+            witness.assign_advice(
+                || "",
+                column,
+                0,
+                Value::<Fp>::unknown,
+                Cell::for_test(column, 0),
+                None
+            ),
             Err(Error::Synthesis)
         ));
         assert_eq!(
@@ -364,15 +381,36 @@ mod tests {
         };
         let column = Column::<Advice>::new(0, Advice);
         assert!(matches!(
-            columns.assign_advice(|| "", column, 2, || Value::known(Fp::ONE)),
+            columns.assign_advice(
+                || "",
+                column,
+                2,
+                || Value::known(Fp::ONE),
+                Cell::for_test(column, 2),
+                None
+            ),
             Err(Error::NotEnoughRowsAvailable { current_k: 2 })
         ));
         columns
-            .assign_advice(|| "", column, 0, || Value::known(Fp::ONE))
+            .assign_advice(
+                || "",
+                column,
+                0,
+                || Value::known(Fp::ONE),
+                Cell::for_test(column, 0),
+                None,
+            )
             .unwrap();
         assert_eq!(columns.advice[0][0].evaluate(), Fp::ONE);
         assert!(matches!(
-            columns.assign_advice(|| "", column, 0, Value::<Fp>::unknown),
+            columns.assign_advice(
+                || "",
+                column,
+                0,
+                Value::<Fp>::unknown,
+                Cell::for_test(column, 0),
+                None
+            ),
             Err(Error::Synthesis)
         ));
         assert!(matches!(
@@ -380,7 +418,9 @@ mod tests {
                 || "",
                 Column::<Advice>::new(1, Advice),
                 0,
-                || Value::known(Fp::ONE)
+                || Value::known(Fp::ONE),
+                Cell::for_test(Column::<Advice>::new(1, Advice), 0),
+                None
             ),
             Err(Error::BoundsFailure)
         ));
@@ -405,7 +445,9 @@ mod tests {
                 || {
                     called = true;
                     Value::known(Fp::ONE)
-                }
+                },
+                Cell::for_test(column, 1),
+                None
             ),
             Err(Error::NotEnoughRowsAvailable { current_k: 1 })
         ));
@@ -418,7 +460,9 @@ mod tests {
                 || {
                     called = true;
                     Value::known(Fp::ONE)
-                }
+                },
+                Cell::for_test(Column::<Advice>::new(1, Advice), 0),
+                None
             ),
             Err(Error::BoundsFailure)
         ));

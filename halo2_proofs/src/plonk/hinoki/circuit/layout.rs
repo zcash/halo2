@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::plonk::{keygen::assembly::Assembled, Any, Expression};
 use ff::{Field, PrimeField};
+use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::hinoki::InstanceShape;
@@ -495,25 +496,43 @@ impl Layout {
             }
         }
 
+        // A fixed factor disables most gates on most rows. A product whose
+        // left factor is zero is zero without specializing the right one.
+        fn specialize_with(expr: &Expression<Fp>, leaf: &impl Fn(&Expression<Fp>) -> Expr) -> Expr {
+            match expr {
+                Expression::Negated(a) => Expr::neg(specialize_with(a, leaf)),
+                Expression::Sum(a, b) => {
+                    Expr::add(specialize_with(a, leaf), specialize_with(b, leaf))
+                }
+                Expression::Product(a, b) => {
+                    let a = specialize_with(a, leaf);
+                    if a.constant_value() == Some(Fp::ZERO) {
+                        return a;
+                    }
+                    Expr::mul(a, specialize_with(b, leaf))
+                }
+                Expression::Scaled(a, factor) => Expr::scale(specialize_with(a, leaf), *factor),
+                leaf_expression => leaf(leaf_expression),
+            }
+        }
         let specialize = |expr: &Expression<Fp>, row| {
             let at = |rotation| (row as i64 + i64::from(rotation)).rem_euclid(rows as i64) as usize;
-            expr.evaluate(
-                &Expr::constant,
-                &|_| unreachable!("compressed selectors"),
-                &|query| Expr::constant(data.fixed[query.column_index][at(query.rotation.0)]),
-                &|query| Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0))),
-                &|query| {
-                    Expr::Atom(public_cell(
-                        query.column_index,
-                        at(query.rotation.0),
-                        &widths,
-                    ))
-                },
-                &Expr::neg,
-                &Expr::add,
-                &Expr::mul,
-                &Expr::scale,
-            )
+            specialize_with(expr, &|leaf| match leaf {
+                Expression::Constant(value) => Expr::constant(*value),
+                Expression::Selector(_) => unreachable!("compressed selectors"),
+                Expression::Fixed(query) => {
+                    Expr::constant(data.fixed[query.column_index][at(query.rotation.0)])
+                }
+                Expression::Advice(query) => {
+                    Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0)))
+                }
+                Expression::Instance(query) => Expr::Atom(public_cell(
+                    query.column_index,
+                    at(query.rotation.0),
+                    &widths,
+                )),
+                _ => unreachable!("interior nodes are handled by the caller"),
+            })
         };
         // Check surviving reads after disabled terms have folded away and before
         // linear elimination can remove a cell and its defining gate.
@@ -533,50 +552,74 @@ impl Layout {
             result
         };
         // A custom gate on a final row can still query a usable cell by rotation.
-        for row in 0..rows {
-            for (id, gate) in cs
-                .gates
-                .iter()
-                .flat_map(|gate| gate.polynomials())
-                .enumerate()
-            {
-                let expression = specialize(gate, row);
-                match expression.constant_value() {
-                    Some(c) if c == Fp::ZERO => {}
-                    Some(_) => return Err("constant gate fails"),
-                    None => {
-                        check_advice(&expression, "gate queries blinded advice")?;
-                        gates.push((id, expression));
+        // Rows are independent. Each block keeps its rows in order, and the
+        // blocks are joined in order, so the gates and the first error are
+        // those of a single pass.
+        const BLOCK: usize = 256;
+        let blocks: Vec<Result<Vec<(usize, Expr)>, &'static str>> = (0..rows.div_ceil(BLOCK))
+            .into_par_iter()
+            .map(|block| {
+                let mut kept = Vec::new();
+                for row in block * BLOCK..rows.min((block + 1) * BLOCK) {
+                    for (id, gate) in cs
+                        .gates
+                        .iter()
+                        .flat_map(|gate| gate.polynomials())
+                        .enumerate()
+                    {
+                        let expression = specialize(gate, row);
+                        match expression.constant_value() {
+                            Some(c) if c == Fp::ZERO => {}
+                            Some(_) => return Err("constant gate fails"),
+                            None => {
+                                check_advice(&expression, "gate queries blinded advice")?;
+                                kept.push((id, expression));
+                            }
+                        }
                     }
                 }
-            }
+                Ok(kept)
+            })
+            .collect();
+        for block in blocks {
+            gates.extend(block?);
         }
         let mut groups = BTreeMap::new();
         for lookup in &cs.lookups {
             let mut table = BTreeSet::new();
-            for row in 0..active {
-                let values = lookup
-                    .table_expressions
-                    .iter()
-                    .map(|expr| specialize(expr, row).constant_value().map(|c| c.to_repr()))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or("private table")?;
-                table.insert(values);
+            let table_rows: Vec<_> = (0..active)
+                .into_par_iter()
+                .map(|row| {
+                    lookup
+                        .table_expressions
+                        .iter()
+                        .map(|expr| specialize(expr, row).constant_value().map(|c| c.to_repr()))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect();
+            for values in table_rows {
+                table.insert(values.ok_or("private table")?);
             }
             let tuples: Vec<_> = table.iter().cloned().collect();
             let inputs = groups
                 .entry((tuples, lookup.key_positions.clone()))
                 .or_insert_with(Vec::new);
-            for row in 0..active {
-                let values = lookup
-                    .input_expressions
-                    .iter()
-                    .map(|expr| specialize(expr, row))
-                    .collect::<Vec<_>>();
-                let constants = values
-                    .iter()
-                    .map(|expr| expr.constant_value().map(|value| value.to_repr()))
-                    .collect::<Option<Vec<_>>>();
+            let input_rows: Vec<_> = (0..active)
+                .into_par_iter()
+                .map(|row| {
+                    let values = lookup
+                        .input_expressions
+                        .iter()
+                        .map(|expr| specialize(expr, row))
+                        .collect::<Vec<_>>();
+                    let constants = values
+                        .iter()
+                        .map(|expr| expr.constant_value().map(|value| value.to_repr()))
+                        .collect::<Option<Vec<_>>>();
+                    (values, constants)
+                })
+                .collect();
+            for (values, constants) in input_rows {
                 if let Some(constants) = constants {
                     if !table.contains(&constants) {
                         return Err("constant lookup fails");

@@ -80,7 +80,7 @@ rand.workspace = true
 
 [features]
 default = ["batch", "glv", "multicore"]
-multicore = ["maybe-rayon/threads", "pasta_curves/multicore"]
+multicore = ["maybe-rayon/threads", "pasta_curves/multicore", "blake3?/rayon"]
 dev-graph = ["plotters", "tabbycat"]
 test-dev-graph = [
     "dev-graph",

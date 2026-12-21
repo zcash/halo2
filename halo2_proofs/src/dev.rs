@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::iter;
 use std::ops::{Add, Mul, Neg, Range};
 
 use ff::Field;
@@ -21,6 +20,7 @@ pub mod metadata;
 mod util;
 
 mod failure;
+use crate::circuit::footprint::{self, RegionAdviceReads, RegionFootprint, RegionPlacement};
 pub use failure::{FailureLocation, VerifyFailure};
 
 pub mod cost;
@@ -54,17 +54,22 @@ struct Region {
     /// The selectors that have been enabled in this region. All other selectors are by
     /// construction not enabled.
     enabled_selectors: HashMap<Selector, Vec<usize>>,
-    /// The cells assigned in this region. We store this as a `Vec` so that if any cells
-    /// are double-assigned, they will be visibly darker.
+    /// One entry per advice or fixed assignment, except redundant unchanged explicit
+    /// self-copies, sorted by (column, absolute row) on exit.
     cells: Vec<(Column<Any>, usize)>,
+    /// Placement evidence from the opaque logical metadata of advice assignments.
+    advice_origins: std::collections::BTreeSet<(usize, Option<usize>)>,
 }
 
 impl Region {
     fn update_extent(&mut self, column: Column<Any>, row: usize) {
         self.columns.insert(column);
+        self.update_rows(row);
+    }
 
-        // The region start is the earliest row assigned to.
-        // The region end is the latest row assigned to.
+    fn update_rows(&mut self, row: usize) {
+        // The region start is the earliest row assigned to (or on which a selector
+        // was enabled). The region end is the latest such row.
         let (mut start, mut end) = self.rows.unwrap_or((row, row));
         if row < start {
             // The first row assigned was not at start 0 within the region.
@@ -157,6 +162,90 @@ impl<F: Field> Mul<F> for Value<F> {
             Value::Poison if rhs.is_zero_vartime() => Value::Real(F::ZERO),
             _ => Value::Poison,
         }
+    }
+}
+
+/// A value used only for full-domain gate evaluation.
+///
+/// Alongside the numeric value, track whether it is independent of advice and instance
+/// cells. Only a zero with this property may mask poison; a witness-dependent zero might
+/// have a different value in the unusable rows of a real proof.
+#[derive(Clone, Copy, Debug)]
+struct GateValue<F: Field> {
+    value: Value<F>,
+    witness_independent: bool,
+}
+
+impl<F: Field> GateValue<F> {
+    fn fixed(value: Value<F>) -> Self {
+        Self {
+            value,
+            witness_independent: true,
+        }
+    }
+
+    fn witness(value: Value<F>) -> Self {
+        Self {
+            value,
+            witness_independent: false,
+        }
+    }
+
+    fn is_fixed_zero(&self) -> bool {
+        self.witness_independent
+            && matches!(self.value, Value::Real(value) if value.is_zero_vartime())
+    }
+}
+
+impl<F: Field> Neg for GateValue<F> {
+    type Output = Self;
+
+    fn neg(self) -> Self::Output {
+        Self {
+            value: -self.value,
+            witness_independent: self.witness_independent,
+        }
+    }
+}
+
+impl<F: Field> Add for GateValue<F> {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            value: self.value + rhs.value,
+            witness_independent: self.witness_independent && rhs.witness_independent,
+        }
+    }
+}
+
+impl<F: Field> Mul for GateValue<F> {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self::Output {
+        if self.is_fixed_zero() || rhs.is_fixed_zero() {
+            // Even a witness-dependent expression becomes independent when multiplied by
+            // a fixed zero. Preserve this fact for enclosing expressions as well.
+            Self::fixed(Value::Real(F::ZERO))
+        } else {
+            Self {
+                // Do not use Value's multiplication, which also masks poison with
+                // witness-dependent zeros.
+                value: match (self.value, rhs.value) {
+                    (Value::Real(a), Value::Real(b)) => Value::Real(a * b),
+                    _ => Value::Poison,
+                },
+                witness_independent: self.witness_independent && rhs.witness_independent,
+            }
+        }
+    }
+}
+
+impl<F: Field> Mul<F> for GateValue<F> {
+    type Output = Self;
+
+    fn mul(self, rhs: F) -> Self::Output {
+        self * Self::fixed(Value::Real(rhs))
     }
 }
 
@@ -279,6 +368,10 @@ pub struct MockProver<F: Field> {
     n: u32,
     cs: ConstraintSystem<F>,
 
+    /// Region requests before placement, without and with witnesses respectively.
+    requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
+    /// Attributable advice reads from the witnessed logical regions.
+    advice_reads: Vec<RegionAdviceReads>,
     /// The regions in the circuit.
     regions: Vec<Region>,
     /// The current region being assigned to. Will be `None` after the circuit has been
@@ -380,11 +473,14 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             rows: None,
             enabled_selectors: HashMap::default(),
             cells: vec![],
+            advice_origins: Default::default(),
         });
     }
 
     fn exit_region(&mut self) {
-        self.regions.push(self.current_region.take().unwrap());
+        let mut region = self.current_region.take().unwrap();
+        region.cells.sort_unstable();
+        self.regions.push(region);
     }
 
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
@@ -401,9 +497,12 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         }
         // Track that this selector was enabled. We require that all selectors are enabled
         // inside some region (i.e. no floating selectors).
-        self.current_region
-            .as_mut()
-            .unwrap()
+        let region = self.current_region.as_mut().unwrap();
+        // Enabling a selector uses a row of the region, just as assigning a cell does
+        // (`RegionShape` measures regions the same way). Tracking it here means a
+        // region containing only selectors still has a known start row.
+        region.update_rows(row);
+        region
             .enabled_selectors
             .entry(*selector)
             .or_default()
@@ -436,6 +535,8 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         column: Column<Advice>,
         row: usize,
         to: V,
+        cell: circuit::Cell,
+        copied_from: Option<circuit::Cell>,
     ) -> Result<(), Error>
     where
         V: FnOnce() -> circuit::Value<VR>,
@@ -447,17 +548,28 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        if let Some(region) = self.current_region.as_mut() {
-            region.update_extent(column.into(), row);
-            region.cells.push((column.into(), row));
-        }
-
-        *self
+        let assigned = self
             .advice
             .get_mut(column.index())
             .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? =
-            CellValue::Assigned(to().into_field().evaluate_vartime().assign()?);
+            .ok_or(Error::BoundsFailure)?;
+        let value = CellValue::Assigned(to().into_field().evaluate_vartime().assign()?);
+        let unchanged_self_copy =
+            copied_from.is_some_and(|source| source.is_same(&cell)) && *assigned == value;
+
+        if let Some(region) = self.current_region.as_mut() {
+            region
+                .advice_origins
+                .insert(footprint::advice_origin(cell, row));
+            // Keep the original write for ownership and failure locations. Only omit a
+            // redundant, unchanged explicit self-copy already written in this region.
+            if !unchanged_self_copy || !region.cells.contains(&(column.into(), row)) {
+                region.update_extent(column.into(), row);
+                region.cells.push((column.into(), row));
+            }
+        }
+
+        *assigned = value;
 
         Ok(())
     }
@@ -546,7 +658,10 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
 
 impl<F: VartimeField + Ord> MockProver<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit, collecting data
-    /// about the constraints and their assignments.
+    /// about the constraints and their assignments. Two additional syntheses record
+    /// the region-relative assignments and selector enables requested directly by
+    /// the circuit and by `without_witnesses()`, independently of floor planning.
+    /// Differences are reported by [`Self::verify`], not as synthesis errors.
     pub fn run<ConcreteCircuit: Circuit<F>>(
         k: u32,
         circuit: &ConcreteCircuit,
@@ -602,7 +717,25 @@ impl<F: VartimeField + Ord> MockProver<F> {
         let permutation = permutation::keygen::Assembly::new(n, &cs.permutation);
         let constants = cs.constants.clone();
 
+        let instance_value = |col: Column<Instance>, row: usize| {
+            instance
+                .get(col.index())
+                .and_then(|values| values.get(row))
+                .map(|v| circuit::Value::known(v.value()))
+                .ok_or(Error::BoundsFailure)
+        };
+        let requested_regions = (
+            footprint::collect_requests(
+                &circuit.without_witnesses(),
+                config.clone(),
+                instance_value,
+            )?,
+            footprint::collect_requests(circuit, config.clone(), instance_value)?,
+        );
+
         let mut prover = MockProver {
+            requested_regions: (vec![], vec![]),
+            advice_reads: vec![],
             k,
             n: n as u32,
             cs,
@@ -617,6 +750,63 @@ impl<F: VartimeField + Ord> MockProver<F> {
         };
 
         ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
+
+        // Fixed values are only final after placement, including table padding and
+        // constants assigned outside regions. Preserve the raw selectors until both
+        // request passes have evaluated their local gate reads.
+        let placements = prover
+            .regions
+            .iter()
+            .map(|region| RegionPlacement {
+                name: region.name.clone(),
+                cells: region.cells.iter().copied().collect(),
+                selectors: region
+                    .enabled_selectors
+                    .iter()
+                    .flat_map(|(selector, rows)| rows.iter().map(|&row| (selector.0, row)))
+                    .collect(),
+                advice_origins: region.advice_origins.clone(),
+            })
+            .collect::<Vec<_>>();
+        let fixed_value = |cell: &CellValue<F>| match cell {
+            CellValue::Unassigned => Some(F::ZERO),
+            CellValue::Assigned(value) => Some(*value),
+            CellValue::Poison(_) => None,
+        };
+        let uniform_fixed = prover
+            .fixed
+            .iter()
+            .map(|column| {
+                let value = column.first().and_then(fixed_value)?;
+                column
+                    .iter()
+                    .all(|cell| fixed_value(cell) == Some(value))
+                    .then_some(value)
+            })
+            .collect::<Vec<_>>();
+        let fixed_at = |origin: Option<usize>, column: Column<Fixed>, relative: i64| {
+            // An absent mapping is not evidence of a zero cell. Only a globally
+            // uniform finalized column can be evaluated without an absolute origin.
+            let Some(origin) = origin else {
+                return uniform_fixed.get(column.index()).copied().flatten();
+            };
+            // The verifier evaluates rotations cyclically over the full domain.
+            // Use i128 so adding any i64 rotation to the origin cannot overflow.
+            let row = (origin as i128 + i128::from(relative)).rem_euclid(n as i128) as usize;
+            prover
+                .fixed
+                .get(column.index())
+                .and_then(|values| values.get(row))
+                .and_then(fixed_value)
+        };
+        let (without, _) = requested_regions
+            .0
+            .finish(&prover.cs, &placements, fixed_at)?;
+        let (with, advice_reads) = requested_regions
+            .1
+            .finish(&prover.cs, &placements, fixed_at)?;
+        prover.requested_regions = (without, with);
+        prover.advice_reads = advice_reads;
 
         let (cs, selector_polys) = prover.cs.compress_selectors(prover.selectors.clone());
         prover.cs = cs;
@@ -641,8 +831,113 @@ impl<F: VartimeField + Ord> MockProver<F> {
     pub fn verify(&self) -> Result<(), Vec<VerifyFailure>> {
         let n = self.n as i32;
 
-        // Check that within each region, all cells used in instantiated gates have been
-        // assigned to.
+        let mut errors = Vec::new();
+        let (without, with) = &self.requested_regions;
+        let empty_cells = Default::default();
+        let empty_selectors = Default::default();
+        let empty_reads = Default::default();
+        for region_index in 0..without.len().max(with.len()) {
+            let a = without.get(region_index);
+            let b = with.get(region_index);
+            let a_cells = a.map_or(&empty_cells, |r| &r.cells);
+            let b_cells = b.map_or(&empty_cells, |r| &r.cells);
+            let a_selectors = a.map_or(&empty_selectors, |r| &r.selectors);
+            let b_selectors = b.map_or(&empty_selectors, |r| &r.selectors);
+            let a_reads = a.map_or(&empty_reads, |r| &r.required);
+            let b_reads = b.map_or(&empty_reads, |r| &r.required);
+            // A region's origin is always offset zero. A read before it is an
+            // error even if the two synthesis passes agree, or placement happens
+            // to put an assigned cell at the corresponding physical address.
+            for &(column, offset) in a_reads.union(b_reads).filter(|(_, offset)| *offset < 0) {
+                let region = if b_reads.contains(&(column, offset)) {
+                    b
+                } else {
+                    a
+                };
+                errors.push(VerifyFailure::CellBeforeRegion {
+                    region: (
+                        region_index,
+                        region.expect("read belongs to a region").name.clone(),
+                    )
+                        .into(),
+                    column: column.into(),
+                    offset,
+                });
+            }
+            if a.is_none()
+                || b.is_none()
+                || a_cells != b_cells
+                || a_selectors != b_selectors
+                || a_reads != b_reads
+            {
+                let cell = |&(col, offset): &(Column<Any>, usize)| (col.into(), offset);
+                errors.push(VerifyFailure::RegionShapeMismatch {
+                    region_index,
+                    without_witnesses: a.map(|r| r.name.clone()),
+                    with_witnesses: b.map(|r| r.name.clone()),
+                    only_without_cells: a_cells.difference(b_cells).map(cell).collect(),
+                    only_with_cells: b_cells.difference(a_cells).map(cell).collect(),
+                    only_without_reads: a_reads
+                        .difference(b_reads)
+                        .map(|&(c, r)| (c.into(), r))
+                        .collect(),
+                    only_with_reads: b_reads
+                        .difference(a_reads)
+                        .map(|&(c, r)| (c.into(), r))
+                        .collect(),
+                    only_without_selectors: a_selectors.difference(b_selectors).copied().collect(),
+                    only_with_selectors: b_selectors.difference(a_selectors).copied().collect(),
+                });
+            }
+        }
+        {
+            let mut owners = HashMap::new();
+            for (index, region) in self.regions.iter().enumerate() {
+                for writes in region.cells.chunk_by(|a, b| a == b) {
+                    let (column, row) = writes[0];
+                    let owner = *owners.entry((column, row)).or_insert(index);
+                    if owner != index {
+                        errors.push(VerifyFailure::CellAssignedInMultipleRegions {
+                            first_region: (owner, self.regions[owner].name.clone()).into(),
+                            other_region: (index, region.name.clone()).into(),
+                            column,
+                            row,
+                        });
+                    }
+                    if writes.len() > 1 {
+                        errors.push(VerifyFailure::CellAssignedMultipleTimes {
+                            region: (index, region.name.clone()).into(),
+                            column,
+                            row,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Advice ownership follows surviving terms, not every query in a gate that
+        // happens to mention an enabled selector. Check the witnessed logical region's
+        // assignments, never a value supplied by another physical region.
+        for (region_index, (region, advice)) in with.iter().zip(&self.advice_reads).enumerate() {
+            for read in &advice.reads {
+                // Negative reads already have one CellBeforeRegion diagnostic above.
+                let Ok(offset) = usize::try_from(read.cell_offset) else {
+                    continue;
+                };
+                if !region.cells.contains(&(read.column, offset)) {
+                    let gate = &self.cs.gates[read.gate_index];
+                    errors.push(VerifyFailure::CellNotAssigned {
+                        gate: (read.gate_index, gate.name()).into(),
+                        region: (region_index, region.name.clone()).into(),
+                        gate_offset: read.gate_offset,
+                        column: read.column,
+                        offset: isize::try_from(offset).expect("cell offset does not fit in isize"),
+                    });
+                }
+            }
+        }
+
+        // Preserve the existing fixed and instance assignment checks.
         let selector_errors = self.regions.iter().enumerate().flat_map(|(r_i, r)| {
             r.enabled_selectors.iter().flat_map(move |(selector, at)| {
                 // Find the gates enabled by this selector
@@ -668,6 +963,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                 let cell_row = ((gate_row + n + cell.rotation.0) % n) as usize;
 
                                 match cell.column.column_type() {
+                                    Any::Advice => None,
                                     Any::Instance => {
                                         // Handle instance cells, which are not in the region.
                                         let instance_value =
@@ -685,7 +981,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                     }
                                     _ => {
                                         // Check that it was assigned!
-                                        if r.cells.contains(&(cell.column, cell_row)) {
+                                        if r.cells.binary_search(&(cell.column, cell_row)).is_ok() {
                                             None
                                         } else {
                                             Some(VerifyFailure::CellNotAssigned {
@@ -694,7 +990,9 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                                 gate_offset: *selector_row,
                                                 column: cell.column,
                                                 offset: cell_row as isize
-                                                    - r.rows.unwrap().0 as isize,
+                                                    - r.rows
+                                                        .map_or(*selector_row, |(start, _)| start)
+                                                        as isize,
                                             })
                                         }
                                     }
@@ -714,23 +1012,27 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .flat_map(|(gate_index, gate)| {
                     // We iterate from n..2n so we can just reduce to handle wrapping.
                     (n..(2 * n)).flat_map(move |row| {
+                        let load_fixed = util::load(n, row, &self.cs.fixed_queries, &self.fixed);
+                        let load_advice = util::load(n, row, &self.cs.advice_queries, &self.advice);
+                        let load_instance =
+                            util::load_instance(n, row, &self.cs.instance_queries, &self.instance);
                         gate.polynomials().iter().enumerate().filter_map(
-                            move |(poly_index, poly)| match poly.evaluate(
-                                &|scalar| Value::Real(scalar),
-                                &|_| panic!("virtual selectors are removed during optimization"),
-                                &util::load(n, row, &self.cs.fixed_queries, &self.fixed),
-                                &util::load(n, row, &self.cs.advice_queries, &self.advice),
-                                &util::load_instance(
-                                    n,
-                                    row,
-                                    &self.cs.instance_queries,
-                                    &self.instance,
-                                ),
-                                &|a| -a,
-                                &|a, b| a + b,
-                                &|a, b| a * b,
-                                &|a, scalar| a * scalar,
-                            ) {
+                            move |(poly_index, poly)| match poly
+                                .evaluate(
+                                    &|scalar| GateValue::fixed(Value::Real(scalar)),
+                                    &|_| {
+                                        panic!("virtual selectors are removed during optimization")
+                                    },
+                                    &|query| GateValue::fixed(load_fixed(query)),
+                                    &|query| GateValue::witness(load_advice(query)),
+                                    &|query| GateValue::witness(load_instance(query)),
+                                    &|a| -a,
+                                    &|a, b| a + b,
+                                    &|a, b| a * b,
+                                    &|a, scalar| a * scalar,
+                                )
+                                .value
+                            {
                                 Value::Real(x) if x.is_zero_vartime() => None,
                                 Value::Real(_) => Some(VerifyFailure::ConstraintNotSatisfied {
                                     constraint: (
@@ -770,6 +1072,31 @@ impl<F: VartimeField + Ord> MockProver<F> {
                         )
                     })
                 });
+
+        // A lookup into a table that was never loaded can succeed because unassigned
+        // fixed cells evaluate to zero. Check assignment before evaluating membership.
+        let table_columns: std::collections::BTreeSet<_> = self
+            .cs
+            .lookups
+            .iter()
+            .flat_map(|lookup| {
+                lookup.table_expressions.iter().map(|expr| match expr {
+                    // ConstraintSystem::lookup constructs the table side from TableColumns.
+                    Expression::Fixed(query) => self.cs.fixed_queries[query.index].0,
+                    _ => unreachable!("lookup tables consist of fixed column queries"),
+                })
+            })
+            .collect();
+        for column in table_columns {
+            if self.fixed[column.index()][self.usable_rows.clone()]
+                .iter()
+                .all(|cell| matches!(cell, CellValue::Unassigned))
+            {
+                errors.push(VerifyFailure::TableColumnNotAssigned {
+                    column: Column::<Any>::from(column).into(),
+                });
+            }
+        }
 
         // Check that all lookups exist in their respective tables.
         let lookup_errors =
@@ -945,12 +1272,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 })
         };
 
-        let mut errors: Vec<_> = iter::empty()
-            .chain(selector_errors)
-            .chain(gate_errors)
-            .chain(lookup_errors)
-            .chain(perm_errors)
-            .collect();
+        errors.extend(
+            selector_errors
+                .chain(gate_errors)
+                .chain(lookup_errors)
+                .chain(perm_errors),
+        );
         if errors.is_empty() {
             Ok(())
         } else {
@@ -990,6 +1317,11 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
 #[cfg(test)]
 mod tests {
+    mod advice_ownership;
+    mod duplicate_assignments;
+    mod poison;
+    mod region_shape;
+
     use group::ff::Field;
     use pasta_curves::Fp;
 
@@ -1002,6 +1334,207 @@ mod tests {
         },
         poly::Rotation,
     };
+
+    #[test]
+    fn footprint_uses_finalized_fixed_values_after_placement() {
+        #[derive(Clone)]
+        struct FixedConfig {
+            advice: Column<Advice>,
+            fixed: Column<crate::plonk::Fixed>,
+            table: TableColumn,
+        }
+
+        #[derive(Clone)]
+        struct FixedCircuit;
+
+        impl Circuit<Fp> for FixedCircuit {
+            type Config = FixedConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                self.clone()
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let advice = meta.advice_column();
+                let fixed = meta.fixed_column();
+                let table = meta.lookup_table_column();
+                meta.create_gate("fixed mask", |meta| {
+                    let mask = meta.query_fixed(fixed);
+                    let current = meta.query_advice(advice, Rotation::cur());
+                    let previous = meta.query_advice(advice, Rotation::prev());
+                    vec![mask * (current + previous)]
+                });
+                FixedConfig {
+                    advice,
+                    fixed,
+                    table,
+                }
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_region(
+                    || "prefix",
+                    |mut region| {
+                        region.assign_advice(
+                            || "reserve rows",
+                            config.advice,
+                            2,
+                            || Value::known(Fp::ZERO),
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                layouter.assign_table(
+                    || "intervening table",
+                    |mut table| {
+                        table.assign_cell(|| "zero", config.table, 0, || Value::known(Fp::ZERO))
+                    },
+                )?;
+                layouter.assign_region(
+                    || "target with leading holes",
+                    |mut region| {
+                        region.assign_advice(
+                            || "only assignment",
+                            config.advice,
+                            2,
+                            || Value::known(Fp::ZERO),
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                // This column is assigned only after the target region, and in a
+                // different region. Its row zero and the target's leading holes are
+                // unassigned and therefore zero in the finalized fixed matrix.
+                layouter.assign_region(
+                    || "later fixed mask",
+                    |mut region| {
+                        region.assign_fixed(
+                            || "active at target's assigned row",
+                            config.fixed,
+                            5,
+                            || Value::known(Fp::ONE),
+                        )?;
+                        Ok(())
+                    },
+                )
+            }
+        }
+
+        let prover = MockProver::run(4, &FixedCircuit, vec![]).unwrap();
+        let advice: Column<Any> = {
+            let mut cs = ConstraintSystem::<Fp>::default();
+            FixedCircuit::configure(&mut cs).advice.into()
+        };
+        // Physical target origin is 3, not the first assigned row 5. Local rows
+        // zero and one see unassigned fixed zero; local row two sees the later one.
+        for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
+            let target = &requests[1];
+            assert_eq!(target.name, "target with leading holes");
+            assert!(!target.required.contains(&(advice, -1)));
+            assert!(!target.required.contains(&(advice, 0)));
+            assert!(target.required.contains(&(advice, 1)));
+            assert!(target.required.contains(&(advice, 2)));
+        }
+        assert_eq!(prover.verify(), Ok(()));
+    }
+
+    #[test]
+    fn ambiguous_footprints_use_only_uniform_finalized_fixed_columns() {
+        #[derive(Clone)]
+        struct FixedConfig {
+            marker: Column<crate::plonk::Fixed>,
+            mask: Column<crate::plonk::Fixed>,
+        }
+
+        struct FixedCircuit {
+            nonuniform: bool,
+        }
+
+        impl Circuit<Fp> for FixedCircuit {
+            type Config = FixedConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    nonuniform: self.nonuniform,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let advice = meta.advice_column();
+                let marker = meta.fixed_column();
+                let mask = meta.fixed_column();
+                meta.create_gate("mask without local assignment", |meta| {
+                    vec![meta.query_fixed(mask) * meta.query_advice(advice, Rotation::prev())]
+                });
+                FixedConfig { marker, mask }
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                // The two fixed-only signatures are indistinguishable under a
+                // translation, despite having an otherwise matching call order.
+                for _ in 0..2 {
+                    layouter.assign_region(
+                        || "ambiguous",
+                        |mut region| {
+                            region.assign_fixed(
+                                || "marker",
+                                config.marker,
+                                0,
+                                || Value::known(Fp::ZERO),
+                            )?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                if self.nonuniform {
+                    layouter.assign_region(
+                        || "nonuniform elsewhere",
+                        |mut region| {
+                            region.assign_fixed(
+                                || "one",
+                                config.mask,
+                                7,
+                                || Value::known(Fp::ONE),
+                            )?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+        }
+
+        for nonuniform in [false, true] {
+            let prover = MockProver::run(4, &FixedCircuit { nonuniform }, vec![]).unwrap();
+            for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
+                for region in &requests[..2] {
+                    assert_eq!(
+                        region.required.iter().any(|(_, row)| *row == -1),
+                        nonuniform,
+                    );
+                }
+            }
+            if nonuniform {
+                assert!(prover
+                    .verify()
+                    .unwrap_err()
+                    .iter()
+                    .any(|failure| { matches!(failure, VerifyFailure::CellBeforeRegion { .. }) }));
+            } else {
+                assert_eq!(prover.verify(), Ok(()));
+            }
+        }
+    }
 
     #[test]
     fn unassigned_cell() {
@@ -1074,6 +1607,135 @@ mod tests {
                 offset: 1,
             }])
         );
+    }
+
+    #[test]
+    fn unassigned_cell_in_selector_only_region() {
+        const K: u32 = 4;
+
+        #[derive(Clone)]
+        struct FaultyCircuitConfig {
+            q: Selector,
+        }
+
+        struct FaultyCircuit {}
+
+        impl Circuit<Fp> for FaultyCircuit {
+            type Config = FaultyCircuitConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let a = meta.advice_column();
+                let q = meta.selector();
+
+                meta.create_gate("Zero check", |cells| {
+                    let a = cells.query_advice(a, Rotation::cur());
+                    let q = cells.query_selector(q);
+
+                    // If q is enabled, a must be assigned to.
+                    vec![q * a]
+                });
+
+                FaultyCircuitConfig { q }
+            }
+
+            fn without_witnesses(&self) -> Self {
+                Self {}
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_region(
+                    || "Faulty synthesis",
+                    |mut region| {
+                        // Enable the gate.
+                        config.q.enable(&mut region, 0)?;
+
+                        // BUG: Forget to assign a = 0! This could go unnoticed during
+                        // development, because cell values default to zero, but the
+                        // region now contains a selector and no cells at all.
+                        Ok(())
+                    },
+                )
+            }
+        }
+
+        let prover = MockProver::run(K, &FaultyCircuit {}, vec![]).unwrap();
+        assert_eq!(
+            prover.verify(),
+            Err(vec![VerifyFailure::CellNotAssigned {
+                gate: (0, "Zero check").into(),
+                region: (0, "Faulty synthesis".to_owned()).into(),
+                gate_offset: 0,
+                column: Column::new(0, Any::Advice),
+                offset: 0,
+            }])
+        );
+    }
+
+    #[test]
+    fn missing_lookup_table_columns() {
+        // A tuple lookup and a second lookup share the first table column. Both
+        // inputs are zero, so membership alone cannot detect a missing table.
+        struct Tables {
+            loaded: usize,
+        }
+
+        impl Circuit<Fp> for Tables {
+            type Config = [TableColumn; 2];
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    loaded: self.loaded,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let tables = [meta.lookup_table_column(), meta.lookup_table_column()];
+                let _unused = meta.lookup_table_column();
+                meta.lookup(|_| {
+                    tables
+                        .map(|col| (Expression::Constant(Fp::ZERO), col))
+                        .into()
+                });
+                meta.lookup(|_| vec![(Expression::Constant(Fp::ZERO), tables[0])]);
+                tables
+            }
+
+            fn synthesize(
+                &self,
+                tables: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                for column in tables.into_iter().take(self.loaded) {
+                    layouter.assign_table(
+                        || "zero table",
+                        |mut table| {
+                            table.assign_cell(|| "zero", column, 0, || Value::known(Fp::ZERO))
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+        }
+
+        for loaded in 0..=2 {
+            let prover = MockProver::run(4, &Tables { loaded }, vec![]).unwrap();
+            let missing: Vec<_> = (loaded..2)
+                .map(|index| VerifyFailure::TableColumnNotAssigned {
+                    column: (Any::Fixed, index).into(),
+                })
+                .collect();
+            if missing.is_empty() {
+                prover.assert_satisfied();
+            } else {
+                assert_eq!(prover.verify(), Err(missing));
+            }
+        }
     }
 
     #[test]
