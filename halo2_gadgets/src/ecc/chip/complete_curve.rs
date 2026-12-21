@@ -714,7 +714,13 @@ mod tests {
         type FloorPlanner = SimpleFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
-            unimplemented!("the tests only run the mock prover")
+            Self {
+                message: vec![false; self.message.len()],
+                randomness: vec![false; self.randomness.len()],
+                base: self.base,
+                scalar: vec![false; self.scalar.len()],
+                expose_outputs: self.expose_outputs,
+            }
         }
 
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
@@ -941,7 +947,10 @@ mod tests {
         type FloorPlanner = SimpleFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
-            unimplemented!("the tests only run the mock prover")
+            Self {
+                base: self.base,
+                ..Self::default()
+            }
         }
 
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {

@@ -9,6 +9,11 @@
 //! replacement, as a prover would who lies about one value and follows the rules from
 //! there, and the test checks where the constraints reject the lie. `sites` lists the
 //! assignments of a synthesis. Without the feature, every assignment is plain.
+//!
+//! A synthesis can pass over its circuit more than once: the mock prover collects what
+//! each region requests, with and without witnesses, before it assigns them. Every pass
+//! makes the same assignments in the same order, so they are counted within a pass, and
+//! a lie replaces the same one in each.
 
 use halo2_proofs::{
     circuit::{AssignedCell, Region, Value},
@@ -119,13 +124,26 @@ mod lies {
     /// The assignments of the synthesis that runs on this thread.
     #[derive(Default)]
     struct Synthesis {
-        /// The number of assignments so far.
+        /// The number of assignments so far in this pass over the circuit.
         count: usize,
-        /// The annotation of each one, when a test asks for them.
+        /// The first cell that a pass assigns, and the number of assignments before it.
+        first: Option<(String, usize)>,
+        /// The number of assignments in a pass, once a second pass has begun.
+        pass: Option<usize>,
+        /// Whether a layouter is measuring a region, and asks for no values.
+        measuring: bool,
+        /// The annotation of each one in a pass, when a test asks for them.
         sites: Option<Vec<String>>,
         /// The assignment to replace, and the replacement once it is made.
         target: Option<usize>,
         lie: Option<Lie>,
+    }
+
+    impl Synthesis {
+        /// Whether [`sites`] or [`lie`] is running a synthesis.
+        fn runs(&self) -> bool {
+            self.sites.is_some() || self.target.is_some()
+        }
     }
 
     thread_local! {
@@ -141,8 +159,8 @@ mod lies {
         }
     }
 
-    /// Run a synthesis and return the annotation of each assignment that it makes
-    /// through [`Witness::witness`], [`point`] or [`limbs`], in order.
+    /// Run a synthesis and return the annotation of each assignment that a pass of it
+    /// makes through [`Witness::witness`], [`point`] or [`limbs`], in order.
     ///
     /// [`Witness::witness`]: super::Witness::witness
     /// [`point`]: super::point
@@ -155,8 +173,9 @@ mod lies {
         (result, sites.unwrap())
     }
 
-    /// Run a synthesis with the value of one assignment replaced, counting the
-    /// assignments in the order of [`sites`].
+    /// Run a synthesis with the value of one assignment replaced in each pass, counting
+    /// the assignments in the order of [`sites`]. The lie returned is that of the last
+    /// pass, which is the one that assigns the witness.
     pub fn lie<T>(assignment: usize, synthesis: impl FnOnce() -> T) -> (T, Option<Lie>) {
         let _reset = Reset;
         SYNTHESIS.with_borrow_mut(|state| state.target = Some(assignment));
@@ -164,19 +183,74 @@ mod lies {
         (result, SYNTHESIS.with_borrow_mut(|state| state.lie.take()))
     }
 
-    /// Count an assignment of this synthesis, and return whether it is the one to
-    /// replace.
-    fn replaces(site: impl FnOnce() -> String) -> bool {
+    /// Count an assignment of this pass, and return its position in the pass. Outside
+    /// of [`sites`] and [`lie`] there is nothing to count.
+    fn count(site: impl FnOnce() -> String) -> Option<usize> {
         SYNTHESIS.with_borrow_mut(|state| {
-            if let Some(sites) = &mut state.sites {
-                sites.push(site());
+            if !state.runs() {
+                return None;
             }
-            let Some(target) = state.target else {
-                return false;
-            };
-            let assignment = state.count;
+            if state.pass == Some(state.count) {
+                // The next pass starts over, and tells the lie again.
+                state.count = 0;
+                state.lie = None;
+            }
+            if state.pass.is_none() {
+                if let Some(sites) = &mut state.sites {
+                    sites.push(site());
+                }
+            }
             state.count += 1;
-            assignment == target
+            Some(state.count - 1)
+        })
+    }
+
+    /// Count a point or a limb that a chip passes on. A layouter that measures a
+    /// region runs its code and asks for no values, so one that follows a cell of the
+    /// region there does not count.
+    fn passed_on(site: &'static str) -> Option<usize> {
+        if SYNTHESIS.with_borrow(|state| state.measuring) {
+            return None;
+        }
+        count(|| site.into())
+    }
+
+    /// Whether the assignment at this position of its pass is the one to replace.
+    fn replaces(position: Option<usize>) -> bool {
+        position.is_some() && position == SYNTHESIS.with_borrow(|state| state.target)
+    }
+
+    /// Note a cell that [`witness`] assigned, with its position if the layouter asked
+    /// for its value. The first cell of a pass marks the next pass when it comes round
+    /// again. Its region and its row identify a cell within a pass, and only its
+    /// `Debug` form exposes them.
+    fn assigned(cell: &Cell, position: Option<usize>) {
+        SYNTHESIS.with_borrow_mut(|state| {
+            if !state.runs() {
+                return;
+            }
+            state.measuring = position.is_none();
+            let Some(position) = position else {
+                return;
+            };
+            let cell = format!("{:?}", cell.cell());
+            match &state.first {
+                None => state.first = Some((cell, position)),
+                Some((first, before)) if *first == cell => {
+                    let before = *before;
+                    if state.pass.is_none() {
+                        // The assignments counted so far, less those of this pass.
+                        let pass = position - before;
+                        state.pass = Some(pass);
+                        state.lie = None;
+                        if let Some(sites) = &mut state.sites {
+                            sites.truncate(pass);
+                        }
+                    }
+                    state.count = before + 1;
+                }
+                Some(_) => {}
+            }
         })
     }
 
@@ -195,8 +269,9 @@ mod lies {
     }
 
     pub(super) fn point(site: &'static str, value: Value<pallas::Affine>) -> Value<pallas::Affine> {
+        let position = passed_on(site);
         value.map(|honest| {
-            if !replaces(|| site.into()) {
+            if !replaces(position) {
                 return honest;
             }
             tell(Lie::Gadget);
@@ -208,9 +283,10 @@ mod lies {
         site: &'static str,
         limbs: Value<[u64; N]>,
     ) -> Value<[u64; N]> {
+        let positions: [_; N] = std::array::from_fn(|_| passed_on(site));
         limbs.map(|mut limbs| {
-            for limb in &mut limbs {
-                if replaces(|| site.into()) {
+            for (limb, position) in limbs.iter_mut().zip(positions) {
+                if replaces(position) {
                     tell(Lie::Gadget);
                     *limb ^= 1;
                 }
@@ -231,10 +307,13 @@ mod lies {
         A: Fn() -> AR,
         AR: Into<String>,
     {
-        region.assign_advice(&annotation, column, offset, || {
-            // A layouter asks for the value once, when it assigns the cell.
+        let mut position = None;
+        let cell = region.assign_advice(&annotation, column, offset, || {
+            // A layouter asks for the value once, when it assigns the cell or collects
+            // what its region requests, and not at all when it measures the region.
+            position = count(|| annotation().into());
             to().map(|honest| {
-                if !replaces(|| annotation().into()) {
+                if !replaces(position) {
                     return honest;
                 }
                 let told = replacement(honest);
@@ -246,7 +325,9 @@ mod lies {
                 });
                 told
             })
-        })
+        })?;
+        assigned(&cell, position);
+        Ok(cell)
     }
 }
 
