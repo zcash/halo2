@@ -6,6 +6,95 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
+  requires a local cell at a negative offset. This is a region error even if
+  both synthesis passes agree. Exhaustive matches must handle the new variant.
+- `MockProver::run` also synthesizes the circuit directly with and without its
+  witnesses to collect requested region shapes before placement. `verify`
+  reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
+  the region count, assignments, selector enables, or gate reads differ.
+  Reads are derived before selector compression, using signed offsets and
+  treating an ungated constraint as active on each region row. A product with
+  a known zero fixed coefficient does not require the other factor's cells.
+  The checker uses final fixed values (including zero-filled entries), not
+  advice values, and retains reads when their coefficient is unknown.
+  Names, witness values, and assignment order within a region are not compared.
+  Exhaustive matches on `VerifyFailure` must handle the new variant.
+- `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
+  each lookup table column used by a lookup but never assigned. An explicitly
+  loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
+  handle the new variant.
+
+### Changed
+- When a gate reads blinded advice, `MockProver` reports `ConstraintPoisoned`
+  unless the poisoned term is masked independently of advice and instance
+  values. A witness or public input that happens to be zero no longer hides it.
+- `MockProver::verify` checks gate advice reads against assignments by the
+  region using the gate. An adjacent region's write or an implicit zero does
+  not count; a term disabled by a known zero fixed coefficient or selector
+  does not require its advice inputs to be assigned.
+- **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
+  destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
+  column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes
+  `copied_from: Option<Cell>`. Implementations and forwarding wrappers must pass
+  this metadata unchanged; ordinary, constant, and instance assignments use
+  `None`. The gadget-facing `Region` and `AssignedCell` APIs are unchanged, and
+  copy constraints must still be applied separately.
+- `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
+  once per advice or fixed cell written repeatedly within one region, including
+  lookup-table regions and writes of the same value. An explicit
+  `AssignedCell::copy_advice` onto its own cell within the owning region is
+  exempt only when the value is unchanged; the original write is retained.
+  This is a development check only; proof generation and verification are
+  unchanged.
+  It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
+  regions write the same physical cell, even if their values agree.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
+
+## [0.4.2] - 2026-11-26
+### Added
+- Default-enabled `glv` feature flag that enables `pasta_curves/glv` for MSM
+  optimisations.
+
+### Changed
+- Verifier MSM evaluation and public instance commitments try the curve's
+  variable-time MSM hook before the generic signed-Booth implementation.
+  Witness-bearing prover MSMs retain the existing implementation.
+- Verification batches multi-opening denominators into one inversion and avoids
+  redundant IPA coefficient and MSM allocations. Batch verification applies
+  random weights during coefficient generation and coalesces commitment terms
+  once before the final MSM.
+  - **Breaking change:** The `Unpin`, `UnwindSafe`, and `RefUnwindSafe` auto
+    trait impls for `poly::commitment::{MSM, Guard}` and `plonk::SingleVerifier`
+    now have stricter bounds on the curve's base field and its `PrimeField::Repr`,
+    due to cached field representations and buffered terms. `Guard`'s `Unpin`
+    and `UnwindSafe` impls additionally require the corresponding trait on the
+    affine curve type `C`. The `UnwindSafe` and `RefUnwindSafe` impls for
+    `poly::multiopen::VerifierQuery` also now require `RefUnwindSafe` on
+    `<C::Base as PrimeField>::Repr`.
+    Generic downstream code relying on the previous bounds may need updating.
+    The impact is considered negligible: these verification objects are normally
+    constructed and consumed without pinning or crossing a `catch_unwind`
+    boundary, and neither initialization nor ordinary verification requires
+    these traits. The concrete `pasta_curves` implementations retain all of
+    these traits, and `Send` and `Sync` are unchanged.
+
+## [0.4.1] - 2026-10-26
+### Changed
+- `halo2_proofs::arithmetic::best_multiexp` now uses signed Booth recoding to
+  reduce its Pippenger bucket count. It computes each scalar's canonical
+  representation once per MSM rather than once per window, and derives its
+  window schedule from that representation instead of assuming a 256-bit
+  scalar.
+- `halo2_proofs::plonk::verify_proof` now computes instance commitments
+  directly from their supplied Lagrange coefficients, without zero-padding to
+  the evaluation domain, and batch-normalizes them when verifying at least
+  four commitments.
+- `halo2_proofs::plonk::create_proof` now commits directly to the supplied
+  instance values instead of zero-padding them to the evaluation domain first.
+- `halo2_proofs::arithmetic::best_multiexp` now uses serial window
+  accumulation when only one worker is available.
 
 ## [0.4.0] - 2026-09-29
 ### Added
@@ -63,6 +152,13 @@ and this project adheres to Rust's notion of
   to `MockProver::run`, matching the behaviour of `create_proof`. Previously the
   padding rows read as zero, so such circuits passed `MockProver` but failed to
   prove.
+
+### Fixed
+- `halo2_proofs::dev::MockProver::verify` no longer panics when a region enables
+  a selector without assigning any cells; it now returns
+  `VerifyFailure::CellNotAssigned` for the cells the gate requires. The rows on
+  which selectors are enabled are now included in the region's extent, matching
+  how the floor planners measure regions.
 
 ## [0.3.5] - 2026-08-02
 ### Added
