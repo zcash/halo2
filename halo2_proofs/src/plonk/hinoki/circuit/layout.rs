@@ -358,9 +358,9 @@ impl Layout {
         // Synthesis records assignments, but a rotated query can also read a
         // cell that was never assigned. Each physical cell needs its own binding.
         let mut delegated = vec![false; cs.num_advice_columns];
-        for column in &cs.binary_bound_advice {
+        for &column in cs.binary_bound_advice.keys() {
             *delegated
-                .get_mut(column.index())
+                .get_mut(column)
                 .ok_or("inconsistent Halo 2 query metadata")? = true;
         }
         let missing_binding =

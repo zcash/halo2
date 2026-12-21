@@ -29,7 +29,7 @@ pub(in crate::plonk) struct Assembly<F: Field> {
     pub(super) usable_rows: Range<usize>,
     // The advice columns that require binary bindings, and their assigned cells.
     #[cfg(feature = "unstable-hinoki")]
-    binary_bound: Vec<Column<Advice>>,
+    binary_bound: Vec<usize>,
     #[cfg(feature = "unstable-hinoki")]
     binary_bound_cells: Vec<(usize, usize)>,
 }
@@ -88,7 +88,7 @@ impl<F: Field> Assembly<F> {
             selectors: vec![vec![false; rows]; cs.selectors.len()],
             usable_rows: 0..rows - (cs.blinding_factors() + 1),
             #[cfg(feature = "unstable-hinoki")]
-            binary_bound: cs.binary_bound_advice.clone(),
+            binary_bound: cs.binary_bound_advice.keys().copied().collect(),
             #[cfg(feature = "unstable-hinoki")]
             binary_bound_cells: Vec::new(),
         })
@@ -231,7 +231,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         }
         // Record delegated addresses without evaluating any advice.
         #[cfg(feature = "unstable-hinoki")]
-        if self.binary_bound.contains(&column) {
+        if self.binary_bound.contains(&column.index()) {
             self.binary_bound_cells.push((column.index(), row));
         }
         Ok(())

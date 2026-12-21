@@ -23,6 +23,20 @@ pub struct Config<Lookup: PallasLookupRangeCheck = PallasLookupRangeCheckConfig>
     lookup_config: Lookup,
     // Advice columns
     advices: [Column<Advice>; 3],
+    #[cfg(test)]
+    inverse_override: Option<pallas::Base>,
+}
+
+#[cfg(test)]
+impl super::Config {
+    pub(in crate::ecc::chip) fn override_overflow_witnesses(
+        &mut self,
+        word: Option<pallas::Base>,
+        inverse: Option<pallas::Base>,
+    ) {
+        self.overflow_config.lookup_config.word_override = word;
+        self.overflow_config.inverse_override = inverse;
+    }
 }
 
 impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
@@ -39,6 +53,8 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
             q_mul_overflow: meta.selector(),
             lookup_config,
             advices,
+            #[cfg(test)]
+            inverse_override: None,
         };
 
         config.create_gate(meta);
@@ -150,6 +166,10 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
                 // Witness η = inv0(z_130), where inv0(x) = 0 if x = 0, 1/x otherwise
                 {
                     let eta = zs[130].value().map(|z_130| Assigned::from(z_130).invert());
+                    #[cfg(test)]
+                    let eta = self.inverse_override.map_or(eta, |value| {
+                        halo2_proofs::circuit::Value::known(Assigned::from(value))
+                    });
                     region.assign_advice(
                         || "η = inv0(z_130)",
                         self.advices[0],
@@ -196,7 +216,9 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
         let num_words = 130 / sinsemilla::K;
         assert!(num_words * sinsemilla::K == 130);
 
-        // Decompose the low 130 bits of `s` using thirteen 10-bit lookups.
+        // Only when the final sum is forced to zero does this prove that s fits
+        // in 130 bits. Otherwise the words need only be in range. Never reuse
+        // them as the low bits of s or as digits of the multiplier.
         let zs = self.lookup_config.copy_check(
             layouter.namespace(|| "Decompose low 130 bits of s"),
             s,

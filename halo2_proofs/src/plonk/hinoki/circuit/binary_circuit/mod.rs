@@ -169,6 +169,9 @@ pub(crate) struct Binding {
     pub(crate) start: usize,
     pub(crate) bits: usize,
     pub(crate) cell: CellAddress,
+    // Checked against the advice column at key generation. The digest commits
+    // to the gates and bindings themselves, independently of this check.
+    pub(crate) context: Box<[u8]>,
 }
 
 /// A binary relation and its connections to cells in a field circuit.
@@ -509,11 +512,12 @@ impl BinaryCircuit {
         }
     }
 
-    pub(crate) fn bind_range(
+    fn bind_range(
         &mut self,
         cell: CellAddress,
         start: usize,
         bits: usize,
+        context: &[u8],
     ) -> Result<(), &'static str> {
         if bits == 0 || bits > Fp::NUM_BITS as usize {
             return Err("binary binding width must be between 1 and Fp::NUM_BITS");
@@ -521,7 +525,12 @@ impl BinaryCircuit {
         if start.checked_add(bits).is_none_or(|end| end > self.bits) {
             return Err("binary binding range out of bounds");
         }
-        self.bindings.push(Binding { start, bits, cell });
+        self.bindings.push(Binding {
+            start,
+            bits,
+            cell,
+            context: context.into(),
+        });
         Ok(())
     }
 }
@@ -812,6 +821,22 @@ impl BinaryCircuitBuilder {
     /// that a full-width value is below the modulus, not just equal modulo it.
     /// Repeated or noncontiguous slots and unassigned affine forms are rejected.
     pub fn bind(&mut self, cell: CellAddress, wires: &[BinaryWire]) -> Result<(), &'static str> {
+        self.bind_with_context(cell, wires, &[])
+    }
+
+    /// Bind wires as in [`Self::bind`], checking at key generation that `context`
+    /// matches the one declared by the field circuit for this column.
+    ///
+    /// Use the same parameters here as in the operation that produced the wires.
+    /// See [`ConstraintSystem::require_binary_binding_with_context`].
+    ///
+    /// [`ConstraintSystem::require_binary_binding_with_context`]: crate::plonk::ConstraintSystem::require_binary_binding_with_context
+    pub fn bind_with_context(
+        &mut self,
+        cell: CellAddress,
+        wires: &[BinaryWire],
+        context: &[u8],
+    ) -> Result<(), &'static str> {
         if wires.is_empty() || wires.len() > Fp::NUM_BITS as usize {
             return Err("binary binding width must be between 1 and Fp::NUM_BITS");
         }
@@ -821,7 +846,7 @@ impl BinaryCircuitBuilder {
                 return Err("binary binding slots must be contiguous");
             }
         }
-        self.circuit.bind_range(cell, start, wires.len())
+        self.circuit.bind_range(cell, start, wires.len(), context)
     }
 
     /// Finish construction. All stored indices have already been checked.
@@ -1005,9 +1030,9 @@ mod tests {
         assert!(builder.bind((3, 8), &too_wide).is_err());
         let mut circuit = builder.build();
         assert_eq!(circuit.bindings[0].bits, Fp::NUM_BITS as usize);
-        assert!(circuit.bind_range((3, 8), usize::MAX, 1).is_err());
-        assert!(circuit.bind_range((3, 8), circuit.bits, 1).is_err());
-        assert!(circuit.bind_range((3, 8), 0, 0).is_err());
+        assert!(circuit.bind_range((3, 8), usize::MAX, 1, &[]).is_err());
+        assert!(circuit.bind_range((3, 8), circuit.bits, 1, &[]).is_err());
+        assert!(circuit.bind_range((3, 8), 0, 0, &[]).is_err());
         assert_eq!(circuit.bindings.len(), 1);
     }
 
