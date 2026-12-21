@@ -520,9 +520,7 @@ impl<'a> Transcript<'a> {
     fn fields(&mut self, len: usize, produce: impl FnOnce() -> Vec<F>) -> Option<Vec<F>> {
         let bytes = self.fixed(len, || produce().into_iter().map(F::to_bytes).collect())?;
         let values: Vec<_> = bytes.iter().copied().map(F::from_bytes).collect();
-        for &value in &values {
-            self.challenger.absorb_slice(&value.to_bytes());
-        }
+        self.challenger.absorb_fields(&values);
         Some(values)
     }
 
@@ -568,9 +566,7 @@ impl<'a> Transcript<'a> {
                 values
             }
         };
-        for &value in &values {
-            self.challenger.absorb_slice(&value.to_bytes());
-        }
+        self.challenger.absorb_fields(&values);
         Some(values)
     }
 
@@ -682,9 +678,7 @@ fn prove_or_verify(
     policy.bind_policy(&mut transcript.challenger, root, &binding.mixer_seed);
     transcript.challenger.absorb_slice(&binding.values);
     transcript.challenger.absorb_slice(&context);
-    for &weight in &weights {
-        transcript.challenger.absorb_slice(&weight.to_bytes());
-    }
+    transcript.challenger.absorb_fields(&weights);
     transcript.challenger.absorb_slice(&target.to_bytes());
     let pins = policy.binding_weights(root, &basis, &binding.mixer_seed);
     let pin_claims: Vec<_> = binding

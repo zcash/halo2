@@ -11,6 +11,7 @@
 //! pad, so the words below the first data word in its block are mixed too.
 
 use super::{random_fields, Hash, F};
+use std::io::{BufReader, Read};
 
 pub(super) const PAD_WORDS: usize = 2048;
 
@@ -31,7 +32,9 @@ impl Layout {
         }
         let mut hash = blake3::Hasher::new_derive_key("Halo2 BEEP compact mixer v1");
         hash.update(seed);
-        let mut stream = hash.finalize_xof();
+        // Read the same byte stream in large chunks so the XOF can fill multiple
+        // blocks at once. Keep any unused bytes across lanes and scale retries.
+        let mut stream = BufReader::new(hash.finalize_xof());
         let mut available = Vec::with_capacity(PAD_WORDS);
         for lane in 0..self.final_lanes {
             available.clear();
@@ -40,12 +43,12 @@ impl Layout {
             for (i, pos) in (first..self.words).step_by(self.final_lanes).enumerate() {
                 let remaining = available.len().checked_sub(i).filter(|&n| n > 0)?;
                 let mut bytes = [0; 8];
-                stream.fill(&mut bytes);
+                stream.read_exact(&mut bytes).ok()?;
                 let j = i + (u64::from_le_bytes(bytes) % remaining as u64) as usize;
                 available.swap(i, j);
                 let scale = loop {
                     let mut bytes = [0; size_of::<F>()];
-                    stream.fill(&mut bytes);
+                    stream.read_exact(&mut bytes).ok()?;
                     let scale = F::from_bytes(bytes);
                     if scale != F::ZERO {
                         break scale;
@@ -94,6 +97,46 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::plonk::hinoki::binary_field::dot;
+
+    #[test]
+    fn buffered_mixer_matches_the_unbuffered_stream() {
+        let layout = Layout {
+            active: 5761,
+            words: 8192,
+            final_lanes: 128,
+        };
+        let seed = [7; 32];
+        let mut visits = Vec::new();
+        layout
+            .visit(&seed, |pos, pad, scale| visits.push((pos, pad, scale)))
+            .unwrap();
+
+        // Replay the original small reads independently of the buffered
+        // visitor. Each lane ends partway through a buffer for this layout.
+        let mut hash = blake3::Hasher::new_derive_key("Halo2 BEEP compact mixer v1");
+        hash.update(&seed);
+        let mut stream = hash.finalize_xof();
+        let mut visits = visits.into_iter();
+        let first_block = (layout.words - layout.active) / layout.final_lanes;
+        for lane in 0..layout.final_lanes {
+            let mut pads: Vec<_> = (0..PAD_WORDS)
+                .filter(|i| i % layout.final_lanes != lane)
+                .collect();
+            for (i, block) in (first_block..layout.words / layout.final_lanes).enumerate() {
+                let pos = block * layout.final_lanes + lane;
+                let mut index = [0; 8];
+                stream.fill(&mut index);
+                let offset = u64::from_le_bytes(index) % (pads.len() - i) as u64;
+                pads.swap(i, i + offset as usize);
+                let mut bytes = [0; 16];
+                stream.fill(&mut bytes);
+                let scale = F::from_bytes(bytes);
+                assert_ne!(scale, F::ZERO, "the fixed seed requires no retries");
+                assert_eq!(visits.next(), Some((pos, pads[i], scale)), "word {pos}");
+            }
+        }
+        assert_eq!(visits.next(), None);
+    }
 
     #[test]
     fn reweights_the_opening_and_assigns_distinct_unrevealed_pads() {

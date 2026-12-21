@@ -270,9 +270,8 @@ fn check_words(
     assert!(prove(&small, &public, &alias).is_none());
 }
 
-#[test]
-fn separated_binary_gates_bind_words_and_reject_tampering() {
-    let key = HinokiKey::from_circuit_with_separated_binary(
+fn separated_word_key() -> HinokiKey {
+    HinokiKey::from_circuit_with_separated_binary(
         4,
         &Words::default(),
         b"test separated words",
@@ -280,7 +279,43 @@ fn separated_binary_gates_bind_words_and_reject_tampering() {
         word_circuit(),
         word_profile("beep-mask-pallas-compact:6-8", Some(16)),
     )
-    .unwrap();
+    .unwrap()
+}
+
+// Generated once by the pre-batching prover at e450c865 with the first
+// check_words witness (x = 0xb5, y = 0x6e, w = -7). Keep the proof fixed
+// so a matching change to the prover and verifier cannot hide format drift.
+#[test]
+fn separated_words_verify_the_original_proof() {
+    let mut circuit = blake3::Hasher::new();
+    word_circuit().absorb(&mut circuit);
+    assert_eq!(
+        circuit.finalize().to_hex().as_str(),
+        "97bc737fddb1b678503b081e4bc9d3692e452a7071d9af4c3ab048087914dc61"
+    );
+
+    let key = separated_word_key();
+    assert_eq!(
+        blake3::Hash::from_bytes(key.key_digest()).to_hex().as_str(),
+        "99b711ba1207c9113ef79d0efa7e3261e187810b5b761d46fb9bd5a1746646a7"
+    );
+
+    let bytes = include_bytes!("words.proof");
+    let proof = HinokiProof::from_bytes(&key, bytes).unwrap();
+    assert_eq!(proof.to_bytes().as_slice(), bytes.as_slice());
+    let public = Fp::from(77);
+    assert!(key.verify(&[&[public]], &proof));
+    assert!(!key.verify(&[&[public + Fp::ONE]], &proof));
+
+    let mut changed = bytes.to_vec();
+    changed[bytes.len() / 2] ^= 1;
+    assert!(!HinokiProof::from_bytes(&key, &changed)
+        .is_some_and(|proof| key.verify(&[&[public]], &proof)));
+}
+
+#[test]
+fn separated_binary_gates_bind_words_and_reject_tampering() {
+    let key = separated_word_key();
     check_words(
         |cells, public, inputs| {
             let proof = key.prove_circuit_with_binary(cells, &[public], inputs);
