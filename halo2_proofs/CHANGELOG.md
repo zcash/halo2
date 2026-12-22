@@ -10,18 +10,13 @@ and this project adheres to Rust's notion of
 - `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
   requires a local cell at a negative offset. This is a region error even if
   both synthesis passes agree. Exhaustive matches must handle the new variant.
-- `MockProver::run` also synthesizes the circuit directly with and without its
-  witnesses to collect requested region shapes before placement. `verify`
-  reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
-  the region count, assignments, selector enables, or gate reads differ.
-  Reads are derived before selector compression, using signed offsets and
-  treating an ungated constraint as active on each region row. A product with
-  a known zero fixed coefficient does not require the other factor's cells.
-  The checker uses the fixed values that a region assigns, and zero for a
-  fixed cell that the region does not assign, whatever another region writes
-  at that row. It does not use advice values, and retains reads when their
-  coefficient is unknown.
-  Names, witness values, and assignment order within a region are not compared.
+- `MockProver::verify` reports `VerifyFailure::RegionShapeMismatch` alongside
+  other failures when the shape of a circuit depends on its values: when the
+  region count, assignments, selector enables, or gate reads of the circuit
+  differ from those of its `without_witnesses()`, or depend on the value of a
+  cell. The shape of a circuit may depend only on what `without_witnesses()`
+  keeps. Names, witness values, and assignment order within a region are not
+  compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
   each lookup table column used by a lookup but never assigned. An explicitly

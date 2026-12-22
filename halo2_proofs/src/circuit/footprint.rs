@@ -5,8 +5,17 @@
 //! region, as do local endpoints of equality and constant constraints. References
 //! to other regions never allocate or claim local cells. Instance queries, global
 //! instance constraints, constant placement, and table assignments do not add
-//! local cells. Assignment and table closures still run, preserving their values
-//! and errors.
+//! local cells.
+//!
+//! There are two kinds of pass. One computes values: assignment and table closures
+//! run, preserving their values and errors, and instance cells have their values.
+//! The other computes no value: the closure of an assignment is not run, and the
+//! value of an instance cell is unknown. A floor planner may measure a region the
+//! second way before it places it, as `RegionShape` does, and then assign the region
+//! with its values in the cells that it measured. Key generation computes no advice
+//! or instance value, and proving computes no fixed value. The cells that a region
+//! assigns and the selectors that it enables must therefore be the same in both
+//! kinds of pass, whatever any floor planner does with them.
 //!
 //! After synthesis, the extent for evaluating gates starts at every row from zero
 //! through the region's largest assignment or selector offset. Gates here include
@@ -235,6 +244,30 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
         regions: &mut requests.regions,
         assignments: &mut requests.assignments,
         instance_value: &mut instance_value,
+        compute_values: true,
+    };
+    circuit.synthesize(config, layouter)?;
+    Ok(requests)
+}
+
+/// Synthesizes as [`collect_requests`] does, computing no value: the closure of an
+/// assignment is not run, and the value of every instance cell is unknown.
+/// `instance_bounds` validates the bounds of an instance query, and supplies no
+/// value. The requests of a circuit must be those of the pass that computes values.
+pub(crate) fn collect_requests_without_values<F: Field, C: Circuit<F>>(
+    circuit: &C,
+    config: C::Config,
+    mut instance_bounds: impl FnMut(Column<Instance>, usize) -> Result<(), Error>,
+) -> Result<RegionRequests, Error> {
+    let mut requests = RegionRequests {
+        regions: vec![],
+        assignments: vec![],
+    };
+    let layouter = FootprintLayouter {
+        regions: &mut requests.regions,
+        assignments: &mut requests.assignments,
+        instance_value: &mut |column, row| instance_bounds(column, row).map(|()| Value::unknown()),
+        compute_values: false,
     };
     circuit.synthesize(config, layouter)?;
     Ok(requests)
@@ -264,6 +297,8 @@ struct FootprintLayouter<'a, F: Field> {
     regions: &'a mut Vec<RegionFootprint>,
     assignments: &'a mut Vec<(String, Option<usize>)>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
+    /// Whether the closures of assignments are run.
+    compute_values: bool,
 }
 
 impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
@@ -287,6 +322,7 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
             index: self.regions.len().into(),
             footprint: &mut footprint,
             instance_value: &mut *self.instance_value,
+            compute_values: self.compute_values,
         };
         let result = assignment((&mut region as &mut dyn RegionLayouter<F>).into())?;
         self.regions.push(footprint);
@@ -301,9 +337,12 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
     {
         // Keep tables in placement order without allocating a logical region index.
         self.assignments.push((name().into(), None));
-        // Tables are external to region footprints, but their closures still run
-        // once so that synthesis observes their effects and errors.
-        let mut table = FootprintTable;
+        // Tables are external to region footprints, but a pass that computes values
+        // still runs their closures once so that synthesis observes their effects
+        // and errors.
+        let mut table = FootprintTable {
+            compute_values: self.compute_values,
+        };
         assignment((&mut table as &mut dyn TableLayouter<F>).into())
     }
 
@@ -335,6 +374,8 @@ struct FootprintRegion<'a, F: Field> {
     index: RegionIndex,
     footprint: &'a mut RegionFootprint,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
+    /// Whether the closures of assignments are run.
+    compute_values: bool,
 }
 
 impl<F: Field> fmt::Debug for FootprintRegion<'_, F> {
@@ -384,8 +425,11 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
         copied_from: Option<Cell>,
     ) -> Result<Cell, Error> {
-        // Region retains the original value when this closure is evaluated.
-        let _ = to();
+        // Region retains the original value when this closure is evaluated, and an
+        // unknown value when it is not.
+        if self.compute_values {
+            let _ = to();
+        }
         if let Some(source) = copied_from {
             self.require_local(source)?;
         }
@@ -430,7 +474,9 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<Cell, Error> {
-        let _ = to();
+        if self.compute_values {
+            let _ = to();
+        }
         Ok(self.record_assignment(column.into(), offset))
     }
 
@@ -445,7 +491,10 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
 }
 
 #[derive(Debug)]
-struct FootprintTable;
+struct FootprintTable {
+    /// Whether the closures of assignments are run.
+    compute_values: bool,
+}
 
 impl<F: Field> TableLayouter<F> for FootprintTable {
     fn assign_cell<'v>(
@@ -455,7 +504,9 @@ impl<F: Field> TableLayouter<F> for FootprintTable {
         _offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<(), Error> {
-        let _ = to();
+        if self.compute_values {
+            let _ = to();
+        }
         Ok(())
     }
 }
@@ -794,6 +845,119 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_without_values_runs_no_assignment_closure() {
+        struct CountingCircuit {
+            closures: Counter<usize>,
+            known: Counter<usize>,
+        }
+
+        impl CountingCircuit {
+            fn value(&self) -> Value<Fp> {
+                self.closures.set(self.closures.get() + 1);
+                Value::known(Fp::ONE)
+            }
+
+            fn observe(&self, value: Value<&Fp>) {
+                value.map(|_| self.known.set(self.known.get() + 1));
+            }
+        }
+
+        impl Circuit<Fp> for CountingCircuit {
+            type Config = Config;
+            type FloorPlanner = UnusedFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                unreachable!("the passes synthesize the circuit that they are given")
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                TestCircuit::configure(meta)
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_region(
+                    || "values",
+                    |mut region| {
+                        let advice =
+                            region.assign_advice(|| "advice", config.advice, 1, || self.value())?;
+                        self.observe(advice.value());
+                        let fixed =
+                            region.assign_fixed(|| "fixed", config.fixed, 2, || self.value())?;
+                        self.observe(fixed.value());
+                        self.observe(region.instance_value(config.instance, 0)?.as_ref());
+                        let instance = region.assign_advice_from_instance(
+                            || "instance",
+                            config.instance,
+                            0,
+                            config.advice,
+                            3,
+                        )?;
+                        self.observe(instance.value());
+                        config.selector.enable(&mut region, 4)
+                    },
+                )?;
+                layouter.assign_table(
+                    || "table",
+                    |mut table| table.assign_cell(|| "cell", config.table, 0, || self.value()),
+                )
+            }
+        }
+
+        let mut meta = ConstraintSystem::default();
+        let config = CountingCircuit::configure(&mut meta);
+        let circuit = || CountingCircuit {
+            closures: Counter::new(0),
+            known: Counter::new(0),
+        };
+
+        let without_values = circuit();
+        let mut queries = vec![];
+        let footprints =
+            collect_requests_without_values(&without_values, config.clone(), |column, row| {
+                queries.push((column, row));
+                Ok(())
+            })
+            .unwrap()
+            .regions;
+        assert_eq!(without_values.closures.get(), 0);
+        assert_eq!(without_values.known.get(), 0);
+        // The bounds of each instance query are still validated.
+        assert_eq!(queries, vec![(config.instance, 0); 2]);
+        assert!(matches!(
+            collect_requests_without_values(&circuit(), config.clone(), |_, _| {
+                Err(Error::BoundsFailure)
+            }),
+            Err(Error::BoundsFailure)
+        ));
+        assert_eq!(
+            footprints,
+            vec![RegionFootprint {
+                name: "values".into(),
+                cells: [
+                    (config.advice.into(), 1),
+                    (config.advice.into(), 3),
+                    (config.fixed.into(), 2),
+                ]
+                .into_iter()
+                .collect(),
+                selectors: [(config.selector.0, 4)].into_iter().collect(),
+                required: BTreeSet::new(),
+            }],
+        );
+
+        let with_values = circuit();
+        let requests =
+            collect_requests(&with_values, config, |_, _| Ok(Value::known(Fp::ONE))).unwrap();
+        assert_eq!(with_values.closures.get(), 3);
+        assert_eq!(with_values.known.get(), 4);
+        assert_eq!(requests.regions, footprints);
+    }
+
+    #[test]
     fn instance_queries_check_matrix_bounds() {
         let mut meta = ConstraintSystem::<Fp>::default();
         let instance = meta.instance_column();
@@ -816,6 +980,7 @@ mod tests {
                 index: 0.into(),
                 footprint: &mut footprint,
                 instance_value: &mut query,
+                compute_values: true,
             };
             if values.is_empty() {
                 assert!(matches!(
@@ -863,6 +1028,7 @@ mod tests {
             index: 0.into(),
             footprint: &mut footprint,
             instance_value: &mut query,
+            compute_values: true,
         };
         assert_value_eq(
             region.instance_value(instance, 0).unwrap(),
@@ -895,6 +1061,7 @@ mod tests {
             index: 1.into(),
             footprint: &mut footprint,
             instance_value: &mut |_, _| Err(Error::BoundsFailure),
+            compute_values: true,
         };
         let assigned = region.record_assignment(advice.into(), 0);
         // A cell handle can refer to a local endpoint without assigning it here.

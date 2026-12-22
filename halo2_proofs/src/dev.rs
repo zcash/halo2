@@ -371,7 +371,8 @@ pub struct MockProver<F: Field> {
     n: u32,
     cs: ConstraintSystem<F>,
 
-    /// Region requests before placement, without and with witnesses respectively.
+    /// Region requests before placement: those of `without_witnesses()` when no
+    /// value is computed, and those of the circuit with its values, respectively.
     requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
     /// Attributable advice reads from the witnessed logical regions.
     advice_reads: Vec<RegionAdviceReads>,
@@ -636,6 +637,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
     /// about the constraints and their assignments. Two additional syntheses record
     /// the region-relative assignments and selector enables requested directly by
     /// the circuit and by `without_witnesses()`, independently of floor planning.
+    /// The synthesis of `without_witnesses()` computes no value: the closure of an
+    /// assignment is not run, and the value of an instance cell is unknown, as when
+    /// a floor planner measures the regions before it places them. The synthesis of
+    /// the circuit computes every value.
     /// Differences are reported by [`Self::verify`], not as synthesis errors.
     ///
     /// An error is returned only when the arguments cannot be used, or the circuit
@@ -706,11 +711,15 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .map(|v| circuit::Value::known(v.value()))
                 .ok_or(Error::BoundsFailure)
         };
+        // The first synthesis computes no value, and the second computes them all.
+        // The regions of a circuit may not depend on which values are computed: key
+        // generation computes no advice or instance value, proving computes no fixed
+        // value, and a floor planner may measure a region computing none.
         let requested_regions = (
-            footprint::collect_requests(
+            footprint::collect_requests_without_values(
                 &circuit.without_witnesses(),
                 config.clone(),
-                instance_value,
+                |column, row| instance_value(column, row).map(|_| ()),
             )?,
             footprint::collect_requests(circuit, config.clone(), instance_value)?,
         );
@@ -1330,6 +1339,7 @@ mod tests {
     mod outside_regions;
     mod poison;
     mod region_shape;
+    mod value_dependent_shape;
 
     use group::ff::Field;
     use pasta_curves::Fp;

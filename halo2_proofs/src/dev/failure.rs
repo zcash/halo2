@@ -118,8 +118,21 @@ pub enum VerifyFailure {
         /// The negative offset relative to the region origin, before floor planning.
         offset: i64,
     },
-    /// `Circuit::without_witnesses()` changed which region-relative cells were
-    /// assigned, which selectors were enabled, or whether a region was requested.
+    /// `Circuit::without_witnesses()` synthesized with no value computed, and the
+    /// circuit synthesized with its values, differ in which region-relative cells
+    /// were assigned, which selectors were enabled, or whether a region was
+    /// requested.
+    ///
+    /// Either `Circuit::without_witnesses()` changed what the circuit requests, or
+    /// a region requests cells or selectors depending on whether a value has been
+    /// computed. In the synthesis without witnesses the closure of an assignment is
+    /// not run, and the value of every cell is unknown, including fixed and
+    /// instance cells. A floor planner may measure the regions that way, and then
+    /// synthesize the circuit again, with values, to assign each region in the
+    /// columns and rows that it measured. An assignment or selector that only the
+    /// second synthesis makes lies outside what the planner reserved for the
+    /// region, where it can overwrite another region, a constant, or the padding of
+    /// a lookup table.
     RegionShapeMismatch {
         /// Position among `assign_region` calls (tables are not counted).
         region_index: usize,
@@ -272,7 +285,7 @@ impl fmt::Display for VerifyFailure {
         match self {
             Self::CellBeforeRegion { region, column, offset } => write!(f, "{region} requires {column} at offset {offset}, before the start of the region."),
             Self::RegionShapeMismatch { region_index, without_witnesses, with_witnesses, only_without_cells, only_with_cells, only_without_selectors, only_with_selectors, only_with_reads, only_without_reads } => {
-                write!(f, "Region {region_index} differs between without_witnesses() ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
+                write!(f, "Region {region_index} differs between without_witnesses() with no values computed ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
                 for (label, cells, selectors, reads) in [("without witnesses only", only_without_cells, only_without_selectors, only_without_reads), ("with witnesses only", only_with_cells, only_with_selectors, only_with_reads)] {
                     for (column, offset) in reads { write!(f, "\n  {label}: requires {column} at offset {offset}")?; }
                     for (column, offset) in cells { write!(f, "\n  {label}: {column} at offset {offset}")?; }
