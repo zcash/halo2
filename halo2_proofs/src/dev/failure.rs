@@ -246,9 +246,68 @@ pub enum VerifyFailure {
         /// The polynomial constraint that is not satisfied.
         constraint: metadata::Constraint,
     },
-    /// A column referenced by a lookup table was never assigned a value.
+    /// A lookup table assigned one of its cells more than once.
+    ///
+    /// This is reported even if the assigned values agree.
+    TableCellAssignedMultipleTimes {
+        /// The table in which the assignments occurred.
+        table: metadata::Table,
+        /// The fixed column backing the table column that contains the cell.
+        column: metadata::Column,
+        /// The offset of the cell (relative to the start of the table).
+        offset: usize,
+    },
+    /// A lookup table assigned a column at some offset, and did not assign it at
+    /// every offset before that one.
+    ///
+    /// The rows of a table are the offsets from zero through the last that it
+    /// assigns, and each of its columns needs a value in every one of them. An
+    /// unassigned fixed cell is zero, whatever the table was meant to hold there.
+    TableColumnOffsetNotAssigned {
+        /// The table that assigned the column.
+        table: metadata::Table,
+        /// The fixed column backing the table column.
+        column: metadata::Column,
+        /// The first offset (relative to the start of the table) at which the table
+        /// did not assign the column.
+        offset: usize,
+    },
+    /// A lookup table assigned its columns through different last offsets.
+    ///
+    /// A row of a table is one tuple of values, with one value from each column of
+    /// the table, so every column must have the same number of rows.
+    TableColumnLengthsDiffer {
+        /// The table that assigned the columns.
+        table: metadata::Table,
+        /// The fixed column backing each table column that the table assigned, with
+        /// the last offset (relative to the start of the table) at which the table
+        /// assigned it.
+        last_offsets: Vec<(metadata::Column, usize)>,
+    },
+    /// A table column was assigned by more than one lookup table.
+    ///
+    /// A [`TableColumn`](crate::plonk::TableColumn) can only contain a single table.
+    /// The table side of a lookup argument reads every row of the column, so a table
+    /// has a value in every usable row of each of its columns, unlike a region,
+    /// which other regions can sit around in the same columns. Each table that a
+    /// circuit assigns must therefore have columns of its own, at whatever offsets
+    /// the tables assign them. Any number of lookups may use one table, or some of
+    /// its columns.
+    TableColumnAssignedInMultipleTables {
+        /// The first table to assign this column.
+        first_table: metadata::Table,
+        /// A subsequent table to assign this column.
+        other_table: metadata::Table,
+        /// The fixed column backing the table column.
+        column: metadata::Column,
+    },
+    /// A column that a lookup uses as a table column has usable rows that were never
+    /// assigned.
+    ///
+    /// An unassigned fixed cell is zero, so a lookup of zeros into such a column
+    /// succeeds whatever values the table was given.
     TableColumnNotAssigned {
-        /// The fixed column backing the missing table column.
+        /// The fixed column backing the table column.
         column: metadata::Column,
     },
     /// A lookup input did not exist in its corresponding table.
@@ -362,7 +421,38 @@ impl fmt::Display for VerifyFailure {
                     "{constraint} is active on an unusable row - missing selector?"
                 )
             }
-            Self::TableColumnNotAssigned { column } => write!(f, "Lookup table column {column} was never assigned; did you forget to load the table?"),
+            Self::TableCellAssignedMultipleTimes {
+                table,
+                column,
+                offset,
+            } => write!(
+                f,
+                "{table} assigned {column} at offset {offset} more than once."
+            ),
+            Self::TableColumnOffsetNotAssigned {
+                table,
+                column,
+                offset,
+            } => write!(
+                f,
+                "{table} did not assign {column} at offset {offset}, and assigned it at a later offset."
+            ),
+            Self::TableColumnLengthsDiffer {
+                table,
+                last_offsets,
+            } => {
+                write!(f, "{table} assigned columns of different lengths.")?;
+                for (column, offset) in last_offsets {
+                    write!(f, "\n  {column} through offset {offset}")?;
+                }
+                Ok(())
+            }
+            Self::TableColumnAssignedInMultipleTables {
+                first_table,
+                other_table,
+                column,
+            } => write!(f, "{first_table} and {other_table} both assigned {column}."),
+            Self::TableColumnNotAssigned { column } => write!(f, "Lookup table column {column} is not assigned in every usable row; did you forget to load the table?"),
             Self::Lookup {
                 lookup_index,
                 location,

@@ -7,6 +7,11 @@
 //! instance constraints, constant placement, and table assignments do not add
 //! local cells.
 //!
+//! Each `assign_table` call has a footprint of its own: the offsets of each table
+//! column that the call assigns, with the number of times that it assigns each.
+//! Every assignment of a table is accepted and recorded, whatever the other
+//! assignments of the circuit are.
+//!
 //! There are two kinds of pass. One computes values: assignment and table closures
 //! run, preserving their values and errors, and instance cells have their values.
 //! The other computes no value: the closure of an assignment is not run, and the
@@ -47,7 +52,10 @@
 //! The verifier uses reads attributable to this region to check advice assignments.
 //! Instance and fixed-column assignments are checked separately.
 
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use ff::Field;
 
@@ -80,9 +88,20 @@ pub(crate) struct RegionFootprint {
     pub(crate) required: BTreeSet<(Column<Any>, i64)>,
 }
 
+/// The cells that one `assign_table` call assigns, at the offsets of its table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableFootprint {
+    pub(crate) name: String,
+    /// The number of times that the call assigns each offset of each table column.
+    pub(crate) cells: BTreeMap<(TableColumn, usize), usize>,
+}
+
 /// Logical requests, before gate reads have been evaluated.
+#[derive(Default)]
 pub(crate) struct RegionRequests {
     regions: Vec<RegionFootprint>,
+    /// One footprint for each `assign_table` call, in synthesis order.
+    tables: Vec<TableFootprint>,
     /// Region and table calls in synthesis order. Tables do not receive a region index.
     assignments: Vec<(String, Option<usize>)>,
 }
@@ -103,6 +122,11 @@ pub(crate) fn advice_origin(cell: Cell, row: usize) -> (usize, Option<usize>) {
 }
 
 impl RegionRequests {
+    /// Returns the footprint of each `assign_table` call, in synthesis order.
+    pub(crate) fn tables(&self) -> &[TableFootprint] {
+        &self.tables
+    }
+
     /// Finish only after physical synthesis has finalized the fixed columns, and before
     /// selector compression. `fixed_value` is asked only for the fixed cells that the
     /// region assigned, and unknown placement must remain unknown to it.
@@ -236,12 +260,10 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
     config: C::Config,
     mut instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<RegionRequests, Error> {
-    let mut requests = RegionRequests {
-        regions: vec![],
-        assignments: vec![],
-    };
+    let mut requests = RegionRequests::default();
     let layouter = FootprintLayouter {
         regions: &mut requests.regions,
+        tables: &mut requests.tables,
         assignments: &mut requests.assignments,
         instance_value: &mut instance_value,
         compute_values: true,
@@ -259,12 +281,10 @@ pub(crate) fn collect_requests_without_values<F: Field, C: Circuit<F>>(
     config: C::Config,
     mut instance_bounds: impl FnMut(Column<Instance>, usize) -> Result<(), Error>,
 ) -> Result<RegionRequests, Error> {
-    let mut requests = RegionRequests {
-        regions: vec![],
-        assignments: vec![],
-    };
+    let mut requests = RegionRequests::default();
     let layouter = FootprintLayouter {
         regions: &mut requests.regions,
+        tables: &mut requests.tables,
         assignments: &mut requests.assignments,
         instance_value: &mut |column, row| instance_bounds(column, row).map(|()| Value::unknown()),
         compute_values: false,
@@ -295,6 +315,7 @@ fn collect<F: Field, C: Circuit<F>>(
 
 struct FootprintLayouter<'a, F: Field> {
     regions: &'a mut Vec<RegionFootprint>,
+    tables: &'a mut Vec<TableFootprint>,
     assignments: &'a mut Vec<(String, Option<usize>)>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     /// Whether the closures of assignments are run.
@@ -335,15 +356,24 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         N: Fn() -> NR,
         NR: Into<String>,
     {
+        let mut footprint = TableFootprint {
+            name: name().into(),
+            cells: BTreeMap::new(),
+        };
         // Keep tables in placement order without allocating a logical region index.
-        self.assignments.push((name().into(), None));
+        self.assignments.push((footprint.name.clone(), None));
         // Tables are external to region footprints, but a pass that computes values
         // still runs their closures once so that synthesis observes their effects
         // and errors.
         let mut table = FootprintTable {
+            footprint: &mut footprint,
             compute_values: self.compute_values,
         };
-        assignment((&mut table as &mut dyn TableLayouter<F>).into())
+        let result = assignment((&mut table as &mut dyn TableLayouter<F>).into());
+        // The cells that a table assigned before its closure returned an error are
+        // recorded, for a circuit that carries on synthesizing.
+        self.tables.push(footprint);
+        result
     }
 
     fn constrain_instance(
@@ -490,23 +520,26 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
     }
 }
 
+/// Records every assignment of a table, and refuses none.
 #[derive(Debug)]
-struct FootprintTable {
+struct FootprintTable<'a> {
+    footprint: &'a mut TableFootprint,
     /// Whether the closures of assignments are run.
     compute_values: bool,
 }
 
-impl<F: Field> TableLayouter<F> for FootprintTable {
+impl<F: Field> TableLayouter<F> for FootprintTable<'_> {
     fn assign_cell<'v>(
         &'v mut self,
         _annotation: &'v (dyn Fn() -> String + 'v),
-        _column: TableColumn,
-        _offset: usize,
+        column: TableColumn,
+        offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<(), Error> {
         if self.compute_values {
             let _ = to();
         }
+        *self.footprint.cells.entry((column, offset)).or_default() += 1;
         Ok(())
     }
 }
@@ -558,6 +591,7 @@ mod tests {
                 ("fixed only".into(), Some(0)),
                 ("selector only".into(), Some(1)),
             ],
+            ..Default::default()
         };
         let mut placements = vec![
             RegionPlacement {
@@ -608,6 +642,7 @@ mod tests {
                 })
                 .collect(),
             assignments: vec![("repeated".into(), Some(0)), ("repeated".into(), Some(1))],
+            ..Default::default()
         };
         let mut placements = [7, 12].map(|origin| RegionPlacement {
             name: "repeated".into(),
@@ -955,6 +990,108 @@ mod tests {
         assert_eq!(with_values.closures.get(), 3);
         assert_eq!(with_values.known.get(), 4);
         assert_eq!(requests.regions, footprints);
+    }
+
+    #[test]
+    fn records_every_assignment_of_each_table() {
+        struct TablesCircuit {
+            closures: Counter<usize>,
+        }
+
+        impl TablesCircuit {
+            fn assign(
+                &self,
+                table: &mut Table<'_, Fp>,
+                column: TableColumn,
+                offset: usize,
+            ) -> Result<(), Error> {
+                table.assign_cell(
+                    || "cell",
+                    column,
+                    offset,
+                    || {
+                        self.closures.set(self.closures.get() + 1);
+                        Value::known(Fp::ONE)
+                    },
+                )
+            }
+        }
+
+        impl Circuit<Fp> for TablesCircuit {
+            type Config = [TableColumn; 2];
+            type FloorPlanner = UnusedFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                unreachable!("the passes synthesize the circuit that they are given")
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                [(); 2].map(|()| meta.lookup_table_column())
+            }
+
+            fn synthesize(
+                &self,
+                [first, second]: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_table(
+                    || "repeats and skips",
+                    |mut table| {
+                        self.assign(&mut table, first, 0)?;
+                        self.assign(&mut table, first, 0)?;
+                        self.assign(&mut table, first, 3)?;
+                        self.assign(&mut table, second, 1)
+                    },
+                )?;
+                layouter.assign_region(|| "region", |_region| Ok(()))?;
+                layouter.assign_table(|| "empty", |_table| Ok(()))?;
+                let failed = layouter.assign_table(
+                    || "shares a column and fails",
+                    |mut table| {
+                        self.assign(&mut table, second, 0)?;
+                        Err(Error::Synthesis)
+                    },
+                );
+                assert!(matches!(failed, Err(Error::Synthesis)));
+                Ok(())
+            }
+        }
+
+        let mut meta = ConstraintSystem::default();
+        let [first, second] = TablesCircuit::configure(&mut meta);
+        let expected = vec![
+            TableFootprint {
+                name: "repeats and skips".into(),
+                cells: BTreeMap::from([((first, 0), 2), ((first, 3), 1), ((second, 1), 1)]),
+            },
+            TableFootprint {
+                name: "empty".into(),
+                cells: BTreeMap::new(),
+            },
+            TableFootprint {
+                name: "shares a column and fails".into(),
+                cells: BTreeMap::from([((second, 0), 1)]),
+            },
+        ];
+
+        let without_values = TablesCircuit {
+            closures: Counter::new(0),
+        };
+        let requests =
+            collect_requests_without_values(&without_values, [first, second], |_, _| Ok(()))
+                .unwrap();
+        assert_eq!(without_values.closures.get(), 0);
+        assert_eq!(requests.tables(), expected);
+
+        let with_values = TablesCircuit {
+            closures: Counter::new(0),
+        };
+        let requests = collect_requests(&with_values, [first, second], |_, _| {
+            Err(Error::BoundsFailure)
+        })
+        .unwrap();
+        assert_eq!(with_values.closures.get(), 5);
+        assert_eq!(requests.tables(), expected);
     }
 
     #[test]

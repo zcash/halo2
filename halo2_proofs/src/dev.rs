@@ -1,5 +1,7 @@
 //! Tools for developing circuits.
 
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
@@ -13,7 +15,7 @@ use crate::{
     circuit,
     plonk::{
         permutation, Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Error, Expression,
-        Fixed, FloorPlanner, Instance, Selector,
+        Fixed, FloorPlanner, Instance, Selector, TableColumn,
     },
 };
 
@@ -22,7 +24,7 @@ mod util;
 
 mod failure;
 use crate::circuit::footprint::{
-    self, Constraint, RegionAdviceReads, RegionFootprint, RegionPlacement,
+    self, Constraint, RegionAdviceReads, RegionFootprint, RegionPlacement, TableFootprint,
 };
 pub use failure::{FailureLocation, VerifyFailure};
 
@@ -374,6 +376,8 @@ pub struct MockProver<F: Field> {
     /// Region requests before placement: those of `without_witnesses()` when no
     /// value is computed, and those of the circuit with its values, respectively.
     requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
+    /// The lookup tables that the same two syntheses assign, respectively.
+    requested_tables: (Vec<TableFootprint>, Vec<TableFootprint>),
     /// Attributable advice reads from the witnessed logical regions.
     advice_reads: Vec<RegionAdviceReads>,
     /// The regions in the circuit.
@@ -726,6 +730,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
         let mut prover = MockProver {
             requested_regions: (vec![], vec![]),
+            requested_tables: (vec![], vec![]),
             advice_reads: vec![],
             k,
             n: n as u32,
@@ -794,6 +799,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .and_then(|values| values.get(row))
                 .and_then(fixed_value)
         };
+        prover.requested_tables = (
+            requested_regions.0.tables().to_vec(),
+            requested_regions.1.tables().to_vec(),
+        );
         let (without, _) = requested_regions
             .0
             .finish(&prover.cs, &placements, fixed_at)?;
@@ -1097,8 +1106,20 @@ impl<F: VartimeField + Ord> MockProver<F> {
                     })
                 });
 
-        // A lookup into a table that was never loaded can succeed because unassigned
-        // fixed cells evaluate to zero. Check assignment before evaluating membership.
+        // The two syntheses assign the same tables unless the circuit depends on its
+        // values, so an inconsistency of both is reported once.
+        let (without, with) = &self.requested_tables;
+        let mut table_errors = table_inconsistencies(without);
+        for error in table_inconsistencies(with) {
+            if !table_errors.contains(&error) {
+                table_errors.push(error);
+            }
+        }
+        errors.extend(table_errors);
+
+        // A lookup into a table column with unassigned rows can succeed because
+        // unassigned fixed cells evaluate to zero. Check assignment before evaluating
+        // membership.
         let table_columns: std::collections::BTreeSet<_> = self
             .cs
             .lookups
@@ -1114,7 +1135,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
         for column in table_columns {
             if self.fixed[column.index()][self.usable_rows.clone()]
                 .iter()
-                .all(|cell| matches!(cell, CellValue::Unassigned))
+                .any(|cell| matches!(cell, CellValue::Unassigned))
             {
                 errors.push(VerifyFailure::TableColumnNotAssigned {
                     column: Column::<Any>::from(column).into(),
@@ -1331,6 +1352,92 @@ impl<F: VartimeField + Ord> MockProver<F> {
     }
 }
 
+/// The offsets at which a lookup table assigns one of its columns.
+struct TableColumnOffsets {
+    /// The first offset at which the table does not assign the column, if the table
+    /// assigns it at a later one.
+    skipped: Option<usize>,
+    /// The last offset at which the table assigns the column.
+    last: usize,
+}
+
+/// Returns the inconsistencies of the `assign_table` calls of one synthesis, table by
+/// table: the cells that a table assigns more than once, the offsets that it skips in
+/// a column, the different lengths of its columns, and the columns that an earlier
+/// table also assigns.
+fn table_inconsistencies(tables: &[TableFootprint]) -> Vec<VerifyFailure> {
+    let metadata_column =
+        |column: TableColumn| metadata::Column::from(Column::<Any>::from(column.inner()));
+    let metadata_table = |index: usize| metadata::Table::from((index, tables[index].name.as_str()));
+
+    let mut errors = vec![];
+    let mut first_tables = BTreeMap::new();
+    for (index, table) in tables.iter().enumerate() {
+        let mut columns = BTreeMap::<TableColumn, TableColumnOffsets>::new();
+        // The cells are in the order of their offsets within each column.
+        for (&(column, offset), &assignments) in &table.cells {
+            match columns.entry(column) {
+                Entry::Vacant(entry) => {
+                    entry.insert(TableColumnOffsets {
+                        skipped: (offset != 0).then_some(0),
+                        last: offset,
+                    });
+                }
+                Entry::Occupied(mut entry) => {
+                    let offsets = entry.get_mut();
+                    if offsets.skipped.is_none() && offset != offsets.last + 1 {
+                        offsets.skipped = Some(offsets.last + 1);
+                    }
+                    offsets.last = offset;
+                }
+            }
+            if assignments > 1 {
+                errors.push(VerifyFailure::TableCellAssignedMultipleTimes {
+                    table: metadata_table(index),
+                    column: metadata_column(column),
+                    offset,
+                });
+            }
+        }
+        errors.extend(columns.iter().filter_map(|(&column, offsets)| {
+            offsets
+                .skipped
+                .map(|offset| VerifyFailure::TableColumnOffsetNotAssigned {
+                    table: metadata_table(index),
+                    column: metadata_column(column),
+                    offset,
+                })
+        }));
+        let mut last_offsets = columns.values().map(|offsets| offsets.last);
+        if let Some(first) = last_offsets.next() {
+            if last_offsets.any(|last| last != first) {
+                errors.push(VerifyFailure::TableColumnLengthsDiffer {
+                    table: metadata_table(index),
+                    last_offsets: columns
+                        .iter()
+                        .map(|(&column, offsets)| (metadata_column(column), offsets.last))
+                        .collect(),
+                });
+            }
+        }
+        for &column in columns.keys() {
+            match first_tables.entry(column) {
+                Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                Entry::Occupied(entry) => {
+                    errors.push(VerifyFailure::TableColumnAssignedInMultipleTables {
+                        first_table: metadata_table(*entry.get()),
+                        other_table: metadata_table(index),
+                        column: metadata_column(column),
+                    });
+                }
+            }
+        }
+    }
+    errors
+}
+
 #[cfg(test)]
 mod tests {
     mod abandoned_region;
@@ -1339,6 +1446,7 @@ mod tests {
     mod outside_regions;
     mod poison;
     mod region_shape;
+    mod tables;
     mod value_dependent_shape;
 
     use group::ff::Field;

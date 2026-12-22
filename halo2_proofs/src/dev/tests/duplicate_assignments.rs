@@ -131,12 +131,14 @@ fn reports_one_failure_per_repeated_coordinate() {
             column: Column::new(1, Any::Fixed),
             row: 4,
         },
+        VerifyFailure::TableCellAssignedMultipleTimes {
+            table: (0, "table duplicates").into(),
+            column: (Any::Fixed, 1).into(),
+            offset: 4,
+        },
     ];
 
     assert_eq!(failures.len(), expected.len(), "{failures:#?}");
-    assert!(failures
-        .iter()
-        .all(|failure| matches!(failure, VerifyFailure::CellAssignedMultipleTimes { .. })));
     for expected in expected {
         assert!(
             failures.contains(&expected),

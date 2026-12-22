@@ -19,9 +19,9 @@ and this project adheres to Rust's notion of
   compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
-  each lookup table column used by a lookup but never assigned. An explicitly
-  loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
-  handle the new variant.
+  each lookup table column used by a lookup that is not assigned in every
+  usable row. An explicitly loaded all-zero table is valid. Exhaustive matches
+  on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` checks the advice cells that the input expressions of a
   lookup read where a region enables the lookup, as it does for a gate: the
   region must assign them. An unassigned input is reported as
@@ -33,6 +33,16 @@ and this project adheres to Rust's notion of
 - `VerifyFailure::RegionAbandoned`, which `MockProver::verify` reports for a
   region whose closure returned an error that the circuit did not return from
   its synthesis.
+- `MockProver::verify` reports inconsistent lookup table assignments, with
+  the table as a `dev::metadata::Table`:
+  - `VerifyFailure::TableCellAssignedMultipleTimes` for a table that assigns
+    one of its cells more than once.
+  - `VerifyFailure::TableColumnOffsetNotAssigned` for a table that assigns a
+    column at some offset, and not at every offset before it.
+  - `VerifyFailure::TableColumnLengthsDiffer` for a table whose columns have
+    different lengths.
+  - `VerifyFailure::TableColumnAssignedInMultipleTables` for a table column
+    that more than one table assigns.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 
