@@ -35,6 +35,9 @@ and this project adheres to Rust's notion of
   reads of lookup inputs are also part of the requested region shapes that
   `VerifyFailure::RegionShapeMismatch` and `VerifyFailure::CellBeforeRegion`
   compare.
+- `VerifyFailure::RegionAbandoned`, which `MockProver::verify` reports for a
+  region whose closure returned an error that the circuit did not return from
+  its synthesis.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 

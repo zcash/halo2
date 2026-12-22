@@ -379,6 +379,8 @@ pub struct MockProver<F: Field> {
     /// The current region being assigned to. Will be `None` after the circuit has been
     /// synthesized.
     current_region: Option<Region>,
+    /// The indices in `regions` of the regions that were entered and never exited.
+    abandoned_regions: Vec<usize>,
 
     // The fixed cells in the circuit, arranged as [column][row].
     fixed: Vec<Vec<CellValue<F>>>,
@@ -410,13 +412,26 @@ impl<F: Field> InstanceValue<F> {
     }
 }
 
+impl<F: Field> MockProver<F> {
+    /// Closes a region that was entered and never exited. A floor planner leaves a
+    /// region open when its closure returns an error, and the region stays open if
+    /// the circuit then carries on synthesizing instead of returning that error.
+    fn abandon_open_region(&mut self) {
+        if let Some(mut region) = self.current_region.take() {
+            region.cells.sort_unstable();
+            self.abandoned_regions.push(self.regions.len());
+            self.regions.push(region);
+        }
+    }
+}
+
 impl<F: VartimeField> Assignment<F> for MockProver<F> {
     fn enter_region<NR, N>(&mut self, name: N)
     where
         NR: Into<String>,
         N: FnOnce() -> NR,
     {
-        assert!(self.current_region.is_none());
+        self.abandon_open_region();
         self.current_region = Some(Region {
             name: name().into(),
             columns: HashSet::default(),
@@ -616,6 +631,11 @@ impl<F: VartimeField + Ord> MockProver<F> {
     /// the circuit and by `without_witnesses()`, independently of floor planning.
     /// Differences are reported by [`Self::verify`], not as synthesis errors.
     ///
+    /// An error is returned only when the arguments cannot be used, or the circuit
+    /// cannot be synthesized: when `Circuit::synthesize` or the floor planner returns
+    /// one. A defect of a circuit that synthesizes is collected, and reported by
+    /// [`Self::verify`].
+    ///
     /// Returns [`Error::BoundsFailure`] if `MockProver` cannot index `2^k` rows.
     pub fn run<ConcreteCircuit: Circuit<F>>(
         k: u32,
@@ -696,6 +716,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
             cs,
             regions: vec![],
             current_region: None,
+            abandoned_regions: vec![],
             fixed,
             advice,
             instance,
@@ -705,6 +726,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
         };
 
         ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
+        prover.abandon_open_region();
 
         // Fixed values are only final after placement, including table padding and
         // constants assigned outside regions. Preserve the raw selectors until both
@@ -870,6 +892,14 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 }
             }
         }
+
+        errors.extend(
+            self.abandoned_regions
+                .iter()
+                .map(|&index| VerifyFailure::RegionAbandoned {
+                    region: (index, self.regions[index].name.clone()).into(),
+                }),
+        );
 
         // Advice ownership follows surviving terms, not every query in a gate or a
         // lookup input that happens to mention an enabled selector. Check the witnessed logical region's
@@ -1272,6 +1302,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
 #[cfg(test)]
 mod tests {
+    mod abandoned_region;
     mod advice_ownership;
     mod duplicate_assignments;
     mod poison;

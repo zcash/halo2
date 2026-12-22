@@ -164,6 +164,14 @@ pub enum VerifyFailure {
         /// The absolute row of the cell.
         row: usize,
     },
+    /// The closure of a region returned an error after the region was entered, and
+    /// the circuit carried on synthesizing instead of returning that error.
+    ///
+    /// The cells that the region assigned before the error stay in the circuit.
+    RegionAbandoned {
+        /// The region whose closure returned an error.
+        region: metadata::Region,
+    },
     /// A cell used in an active gate, or in the input expressions of an enabled
     /// lookup, was not assigned to.
     CellNotAssigned {
@@ -270,6 +278,10 @@ impl fmt::Display for VerifyFailure {
             } => write!(
                 f,
                 "{region} assigned column {column:?} at absolute row {row} more than once."
+            ),
+            Self::RegionAbandoned { region } => write!(
+                f,
+                "{region} was abandoned: its closure returned an error, and synthesis continued."
             ),
             Self::CellNotAssigned {
                 user,
