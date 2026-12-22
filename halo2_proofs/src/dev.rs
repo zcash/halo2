@@ -598,18 +598,31 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
     }
 }
 
+/// Returns the number of rows of a circuit of size `2^k`.
+///
+/// `MockProver` numbers its rows within an `i32`, as a `Rotation` does, and returns
+/// [`Error::BoundsFailure`] for a circuit with more rows.
+fn row_count(k: u32) -> Result<usize, Error> {
+    1usize
+        .checked_shl(k)
+        .filter(|&n| i32::try_from(n).is_ok())
+        .ok_or(Error::BoundsFailure)
+}
+
 impl<F: VartimeField + Ord> MockProver<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit, collecting data
     /// about the constraints and their assignments. Two additional syntheses record
     /// the region-relative assignments and selector enables requested directly by
     /// the circuit and by `without_witnesses()`, independently of floor planning.
     /// Differences are reported by [`Self::verify`], not as synthesis errors.
+    ///
+    /// Returns [`Error::BoundsFailure`] if `MockProver` cannot index `2^k` rows.
     pub fn run<ConcreteCircuit: Circuit<F>>(
         k: u32,
         circuit: &ConcreteCircuit,
         instance: Vec<Vec<F>>,
     ) -> Result<Self, Error> {
-        let n = 1 << k;
+        let n = row_count(k)?;
 
         let mut cs = ConstraintSystem::default();
         let config = ConcreteCircuit::configure(&mut cs);
@@ -772,7 +785,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
     /// is primarily intended for writing negative tests to check that specific invalid circuit
     /// constructions fail with expected errors.
     pub fn verify(&self) -> Result<(), Vec<VerifyFailure>> {
-        let n = self.n as i32;
+        let n = self.n;
 
         let mut errors = Vec::new();
         let (without, with) = &self.requested_regions;
@@ -908,12 +921,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
                     .filter(move |(_, g)| g.queried_selectors().contains(selector))
                     .flat_map(move |(gate_index, gate)| {
                         at.iter().flat_map(move |selector_row| {
-                            // Selectors are queried with no rotation.
-                            let gate_row = *selector_row as i32;
-
                             gate.queried_cells().iter().filter_map(move |cell| {
                                 // Determine where this cell should have been assigned.
-                                let cell_row = ((gate_row + n + cell.rotation.0) % n) as usize;
+                                // Selectors are queried with no rotation.
+                                let cell_row = util::rotated_row(n, *selector_row, cell.rotation);
 
                                 match cell.column.column_type() {
                                     Any::Advice => None,
@@ -963,8 +974,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .iter()
                 .enumerate()
                 .flat_map(|(gate_index, gate)| {
-                    // We iterate from n..2n so we can just reduce to handle wrapping.
-                    (n..(2 * n)).flat_map(move |row| {
+                    (0..n as usize).flat_map(move |row| {
                         let load_fixed = util::load(n, row, &self.cs.fixed_queries, &self.fixed);
                         let load_advice = util::load(n, row, &self.cs.advice_queries, &self.advice);
                         let load_instance =
@@ -997,7 +1007,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                     location: FailureLocation::find_expressions(
                                         &self.cs,
                                         &self.regions,
-                                        (row - n) as usize,
+                                        row,
                                         Some(poly).into_iter(),
                                     ),
                                     cell_values: util::cell_values(
@@ -1065,26 +1075,18 @@ impl<F: VartimeField + Ord> MockProver<F> {
                             &|query| {
                                 let query = self.cs.fixed_queries[query.index];
                                 let column_index = query.0.index();
-                                let rotation = query.1 .0;
-                                self.fixed[column_index]
-                                    [(row as i32 + n + rotation) as usize % n as usize]
-                                    .into()
+                                self.fixed[column_index][util::rotated_row(n, row, query.1)].into()
                             },
                             &|query| {
                                 let query = self.cs.advice_queries[query.index];
                                 let column_index = query.0.index();
-                                let rotation = query.1 .0;
-                                self.advice[column_index]
-                                    [(row as i32 + n + rotation) as usize % n as usize]
-                                    .into()
+                                self.advice[column_index][util::rotated_row(n, row, query.1)].into()
                             },
                             &|query| {
                                 let query = self.cs.instance_queries[query.index];
                                 let column_index = query.0.index();
-                                let rotation = query.1 .0;
                                 Value::Real(
-                                    self.instance[column_index]
-                                        [(row as i32 + n + rotation) as usize % n as usize]
+                                    self.instance[column_index][util::rotated_row(n, row, query.1)]
                                         .value(),
                                 )
                             },
@@ -1278,7 +1280,7 @@ mod tests {
     use group::ff::Field;
     use pasta_curves::Fp;
 
-    use super::{FailureLocation, MockProver, VerifyFailure};
+    use super::{row_count, FailureLocation, MockProver, VerifyFailure};
     use crate::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         plonk::{
@@ -1500,6 +1502,42 @@ mod tests {
                 assert_eq!(prover.verify(), Ok(()));
             }
         }
+    }
+
+    #[test]
+    fn run_rejects_a_domain_that_it_cannot_index() {
+        struct Empty;
+
+        impl Circuit<Fp> for Empty {
+            type Config = ();
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self
+            }
+
+            fn configure(_meta: &mut ConstraintSystem<Fp>) -> Self::Config {}
+
+            fn synthesize(
+                &self,
+                _config: Self::Config,
+                _layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        // `2^31` rows fit neither an `i32` nor, from `2^usize::BITS`, a `usize`.
+        for k in [31, 32, usize::BITS - 1, usize::BITS, u32::MAX] {
+            assert!(matches!(row_count(k), Err(Error::BoundsFailure)));
+            assert!(matches!(
+                MockProver::run(k, &Empty, vec![]),
+                Err(Error::BoundsFailure)
+            ));
+        }
+        // The largest circuit that `run` accepts is too large to allocate in a test.
+        assert!(matches!(row_count(30), Ok(n) if n == 1 << 30));
+        assert_eq!(MockProver::run(4, &Empty, vec![]).unwrap().verify(), Ok(()));
     }
 
     #[test]

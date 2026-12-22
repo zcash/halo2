@@ -72,29 +72,35 @@ pub(super) fn format_value<F: Field>(v: F) -> String {
     }
 }
 
+/// Returns the row that `rotation` reaches from `row`, in a circuit of `n` rows.
+///
+/// A row of a circuit and a rotation each fit in an `i32`, so their sum is computed
+/// in an `i64`.
+pub(super) fn rotated_row(n: u32, row: usize, rotation: Rotation) -> usize {
+    (row as i64 + i64::from(rotation.0)).rem_euclid(i64::from(n)) as usize
+}
+
 pub(super) fn load<'a, F: Field, T: ColumnType, Q: Into<AnyQuery> + Copy>(
-    n: i32,
-    row: i32,
+    n: u32,
+    row: usize,
     queries: &'a [(Column<T>, Rotation)],
     cells: &'a [Vec<CellValue<F>>],
 ) -> impl Fn(Q) -> Value<F> + 'a {
     move |query| {
         let (column, at) = &queries[query.into().index];
-        let resolved_row = (row + at.0) % n;
-        cells[column.index()][resolved_row as usize].into()
+        cells[column.index()][rotated_row(n, row, *at)].into()
     }
 }
 
 pub(super) fn load_instance<'a, F: Field, T: ColumnType, Q: Into<AnyQuery> + Copy>(
-    n: i32,
-    row: i32,
+    n: u32,
+    row: usize,
     queries: &'a [(Column<T>, Rotation)],
     cells: &'a [Vec<InstanceValue<F>>],
 ) -> impl Fn(Q) -> Value<F> + 'a {
     move |query| {
         let (column, at) = &queries[query.into().index];
-        let resolved_row = (row + at.0) % n;
-        let cell = &cells[column.index()][resolved_row as usize];
+        let cell = &cells[column.index()][rotated_row(n, row, *at)];
         Value::Real(cell.value())
     }
 }
@@ -161,4 +167,31 @@ pub(super) fn cell_values<'a, F: Field>(
         &|a, _| a,
     );
     cell_values.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rotated_row;
+    use crate::poly::Rotation;
+
+    #[test]
+    fn rotations_wrap_in_every_circuit_size() {
+        // `MockProver::run` accepts a circuit of up to `2^30` rows.
+        for k in 0..=30 {
+            let n = 1u32 << k;
+            let last = (n - 1) as usize;
+            for row in [0, last / 2, last] {
+                for rotation in [i32::MIN, -(n as i32), -1, 0, 1, n as i32, i32::MAX] {
+                    let expected = (row as i128 + i128::from(rotation)).rem_euclid(i128::from(n));
+                    assert_eq!(
+                        rotated_row(n, row, Rotation(rotation)) as i128,
+                        expected,
+                        "k = {k}, row = {row}, rotation = {rotation}"
+                    );
+                }
+            }
+        }
+        assert_eq!(rotated_row(1 << 30, (1 << 30) - 1, Rotation(1)), 0);
+        assert_eq!(rotated_row(1 << 30, 0, Rotation(-1)), (1 << 30) - 1);
+    }
 }

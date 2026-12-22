@@ -525,7 +525,7 @@ fn render_lookup<F: Field>(
     lookup_index: usize,
     location: &FailureLocation,
 ) {
-    let n = prover.n as i32;
+    let n = prover.n;
     let cs = &prover.cs;
     let lookup = &cs.lookups[lookup_index];
 
@@ -536,7 +536,7 @@ fn render_lookup<F: Field>(
             prover.regions[region.index].rows.unwrap().0 + offset
         }
         FailureLocation::OutsideRegion { row } => *row,
-    } as i32;
+    };
 
     // Recover the fixed columns from the table expressions. We don't allow composite
     // expressions for the table side of lookups.

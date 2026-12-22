@@ -76,6 +76,8 @@ and this project adheres to Rust's notion of
   instead of `F: PrimeField`.
 
 ### Fixed
+- `MockProver::run` returns `Error::BoundsFailure` for a `k` above 30, whose
+  rows it cannot index.
 - `dev::circuit_fixture::CircuitFixtureRecorder` renders each field element as
   the decimal of its canonical value. It read the bytes of
   `PrimeField::to_repr` as little-endian, and so rendered every value of a
