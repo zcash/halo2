@@ -104,7 +104,17 @@ pub(crate) struct RegionRequests {
     tables: Vec<TableFootprint>,
     /// Region and table calls in synthesis order. Tables do not receive a region index.
     assignments: Vec<(String, Option<usize>)>,
+    /// The region and offset of each assignment, enabled selector, and constrained
+    /// cell whose offset no row can have. The footprints of the regions leave these
+    /// out.
+    unusable_offsets: BTreeSet<(usize, usize)>,
 }
+
+/// The offsets of a region below this bound can be rows of a circuit, whose rows
+/// neither `MockProver` nor a `Rotation` numbers beyond an `i32`. The bound is the
+/// same on every platform, and keeps the rows of a footprint, with the rotations of
+/// the gates that read them, within an `i64`.
+const REGION_OFFSET_BOUND: usize = 1 << 31;
 
 /// Physical events before selector compression, including regions used for tables.
 pub(crate) struct RegionPlacement {
@@ -127,6 +137,14 @@ impl RegionRequests {
         &self.tables
     }
 
+    /// Returns the index and name of each region with an offset that no row can
+    /// have, and the offset.
+    pub(crate) fn unusable_offsets(&self) -> impl Iterator<Item = (usize, &str, usize)> + '_ {
+        self.unusable_offsets
+            .iter()
+            .map(|&(region, offset)| (region, self.regions[region].name.as_str(), offset))
+    }
+
     /// Finish only after physical synthesis has finalized the fixed columns, and before
     /// selector compression. `fixed_value` is asked only for the fixed cells that the
     /// region assigned, and unknown placement must remain unknown to it.
@@ -135,11 +153,11 @@ impl RegionRequests {
         cs: &ConstraintSystem<F>,
         placements: &[RegionPlacement],
         mut fixed_value: impl FnMut(Option<usize>, Column<Fixed>, i64) -> Option<F>,
-    ) -> Result<(Vec<RegionFootprint>, Vec<RegionAdviceReads>), Error> {
+    ) -> (Vec<RegionFootprint>, Vec<RegionAdviceReads>) {
         let origins = self.origins(placements);
         let mut advice_reads = Vec::with_capacity(self.regions.len());
         for (region, origin) in self.regions.iter_mut().zip(origins) {
-            let height = region_height(region)?;
+            let height = region_height(region);
             let cells = &region.cells;
             let (required, reads) = gates::required_cells_with_provenance(
                 cs,
@@ -161,7 +179,7 @@ impl RegionRequests {
             region.required.extend(required);
             advice_reads.push(RegionAdviceReads { reads });
         }
-        Ok((self.regions, advice_reads))
+        (self.regions, advice_reads)
     }
 
     fn origins(&self, placements: &[RegionPlacement]) -> Vec<Option<usize>> {
@@ -238,18 +256,17 @@ fn translated_origin(region: &RegionFootprint, placed: &RegionPlacement) -> Opti
     (cells_match && selectors_match).then_some(origin)
 }
 
-fn region_height(region: &RegionFootprint) -> Result<usize, Error> {
+fn region_height(region: &RegionFootprint) -> usize {
     // Include leading and interior gaps. Gate reads extend this once; local references
     // do not extend it, and fixed-value availability does not change the initial extent.
+    // The offsets of a footprint are below `REGION_OFFSET_BOUND`.
     region
         .cells
         .iter()
         .map(|&(_, offset)| offset)
         .chain(region.selectors.iter().map(|&(_, offset)| offset))
         .max()
-        .map(|offset| offset.checked_add(1).ok_or(Error::BoundsFailure))
-        .transpose()
-        .map(|height| height.unwrap_or(0))
+        .map_or(0, |offset| offset + 1)
 }
 
 /// Synthesizes directly, preserving region/table order and known or unknown witnesses.
@@ -265,6 +282,7 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
         regions: &mut requests.regions,
         tables: &mut requests.tables,
         assignments: &mut requests.assignments,
+        unusable_offsets: &mut requests.unusable_offsets,
         instance_value: &mut instance_value,
         compute_values: true,
     };
@@ -286,6 +304,7 @@ pub(crate) fn collect_requests_without_values<F: Field, C: Circuit<F>>(
         regions: &mut requests.regions,
         tables: &mut requests.tables,
         assignments: &mut requests.assignments,
+        unusable_offsets: &mut requests.unusable_offsets,
         instance_value: &mut |column, row| instance_bounds(column, row).map(|()| Value::unknown()),
         compute_values: false,
     };
@@ -307,7 +326,7 @@ fn collect<F: Field, C: Circuit<F>>(
         region.required.extend(gates::required_cells(
             cs,
             &region.selectors,
-            region_height(region)?,
+            region_height(region),
         ));
     }
     Ok(requests.regions)
@@ -317,6 +336,7 @@ struct FootprintLayouter<'a, F: Field> {
     regions: &'a mut Vec<RegionFootprint>,
     tables: &'a mut Vec<TableFootprint>,
     assignments: &'a mut Vec<(String, Option<usize>)>,
+    unusable_offsets: &'a mut BTreeSet<(usize, usize)>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     /// Whether the closures of assignments are run.
     compute_values: bool,
@@ -344,8 +364,16 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
             footprint: &mut footprint,
             instance_value: &mut *self.instance_value,
             compute_values: self.compute_values,
+            unusable_offsets: BTreeSet::new(),
         };
         let result = assignment((&mut region as &mut dyn RegionLayouter<F>).into())?;
+        let index = self.regions.len();
+        self.unusable_offsets.extend(
+            region
+                .unusable_offsets
+                .iter()
+                .map(|&offset| (index, offset)),
+        );
         self.regions.push(footprint);
         Ok(result)
     }
@@ -406,6 +434,8 @@ struct FootprintRegion<'a, F: Field> {
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     /// Whether the closures of assignments are run.
     compute_values: bool,
+    /// The offsets used that no row can have.
+    unusable_offsets: BTreeSet<usize>,
 }
 
 impl<F: Field> fmt::Debug for FootprintRegion<'_, F> {
@@ -418,8 +448,19 @@ impl<F: Field> fmt::Debug for FootprintRegion<'_, F> {
 }
 
 impl<F: Field> FootprintRegion<'_, F> {
+    /// Returns whether a row can have the offset, and records the offset otherwise.
+    fn usable(&mut self, offset: usize) -> bool {
+        let usable = offset < REGION_OFFSET_BOUND;
+        if !usable {
+            self.unusable_offsets.insert(offset);
+        }
+        usable
+    }
+
     fn record_assignment(&mut self, column: Column<Any>, offset: usize) -> Cell {
-        self.footprint.cells.insert((column, offset));
+        if self.usable(offset) {
+            self.footprint.cells.insert((column, offset));
+        }
         Cell {
             region_index: self.index,
             row_offset: offset,
@@ -427,12 +468,13 @@ impl<F: Field> FootprintRegion<'_, F> {
         }
     }
 
-    fn require_local(&mut self, cell: Cell) -> Result<(), Error> {
-        if *cell.region_index == *self.index {
-            let offset = i64::try_from(cell.row_offset).map_err(|_| Error::BoundsFailure)?;
-            self.footprint.required.insert((cell.column, offset));
+    fn require_local(&mut self, cell: Cell) {
+        if *cell.region_index == *self.index && self.usable(cell.row_offset) {
+            // A usable offset is below `REGION_OFFSET_BOUND`.
+            self.footprint
+                .required
+                .insert((cell.column, cell.row_offset as i64));
         }
-        Ok(())
     }
 }
 
@@ -443,7 +485,9 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error> {
-        self.footprint.selectors.insert((selector.0, offset));
+        if self.usable(offset) {
+            self.footprint.selectors.insert((selector.0, offset));
+        }
         Ok(())
     }
 
@@ -461,7 +505,7 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
             let _ = to();
         }
         if let Some(source) = copied_from {
-            self.require_local(source)?;
+            self.require_local(source);
         }
         Ok(self.record_assignment(column.into(), offset))
     }
@@ -511,12 +555,14 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
     }
 
     fn constrain_constant(&mut self, cell: Cell, _constant: Assigned<F>) -> Result<(), Error> {
-        self.require_local(cell)
+        self.require_local(cell);
+        Ok(())
     }
 
     fn constrain_equal(&mut self, left: Cell, right: Cell) -> Result<(), Error> {
-        self.require_local(left)?;
-        self.require_local(right)
+        self.require_local(left);
+        self.require_local(right);
+        Ok(())
     }
 }
 
@@ -1118,6 +1164,7 @@ mod tests {
                 footprint: &mut footprint,
                 instance_value: &mut query,
                 compute_values: true,
+                unusable_offsets: BTreeSet::new(),
             };
             if values.is_empty() {
                 assert!(matches!(
@@ -1166,6 +1213,7 @@ mod tests {
             footprint: &mut footprint,
             instance_value: &mut query,
             compute_values: true,
+            unusable_offsets: BTreeSet::new(),
         };
         assert_value_eq(
             region.instance_value(instance, 0).unwrap(),
@@ -1199,6 +1247,7 @@ mod tests {
             footprint: &mut footprint,
             instance_value: &mut |_, _| Err(Error::BoundsFailure),
             compute_values: true,
+            unusable_offsets: BTreeSet::new(),
         };
         let assigned = region.record_assignment(advice.into(), 0);
         // A cell handle can refer to a local endpoint without assigning it here.

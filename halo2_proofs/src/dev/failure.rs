@@ -153,6 +153,20 @@ pub enum VerifyFailure {
         /// (Selector index, offset) enables made only with witnesses.
         only_with_selectors: Vec<(usize, usize)>,
     },
+    /// A region assigns a cell, enables a selector, or constrains one of its cells
+    /// at an offset of `2^31` or more, which no row of a circuit can have.
+    ///
+    /// A floor planner can add such an offset to the start of the region without
+    /// noticing that the sum overflows, and so place the cell in a row before the
+    /// region. The offset is left out of the requested shape of the region. A floor
+    /// planner that finds the sum to lie beyond the circuit fails synthesis instead,
+    /// and `MockProver::run` returns its error.
+    RegionOffsetOutOfRange {
+        /// The region that uses the offset.
+        region: metadata::Region,
+        /// The offset (relative to the start of the region).
+        offset: usize,
+    },
     /// Two different regions wrote to the same physical advice or fixed cell, or a
     /// region wrote to a fixed cell that was also assigned outside any region.
     ///
@@ -352,6 +366,10 @@ impl fmt::Display for VerifyFailure {
                 }
                 Ok(())
             }
+            Self::RegionOffsetOutOfRange { region, offset } => write!(
+                f,
+                "{region} uses offset {offset}, which no row can have."
+            ),
             Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => match first_region {
                 metadata::CellOwner::Region(first_region) => write!(
                     f,

@@ -43,6 +43,10 @@ and this project adheres to Rust's notion of
     different lengths.
   - `VerifyFailure::TableColumnAssignedInMultipleTables` for a table column
     that more than one table assigns.
+- `VerifyFailure::RegionOffsetOutOfRange`, which `MockProver::verify` reports
+  for a region that uses an offset of `2^31` or more, when the floor planner
+  places the region. `MockProver::run` returns the error of a floor planner
+  that does not.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 

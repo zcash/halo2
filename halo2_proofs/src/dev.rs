@@ -2,6 +2,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
@@ -372,6 +373,9 @@ pub struct MockProver<F: Field> {
     k: u32,
     n: u32,
     cs: ConstraintSystem<F>,
+    /// The index and name of each region that uses an offset that no row can have,
+    /// and the offset.
+    unusable_offsets: BTreeSet<(usize, String, usize)>,
 
     /// Region requests before placement: those of `without_witnesses()` when no
     /// value is computed, and those of the circuit with its values, respectively.
@@ -735,6 +739,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
             k,
             n: n as u32,
             cs,
+            unusable_offsets: BTreeSet::new(),
             regions: vec![],
             current_region: None,
             abandoned_regions: vec![],
@@ -803,12 +808,17 @@ impl<F: VartimeField + Ord> MockProver<F> {
             requested_regions.0.tables().to_vec(),
             requested_regions.1.tables().to_vec(),
         );
+        prover.unusable_offsets = [&requested_regions.0, &requested_regions.1]
+            .into_iter()
+            .flat_map(|requests| requests.unusable_offsets())
+            .map(|(index, name, offset)| (index, name.to_owned(), offset))
+            .collect();
         let (without, _) = requested_regions
             .0
-            .finish(&prover.cs, &placements, fixed_at)?;
+            .finish(&prover.cs, &placements, fixed_at);
         let (with, advice_reads) = requested_regions
             .1
-            .finish(&prover.cs, &placements, fixed_at)?;
+            .finish(&prover.cs, &placements, fixed_at);
         prover.requested_regions = (without, with);
         prover.advice_reads = advice_reads;
 
@@ -894,6 +904,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 });
             }
         }
+        errors.extend(self.unusable_offsets.iter().map(|(index, name, offset)| {
+            VerifyFailure::RegionOffsetOutOfRange {
+                region: (*index, name.clone()).into(),
+                offset: *offset,
+            }
+        }));
         {
             // The cells assigned outside any region have one owner, as the cells of a
             // region do. It comes before the regions, whenever its cells were assigned.
@@ -1445,6 +1461,11 @@ mod tests {
     mod duplicate_assignments;
     mod outside_regions;
     mod poison;
+    // The floor planners add an offset to the start of a region without a check, and
+    // panic in a build with overflow checks. Debug assertions are taken to say whether
+    // the build has them, as they do in the default profiles.
+    #[cfg(not(debug_assertions))]
+    mod region_offsets;
     mod region_shape;
     mod tables;
     mod value_dependent_shape;
