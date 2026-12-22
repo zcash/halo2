@@ -140,10 +140,19 @@ pub enum VerifyFailure {
         /// (Selector index, offset) enables made only with witnesses.
         only_with_selectors: Vec<(usize, usize)>,
     },
-    /// Two different regions wrote to the same physical advice or fixed cell.
+    /// Two different regions wrote to the same physical advice or fixed cell, or a
+    /// region wrote to a fixed cell that was also assigned outside any region.
+    ///
+    /// A floor planner assigns fixed cells outside regions: the constants that it
+    /// places, and the padding of each lookup table from its last row through the
+    /// last usable row. Such a cell belongs to no region, so a region that assigns
+    /// it overwrites the constant or the padding, or is overwritten by it, even if
+    /// the values agree.
     CellAssignedInMultipleRegions {
-        /// The first region to assign this cell.
-        first_region: metadata::Region,
+        /// The first region to assign this cell, or
+        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for a
+        /// cell that was assigned outside any region, whenever that was.
+        first_region: metadata::CellOwner,
         /// A subsequent region to assign this cell.
         other_region: metadata::Region,
         /// The column containing the cell.
@@ -151,14 +160,18 @@ pub enum VerifyFailure {
         /// The absolute row of the cell.
         row: usize,
     },
-    /// An advice or fixed cell was assigned more than once within one region.
+    /// An advice or fixed cell was assigned more than once within one region, or a
+    /// fixed cell was assigned more than once outside any region, where a floor
+    /// planner places constants and pads lookup tables.
     ///
     /// An explicit [`AssignedCell::copy_advice`](crate::circuit::AssignedCell::copy_advice)
     /// onto its own cell is exempt only if the value is unchanged and the original
     /// assignment belongs to this region.
     CellAssignedMultipleTimes {
-        /// The region in which the assignments occurred.
-        region: metadata::Region,
+        /// The region in which the assignments occurred, or
+        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for
+        /// assignments made outside any region.
+        region: metadata::CellOwner,
         /// The column containing the cell.
         column: Column<Any>,
         /// The absolute row of the cell.
@@ -267,18 +280,30 @@ impl fmt::Display for VerifyFailure {
                 }
                 Ok(())
             }
-            Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => write!(
-                f,
-                "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
-            ),
+            Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => match first_region {
+                metadata::CellOwner::Region(first_region) => write!(
+                    f,
+                    "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
+                ),
+                metadata::CellOwner::OutsideRegion => write!(
+                    f,
+                    "{other_region} assigned column {column:?} at absolute row {row}, which was also assigned outside any region."
+                ),
+            },
             Self::CellAssignedMultipleTimes {
                 region,
                 column,
                 row,
-            } => write!(
-                f,
-                "{region} assigned column {column:?} at absolute row {row} more than once."
-            ),
+            } => match region {
+                metadata::CellOwner::Region(region) => write!(
+                    f,
+                    "{region} assigned column {column:?} at absolute row {row} more than once."
+                ),
+                metadata::CellOwner::OutsideRegion => write!(
+                    f,
+                    "Column {column:?} at absolute row {row} was assigned more than once outside any region."
+                ),
+            },
             Self::RegionAbandoned { region } => write!(
                 f,
                 "{region} was abandoned: its closure returned an error, and synthesis continued."

@@ -231,3 +231,43 @@ impl From<(usize, &str)> for Region {
         }
     }
 }
+
+/// Metadata about what assigned a cell within a circuit: a region, or an assignment
+/// made outside any region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CellOwner {
+    /// The region that assigned the cell.
+    Region(Region),
+    /// No region. A floor planner assigns fixed cells outside any region: the
+    /// constants that it places, and the padding of each lookup table.
+    OutsideRegion,
+}
+
+impl fmt::Display for CellOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CellOwner::Region(region) => region.fmt(f),
+            CellOwner::OutsideRegion => write!(f, "outside any region"),
+        }
+    }
+}
+
+impl From<Region> for CellOwner {
+    fn from(region: Region) -> Self {
+        CellOwner::Region(region)
+    }
+}
+
+/// The region with this index and name.
+impl From<(usize, String)> for CellOwner {
+    fn from(region: (usize, String)) -> Self {
+        CellOwner::Region(region.into())
+    }
+}
+
+/// The region with this index and name.
+impl From<(usize, &str)> for CellOwner {
+    fn from(region: (usize, &str)) -> Self {
+        CellOwner::Region(region.into())
+    }
+}

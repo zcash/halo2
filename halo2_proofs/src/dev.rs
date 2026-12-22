@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::iter;
 use std::ops::{Add, Mul, Neg, Range};
 
 use ff::Field;
@@ -384,6 +385,9 @@ pub struct MockProver<F: Field> {
 
     // The fixed cells in the circuit, arranged as [column][row].
     fixed: Vec<Vec<CellValue<F>>>,
+    /// One entry per fixed assignment made with no region open, as a floor planner
+    /// assigns the constants that it places and the padding of each lookup table.
+    fixed_outside_regions: Vec<(Column<Any>, usize)>,
     // The advice cells in the circuit, arranged as [column][row].
     advice: Vec<Vec<CellValue<F>>>,
     // The instance cells in the circuit, arranged as [column][row].
@@ -553,9 +557,12 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        if let Some(region) = self.current_region.as_mut() {
-            region.update_extent(column.into(), row);
-            region.cells.push((column.into(), row));
+        match self.current_region.as_mut() {
+            Some(region) => {
+                region.update_extent(column.into(), row);
+                region.cells.push((column.into(), row));
+            }
+            None => self.fixed_outside_regions.push((column.into(), row)),
         }
 
         *self
@@ -718,6 +725,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
             current_region: None,
             abandoned_regions: vec![],
             fixed,
+            fixed_outside_regions: vec![],
             advice,
             instance,
             selectors,
@@ -869,22 +877,36 @@ impl<F: VartimeField + Ord> MockProver<F> {
             }
         }
         {
+            // The cells assigned outside any region have one owner, as the cells of a
+            // region do. It comes before the regions, whenever its cells were assigned.
+            let mut outside = self.fixed_outside_regions.clone();
+            outside.sort_unstable();
+            let region = |index: usize| (index, self.regions[index].name.clone());
+            let cell_owner = |index: Option<usize>| match index {
+                Some(index) => metadata::CellOwner::Region(region(index).into()),
+                None => metadata::CellOwner::OutsideRegion,
+            };
             let mut owners = HashMap::new();
-            for (index, region) in self.regions.iter().enumerate() {
-                for writes in region.cells.chunk_by(|a, b| a == b) {
+            for (index, cells) in iter::once((None, &outside)).chain(
+                self.regions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, region)| (Some(index), &region.cells)),
+            ) {
+                for writes in cells.chunk_by(|a, b| a == b) {
                     let (column, row) = writes[0];
                     let owner = *owners.entry((column, row)).or_insert(index);
-                    if owner != index {
+                    if let (Some(other), true) = (index, owner != index) {
                         errors.push(VerifyFailure::CellAssignedInMultipleRegions {
-                            first_region: (owner, self.regions[owner].name.clone()).into(),
-                            other_region: (index, region.name.clone()).into(),
+                            first_region: cell_owner(owner),
+                            other_region: region(other).into(),
                             column,
                             row,
                         });
                     }
                     if writes.len() > 1 {
                         errors.push(VerifyFailure::CellAssignedMultipleTimes {
-                            region: (index, region.name.clone()).into(),
+                            region: cell_owner(index),
                             column,
                             row,
                         });
@@ -1305,6 +1327,7 @@ mod tests {
     mod abandoned_region;
     mod advice_ownership;
     mod duplicate_assignments;
+    mod outside_regions;
     mod poison;
     mod region_shape;
 

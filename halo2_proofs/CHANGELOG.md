@@ -64,14 +64,18 @@ and this project adheres to Rust's notion of
   `None`. The gadget-facing `Region` and `AssignedCell` APIs are unchanged, and
   copy constraints must still be applied separately.
 - `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
-  once per advice or fixed cell written repeatedly within one region, including
-  lookup-table regions and writes of the same value. An explicit
+  once per advice or fixed cell written repeatedly by one owner, including
+  writes of the same value. The owner of a cell is a `dev::metadata::CellOwner`:
+  the region that writes it, lookup-table regions included, or `OutsideRegion`
+  for a fixed cell that a floor planner assigns outside any region (a constant
+  that it places, or the padding of a lookup table). An explicit
   `AssignedCell::copy_advice` onto its own cell within the owning region is
-  exempt only when the value is unchanged; the original write is retained.
+  exempt only when the value is unchanged.
   This is a development check only; proof generation and verification are
   unchanged.
   It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
-  regions write the same physical cell, even if their values agree.
+  regions write the same physical cell, or a region writes a fixed cell that
+  was also assigned outside any region, even if their values agree.
   Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
 - **Breaking change:** the rendering methods of
   `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
