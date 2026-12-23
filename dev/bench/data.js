@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797556709651,
+  "lastUpdate": 1797989231982,
   "repoUrl": "https://github.com/zcash/halo2",
   "entries": {
     "halo2 Benchmark": [
@@ -2663,6 +2663,708 @@ window.BENCHMARK_DATA = {
             "name": "plonk-verifier-batch/proofs/64",
             "value": 16350723,
             "range": "± 293724",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "jack@zodl.com",
+            "name": "Jack Grigg",
+            "username": "str4d"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4683658cbb3c6ff08d937e43f2bb9402394d5558",
+          "message": "Merge pull request #1044 from zcash/mockprover-lookup-input-footprint\n\nMockProver: check the cells that the inputs of an enabled lookup read",
+          "timestamp": "2026-12-23T00:47:06Z",
+          "tree_id": "256203cc73e37974cc7f1db0551c34d3e5858884",
+          "url": "https://github.com/zcash/halo2/commit/4683658cbb3c6ff08d937e43f2bb9402394d5558"
+        },
+        "date": 1797989223694,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "WIDTH = 3, RATE = 2-prover",
+            "value": 59045623,
+            "range": "± 1460867",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "WIDTH = 3, RATE = 2-verifier",
+            "value": 1355333,
+            "range": "± 20507",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "WIDTH = 9, RATE = 8-prover",
+            "value": 108287121,
+            "range": "± 1626513",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "WIDTH = 9, RATE = 8-verifier",
+            "value": 1637551,
+            "range": "± 13086",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "WIDTH = 12, RATE = 11-prover",
+            "value": 136570513,
+            "range": "± 1143546",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "WIDTH = 12, RATE = 11-verifier",
+            "value": 1802960,
+            "range": "± 18376",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Poseidon/2-to-1",
+            "value": 15036,
+            "range": "± 52",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/hash-to-point/510",
+            "value": 94924,
+            "range": "± 353",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/hash/510",
+            "value": 97392,
+            "range": "± 525",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/commit/510",
+            "value": 173876,
+            "range": "± 2599",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/short-commit/510",
+            "value": 173916,
+            "range": "± 1000",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/hash-to-point/520",
+            "value": 97350,
+            "range": "± 396",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/hash/520",
+            "value": 99486,
+            "range": "± 1937",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/commit/520",
+            "value": 176332,
+            "range": "± 1915",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/short-commit/520",
+            "value": 175854,
+            "range": "± 1420",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/hash-to-point/1086",
+            "value": 202501,
+            "range": "± 1046",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/hash/1086",
+            "value": 205350,
+            "range": "± 2050",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/commit/1086",
+            "value": 281886,
+            "range": "± 10048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Sinsemilla/short-commit/1086",
+            "value": 281974,
+            "range": "± 1273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "double-and-add",
+            "value": 2096399,
+            "range": "± 42453",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dev-lookup/14",
+            "value": 4611797,
+            "range": "± 10033",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dev-lookup/15",
+            "value": 7102902,
+            "range": "± 51920",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dev-lookup/16",
+            "value": 15184485,
+            "range": "± 273681",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dev-lookup/17",
+            "value": 29399638,
+            "range": "± 418115",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dev-lookup/18",
+            "value": 56127044,
+            "range": "± 550318",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/3",
+            "value": 8706,
+            "range": "± 1087",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/4",
+            "value": 8509,
+            "range": "± 196",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/5",
+            "value": 10791,
+            "range": "± 478",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/6",
+            "value": 15373,
+            "range": "± 140",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/7",
+            "value": 23960,
+            "range": "± 456",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/8",
+            "value": 48124,
+            "range": "± 959",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/9",
+            "value": 79983,
+            "range": "± 1501",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/10",
+            "value": 141466,
+            "range": "± 2092",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/11",
+            "value": 260689,
+            "range": "± 3176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/12",
+            "value": 496731,
+            "range": "± 41384",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/13",
+            "value": 993823,
+            "range": "± 16377",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/14",
+            "value": 2031011,
+            "range": "± 19266",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/15",
+            "value": 4219879,
+            "range": "± 44802",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/16",
+            "value": 9138033,
+            "range": "± 115556",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/17",
+            "value": 19706982,
+            "range": "± 744859",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "fft/k/18",
+            "value": 43163689,
+            "range": "± 841084",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "hash-to-curve/Pallas",
+            "value": 19432,
+            "range": "± 93",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "hash-to-curve/Vesta",
+            "value": 19514,
+            "range": "± 98",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/generic/1",
+            "value": 130935,
+            "range": "± 1497",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/hooked/1",
+            "value": 46852,
+            "range": "± 99",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/generic/2",
+            "value": 181846,
+            "range": "± 344",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/hooked/2",
+            "value": 65830,
+            "range": "± 144",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/generic/8",
+            "value": 1259234,
+            "range": "± 8478",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/hooked/8",
+            "value": 176569,
+            "range": "± 3113",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/generic/16",
+            "value": 1360262,
+            "range": "± 7840",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/hooked/16",
+            "value": 290712,
+            "range": "± 5362",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/generic/32",
+            "value": 1262864,
+            "range": "± 13351",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/hooked/32",
+            "value": 491206,
+            "range": "± 18896",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/generic/64",
+            "value": 1376695,
+            "range": "± 8086",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/hooked/64",
+            "value": 537234,
+            "range": "± 4081",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/generic/2048",
+            "value": 11595047,
+            "range": "± 107476",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/pallas/hooked/2048",
+            "value": 5862992,
+            "range": "± 36909",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/generic/1",
+            "value": 133802,
+            "range": "± 487",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/hooked/1",
+            "value": 47667,
+            "range": "± 122",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/generic/2",
+            "value": 176873,
+            "range": "± 822",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/hooked/2",
+            "value": 66354,
+            "range": "± 1105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/generic/8",
+            "value": 1263528,
+            "range": "± 5616",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/hooked/8",
+            "value": 175311,
+            "range": "± 2904",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/generic/16",
+            "value": 1371469,
+            "range": "± 17731",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/hooked/16",
+            "value": 288941,
+            "range": "± 9187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/generic/32",
+            "value": 1274061,
+            "range": "± 13238",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/hooked/32",
+            "value": 513948,
+            "range": "± 12117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/generic/64",
+            "value": 1387960,
+            "range": "± 6814",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/hooked/64",
+            "value": 537322,
+            "range": "± 4669",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/generic/2048",
+            "value": 11682100,
+            "range": "± 101912",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/vesta/hooked/2048",
+            "value": 5891139,
+            "range": "± 39780",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/8",
+            "value": 2627707,
+            "range": "± 73233",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/9",
+            "value": 4024771,
+            "range": "± 31798",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/10",
+            "value": 6992884,
+            "range": "± 32313",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/11",
+            "value": 11577741,
+            "range": "± 67979",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/12",
+            "value": 21129760,
+            "range": "± 94534",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/13",
+            "value": 37131690,
+            "range": "± 596350",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/14",
+            "value": 70945711,
+            "range": "± 1245513",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "msm/k/15",
+            "value": 126850131,
+            "range": "± 640429",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/8",
+            "value": 47706329,
+            "range": "± 668680",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/9",
+            "value": 93767353,
+            "range": "± 2178137",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/10",
+            "value": 193056561,
+            "range": "± 2703065",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/11",
+            "value": 398471361,
+            "range": "± 5654314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/12",
+            "value": 856228598,
+            "range": "± 13464662",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/13",
+            "value": 1764790324,
+            "range": "± 33345764",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/14",
+            "value": 3713233603,
+            "range": "± 42334530",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/15",
+            "value": 7841944977,
+            "range": "± 124645327",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-keygen/16",
+            "value": 16285485790,
+            "range": "± 222039246",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/8",
+            "value": 56010787,
+            "range": "± 256241",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/9",
+            "value": 85093807,
+            "range": "± 131702",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/10",
+            "value": 141552925,
+            "range": "± 270486",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/11",
+            "value": 238133256,
+            "range": "± 329517",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/12",
+            "value": 430269410,
+            "range": "± 1073983",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/13",
+            "value": 780726027,
+            "range": "± 3818820",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/14",
+            "value": 1494714752,
+            "range": "± 9537737",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/15",
+            "value": 2804653589,
+            "range": "± 6703124",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-prover/16",
+            "value": 5374521734,
+            "range": "± 19997436",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/8",
+            "value": 1659584,
+            "range": "± 20425",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/9",
+            "value": 2440377,
+            "range": "± 24632",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/10",
+            "value": 3744829,
+            "range": "± 30106",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/11",
+            "value": 6350571,
+            "range": "± 60308",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/12",
+            "value": 12254943,
+            "range": "± 394886",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/13",
+            "value": 20251027,
+            "range": "± 224803",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/14",
+            "value": 36727652,
+            "range": "± 497406",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/15",
+            "value": 69894059,
+            "range": "± 890063",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier/16",
+            "value": 145036656,
+            "range": "± 1645807",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier-orchard-shaped/actions/1",
+            "value": 6410085,
+            "range": "± 383233",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier-orchard-shaped/actions/2",
+            "value": 6484494,
+            "range": "± 56692",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier-orchard-shaped/actions/16",
+            "value": 7887416,
+            "range": "± 82677",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier-orchard-shaped/actions/64",
+            "value": 12753770,
+            "range": "± 140702",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier-batch/proofs/1",
+            "value": 6411276,
+            "range": "± 51923",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier-batch/proofs/8",
+            "value": 7319381,
+            "range": "± 93876",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plonk-verifier-batch/proofs/64",
+            "value": 15234273,
+            "range": "± 153528",
             "unit": "ns/iter"
           }
         ]
