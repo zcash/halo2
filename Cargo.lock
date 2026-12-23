@@ -327,6 +327,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "corez"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4df6f98652d30167eaeea34d77b730e07c8caba6df17bd4551842b9b8da01deb"
+
+[[package]]
 name = "cpp_demangle"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -884,8 +890,10 @@ dependencies = [
  "assert_matches",
  "backtrace",
  "blake2b_simd",
+ "corez",
  "criterion",
  "ff",
+ "fnv",
  "group",
  "gumdrop",
  "halo2_legacy_pdqsort",

@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use group::ff::Field;
 #[cfg(any(test, feature = "batch"))]
 use pasta_curves::arithmetic::VartimeField;

@@ -177,6 +177,7 @@ pub mod tests {
         chip::{MerkleChip, MerkleConfig},
         MerklePath,
     };
+    use alloc::vec::Vec;
 
     use crate::{
         ecc::tests::TestFixedBases,
@@ -204,8 +205,8 @@ pub mod tests {
         plonk::{Circuit, ConstraintSystem, Error},
     };
 
+    use core::{convert::TryInto, iter, marker::PhantomData};
     use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
-    use std::{convert::TryInto, iter, marker::PhantomData};
 
     const MERKLE_DEPTH: usize = 32;
 

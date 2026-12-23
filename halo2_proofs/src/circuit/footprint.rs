@@ -52,10 +52,10 @@
 //! The verifier uses reads attributable to this region to check advice assignments.
 //! Instance and fixed-column assignments are checked separately.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use ff::Field;
 

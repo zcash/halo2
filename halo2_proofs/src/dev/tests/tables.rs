@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use ff::Field;
 use pasta_curves::Fp;
 

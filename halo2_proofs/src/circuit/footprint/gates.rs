@@ -1,10 +1,9 @@
 //! Cell reads of gate polynomials and lookup input expressions before selector
 //! compression.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    iter,
-};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+use core::iter;
 
 use ff::Field;
 

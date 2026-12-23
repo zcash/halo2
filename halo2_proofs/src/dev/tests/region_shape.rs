@@ -1,3 +1,5 @@
+use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
 use std::marker::PhantomData;
 
 use pasta_curves::Fp;

@@ -20,6 +20,12 @@ You can disable `rayon` by disabling the `"multicore"` feature.
 Warning! Halo2 will lose access to parallelism if you disable the `"multicore"` feature.
 This will significantly degrade performance.
 
+## `no_std` support
+
+`halo2_proofs` builds without the standard library when the default `"std"`
+feature is disabled. The `dev` module, batch verification and the `"multicore"`
+feature need `"std"`.
+
 ## Verifier performance
 
 Verification batches multi-opening denominators into one inversion and expands

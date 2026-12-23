@@ -46,6 +46,7 @@ harness = false
 [[bench]]
 name = "dev_lookup"
 harness = false
+required-features = ["std"]
 
 [[bench]]
 name = "fft"
@@ -53,15 +54,17 @@ harness = false
 
 [dependencies]
 backtrace = { workspace = true, optional = true }
+corez.workspace = true
 ff.workspace = true
 group.workspace = true
+fnv.workspace = true
 indexmap.workspace = true
 pasta_curves.workspace = true
 rand = { workspace = true, optional = true }
 rand_core.workspace = true
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
 blake2b_simd.workspace = true
-maybe-rayon.workspace = true
+maybe-rayon = { workspace = true, optional = true }
 
 # Developer tooling dependencies
 plotters = { workspace = true, optional = true }
@@ -78,20 +81,23 @@ criterion.workspace = true
 gumdrop.workspace = true
 proptest.workspace = true
 rand.workspace = true
+tracing.workspace = true
 
 [features]
-default = ["batch", "glv", "multicore"]
-multicore = ["maybe-rayon/threads", "pasta_curves/multicore"]
-dev-graph = ["plotters", "tabbycat"]
+default = ["batch", "glv", "multicore", "std"]
+# Without `std`, the crate builds on `core` and `alloc`, without the `dev` module.
+std = ["blake2b_simd/std", "corez/std", "indexmap/std", "dep:tracing"]
+multicore = ["std", "dep:maybe-rayon", "maybe-rayon/threads", "pasta_curves/multicore"]
+dev-graph = ["std", "plotters", "tabbycat"]
 test-dev-graph = [
     "dev-graph",
     "plotters/bitmap_backend",
     "plotters/bitmap_encoder",
     "plotters/ttf",
 ]
-gadget-traces = ["backtrace"]
+gadget-traces = ["std", "backtrace"]
 sanity-checks = []
-batch = ["dep:rand"]
+batch = ["std", "dep:rand"]
 glv = ["pasta_curves/glv"]
 floor-planner-v1-legacy-pdqsort = ["halo2_legacy_pdqsort"]
 
@@ -105,14 +111,26 @@ nightly = [
 ]
 # Capture-only tooling that exposes the assembled verifier MSM fingerprint and
 # exports it as a Lean fixture. Off by default; does not affect proof acceptance.
-unstable-verifier-fingerprint = []
+unstable-verifier-fingerprint = ["std"]
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
-unstable-circuit-fixtures = ["ff/bits"]
+unstable-circuit-fixtures = ["std", "ff/bits"]
 # Add flags for in-development features above this line.
 
 [lib]
 bench = false
 
+[[test]]
+name = "plonk_api"
+required-features = ["batch"]
+
 [[example]]
 name = "circuit-layout"
 required-features = ["test-dev-graph"]
+
+[[example]]
+name = "simple-example"
+required-features = ["std"]
+
+[[example]]
+name = "two-chip"
+required-features = ["std"]

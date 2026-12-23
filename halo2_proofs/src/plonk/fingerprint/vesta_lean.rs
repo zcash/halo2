@@ -42,6 +42,9 @@
 //! exporter surface for a cross-check that a trivially-accepting Lean `assemble` would already
 //! fail on the accepting fixtures.
 
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 use ff::{Field, FromUniformBytes, PrimeField};
 use pasta_curves::arithmetic::CurveExt;
 use std::collections::{BTreeSet, HashMap};
@@ -1473,6 +1476,7 @@ impl VerifyingKey<EqAffine> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use group::CurveAffine as _;
 
     use super::*;

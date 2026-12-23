@@ -1,10 +1,14 @@
 //! Tools for developing circuits.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::eprintln;
 use std::iter;
 use std::ops::{Add, Mul, Neg, Range};
 
@@ -1470,6 +1474,8 @@ mod tests {
     mod tables;
     mod value_dependent_shape;
 
+    use alloc::borrow::ToOwned;
+    use alloc::vec::Vec;
     use group::ff::Field;
     use pasta_curves::Fp;
 

@@ -102,3 +102,17 @@ fn test_multiexp_missing_base() {
 fn test_multiexp_missing_coefficient() {
     best_multiexp_public::<EpAffine>(&[], &[EpAffine::from(Ep::generator())]);
 }
+
+#[test]
+fn ceil_ln_matches_floating_point() {
+    fn reference(n: u32) -> usize {
+        f64::from(n).ln().ceil() as usize
+    }
+
+    let boundaries = EXP_FLOORS.iter().flat_map(|&t| [t - 1, t, t + 1]);
+    let ends = [32, 33, u32::MAX - 1, u32::MAX];
+    let spread = (32..=1 << 24).step_by(997);
+    for n in boundaries.chain(ends).chain(spread) {
+        assert_eq!(ceil_ln(n), reference(n), "n = {n}");
+    }
+}

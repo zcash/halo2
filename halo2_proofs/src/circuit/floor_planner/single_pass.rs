@@ -1,7 +1,9 @@
-use std::cmp;
-use std::collections::HashMap;
-use std::fmt;
-use std::marker::PhantomData;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cmp;
+use core::fmt;
+use core::marker::PhantomData;
 
 use ff::Field;
 
@@ -44,7 +46,7 @@ pub struct SingleChipLayouter<'a, F: Field, CS: Assignment<F> + 'a> {
     /// Stores the starting row for each region.
     regions: Vec<RegionStart>,
     /// Stores the first empty row for each column.
-    columns: HashMap<RegionColumn, usize>,
+    columns: BTreeMap<RegionColumn, usize>,
     /// Stores the table fixed columns.
     table_columns: Vec<TableColumn>,
     _marker: PhantomData<F>,
@@ -66,7 +68,7 @@ impl<'a, F: Field, CS: Assignment<F>> SingleChipLayouter<'a, F, CS> {
             cs,
             constants,
             regions: vec![],
-            columns: HashMap::default(),
+            columns: BTreeMap::default(),
             table_columns: vec![],
             _marker: PhantomData,
         };

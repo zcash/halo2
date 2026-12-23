@@ -1,5 +1,7 @@
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::RangeTo;
 use ff::Field;
-use std::ops::RangeTo;
 
 use super::super::{
     circuit::{Advice, Any, Assignment, Circuit, Column, Fixed, FloorPlanner, Instance, Selector},
@@ -30,7 +32,7 @@ where
         // number of blinding factors and an extra row for use in the
         // permutation argument.
         usable_rows: ..unusable_rows_start,
-        _marker: std::marker::PhantomData,
+        _marker: core::marker::PhantomData,
     };
 
     // Synthesize the circuit to obtain the witness and other information.
@@ -44,7 +46,7 @@ pub(super) struct WitnessCollection<'a, F: Field> {
     pub(super) advice: Vec<Vec<Assigned<F>>>,
     pub(super) instances: &'a [&'a [F]],
     pub(super) usable_rows: RangeTo<usize>,
-    pub(super) _marker: std::marker::PhantomData<F>,
+    pub(super) _marker: core::marker::PhantomData<F>,
 }
 
 impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {

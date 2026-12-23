@@ -1,7 +1,8 @@
+use alloc::vec::Vec;
+use core::iter::{self, ExactSizeIterator};
 use group::ff::{Field, PrimeField};
 use pasta_curves::arithmetic::{CurveExt, VartimeBatchInvert};
 use rand_core::Rng;
-use std::iter::{self, ExactSizeIterator};
 
 use super::super::{circuit::Any, ChallengeBeta, ChallengeGamma, ChallengeX};
 use super::{Argument, ProvingKey};

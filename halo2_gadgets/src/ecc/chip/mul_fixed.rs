@@ -3,8 +3,9 @@ use super::{
     NonIdentityEccPoint, FIXED_BASE_WINDOW_SIZE, H,
 };
 use crate::utilities::decompose_running_sum::RunningSumConfig;
+use alloc::vec::Vec;
 
-use std::{marker::PhantomData, sync::LazyLock};
+use core::marker::PhantomData;
 
 use group::ff::{Field, PrimeField, PrimeFieldBits};
 use halo2_proofs::{
@@ -24,10 +25,15 @@ pub mod base_field_elem;
 pub mod full_width;
 pub mod short;
 
-static TWO_SCALAR: LazyLock<pallas::Scalar> = LazyLock::new(|| pallas::Scalar::from(2));
-// H = 2^3 (3-bit window)
-static H_SCALAR: LazyLock<pallas::Scalar> = LazyLock::new(|| pallas::Scalar::from(H as u64));
-static H_BASE: LazyLock<pallas::Base> = LazyLock::new(|| pallas::Base::from(H as u64));
+// `from_raw([v, 0, 0, 0])` and `From<u64>` give the same field element `v`.
+// `from_raw` is used here because `from_raw` is a `const fn`.
+
+/// $2$ in the Pallas scalar field.
+const TWO_SCALAR: pallas::Scalar = pallas::Scalar::from_raw([2, 0, 0, 0]);
+/// $H = 2^3$ (3-bit window) in the Pallas scalar field.
+const H_SCALAR: pallas::Scalar = pallas::Scalar::from_raw([H as u64, 0, 0, 0]);
+/// $H$ in the Pallas base field.
+const H_BASE: pallas::Base = pallas::Base::from_raw([H as u64, 0, 0, 0]);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config<FixedPoints: super::FixedPoints<pallas::Affine>> {
@@ -362,7 +368,7 @@ impl<FixedPoints: super::FixedPoints<pallas::Affine>> Config<FixedPoints> {
         base: &F,
     ) -> Result<NonIdentityEccPoint, Error> {
         // `scalar = [(k_w + 2) ⋅ 8^w]
-        let scalar = k.map(|k| (k + *TWO_SCALAR) * (*H_SCALAR).pow([w as u64, 0, 0, 0]));
+        let scalar = k.map(|k| (k + TWO_SCALAR) * H_SCALAR.pow([w as u64, 0, 0, 0]));
 
         self.process_window::<_, NUM_WINDOWS>(region, offset, w, k_usize, scalar, base)
     }
@@ -379,12 +385,12 @@ impl<FixedPoints: super::FixedPoints<pallas::Affine>> Config<FixedPoints> {
 
         // offset_acc = \sum_{j = 0}^{NUM_WINDOWS - 2} 2^{FIXED_BASE_WINDOW_SIZE*j + 1}
         let offset_acc = (0..(NUM_WINDOWS - 1)).fold(pallas::Scalar::zero(), |acc, w| {
-            acc + (*TWO_SCALAR).pow([FIXED_BASE_WINDOW_SIZE as u64 * w as u64 + 1, 0, 0, 0])
+            acc + TWO_SCALAR.pow([FIXED_BASE_WINDOW_SIZE as u64 * w as u64 + 1, 0, 0, 0])
         });
 
         // `scalar = [k * 8^(NUM_WINDOWS - 1) - offset_acc]`.
         let scalar = scalar.windows_field()[scalar.windows_field().len() - 1]
-            .map(|k| k * (*H_SCALAR).pow([(NUM_WINDOWS - 1) as u64, 0, 0, 0]) - offset_acc);
+            .map(|k| k * H_SCALAR.pow([(NUM_WINDOWS - 1) as u64, 0, 0, 0]) - offset_acc);
 
         self.process_window::<_, NUM_WINDOWS>(
             region,
@@ -433,7 +439,7 @@ impl ScalarFixed {
                 .map(|idx| {
                     let z_cur = zs[idx].value();
                     let z_next = zs[idx + 1].value();
-                    let word = z_cur - z_next * Value::known(*H_BASE);
+                    let word = z_cur - z_next * Value::known(H_BASE);
                     // This assumes that the endianness of the encodings of pallas::Base
                     // and pallas::Scalar are the same. They happen to be, but we need to
                     // be careful if this is generalised.
@@ -484,5 +490,18 @@ impl ScalarFixed {
                 })
             })
             .collect::<Vec<_>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{H, H_BASE, H_SCALAR, TWO_SCALAR};
+    use pasta_curves::pallas;
+
+    #[test]
+    fn constants_match_from_u64() {
+        assert_eq!(TWO_SCALAR, pallas::Scalar::from(2));
+        assert_eq!(H_SCALAR, pallas::Scalar::from(H as u64));
+        assert_eq!(H_BASE, pallas::Base::from(H as u64));
     }
 }

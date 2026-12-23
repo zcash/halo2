@@ -1,6 +1,7 @@
+use alloc::vec::Vec;
+use core::iter;
 use ff::Field;
 use pasta_curves::arithmetic::CurveExt;
-use std::iter;
 
 use super::{
     vanishing, ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX, ChallengeY, Error,
@@ -262,7 +263,7 @@ pub fn verify_proof<
             .zip(lookups_evaluated.iter())
             .flat_map(|(((advice_evals, instance_evals), permutation), lookups)| {
                 let fixed_evals = &fixed_evals;
-                std::iter::empty()
+                core::iter::empty()
                     // Evaluate the circuit using the custom gates provided
                     .chain(vk.cs.gates.iter().flat_map(move |gate| {
                         gate.polynomials().iter().map(move |poly| {
@@ -397,6 +398,7 @@ mod tests {
         },
         transcript::{Blake2bRead, Blake2bWrite, Challenge255},
     };
+    use alloc::vec::Vec;
     use rand::rngs::SysRng;
     use rand_core::UnwrapErr;
 

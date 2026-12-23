@@ -1,8 +1,9 @@
 //! Implementations of common circuit layouters.
 
-use std::cmp;
-use std::collections::HashSet;
-use std::fmt;
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use core::cmp;
+use core::fmt;
 
 use ff::Field;
 
@@ -124,7 +125,7 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
 #[derive(Clone, Debug)]
 pub struct RegionShape {
     pub(super) region_index: RegionIndex,
-    pub(super) columns: HashSet<RegionColumn>,
+    pub(super) columns: BTreeSet<RegionColumn>,
     pub(super) row_count: usize,
 }
 
@@ -172,7 +173,7 @@ impl RegionShape {
     pub fn new(region_index: RegionIndex) -> Self {
         RegionShape {
             region_index,
-            columns: HashSet::default(),
+            columns: BTreeSet::default(),
             row_count: 0,
         }
     }
@@ -183,7 +184,7 @@ impl RegionShape {
     }
 
     /// Get a reference to the set of `columns` used in a `RegionShape`.
-    pub fn columns(&self) -> &HashSet<RegionColumn> {
+    pub fn columns(&self) -> &BTreeSet<RegionColumn> {
         &self.columns
     }
 

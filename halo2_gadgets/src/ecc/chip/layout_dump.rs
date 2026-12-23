@@ -2,12 +2,14 @@
 
 use super::{add, mul, CircuitVersion, EccPoint, NonIdentityEccPoint};
 use crate::utilities::lookup_range_check::{LookupRangeCheck, PallasLookupRangeCheckConfig};
+use alloc::string::String;
 use halo2_proofs::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     dev::circuit_fixture::{CircuitFixtureRecorder, LeanEnvironment},
     plonk::{Advice, Assigned, Circuit, Column, ConstraintSystem, Error, FloorPlanner},
 };
 use pasta_curves::pallas;
+use std::println;
 
 const K: u32 = 11;
 const FIXTURE_IMPORT: &str = "Zcash.Circuits.Fixtures.FixtureTypes";

@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use std::ops::Range;
 
 use pasta_curves::Fp;

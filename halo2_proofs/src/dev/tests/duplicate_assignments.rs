@@ -1,3 +1,4 @@
+use alloc::borrow::ToOwned;
 use std::{cell::Cell as MutableCell, marker::PhantomData, rc::Rc};
 
 use pasta_curves::Fp;

@@ -2,6 +2,7 @@
 
 pub(in crate::plonk) mod assembly;
 
+use alloc::vec::Vec;
 use ff::{Field, FromUniformBytes};
 use pasta_curves::arithmetic::CurveExt;
 

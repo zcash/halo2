@@ -1,11 +1,15 @@
 //! This module provides common utilities, traits and structures for group,
 //! field and polynomial arithmetic.
 
+use alloc::vec::Vec;
 pub use ff::Field;
 use group::{ff::PrimeField, Group as _, GroupOpsOwned, ScalarMulOwned};
+#[cfg(feature = "multicore")]
 use maybe_rayon::prelude::*;
 pub use pasta_curves::arithmetic::*;
 
+#[cfg(not(feature = "multicore"))]
+use crate::multicore::IntoParallelRefMutIterator;
 use crate::multicore::{self, TheBestReduce};
 
 /// This represents an element of a group with basic operations that can be
@@ -213,7 +217,7 @@ pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Cu
     } else if bases.len() < 32 {
         3
     } else {
-        (f64::from(bases.len() as u32)).ln().ceil() as usize
+        ceil_ln(bases.len() as u32)
     };
 
     let mut multi_buckets: Vec<BoothBuckets<C>> =
@@ -243,6 +247,20 @@ pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Cu
                 sum + bucket
             })
     }
+}
+
+/// `floor(e^c)` for `c` in `4..=22`: the largest `n` for which `ceil(ln(n))` is `c`.
+///
+/// Smaller `c` cannot occur because [`ceil_ln`] is only used for `n >= 32`, and
+/// `e^23` is larger than `u32::MAX`.
+const EXP_FLOORS: [u32; 19] = [
+    54, 148, 403, 1096, 2980, 8103, 22026, 59874, 162754, 442413, 1202604, 3269017, 8886110,
+    24154952, 65659969, 178482300, 485165195, 1318815734, 3584912846,
+];
+
+/// Returns `ceil(ln(n))` for `n >= 32`, without floating point.
+fn ceil_ln(n: u32) -> usize {
+    4 + EXP_FLOORS.iter().take_while(|&&t| t < n).count()
 }
 
 fn should_parallelize_multiexp(num_coeffs: usize, num_threads: usize) -> bool {
@@ -488,13 +506,13 @@ pub fn lagrange_interpolate<F: VartimeField>(points: &[F], evals: &[F]) -> Vec<F
                 product.resize(tmp.len() + 1, F::ZERO);
                 for ((a, b), product) in tmp
                     .iter()
-                    .chain(std::iter::once(&F::ZERO))
-                    .zip(std::iter::once(&F::ZERO).chain(tmp.iter()))
+                    .chain(core::iter::once(&F::ZERO))
+                    .zip(core::iter::once(&F::ZERO).chain(tmp.iter()))
                     .zip(product.iter_mut())
                 {
                     *product = *a * (-denom * x_k) + *b * denom;
                 }
-                std::mem::swap(&mut tmp, &mut product);
+                core::mem::swap(&mut tmp, &mut product);
             }
             assert_eq!(tmp.len(), points.len());
             assert_eq!(product.len(), points.len() - 1);

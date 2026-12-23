@@ -30,7 +30,6 @@ halo2_poseidon.workspace = true
 halo2_proofs.workspace = true
 pasta_curves.workspace = true
 proptest = { workspace = true, optional = true }
-rand.workspace = true
 sinsemilla.workspace = true
 subtle.workspace = true
 uint.workspace = true

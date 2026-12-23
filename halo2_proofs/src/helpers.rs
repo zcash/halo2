@@ -1,4 +1,8 @@
-use std::io;
+// `corez` has no `io::Error::other` without `std`, so the error below is built
+// with `io::Error::new`.
+#![allow(clippy::io_other_error)]
+
+use corez::io;
 
 use pasta_curves::arithmetic::CurveAffine;
 
@@ -9,7 +13,7 @@ pub(crate) trait CurveRead: CurveAffine {
         let mut compressed = Self::Repr::default();
         reader.read_exact(compressed.as_mut())?;
         Option::from(Self::from_bytes(&compressed))
-            .ok_or_else(|| io::Error::other("invalid point encoding in proof"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "invalid point encoding in proof"))
     }
 }
 

@@ -49,6 +49,8 @@ and this project adheres to Rust's notion of
   that does not.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
+- Default-enabled `std` feature flag. Without it, the crate builds on `core`
+  and `alloc`, without the `dev` module.
 
 ### Changed
 - **Breaking change:** `VerifyFailure::CellNotAssigned` names the gate or the
@@ -90,6 +92,22 @@ and this project adheres to Rust's notion of
   `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
   `unstable-circuit-fixtures` feature flag) now require `F: PrimeFieldBits`
   instead of `F: PrimeField`.
+- **Breaking change:** `circuit::layouter::RegionShape::columns` returns
+  `&BTreeSet<RegionColumn>` instead of `&HashSet<RegionColumn>`.
+- When more than one lookup table column is unassigned, or the columns have
+  uneven lengths, the `TableError` names the same columns on every run. The
+  columns named previously depended on hash order.
+- **Breaking change:** the `batch`, `multicore`, `dev-graph`, `gadget-traces`,
+  `unstable-verifier-fingerprint` and `unstable-circuit-fixtures` feature flags
+  enable the new `std` feature flag, and the `dev` module requires it. A
+  dependent that disables default features and enables none of those flags
+  must enable `std` to keep `dev`, and to keep the run-time SIMD detection of
+  `blake2b_simd`.
+- `corez` and `fnv` are new dependencies. `maybe-rayon` and `tracing` are now
+  optional, enabled by the `multicore` and `std` feature flags.
+- The `io` traits and types in the public API (`Read`, `Write`, `Error` and
+  `Result`) are `corez::io` items. With the `std` feature flag they are the
+  `std::io` items, as before.
 
 ### Fixed
 - `MockProver::run` returns `Error::BoundsFailure` for a `k` above 30, whose

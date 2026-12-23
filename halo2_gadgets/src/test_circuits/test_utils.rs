@@ -1,5 +1,6 @@
 //! Functions used for circuit test.
 
+use alloc::vec::Vec;
 use std::{env, fs, path::Path};
 
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
