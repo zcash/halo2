@@ -6,6 +6,8 @@ and this project adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- `rand` is no longer a dependency of this crate. Only the tests used `rand`.
 
 ## [0.6.0] - 2026-09-29
 ### Changed
