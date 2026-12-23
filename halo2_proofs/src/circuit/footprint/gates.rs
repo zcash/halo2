@@ -73,8 +73,8 @@ pub(super) fn required_cells_with_fixed<F: Field>(
 }
 
 /// Retain gate-local provenance only for advice reads anchored by this region's
-/// selectors or known fixed assignments. Foreign fixed values can suppress reads,
-/// but cannot make a domain-wide gate belong to this region.
+/// selectors or by its fixed cells in `local_cells`. The value of any other fixed
+/// cell can suppress reads, but cannot make a domain-wide gate belong to this region.
 pub(super) fn required_cells_with_provenance<F: Field>(
     cs: &ConstraintSystem<F>,
     selectors: &BTreeSet<(usize, usize)>,
@@ -85,17 +85,6 @@ pub(super) fn required_cells_with_provenance<F: Field>(
     if height == 0 || cs.gates.is_empty() {
         return (BTreeSet::new(), BTreeSet::new());
     }
-    // A coefficient-only region may supply another region's gates. It does not
-    // become an advice consumer merely by assigning the guard.
-    let empty_cells = BTreeSet::new();
-    let local_cells = if local_cells
-        .iter()
-        .any(|(column, _)| column.column_type() == &Any::Advice)
-    {
-        local_cells
-    } else {
-        &empty_cells
-    };
 
     // The input is ordered by selector index, so each row's selector list is sorted.
     let mut selectors_by_row = BTreeMap::<usize, Vec<usize>>::new();
@@ -300,7 +289,7 @@ fn append_rows(
 struct Scalars<F> {
     enabled: Option<F>,
     disabled: Option<F>,
-    /// Disable only local controls. Known foreign fixed values are not local anchors.
+    /// Disable only local controls. A fixed cell outside `local_cells` keeps its value.
     local_disabled: Option<F>,
 }
 

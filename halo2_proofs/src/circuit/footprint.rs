@@ -16,13 +16,23 @@
 //! references do not extend it recursively. Unconditional reads cannot extend the
 //! extent merely because a selector happens to be enabled on their row.
 //!
-//! Production evaluation runs after placement, using finalized fixed values rather
-//! than advice or instance witnesses. Placement requires one complete translated
+//! A region's cells are its own, so its gates are evaluated with the fixed values
+//! that it assigns, and a fixed cell that it does not assign is zero. A value that
+//! another region writes at the same row is never the region's: a layout that puts
+//! one there has laid one region over another. Advice and instance witnesses are
+//! not used.
+//!
+//! Only fixed cells are zero when they are not assigned. An advice cell that a
+//! region does not assign is never taken to be zero, because the prover fills it
+//! as it likes: a gate that reads one is reported, whatever value it would hold.
+//!
+//! Production evaluation runs after placement, where the values that a region
+//! assigned are read. Placement requires one complete translated
 //! assignment/selector signature, supported by advice cell metadata or the recorded
 //! region/table order. Identical unanchored signatures, empty regions, and custom
-//! planners whose physical events do not match are deliberately left unmapped. Such
-//! regions can only use fixed columns uniform across the entire domain. These limits
-//! can conservatively retain reads; missing per-region assignments never imply zero.
+//! planners whose physical events do not match are deliberately left unmapped. The
+//! fixed cells that such a region assigns are known only in a column that is
+//! uniform across the entire domain, which can conservatively retain reads.
 //! The verifier uses reads attributable to this region to check advice assignments.
 //! Instance and fixed-column assignments are checked separately.
 
@@ -83,7 +93,8 @@ pub(crate) fn advice_origin(cell: Cell, row: usize) -> (usize, Option<usize>) {
 
 impl RegionRequests {
     /// Finish only after physical synthesis has finalized the fixed columns, and before
-    /// selector compression. Unknown placement must remain unknown to `fixed_value`.
+    /// selector compression. `fixed_value` is asked only for the fixed cells that the
+    /// region assigned, and unknown placement must remain unknown to it.
     pub(crate) fn finish<F: Field>(
         mut self,
         cs: &ConstraintSystem<F>,
@@ -94,12 +105,23 @@ impl RegionRequests {
         let mut advice_reads = Vec::with_capacity(self.regions.len());
         for (region, origin) in self.regions.iter_mut().zip(origins) {
             let height = region_height(region)?;
+            let cells = &region.cells;
             let (required, reads) = gates::required_cells_with_provenance(
                 cs,
                 &region.selectors,
                 height,
-                |column, row| fixed_value(origin, column, row),
-                &region.cells,
+                // A region's fixed cells are its own. One that it did not assign is
+                // zero, whatever a layout puts at that row.
+                |column, row| {
+                    let assigned = usize::try_from(row)
+                        .is_ok_and(|offset| cells.contains(&(column.into(), offset)));
+                    if assigned {
+                        fixed_value(origin, column, row)
+                    } else {
+                        Some(F::ZERO)
+                    }
+                },
+                cells,
             );
             region.required.extend(required);
             advice_reads.push(RegionAdviceReads { reads });
