@@ -352,6 +352,14 @@ pub enum VerifyFailure {
         ///   lookup is active on a row adjacent to an unrelated region.
         location: FailureLocation,
     },
+    /// An equality constraint, or a constraint to a constant, was placed on a cell
+    /// that was never assigned.
+    EqualityOnUnassignedCell {
+        /// The column of the cell.
+        column: metadata::Column,
+        /// The location of the cell.
+        location: FailureLocation,
+    },
     /// A permutation did not preserve the original value of a cell.
     Permutation {
         /// The column in which this permutation is not satisfied.
@@ -488,6 +496,12 @@ impl fmt::Display for VerifyFailure {
                 lookup_index,
                 location,
             } => write!(f, "Lookup {lookup_index} is not satisfied {location}"),
+            Self::EqualityOnUnassignedCell { column, location } => {
+                write!(
+                    f,
+                    "Equality constraint on a cell that was never assigned ({column:?}, {location})"
+                )
+            }
             Self::Permutation { column, location } => {
                 write!(
                     f,

@@ -1320,19 +1320,29 @@ impl<F: VartimeField + Ord> MockProver<F> {
                     values.iter().enumerate().filter_map(move |(row, cell)| {
                         let original_cell = original(column, row);
                         let permuted_cell = original(cell.0, cell.1);
-                        if original_cell == permuted_cell {
-                            None
-                        } else {
+                        let location = || {
                             let columns = self.cs.permutation.get_columns();
                             let column = columns.get(column).unwrap();
-                            Some(VerifyFailure::Permutation {
-                                column: (*column).into(),
-                                location: FailureLocation::find(
+                            (
+                                (*column).into(),
+                                FailureLocation::find(
                                     &self.regions,
                                     row,
                                     Some(column).into_iter().cloned().collect(),
                                 ),
-                            })
+                            )
+                        };
+                        let unassigned = |cell| matches!(cell, CellValue::Unassigned);
+                        if unassigned(original_cell) && *cell != (column, row) {
+                            let (column, location) = location();
+                            Some(VerifyFailure::EqualityOnUnassignedCell { column, location })
+                        } else if original_cell == permuted_cell || unassigned(permuted_cell) {
+                            // A cell that was never assigned has no value to preserve,
+                            // and is reported itself.
+                            None
+                        } else {
+                            let (column, location) = location();
+                            Some(VerifyFailure::Permutation { column, location })
                         }
                     })
                 })
@@ -1472,6 +1482,7 @@ mod tests {
     mod abandoned_region;
     mod advice_ownership;
     mod duplicate_assignments;
+    mod equality;
     mod outside_regions;
     mod poison;
     // The floor planners add an offset to the start of a region without a check, and

@@ -54,6 +54,10 @@ and this project adheres to Rust's notion of
   enables, and the cells and the selectors that the gates and the lookups it
   uses read there. Exhaustive matches on `VerifyFailure` must handle the new
   variant.
+- `VerifyFailure::EqualityOnUnassignedCell`, which `MockProver::verify` reports
+  for an equality constraint, or a constraint to a constant, on a cell that was
+  never assigned. Exhaustive matches on `VerifyFailure` must handle the new
+  variant.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 
