@@ -2,7 +2,9 @@
 //! placed.
 //!
 //! A match requires one complete translated assignment and selector signature,
-//! supported by advice cell metadata or the recorded order of regions and tables.
+//! supported by advice cell metadata, by the recorded order of regions and tables,
+//! or by the namespaces that the region was requested in, where no other region
+//! of that signature was requested in them.
 //! A region with identical unanchored signatures to choose from, and an empty
 //! region, are deliberately left unidentified. A region whose cells and selectors
 //! no placed region has, under any name, is absent: a floor planner places each
@@ -18,6 +20,9 @@ use crate::{
 /// Physical events before selector compression, including regions used for tables.
 pub(super) struct RegionPlacement {
     pub(super) name: String,
+    /// The names of the namespaces that were open when the region was entered,
+    /// outermost first.
+    pub(super) namespaces: Vec<String>,
     pub(super) cells: BTreeSet<(Column<Any>, usize)>,
     pub(super) selectors: BTreeSet<(usize, usize)>,
     /// Logical region indices and origins supplied with advice assignments. An invalid
@@ -40,7 +45,7 @@ pub(super) enum Placement {
     /// The region is matched to exactly one placed region.
     Placed(Placed),
     /// The region assigns no cell and enables no selector, or the placed regions
-    /// that have its signature cannot be told apart.
+    /// that have its signature cannot be told apart, by their namespaces either.
     Unidentified,
     /// The region assigns a cell or enables a selector, and no placed region has
     /// its cells and its selectors. The name of a region is not part of what a
@@ -94,20 +99,46 @@ pub(super) fn placed<F>(
                     Some((i, origin, anchored))
                 })
             };
-            let mut candidates = shaped().filter(|&(i, ..)| placements[i].name == region.name);
-            let Some((region, origin, anchored)) = candidates.next() else {
+            let candidates = shaped()
+                .filter(|&(i, ..)| placements[i].name == region.name)
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
                 return if shaped().next().is_some() {
                     Placement::Unidentified
                 } else {
                     Placement::Absent
                 };
-            };
-            if candidates.next().is_none()
-                && (anchored || (same_order && order[region].1 == Some(index)))
-            {
-                Placement::Placed(Placed { region, origin })
-            } else {
-                Placement::Unidentified
+            }
+            if let [(placed, origin, anchored)] = candidates[..] {
+                if anchored || (same_order && order[placed].1 == Some(index)) {
+                    return Placement::Placed(Placed {
+                        region: placed,
+                        origin,
+                    });
+                }
+            }
+            // The namespaces that a region was requested in identify it where it is
+            // the one region of its signature that was requested in them, and one
+            // placed region of that signature was entered in them.
+            let alone = regions
+                .iter()
+                .filter(|other| {
+                    other.namespaces == region.namespaces
+                        && other.name == region.name
+                        && other.cells == region.cells
+                        && other.selectors == region.selectors
+                })
+                .count()
+                == 1;
+            let mut within = candidates
+                .iter()
+                .filter(|&&(i, ..)| placements[i].namespaces == region.namespaces);
+            match (alone, within.next(), within.next()) {
+                (true, Some(&(placed, origin, _)), None) => Placement::Placed(Placed {
+                    region: placed,
+                    origin,
+                }),
+                _ => Placement::Unidentified,
             }
         })
         .collect()
@@ -169,6 +200,7 @@ mod tests {
         let regions = vec![
             RegionFootprint::<Fp> {
                 name: "fixed only".into(),
+                namespaces: vec![],
                 cells: BTreeSet::from([(fixed.into(), 3)]),
                 selectors: BTreeSet::new(),
                 fixed: BTreeMap::new(),
@@ -176,6 +208,7 @@ mod tests {
             },
             RegionFootprint {
                 name: "selector only".into(),
+                namespaces: vec![],
                 cells: BTreeSet::new(),
                 selectors: BTreeSet::from([(selector.0, 4)]),
                 fixed: BTreeMap::new(),
@@ -190,18 +223,21 @@ mod tests {
         let mut placements = vec![
             RegionPlacement {
                 name: "table".into(),
+                namespaces: vec![],
                 cells: BTreeSet::new(),
                 selectors: BTreeSet::new(),
                 advice_origins: BTreeSet::new(),
             },
             RegionPlacement {
                 name: "fixed only".into(),
+                namespaces: vec![],
                 cells: BTreeSet::from([(fixed.into(), 13)]),
                 selectors: BTreeSet::new(),
                 advice_origins: BTreeSet::new(),
             },
             RegionPlacement {
                 name: "selector only".into(),
+                namespaces: vec![],
                 cells: BTreeSet::new(),
                 selectors: BTreeSet::from([(selector.0, 24)]),
                 advice_origins: BTreeSet::new(),
@@ -211,11 +247,13 @@ mod tests {
             placed(&regions, &order, &placements),
             vec![at(1, 10), at(2, 20)]
         );
-        // No guessed pairing after an unrecorded physical region is inserted.
+        // The order of the regions is no evidence once an unrecorded physical region
+        // is inserted. Each region is the one of its name, and is identified by it.
         placements.insert(
             0,
             RegionPlacement {
                 name: "planner region".into(),
+                namespaces: vec![],
                 cells: BTreeSet::new(),
                 selectors: BTreeSet::new(),
                 advice_origins: BTreeSet::new(),
@@ -223,7 +261,7 @@ mod tests {
         );
         assert_eq!(
             placed(&regions, &order, &placements),
-            vec![Placement::Unidentified; 2]
+            vec![at(2, 10), at(3, 20)]
         );
     }
 
@@ -235,6 +273,7 @@ mod tests {
         let regions = (0..2)
             .map(|_| RegionFootprint::<Fp> {
                 name: "repeated".into(),
+                namespaces: vec![],
                 cells: BTreeSet::from([(advice.into(), 2)]),
                 selectors: BTreeSet::from([(selector.0, 3)]),
                 fixed: BTreeMap::new(),
@@ -244,6 +283,7 @@ mod tests {
         let order = vec![("repeated".into(), Some(0)), ("repeated".into(), Some(1))];
         let mut placements = [7, 12].map(|origin| RegionPlacement {
             name: "repeated".into(),
+            namespaces: vec![],
             cells: BTreeSet::from([(advice.into(), origin + 2)]),
             selectors: BTreeSet::from([(selector.0, origin + 3)]),
             advice_origins: BTreeSet::new(),
@@ -268,9 +308,59 @@ mod tests {
     }
 
     #[test]
+    fn namespaces_identify_regions_of_one_signature() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let fixed = cs.fixed_column();
+        let region = |namespace: &str| RegionFootprint::<Fp> {
+            name: "repeated".into(),
+            namespaces: vec!["outer".into(), namespace.into()],
+            cells: BTreeSet::from([(fixed.into(), 0)]),
+            selectors: BTreeSet::new(),
+            fixed: BTreeMap::new(),
+            references: BTreeSet::new(),
+        };
+        let placement = |namespace: &str, row| RegionPlacement {
+            name: "repeated".into(),
+            namespaces: vec!["outer".into(), namespace.into()],
+            cells: BTreeSet::from([(fixed.into(), row)]),
+            selectors: BTreeSet::new(),
+            advice_origins: BTreeSet::new(),
+        };
+        let order = vec![("repeated".into(), Some(0)), ("repeated".into(), Some(1))];
+        // A floor planner may place the regions in any order.
+        assert_eq!(
+            placed(
+                &[region("first"), region("second")],
+                &order,
+                &[placement("second", 4), placement("first", 9)],
+            ),
+            vec![at(1, 9), at(0, 4)]
+        );
+        // Regions of one signature that were requested in the same namespaces, or
+        // placed in them, are not told apart.
+        assert_eq!(
+            placed(
+                &[region("first"), region("first")],
+                &order,
+                &[placement("first", 4), placement("first", 9)],
+            ),
+            vec![Placement::Unidentified; 2]
+        );
+        assert_eq!(
+            placed(
+                &[region("first"), region("second")],
+                &order,
+                &[placement("first", 4), placement("first", 9)],
+            ),
+            vec![Placement::Unidentified; 2]
+        );
+    }
+
+    #[test]
     fn a_region_that_assigns_nothing_and_enables_nothing_is_unidentified() {
         let regions = vec![RegionFootprint::<Fp> {
             name: "empty".into(),
+            namespaces: vec![],
             cells: BTreeSet::new(),
             selectors: BTreeSet::new(),
             fixed: BTreeMap::new(),
@@ -279,6 +369,7 @@ mod tests {
         let order = vec![("empty".into(), Some(0))];
         let placements = [RegionPlacement {
             name: "empty".into(),
+            namespaces: vec![],
             cells: BTreeSet::new(),
             selectors: BTreeSet::new(),
             advice_origins: BTreeSet::new(),

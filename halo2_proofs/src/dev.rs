@@ -68,6 +68,9 @@ struct Region {
     cells: Vec<(Column<Any>, usize)>,
     /// Placement evidence from the opaque logical metadata of advice assignments.
     advice_origins: std::collections::BTreeSet<(usize, Option<usize>)>,
+    /// The names of the namespaces that were open when the region was entered,
+    /// outermost first.
+    namespaces: Vec<String>,
 }
 
 impl Region {
@@ -399,6 +402,8 @@ pub struct MockProver<F: Field> {
     /// The current region being assigned to. Will be `None` after the circuit has been
     /// synthesized.
     current_region: Option<Region>,
+    /// The names of the namespaces that are open, outermost first.
+    namespaces: Vec<String>,
     /// The indices in `regions` of the regions that were entered and never exited.
     abandoned_regions: Vec<usize>,
 
@@ -462,6 +467,7 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             enabled_selectors: HashMap::default(),
             cells: vec![],
             advice_origins: Default::default(),
+            namespaces: self.namespaces.clone(),
         });
     }
 
@@ -626,16 +632,16 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
         Ok(())
     }
 
-    fn push_namespace<NR, N>(&mut self, _: N)
+    fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
         NR: Into<String>,
         N: FnOnce() -> NR,
     {
-        // TODO: Do something with namespaces :)
+        self.namespaces.push(name_fn().into());
     }
 
     fn pop_namespace(&mut self, _: Option<String>) {
-        // TODO: Do something with namespaces :)
+        self.namespaces.pop();
     }
 }
 
@@ -754,6 +760,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
             unusable_offsets: BTreeSet::new(),
             regions: vec![],
             current_region: None,
+            namespaces: vec![],
             abandoned_regions: vec![],
             fixed,
             fixed_outside_regions: vec![],
@@ -774,6 +781,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
             .iter()
             .map(|region| RegionPlacement {
                 name: region.name.clone(),
+                namespaces: region.namespaces.clone(),
                 cells: region.cells.iter().copied().collect(),
                 selectors: region
                     .enabled_selectors

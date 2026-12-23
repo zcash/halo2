@@ -94,6 +94,9 @@ pub(crate) enum Pass {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RegionFootprint<F> {
     pub(crate) name: String,
+    /// The names of the namespaces that the region was requested in, outermost
+    /// first.
+    pub(crate) namespaces: Vec<String>,
     /// Cells assigned in this region, excluding references to existing cells.
     pub(crate) cells: BTreeSet<(Column<Any>, usize)>,
     /// The value of each fixed cell assigned in this region, or `None` for a value
@@ -106,9 +109,10 @@ pub(crate) struct RegionFootprint<F> {
 }
 
 impl<F> RegionFootprint<F> {
-    fn new(name: String) -> Self {
+    fn new(name: String, namespaces: Vec<String>) -> Self {
         RegionFootprint {
             name,
+            namespaces,
             cells: BTreeSet::new(),
             fixed: BTreeMap::new(),
             selectors: BTreeSet::new(),
@@ -252,6 +256,7 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
             })
         },
         pass,
+        namespaces: vec![],
     };
     circuit.synthesize(config, layouter)?;
     Ok(requests)
@@ -264,6 +269,8 @@ struct FootprintLayouter<'a, F: Field> {
     unusable_offsets: &'a mut BTreeSet<(usize, usize)>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     pass: Pass,
+    /// The names of the namespaces that are open, outermost first.
+    namespaces: Vec<String>,
 }
 
 impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
@@ -275,7 +282,7 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         N: Fn() -> NR,
         NR: Into<String>,
     {
-        let mut footprint = RegionFootprint::new(name().into());
+        let mut footprint = RegionFootprint::new(name().into(), self.namespaces.clone());
         self.assignments
             .push((footprint.name.clone(), Some(self.regions.len())));
         let mut region = FootprintRegion {
@@ -337,14 +344,17 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         self
     }
 
-    fn push_namespace<NR, N>(&mut self, _name_fn: N)
+    fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
         NR: Into<String>,
         N: FnOnce() -> NR,
     {
+        self.namespaces.push(name_fn().into());
     }
 
-    fn pop_namespace(&mut self, _gadget_name: Option<String>) {}
+    fn pop_namespace(&mut self, _gadget_name: Option<String>) {
+        self.namespaces.pop();
+    }
 }
 
 struct FootprintRegion<'a, F: Field> {
@@ -731,6 +741,7 @@ mod tests {
                     vec![
                         RegionFootprint {
                             name: "first".into(),
+                            namespaces: vec!["namespace".into()],
                             cells: [
                                 (config.advice.into(), 3),
                                 (config.advice.into(), 4),
@@ -746,6 +757,7 @@ mod tests {
                         },
                         RegionFootprint {
                             name: "instances".into(),
+                            namespaces: vec![],
                             cells: [
                                 (config.advice.into(), 0),
                                 (config.advice.into(), 8),
@@ -757,7 +769,7 @@ mod tests {
                             selectors: BTreeSet::new(),
                             references: [(config.advice.into(), 0)].into_iter().collect(),
                         },
-                        RegionFootprint::new("empty".into()),
+                        RegionFootprint::new("empty".into(), vec![]),
                     ],
                 );
             }
@@ -835,6 +847,7 @@ mod tests {
         };
         let footprint = |fixed_value| RegionFootprint {
             name: "values".into(),
+            namespaces: vec![],
             cells: [
                 (config.advice.into(), 1),
                 (config.advice.into(), 3),
@@ -996,7 +1009,7 @@ mod tests {
         let mut meta = ConstraintSystem::<Fp>::default();
         let instance = meta.instance_column();
         let other_instance = meta.instance_column();
-        let mut footprint = RegionFootprint::<Fp>::new("bounds".into());
+        let mut footprint = RegionFootprint::<Fp>::new("bounds".into(), vec![]);
         for values in [vec![], vec![vec![Value::known(Fp::ZERO)]]] {
             let mut query = |column: Column<Instance>, row| {
                 values
@@ -1039,7 +1052,7 @@ mod tests {
         let mut meta = ConstraintSystem::<Fp>::default();
         let instance = meta.instance_column();
         let advice = meta.advice_column();
-        let mut footprint = RegionFootprint::<Fp>::new("unknown instance".into());
+        let mut footprint = RegionFootprint::<Fp>::new("unknown instance".into(), vec![]);
         let mut calls = 0;
         let mut query = |column, row| {
             calls += 1;
@@ -1077,7 +1090,7 @@ mod tests {
         let mut meta = ConstraintSystem::<Fp>::default();
         let advice = meta.advice_column();
         let external = meta.advice_column();
-        let mut footprint = RegionFootprint::<Fp>::new("references".into());
+        let mut footprint = RegionFootprint::<Fp>::new("references".into(), vec![]);
         let mut region = FootprintRegion {
             index: 1.into(),
             footprint: &mut footprint,
