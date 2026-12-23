@@ -131,12 +131,14 @@ fn reports_one_failure_per_repeated_coordinate() {
             column: Column::new(1, Any::Fixed),
             row: 4,
         },
+        VerifyFailure::TableCellAssignedMultipleTimes {
+            table: (0, "table duplicates").into(),
+            column: (Any::Fixed, 1).into(),
+            offset: 4,
+        },
     ];
 
     assert_eq!(failures.len(), expected.len(), "{failures:#?}");
-    assert!(failures
-        .iter()
-        .all(|failure| matches!(failure, VerifyFailure::CellAssignedMultipleTimes { .. })));
     for expected in expected {
         assert!(
             failures.contains(&expected),
@@ -719,5 +721,58 @@ fn copy_from_another_region_at_same_physical_coordinate_is_not_a_self_copy() {
             column: advice.into(),
             row: 0,
         })
+    );
+}
+
+struct FixedWrite;
+
+impl Circuit<Fp> for FixedWrite {
+    type Config = Column<Fixed>;
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        meta.fixed_column()
+    }
+
+    fn without_witnesses(&self) -> Self {
+        Self
+    }
+
+    fn synthesize(
+        &self,
+        fixed: Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        layouter.assign_region(
+            || "fixed write",
+            |mut region| {
+                region.assign_fixed(|| "fixed", fixed, 0, || Value::known(Fp::from(5)))?;
+                Ok(())
+            },
+        )
+    }
+}
+
+#[test]
+fn equal_fixed_writes_in_different_regions_are_an_error() {
+    let mut prover = MockProver::run(4, &FixedWrite, vec![]).unwrap();
+    assert_eq!(prover.verify(), Ok(()));
+    let column = Column::new(0, Fixed);
+    // Replay the backend events of a planner that misplaced a second region. A fixed
+    // cell has one owner as an advice cell does, even when both regions write the
+    // same value to it.
+    prover.enter_region(|| "second writer");
+    prover
+        .assign_fixed(|| "second writer", column, 0, || Value::known(Fp::from(5)))
+        .unwrap();
+    prover.exit_region();
+    assert_eq!(
+        prover.verify(),
+        Err(vec![VerifyFailure::CellAssignedInMultipleRegions {
+            first_region: (0, "fixed write".to_owned()).into(),
+            other_region: (1, "second writer".to_owned()).into(),
+            column: column.into(),
+            row: 0,
+        }])
     );
 }

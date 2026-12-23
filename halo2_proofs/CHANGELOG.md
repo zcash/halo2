@@ -10,23 +10,18 @@ and this project adheres to Rust's notion of
 - `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
   requires a local cell at a negative offset. This is a region error even if
   both synthesis passes agree. Exhaustive matches must handle the new variant.
-- `MockProver::run` also synthesizes the circuit directly with and without its
-  witnesses to collect requested region shapes before placement. `verify`
-  reports `VerifyFailure::RegionShapeMismatch` alongside other failures when
-  the region count, assignments, selector enables, or gate reads differ.
-  Reads are derived before selector compression, using signed offsets and
-  treating an ungated constraint as active on each region row. A product with
-  a known zero fixed coefficient does not require the other factor's cells.
-  The checker uses the fixed values that a region assigns, and zero for a
-  fixed cell that the region does not assign, whatever another region writes
-  at that row. It does not use advice values, and retains reads when their
-  coefficient is unknown.
-  Names, witness values, and assignment order within a region are not compared.
+- `MockProver::verify` reports `VerifyFailure::RegionShapeMismatch` alongside
+  other failures when the shape of a circuit depends on its values: when the
+  region count, assignments, selector enables, or gate reads of the circuit
+  differ from those of its `without_witnesses()`, or depend on the value of a
+  cell. The shape of a circuit may depend only on what `without_witnesses()`
+  keeps. Names, witness values, and assignment order within a region are not
+  compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
-  each lookup table column used by a lookup but never assigned. An explicitly
-  loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
-  handle the new variant.
+  each lookup table column used by a lookup that is not assigned in every
+  usable row. An explicitly loaded all-zero table is valid. Exhaustive matches
+  on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` checks the advice cells that the input expressions of a
   lookup read where a region enables the lookup, as it does for a gate: the
   region must assign them. An unassigned input is reported as
@@ -35,6 +30,23 @@ and this project adheres to Rust's notion of
   reads of lookup inputs are also part of the requested region shapes that
   `VerifyFailure::RegionShapeMismatch` and `VerifyFailure::CellBeforeRegion`
   compare.
+- `VerifyFailure::RegionAbandoned`, which `MockProver::verify` reports for a
+  region whose closure returned an error that the circuit did not return from
+  its synthesis.
+- `MockProver::verify` reports inconsistent lookup table assignments, with
+  the table as a `dev::metadata::Table`:
+  - `VerifyFailure::TableCellAssignedMultipleTimes` for a table that assigns
+    one of its cells more than once.
+  - `VerifyFailure::TableColumnOffsetNotAssigned` for a table that assigns a
+    column at some offset, and not at every offset before it.
+  - `VerifyFailure::TableColumnLengthsDiffer` for a table whose columns have
+    different lengths.
+  - `VerifyFailure::TableColumnAssignedInMultipleTables` for a table column
+    that more than one table assigns.
+- `VerifyFailure::RegionOffsetOutOfRange`, which `MockProver::verify` reports
+  for a region that uses an offset of `2^31` or more, when the floor planner
+  places the region. `MockProver::run` returns the error of a floor planner
+  that does not.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 
@@ -61,14 +73,18 @@ and this project adheres to Rust's notion of
   `None`. The gadget-facing `Region` and `AssignedCell` APIs are unchanged, and
   copy constraints must still be applied separately.
 - `MockProver::verify` now reports `VerifyFailure::CellAssignedMultipleTimes`
-  once per advice or fixed cell written repeatedly within one region, including
-  lookup-table regions and writes of the same value. An explicit
+  once per advice or fixed cell written repeatedly by one owner, including
+  writes of the same value. The owner of a cell is a `dev::metadata::CellOwner`:
+  the region that writes it, lookup-table regions included, or `OutsideRegion`
+  for a fixed cell that a floor planner assigns outside any region (a constant
+  that it places, or the padding of a lookup table). An explicit
   `AssignedCell::copy_advice` onto its own cell within the owning region is
-  exempt only when the value is unchanged; the original write is retained.
+  exempt only when the value is unchanged.
   This is a development check only; proof generation and verification are
   unchanged.
   It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
-  regions write the same physical cell, even if their values agree.
+  regions write the same physical cell, or a region writes a fixed cell that
+  was also assigned outside any region, even if their values agree.
   Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
 - **Breaking change:** the rendering methods of
   `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
@@ -76,6 +92,8 @@ and this project adheres to Rust's notion of
   instead of `F: PrimeField`.
 
 ### Fixed
+- `MockProver::run` returns `Error::BoundsFailure` for a `k` above 30, whose
+  rows it cannot index.
 - `dev::circuit_fixture::CircuitFixtureRecorder` renders each field element as
   the decimal of its canonical value. It read the bytes of
   `PrimeField::to_repr` as little-endian, and so rendered every value of a

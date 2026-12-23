@@ -231,3 +231,75 @@ impl From<(usize, &str)> for Region {
         }
     }
 }
+
+/// Metadata about an assigned lookup table within a circuit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Table {
+    /// The index of the table. These indices are assigned in the order in which
+    /// `Layouter::assign_table` is called during `Circuit::synthesize`.
+    pub(super) index: usize,
+    /// The name of the table. This is specified by the table creator (such as a chip
+    /// implementation), and is not enforced to be unique.
+    pub(super) name: String,
+}
+
+impl fmt::Display for Table {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Table {} ('{}')", self.index, self.name)
+    }
+}
+
+impl From<(usize, String)> for Table {
+    fn from((index, name): (usize, String)) -> Self {
+        Table { index, name }
+    }
+}
+
+impl From<(usize, &str)> for Table {
+    fn from((index, name): (usize, &str)) -> Self {
+        Table {
+            index,
+            name: name.to_owned(),
+        }
+    }
+}
+
+/// Metadata about what assigned a cell within a circuit: a region, or an assignment
+/// made outside any region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CellOwner {
+    /// The region that assigned the cell.
+    Region(Region),
+    /// No region. A floor planner assigns fixed cells outside any region: the
+    /// constants that it places, and the padding of each lookup table.
+    OutsideRegion,
+}
+
+impl fmt::Display for CellOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CellOwner::Region(region) => region.fmt(f),
+            CellOwner::OutsideRegion => write!(f, "outside any region"),
+        }
+    }
+}
+
+impl From<Region> for CellOwner {
+    fn from(region: Region) -> Self {
+        CellOwner::Region(region)
+    }
+}
+
+/// The region with this index and name.
+impl From<(usize, String)> for CellOwner {
+    fn from(region: (usize, String)) -> Self {
+        CellOwner::Region(region.into())
+    }
+}
+
+/// The region with this index and name.
+impl From<(usize, &str)> for CellOwner {
+    fn from(region: (usize, &str)) -> Self {
+        CellOwner::Region(region.into())
+    }
+}

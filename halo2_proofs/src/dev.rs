@@ -1,7 +1,11 @@
 //! Tools for developing circuits.
 
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::iter;
 use std::ops::{Add, Mul, Neg, Range};
 
 use ff::Field;
@@ -12,7 +16,7 @@ use crate::{
     circuit,
     plonk::{
         permutation, Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Error, Expression,
-        Fixed, FloorPlanner, Instance, Selector,
+        Fixed, FloorPlanner, Instance, Selector, TableColumn,
     },
 };
 
@@ -21,7 +25,7 @@ mod util;
 
 mod failure;
 use crate::circuit::footprint::{
-    self, Constraint, RegionAdviceReads, RegionFootprint, RegionPlacement,
+    self, Constraint, RegionAdviceReads, RegionFootprint, RegionPlacement, TableFootprint,
 };
 pub use failure::{FailureLocation, VerifyFailure};
 
@@ -369,9 +373,15 @@ pub struct MockProver<F: Field> {
     k: u32,
     n: u32,
     cs: ConstraintSystem<F>,
+    /// The index and name of each region that uses an offset that no row can have,
+    /// and the offset.
+    unusable_offsets: BTreeSet<(usize, String, usize)>,
 
-    /// Region requests before placement, without and with witnesses respectively.
+    /// Region requests before placement: those of `without_witnesses()` when no
+    /// value is computed, and those of the circuit with its values, respectively.
     requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
+    /// The lookup tables that the same two syntheses assign, respectively.
+    requested_tables: (Vec<TableFootprint>, Vec<TableFootprint>),
     /// Attributable advice reads from the witnessed logical regions.
     advice_reads: Vec<RegionAdviceReads>,
     /// The regions in the circuit.
@@ -379,9 +389,14 @@ pub struct MockProver<F: Field> {
     /// The current region being assigned to. Will be `None` after the circuit has been
     /// synthesized.
     current_region: Option<Region>,
+    /// The indices in `regions` of the regions that were entered and never exited.
+    abandoned_regions: Vec<usize>,
 
     // The fixed cells in the circuit, arranged as [column][row].
     fixed: Vec<Vec<CellValue<F>>>,
+    /// One entry per fixed assignment made with no region open, as a floor planner
+    /// assigns the constants that it places and the padding of each lookup table.
+    fixed_outside_regions: Vec<(Column<Any>, usize)>,
     // The advice cells in the circuit, arranged as [column][row].
     advice: Vec<Vec<CellValue<F>>>,
     // The instance cells in the circuit, arranged as [column][row].
@@ -410,13 +425,26 @@ impl<F: Field> InstanceValue<F> {
     }
 }
 
+impl<F: Field> MockProver<F> {
+    /// Closes a region that was entered and never exited. A floor planner leaves a
+    /// region open when its closure returns an error, and the region stays open if
+    /// the circuit then carries on synthesizing instead of returning that error.
+    fn abandon_open_region(&mut self) {
+        if let Some(mut region) = self.current_region.take() {
+            region.cells.sort_unstable();
+            self.abandoned_regions.push(self.regions.len());
+            self.regions.push(region);
+        }
+    }
+}
+
 impl<F: VartimeField> Assignment<F> for MockProver<F> {
     fn enter_region<NR, N>(&mut self, name: N)
     where
         NR: Into<String>,
         N: FnOnce() -> NR,
     {
-        assert!(self.current_region.is_none());
+        self.abandon_open_region();
         self.current_region = Some(Region {
             name: name().into(),
             columns: HashSet::default(),
@@ -538,9 +566,12 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        if let Some(region) = self.current_region.as_mut() {
-            region.update_extent(column.into(), row);
-            region.cells.push((column.into(), row));
+        match self.current_region.as_mut() {
+            Some(region) => {
+                region.update_extent(column.into(), row);
+                region.cells.push((column.into(), row));
+            }
+            None => self.fixed_outside_regions.push((column.into(), row)),
         }
 
         *self
@@ -598,18 +629,40 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
     }
 }
 
+/// Returns the number of rows of a circuit of size `2^k`.
+///
+/// `MockProver` numbers its rows within an `i32`, as a `Rotation` does, and returns
+/// [`Error::BoundsFailure`] for a circuit with more rows.
+fn row_count(k: u32) -> Result<usize, Error> {
+    1usize
+        .checked_shl(k)
+        .filter(|&n| i32::try_from(n).is_ok())
+        .ok_or(Error::BoundsFailure)
+}
+
 impl<F: VartimeField + Ord> MockProver<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit, collecting data
     /// about the constraints and their assignments. Two additional syntheses record
     /// the region-relative assignments and selector enables requested directly by
     /// the circuit and by `without_witnesses()`, independently of floor planning.
+    /// The synthesis of `without_witnesses()` computes no value: the closure of an
+    /// assignment is not run, and the value of an instance cell is unknown, as when
+    /// a floor planner measures the regions before it places them. The synthesis of
+    /// the circuit computes every value.
     /// Differences are reported by [`Self::verify`], not as synthesis errors.
+    ///
+    /// An error is returned only when the arguments cannot be used, or the circuit
+    /// cannot be synthesized: when `Circuit::synthesize` or the floor planner returns
+    /// one. A defect of a circuit that synthesizes is collected, and reported by
+    /// [`Self::verify`].
+    ///
+    /// Returns [`Error::BoundsFailure`] if `MockProver` cannot index `2^k` rows.
     pub fn run<ConcreteCircuit: Circuit<F>>(
         k: u32,
         circuit: &ConcreteCircuit,
         instance: Vec<Vec<F>>,
     ) -> Result<Self, Error> {
-        let n = 1 << k;
+        let n = row_count(k)?;
 
         let mut cs = ConstraintSystem::default();
         let config = ConcreteCircuit::configure(&mut cs);
@@ -666,24 +719,32 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .map(|v| circuit::Value::known(v.value()))
                 .ok_or(Error::BoundsFailure)
         };
+        // The first synthesis computes no value, and the second computes them all.
+        // The regions of a circuit may not depend on which values are computed: key
+        // generation computes no advice or instance value, proving computes no fixed
+        // value, and a floor planner may measure a region computing none.
         let requested_regions = (
-            footprint::collect_requests(
+            footprint::collect_requests_without_values(
                 &circuit.without_witnesses(),
                 config.clone(),
-                instance_value,
+                |column, row| instance_value(column, row).map(|_| ()),
             )?,
             footprint::collect_requests(circuit, config.clone(), instance_value)?,
         );
 
         let mut prover = MockProver {
             requested_regions: (vec![], vec![]),
+            requested_tables: (vec![], vec![]),
             advice_reads: vec![],
             k,
             n: n as u32,
             cs,
+            unusable_offsets: BTreeSet::new(),
             regions: vec![],
             current_region: None,
+            abandoned_regions: vec![],
             fixed,
+            fixed_outside_regions: vec![],
             advice,
             instance,
             selectors,
@@ -692,6 +753,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
         };
 
         ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
+        prover.abandon_open_region();
 
         // Fixed values are only final after placement, including table padding and
         // constants assigned outside regions. Preserve the raw selectors until both
@@ -742,12 +804,21 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .and_then(|values| values.get(row))
                 .and_then(fixed_value)
         };
+        prover.requested_tables = (
+            requested_regions.0.tables().to_vec(),
+            requested_regions.1.tables().to_vec(),
+        );
+        prover.unusable_offsets = [&requested_regions.0, &requested_regions.1]
+            .into_iter()
+            .flat_map(|requests| requests.unusable_offsets())
+            .map(|(index, name, offset)| (index, name.to_owned(), offset))
+            .collect();
         let (without, _) = requested_regions
             .0
-            .finish(&prover.cs, &placements, fixed_at)?;
+            .finish(&prover.cs, &placements, fixed_at);
         let (with, advice_reads) = requested_regions
             .1
-            .finish(&prover.cs, &placements, fixed_at)?;
+            .finish(&prover.cs, &placements, fixed_at);
         prover.requested_regions = (without, with);
         prover.advice_reads = advice_reads;
 
@@ -772,7 +843,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
     /// is primarily intended for writing negative tests to check that specific invalid circuit
     /// constructions fail with expected errors.
     pub fn verify(&self) -> Result<(), Vec<VerifyFailure>> {
-        let n = self.n as i32;
+        let n = self.n;
 
         let mut errors = Vec::new();
         let (without, with) = &self.requested_regions;
@@ -833,23 +904,43 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 });
             }
         }
+        errors.extend(self.unusable_offsets.iter().map(|(index, name, offset)| {
+            VerifyFailure::RegionOffsetOutOfRange {
+                region: (*index, name.clone()).into(),
+                offset: *offset,
+            }
+        }));
         {
+            // The cells assigned outside any region have one owner, as the cells of a
+            // region do. It comes before the regions, whenever its cells were assigned.
+            let mut outside = self.fixed_outside_regions.clone();
+            outside.sort_unstable();
+            let region = |index: usize| (index, self.regions[index].name.clone());
+            let cell_owner = |index: Option<usize>| match index {
+                Some(index) => metadata::CellOwner::Region(region(index).into()),
+                None => metadata::CellOwner::OutsideRegion,
+            };
             let mut owners = HashMap::new();
-            for (index, region) in self.regions.iter().enumerate() {
-                for writes in region.cells.chunk_by(|a, b| a == b) {
+            for (index, cells) in iter::once((None, &outside)).chain(
+                self.regions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, region)| (Some(index), &region.cells)),
+            ) {
+                for writes in cells.chunk_by(|a, b| a == b) {
                     let (column, row) = writes[0];
                     let owner = *owners.entry((column, row)).or_insert(index);
-                    if owner != index {
+                    if let (Some(other), true) = (index, owner != index) {
                         errors.push(VerifyFailure::CellAssignedInMultipleRegions {
-                            first_region: (owner, self.regions[owner].name.clone()).into(),
-                            other_region: (index, region.name.clone()).into(),
+                            first_region: cell_owner(owner),
+                            other_region: region(other).into(),
                             column,
                             row,
                         });
                     }
                     if writes.len() > 1 {
                         errors.push(VerifyFailure::CellAssignedMultipleTimes {
-                            region: (index, region.name.clone()).into(),
+                            region: cell_owner(index),
                             column,
                             row,
                         });
@@ -857,6 +948,14 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 }
             }
         }
+
+        errors.extend(
+            self.abandoned_regions
+                .iter()
+                .map(|&index| VerifyFailure::RegionAbandoned {
+                    region: (index, self.regions[index].name.clone()).into(),
+                }),
+        );
 
         // Advice ownership follows surviving terms, not every query in a gate or a
         // lookup input that happens to mention an enabled selector. Check the witnessed logical region's
@@ -908,12 +1007,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
                     .filter(move |(_, g)| g.queried_selectors().contains(selector))
                     .flat_map(move |(gate_index, gate)| {
                         at.iter().flat_map(move |selector_row| {
-                            // Selectors are queried with no rotation.
-                            let gate_row = *selector_row as i32;
-
                             gate.queried_cells().iter().filter_map(move |cell| {
                                 // Determine where this cell should have been assigned.
-                                let cell_row = ((gate_row + n + cell.rotation.0) % n) as usize;
+                                // Selectors are queried with no rotation.
+                                let cell_row = util::rotated_row(n, *selector_row, cell.rotation);
 
                                 match cell.column.column_type() {
                                     Any::Advice => None,
@@ -963,8 +1060,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .iter()
                 .enumerate()
                 .flat_map(|(gate_index, gate)| {
-                    // We iterate from n..2n so we can just reduce to handle wrapping.
-                    (n..(2 * n)).flat_map(move |row| {
+                    (0..n as usize).flat_map(move |row| {
                         let load_fixed = util::load(n, row, &self.cs.fixed_queries, &self.fixed);
                         let load_advice = util::load(n, row, &self.cs.advice_queries, &self.advice);
                         let load_instance =
@@ -997,7 +1093,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                     location: FailureLocation::find_expressions(
                                         &self.cs,
                                         &self.regions,
-                                        (row - n) as usize,
+                                        row,
                                         Some(poly).into_iter(),
                                     ),
                                     cell_values: util::cell_values(
@@ -1026,8 +1122,20 @@ impl<F: VartimeField + Ord> MockProver<F> {
                     })
                 });
 
-        // A lookup into a table that was never loaded can succeed because unassigned
-        // fixed cells evaluate to zero. Check assignment before evaluating membership.
+        // The two syntheses assign the same tables unless the circuit depends on its
+        // values, so an inconsistency of both is reported once.
+        let (without, with) = &self.requested_tables;
+        let mut table_errors = table_inconsistencies(without);
+        for error in table_inconsistencies(with) {
+            if !table_errors.contains(&error) {
+                table_errors.push(error);
+            }
+        }
+        errors.extend(table_errors);
+
+        // A lookup into a table column with unassigned rows can succeed because
+        // unassigned fixed cells evaluate to zero. Check assignment before evaluating
+        // membership.
         let table_columns: std::collections::BTreeSet<_> = self
             .cs
             .lookups
@@ -1043,7 +1151,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
         for column in table_columns {
             if self.fixed[column.index()][self.usable_rows.clone()]
                 .iter()
-                .all(|cell| matches!(cell, CellValue::Unassigned))
+                .any(|cell| matches!(cell, CellValue::Unassigned))
             {
                 errors.push(VerifyFailure::TableColumnNotAssigned {
                     column: Column::<Any>::from(column).into(),
@@ -1065,26 +1173,18 @@ impl<F: VartimeField + Ord> MockProver<F> {
                             &|query| {
                                 let query = self.cs.fixed_queries[query.index];
                                 let column_index = query.0.index();
-                                let rotation = query.1 .0;
-                                self.fixed[column_index]
-                                    [(row as i32 + n + rotation) as usize % n as usize]
-                                    .into()
+                                self.fixed[column_index][util::rotated_row(n, row, query.1)].into()
                             },
                             &|query| {
                                 let query = self.cs.advice_queries[query.index];
                                 let column_index = query.0.index();
-                                let rotation = query.1 .0;
-                                self.advice[column_index]
-                                    [(row as i32 + n + rotation) as usize % n as usize]
-                                    .into()
+                                self.advice[column_index][util::rotated_row(n, row, query.1)].into()
                             },
                             &|query| {
                                 let query = self.cs.instance_queries[query.index];
                                 let column_index = query.0.index();
-                                let rotation = query.1 .0;
                                 Value::Real(
-                                    self.instance[column_index]
-                                        [(row as i32 + n + rotation) as usize % n as usize]
+                                    self.instance[column_index][util::rotated_row(n, row, query.1)]
                                         .value(),
                                 )
                             },
@@ -1268,17 +1368,112 @@ impl<F: VartimeField + Ord> MockProver<F> {
     }
 }
 
+/// The offsets at which a lookup table assigns one of its columns.
+struct TableColumnOffsets {
+    /// The first offset at which the table does not assign the column, if the table
+    /// assigns it at a later one.
+    skipped: Option<usize>,
+    /// The last offset at which the table assigns the column.
+    last: usize,
+}
+
+/// Returns the inconsistencies of the `assign_table` calls of one synthesis, table by
+/// table: the cells that a table assigns more than once, the offsets that it skips in
+/// a column, the different lengths of its columns, and the columns that an earlier
+/// table also assigns.
+fn table_inconsistencies(tables: &[TableFootprint]) -> Vec<VerifyFailure> {
+    let metadata_column =
+        |column: TableColumn| metadata::Column::from(Column::<Any>::from(column.inner()));
+    let metadata_table = |index: usize| metadata::Table::from((index, tables[index].name.as_str()));
+
+    let mut errors = vec![];
+    let mut first_tables = BTreeMap::new();
+    for (index, table) in tables.iter().enumerate() {
+        let mut columns = BTreeMap::<TableColumn, TableColumnOffsets>::new();
+        // The cells are in the order of their offsets within each column.
+        for (&(column, offset), &assignments) in &table.cells {
+            match columns.entry(column) {
+                Entry::Vacant(entry) => {
+                    entry.insert(TableColumnOffsets {
+                        skipped: (offset != 0).then_some(0),
+                        last: offset,
+                    });
+                }
+                Entry::Occupied(mut entry) => {
+                    let offsets = entry.get_mut();
+                    if offsets.skipped.is_none() && offset != offsets.last + 1 {
+                        offsets.skipped = Some(offsets.last + 1);
+                    }
+                    offsets.last = offset;
+                }
+            }
+            if assignments > 1 {
+                errors.push(VerifyFailure::TableCellAssignedMultipleTimes {
+                    table: metadata_table(index),
+                    column: metadata_column(column),
+                    offset,
+                });
+            }
+        }
+        errors.extend(columns.iter().filter_map(|(&column, offsets)| {
+            offsets
+                .skipped
+                .map(|offset| VerifyFailure::TableColumnOffsetNotAssigned {
+                    table: metadata_table(index),
+                    column: metadata_column(column),
+                    offset,
+                })
+        }));
+        let mut last_offsets = columns.values().map(|offsets| offsets.last);
+        if let Some(first) = last_offsets.next() {
+            if last_offsets.any(|last| last != first) {
+                errors.push(VerifyFailure::TableColumnLengthsDiffer {
+                    table: metadata_table(index),
+                    last_offsets: columns
+                        .iter()
+                        .map(|(&column, offsets)| (metadata_column(column), offsets.last))
+                        .collect(),
+                });
+            }
+        }
+        for &column in columns.keys() {
+            match first_tables.entry(column) {
+                Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                Entry::Occupied(entry) => {
+                    errors.push(VerifyFailure::TableColumnAssignedInMultipleTables {
+                        first_table: metadata_table(*entry.get()),
+                        other_table: metadata_table(index),
+                        column: metadata_column(column),
+                    });
+                }
+            }
+        }
+    }
+    errors
+}
+
 #[cfg(test)]
 mod tests {
+    mod abandoned_region;
     mod advice_ownership;
     mod duplicate_assignments;
+    mod outside_regions;
     mod poison;
+    // The floor planners add an offset to the start of a region without a check, and
+    // panic in a build with overflow checks. Debug assertions are taken to say whether
+    // the build has them, as they do in the default profiles.
+    #[cfg(not(debug_assertions))]
+    mod region_offsets;
     mod region_shape;
+    mod tables;
+    mod value_dependent_shape;
 
     use group::ff::Field;
     use pasta_curves::Fp;
 
-    use super::{FailureLocation, MockProver, VerifyFailure};
+    use super::{row_count, FailureLocation, MockProver, VerifyFailure};
     use crate::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         plonk::{
@@ -1500,6 +1695,42 @@ mod tests {
                 assert_eq!(prover.verify(), Ok(()));
             }
         }
+    }
+
+    #[test]
+    fn run_rejects_a_domain_that_it_cannot_index() {
+        struct Empty;
+
+        impl Circuit<Fp> for Empty {
+            type Config = ();
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self
+            }
+
+            fn configure(_meta: &mut ConstraintSystem<Fp>) -> Self::Config {}
+
+            fn synthesize(
+                &self,
+                _config: Self::Config,
+                _layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        // `2^31` rows fit neither an `i32` nor, from `2^usize::BITS`, a `usize`.
+        for k in [31, 32, usize::BITS - 1, usize::BITS, u32::MAX] {
+            assert!(matches!(row_count(k), Err(Error::BoundsFailure)));
+            assert!(matches!(
+                MockProver::run(k, &Empty, vec![]),
+                Err(Error::BoundsFailure)
+            ));
+        }
+        // The largest circuit that `run` accepts is too large to allocate in a test.
+        assert!(matches!(row_count(30), Ok(n) if n == 1 << 30));
+        assert_eq!(MockProver::run(4, &Empty, vec![]).unwrap().verify(), Ok(()));
     }
 
     #[test]

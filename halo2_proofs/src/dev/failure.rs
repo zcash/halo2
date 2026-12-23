@@ -118,8 +118,21 @@ pub enum VerifyFailure {
         /// The negative offset relative to the region origin, before floor planning.
         offset: i64,
     },
-    /// `Circuit::without_witnesses()` changed which region-relative cells were
-    /// assigned, which selectors were enabled, or whether a region was requested.
+    /// `Circuit::without_witnesses()` synthesized with no value computed, and the
+    /// circuit synthesized with its values, differ in which region-relative cells
+    /// were assigned, which selectors were enabled, or whether a region was
+    /// requested.
+    ///
+    /// Either `Circuit::without_witnesses()` changed what the circuit requests, or
+    /// a region requests cells or selectors depending on whether a value has been
+    /// computed. In the synthesis without witnesses the closure of an assignment is
+    /// not run, and the value of every cell is unknown, including fixed and
+    /// instance cells. A floor planner may measure the regions that way, and then
+    /// synthesize the circuit again, with values, to assign each region in the
+    /// columns and rows that it measured. An assignment or selector that only the
+    /// second synthesis makes lies outside what the planner reserved for the
+    /// region, where it can overwrite another region, a constant, or the padding of
+    /// a lookup table.
     RegionShapeMismatch {
         /// Position among `assign_region` calls (tables are not counted).
         region_index: usize,
@@ -140,10 +153,33 @@ pub enum VerifyFailure {
         /// (Selector index, offset) enables made only with witnesses.
         only_with_selectors: Vec<(usize, usize)>,
     },
-    /// Two different regions wrote to the same physical advice or fixed cell.
+    /// A region assigns a cell, enables a selector, or constrains one of its cells
+    /// at an offset of `2^31` or more, which no row of a circuit can have.
+    ///
+    /// A floor planner can add such an offset to the start of the region without
+    /// noticing that the sum overflows, and so place the cell in a row before the
+    /// region. The offset is left out of the requested shape of the region. A floor
+    /// planner that finds the sum to lie beyond the circuit fails synthesis instead,
+    /// and `MockProver::run` returns its error.
+    RegionOffsetOutOfRange {
+        /// The region that uses the offset.
+        region: metadata::Region,
+        /// The offset (relative to the start of the region).
+        offset: usize,
+    },
+    /// Two different regions wrote to the same physical advice or fixed cell, or a
+    /// region wrote to a fixed cell that was also assigned outside any region.
+    ///
+    /// A floor planner assigns fixed cells outside regions: the constants that it
+    /// places, and the padding of each lookup table from its last row through the
+    /// last usable row. Such a cell belongs to no region, so a region that assigns
+    /// it overwrites the constant or the padding, or is overwritten by it, even if
+    /// the values agree.
     CellAssignedInMultipleRegions {
-        /// The first region to assign this cell.
-        first_region: metadata::Region,
+        /// The first region to assign this cell, or
+        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for a
+        /// cell that was assigned outside any region, whenever that was.
+        first_region: metadata::CellOwner,
         /// A subsequent region to assign this cell.
         other_region: metadata::Region,
         /// The column containing the cell.
@@ -151,18 +187,30 @@ pub enum VerifyFailure {
         /// The absolute row of the cell.
         row: usize,
     },
-    /// An advice or fixed cell was assigned more than once within one region.
+    /// An advice or fixed cell was assigned more than once within one region, or a
+    /// fixed cell was assigned more than once outside any region, where a floor
+    /// planner places constants and pads lookup tables.
     ///
     /// An explicit [`AssignedCell::copy_advice`](crate::circuit::AssignedCell::copy_advice)
     /// onto its own cell is exempt only if the value is unchanged and the original
     /// assignment belongs to this region.
     CellAssignedMultipleTimes {
-        /// The region in which the assignments occurred.
-        region: metadata::Region,
+        /// The region in which the assignments occurred, or
+        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for
+        /// assignments made outside any region.
+        region: metadata::CellOwner,
         /// The column containing the cell.
         column: Column<Any>,
         /// The absolute row of the cell.
         row: usize,
+    },
+    /// The closure of a region returned an error after the region was entered, and
+    /// the circuit carried on synthesizing instead of returning that error.
+    ///
+    /// The cells that the region assigned before the error stay in the circuit.
+    RegionAbandoned {
+        /// The region whose closure returned an error.
+        region: metadata::Region,
     },
     /// A cell used in an active gate, or in the input expressions of an enabled
     /// lookup, was not assigned to.
@@ -212,9 +260,68 @@ pub enum VerifyFailure {
         /// The polynomial constraint that is not satisfied.
         constraint: metadata::Constraint,
     },
-    /// A column referenced by a lookup table was never assigned a value.
+    /// A lookup table assigned one of its cells more than once.
+    ///
+    /// This is reported even if the assigned values agree.
+    TableCellAssignedMultipleTimes {
+        /// The table in which the assignments occurred.
+        table: metadata::Table,
+        /// The fixed column backing the table column that contains the cell.
+        column: metadata::Column,
+        /// The offset of the cell (relative to the start of the table).
+        offset: usize,
+    },
+    /// A lookup table assigned a column at some offset, and did not assign it at
+    /// every offset before that one.
+    ///
+    /// The rows of a table are the offsets from zero through the last that it
+    /// assigns, and each of its columns needs a value in every one of them. An
+    /// unassigned fixed cell is zero, whatever the table was meant to hold there.
+    TableColumnOffsetNotAssigned {
+        /// The table that assigned the column.
+        table: metadata::Table,
+        /// The fixed column backing the table column.
+        column: metadata::Column,
+        /// The first offset (relative to the start of the table) at which the table
+        /// did not assign the column.
+        offset: usize,
+    },
+    /// A lookup table assigned its columns through different last offsets.
+    ///
+    /// A row of a table is one tuple of values, with one value from each column of
+    /// the table, so every column must have the same number of rows.
+    TableColumnLengthsDiffer {
+        /// The table that assigned the columns.
+        table: metadata::Table,
+        /// The fixed column backing each table column that the table assigned, with
+        /// the last offset (relative to the start of the table) at which the table
+        /// assigned it.
+        last_offsets: Vec<(metadata::Column, usize)>,
+    },
+    /// A table column was assigned by more than one lookup table.
+    ///
+    /// A [`TableColumn`](crate::plonk::TableColumn) can only contain a single table.
+    /// The table side of a lookup argument reads every row of the column, so a table
+    /// has a value in every usable row of each of its columns, unlike a region,
+    /// which other regions can sit around in the same columns. Each table that a
+    /// circuit assigns must therefore have columns of its own, at whatever offsets
+    /// the tables assign them. Any number of lookups may use one table, or some of
+    /// its columns.
+    TableColumnAssignedInMultipleTables {
+        /// The first table to assign this column.
+        first_table: metadata::Table,
+        /// A subsequent table to assign this column.
+        other_table: metadata::Table,
+        /// The fixed column backing the table column.
+        column: metadata::Column,
+    },
+    /// A column that a lookup uses as a table column has usable rows that were never
+    /// assigned.
+    ///
+    /// An unassigned fixed cell is zero, so a lookup of zeros into such a column
+    /// succeeds whatever values the table was given.
     TableColumnNotAssigned {
-        /// The fixed column backing the missing table column.
+        /// The fixed column backing the table column.
         column: metadata::Column,
     },
     /// A lookup input did not exist in its corresponding table.
@@ -251,7 +358,7 @@ impl fmt::Display for VerifyFailure {
         match self {
             Self::CellBeforeRegion { region, column, offset } => write!(f, "{region} requires {column} at offset {offset}, before the start of the region."),
             Self::RegionShapeMismatch { region_index, without_witnesses, with_witnesses, only_without_cells, only_with_cells, only_without_selectors, only_with_selectors, only_with_reads, only_without_reads } => {
-                write!(f, "Region {region_index} differs between without_witnesses() ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
+                write!(f, "Region {region_index} differs between without_witnesses() with no values computed ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
                 for (label, cells, selectors, reads) in [("without witnesses only", only_without_cells, only_without_selectors, only_without_reads), ("with witnesses only", only_with_cells, only_with_selectors, only_with_reads)] {
                     for (column, offset) in reads { write!(f, "\n  {label}: requires {column} at offset {offset}")?; }
                     for (column, offset) in cells { write!(f, "\n  {label}: {column} at offset {offset}")?; }
@@ -259,17 +366,37 @@ impl fmt::Display for VerifyFailure {
                 }
                 Ok(())
             }
-            Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => write!(
+            Self::RegionOffsetOutOfRange { region, offset } => write!(
                 f,
-                "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
+                "{region} uses offset {offset}, which no row can have."
             ),
+            Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => match first_region {
+                metadata::CellOwner::Region(first_region) => write!(
+                    f,
+                    "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
+                ),
+                metadata::CellOwner::OutsideRegion => write!(
+                    f,
+                    "{other_region} assigned column {column:?} at absolute row {row}, which was also assigned outside any region."
+                ),
+            },
             Self::CellAssignedMultipleTimes {
                 region,
                 column,
                 row,
-            } => write!(
+            } => match region {
+                metadata::CellOwner::Region(region) => write!(
+                    f,
+                    "{region} assigned column {column:?} at absolute row {row} more than once."
+                ),
+                metadata::CellOwner::OutsideRegion => write!(
+                    f,
+                    "Column {column:?} at absolute row {row} was assigned more than once outside any region."
+                ),
+            },
+            Self::RegionAbandoned { region } => write!(
                 f,
-                "{region} assigned column {column:?} at absolute row {row} more than once."
+                "{region} was abandoned: its closure returned an error, and synthesis continued."
             ),
             Self::CellNotAssigned {
                 user,
@@ -312,7 +439,38 @@ impl fmt::Display for VerifyFailure {
                     "{constraint} is active on an unusable row - missing selector?"
                 )
             }
-            Self::TableColumnNotAssigned { column } => write!(f, "Lookup table column {column} was never assigned; did you forget to load the table?"),
+            Self::TableCellAssignedMultipleTimes {
+                table,
+                column,
+                offset,
+            } => write!(
+                f,
+                "{table} assigned {column} at offset {offset} more than once."
+            ),
+            Self::TableColumnOffsetNotAssigned {
+                table,
+                column,
+                offset,
+            } => write!(
+                f,
+                "{table} did not assign {column} at offset {offset}, and assigned it at a later offset."
+            ),
+            Self::TableColumnLengthsDiffer {
+                table,
+                last_offsets,
+            } => {
+                write!(f, "{table} assigned columns of different lengths.")?;
+                for (column, offset) in last_offsets {
+                    write!(f, "\n  {column} through offset {offset}")?;
+                }
+                Ok(())
+            }
+            Self::TableColumnAssignedInMultipleTables {
+                first_table,
+                other_table,
+                column,
+            } => write!(f, "{first_table} and {other_table} both assigned {column}."),
+            Self::TableColumnNotAssigned { column } => write!(f, "Lookup table column {column} is not assigned in every usable row; did you forget to load the table?"),
             Self::Lookup {
                 lookup_index,
                 location,
@@ -525,7 +683,7 @@ fn render_lookup<F: Field>(
     lookup_index: usize,
     location: &FailureLocation,
 ) {
-    let n = prover.n as i32;
+    let n = prover.n;
     let cs = &prover.cs;
     let lookup = &cs.lookups[lookup_index];
 
@@ -536,7 +694,7 @@ fn render_lookup<F: Field>(
             prover.regions[region.index].rows.unwrap().0 + offset
         }
         FailureLocation::OutsideRegion { row } => *row,
-    } as i32;
+    };
 
     // Recover the fixed columns from the table expressions. We don't allow composite
     // expressions for the table side of lookups.
