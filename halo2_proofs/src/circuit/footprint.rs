@@ -58,6 +58,12 @@
 //! The verifier uses the reads of the constraints that a region anchors to check
 //! that the region assigns the advice cells among them, and that nothing else
 //! assigns the fixed cells or enables the selectors among them.
+//!
+//! A pass as key generation can also keep what a description of the circuit needs
+//! and a footprint discards: the [`record`] of the annotations, the order of the
+//! assignments, the values of the tables, and the relations that the circuit
+//! declares between cells. The annotations of cells and of tables are only
+//! evaluated for a caller that asks for the record.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -76,8 +82,14 @@ use crate::plonk::{
 };
 
 mod gates;
+pub(crate) mod record;
 
-pub(crate) use gates::{selector_of, Constraint, RegionReads};
+pub(crate) use gates::{selector_of, unguarded, Constraint, RegionReads, Unguarded};
+use record::{
+    annotation_name, AssignmentKind, LayoutRecord, RecordedAssignment, RecordedConstraint,
+    RecordedInstanceConstraint, RecordedNamespace, RecordedRegion, RecordedTable,
+    RecordedTableCell,
+};
 
 /// The values that a synthesis computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +143,7 @@ pub(crate) struct TableFootprint {
 }
 
 /// Logical requests, before gate reads have been evaluated.
+#[derive(Debug)]
 pub(crate) struct RegionRequests<F> {
     regions: Vec<RegionFootprint<F>>,
     /// One footprint for each `assign_table` call, in synthesis order.
@@ -236,6 +249,35 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
     circuit: &C,
     config: C::Config,
     pass: Pass,
+    instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
+) -> Result<RegionRequests<F>, Error> {
+    collect(circuit, config, pass, None, instance_value)
+}
+
+/// Synthesizes as [`collect_requests`] does in a pass as key generation, and also
+/// keeps the annotated record of the layout. The annotations are only evaluated
+/// here. The bounds of an instance query are not validated: the circuit is
+/// synthesized without its instance columns.
+pub(crate) fn collect_annotated<F: Field, C: Circuit<F>>(
+    circuit: &C,
+    config: C::Config,
+) -> Result<(RegionRequests<F>, LayoutRecord<F>), Error> {
+    let mut record = LayoutRecord::default();
+    let requests = collect(
+        circuit,
+        config,
+        Pass::KeyGeneration,
+        Some(&mut record),
+        |_, _| Ok(Value::unknown()),
+    )?;
+    Ok((requests, record))
+}
+
+fn collect<F: Field, C: Circuit<F>>(
+    circuit: &C,
+    config: C::Config,
+    pass: Pass,
+    record: Option<&mut LayoutRecord<F>>,
     mut instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<RegionRequests<F>, Error> {
     let mut requests = RegionRequests {
@@ -257,7 +299,9 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
             })
         },
         pass,
+        record,
         namespaces: vec![],
+        namespaces_entered: 0,
     };
     circuit.synthesize(config, layouter)?;
     Ok(requests)
@@ -270,8 +314,12 @@ struct FootprintLayouter<'a, F: Field> {
     unusable_offsets: &'a mut BTreeSet<(usize, usize)>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     pass: Pass,
-    /// The names of the namespaces that are open, outermost first.
-    namespaces: Vec<String>,
+    /// The annotated record of the layout, when the caller asked for it.
+    record: Option<&'a mut LayoutRecord<F>>,
+    /// The namespaces that are open, outermost first.
+    namespaces: Vec<RecordedNamespace>,
+    /// The number of namespaces entered so far.
+    namespaces_entered: usize,
 }
 
 impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
@@ -283,16 +331,31 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
-        let mut footprint =
-            RegionFootprint::new(name().as_str().to_string(), self.namespaces.clone());
+        let mut footprint = RegionFootprint::new(
+            name().as_str().to_string(),
+            self.namespaces
+                .iter()
+                .map(|namespace| namespace.name.clone())
+                .collect(),
+        );
         self.assignments
             .push((footprint.name.clone(), Some(self.regions.len())));
+        let index: RegionIndex = self.regions.len().into();
+        let mut recorded = self.record.is_some().then(|| RecordedRegion {
+            index,
+            name: footprint.name.clone(),
+            namespaces: self.namespaces.clone(),
+            assignments: vec![],
+            conflicting_fixed: BTreeSet::new(),
+            constraints: vec![],
+        });
         let mut region = FootprintRegion {
-            index: self.regions.len().into(),
+            index,
             footprint: &mut footprint,
             instance_value: &mut *self.instance_value,
             pass: self.pass,
             unusable_offsets: BTreeSet::new(),
+            record: recorded.as_mut(),
         };
         let result = assignment((&mut region as &mut dyn RegionLayouter<F>).into())?;
         let index = self.regions.len();
@@ -303,6 +366,9 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
                 .map(|&offset| (index, offset)),
         );
         self.regions.push(footprint);
+        if let (Some(record), Some(recorded)) = (self.record.as_deref_mut(), recorded) {
+            record.regions.push(recorded);
+        }
         Ok(result)
     }
 
@@ -321,24 +387,43 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         // Tables are external to region footprints, but a pass as key generation
         // still runs their closures once so that synthesis observes their effects
         // and errors.
+        let mut recorded = self.record.is_some().then(|| RecordedTable {
+            name: footprint.name.clone(),
+            namespaces: self.namespaces.clone(),
+            cells: vec![],
+        });
         let mut table = FootprintTable {
             footprint: &mut footprint,
             pass: self.pass,
+            record: recorded.as_mut(),
         };
         let result = assignment((&mut table as &mut dyn TableLayouter<F>).into());
         // The cells that a table assigned before its closure returned an error are
         // recorded, for a circuit that carries on synthesizing.
         self.tables.push(footprint);
-        result
+        result?;
+        if let (Some(record), Some(recorded)) = (self.record.as_deref_mut(), recorded) {
+            record.tables.push(recorded);
+        }
+        Ok(())
     }
 
     fn constrain_instance(
         &mut self,
-        _cell: Cell,
-        _column: Column<Instance>,
-        _row: usize,
+        cell: Cell,
+        column: Column<Instance>,
+        row: usize,
     ) -> Result<(), Error> {
         // This global constraint does not assign or read within a current region.
+        if let Some(record) = self.record.as_deref_mut() {
+            record
+                .instance_constraints
+                .push(RecordedInstanceConstraint {
+                    cell,
+                    instance_column: column.index(),
+                    row,
+                });
+        }
         Ok(())
     }
 
@@ -351,7 +436,13 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
-        self.namespaces.push(name_fn().as_str().to_string());
+        let annotation = name_fn();
+        self.namespaces.push(RecordedNamespace {
+            entry: self.namespaces_entered,
+            name: annotation.as_str().to_owned(),
+            component: annotation.component().cloned(),
+        });
+        self.namespaces_entered += 1;
     }
 
     fn pop_namespace(&mut self, _gadget_name: Option<String>) {
@@ -366,6 +457,8 @@ struct FootprintRegion<'a, F: Field> {
     pass: Pass,
     /// The offsets used that no row can have.
     unusable_offsets: BTreeSet<usize>,
+    /// The region's annotated record, when the caller asked for it.
+    record: Option<&'a mut RecordedRegion<F>>,
 }
 
 impl<F: Field> fmt::Debug for FootprintRegion<'_, F> {
@@ -387,15 +480,31 @@ impl<F: Field> FootprintRegion<'_, F> {
         usable
     }
 
-    fn record_assignment(&mut self, column: Column<Any>, offset: usize) -> Cell {
+    fn record_assignment<'ann>(
+        &mut self,
+        kind: impl FnOnce() -> AssignmentKind<F>,
+        column: Column<Any>,
+        offset: usize,
+        annotation: &dyn Fn() -> Box<dyn CellAnnotation + 'ann>,
+    ) -> Cell {
         if self.usable(offset) {
             self.footprint.cells.insert((column, offset));
         }
-        Cell {
+        let cell = Cell {
             region_index: self.index,
             row_offset: offset,
             column,
+        };
+        if let Some(record) = self.record.as_deref_mut() {
+            let annotation = annotation();
+            record.assignments.push(RecordedAssignment {
+                kind: kind(),
+                cell,
+                name: annotation_name(annotation.as_str()),
+                cell_type: annotation.cell_type().map(str::to_owned),
+            });
         }
+        cell
     }
 
     fn require_local(&mut self, cell: Cell) {
@@ -422,7 +531,7 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
 
     fn assign_advice<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -436,30 +545,44 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         if let Some(source) = copied_from {
             self.require_local(source);
         }
-        Ok(self.record_assignment(column.into(), offset))
+        Ok(self.record_assignment(|| AssignmentKind::Advice, column.into(), offset, annotation))
     }
 
     fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
-        _constant: Assigned<F>,
+        constant: Assigned<F>,
     ) -> Result<Cell, Error> {
         // Constant placement is a floor-planner detail, not a local assignment.
-        Ok(self.record_assignment(column.into(), offset))
+        Ok(self.record_assignment(
+            || AssignmentKind::AdviceFromConstant(constant.evaluate()),
+            column.into(),
+            offset,
+            annotation,
+        ))
     }
 
     fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         instance: Column<Instance>,
         row: usize,
         advice: Column<Advice>,
         offset: usize,
     ) -> Result<(Cell, Value<F>), Error> {
         let value = self.instance_value(instance, row)?;
-        Ok((self.record_assignment(advice.into(), offset), value))
+        let cell = self.record_assignment(
+            || AssignmentKind::AdviceFromInstance {
+                column: instance.index(),
+                row,
+            },
+            advice.into(),
+            offset,
+            annotation,
+        );
+        Ok((cell, value))
     }
 
     fn instance_value(
@@ -472,7 +595,7 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
 
     fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Fixed>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -482,42 +605,78 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
             Pass::Proving => None,
         };
         if self.usable(offset) {
-            self.footprint.fixed.insert((column, offset), value);
+            let earlier = self.footprint.fixed.insert((column, offset), value);
+            // Only the last value assigned to a fixed cell is fixed.
+            let conflicts = earlier.is_some_and(|earlier| earlier != value);
+            if let (Some(record), true) = (self.record.as_deref_mut(), conflicts) {
+                record.conflicting_fixed.insert((column.index(), offset));
+            }
         }
-        Ok(self.record_assignment(column.into(), offset))
+        Ok(self.record_assignment(
+            || AssignmentKind::Fixed(value),
+            column.into(),
+            offset,
+            annotation,
+        ))
     }
 
-    fn constrain_constant(&mut self, cell: Cell, _constant: Assigned<F>) -> Result<(), Error> {
+    fn constrain_constant(&mut self, cell: Cell, constant: Assigned<F>) -> Result<(), Error> {
         self.require_local(cell);
+        if let Some(record) = self.record.as_deref_mut() {
+            record
+                .constraints
+                .push(RecordedConstraint::Constant(cell, constant.evaluate()));
+        }
         Ok(())
     }
 
     fn constrain_equal(&mut self, left: Cell, right: Cell) -> Result<(), Error> {
         self.require_local(left);
         self.require_local(right);
+        if let Some(record) = self.record.as_deref_mut() {
+            record
+                .constraints
+                .push(RecordedConstraint::Equal(left, right));
+        }
         Ok(())
     }
 }
 
 /// Records every assignment of a table, and refuses none.
-#[derive(Debug)]
-struct FootprintTable<'a> {
+struct FootprintTable<'a, F> {
     footprint: &'a mut TableFootprint,
     pass: Pass,
+    /// The table's annotated record, when the caller asked for it.
+    record: Option<&'a mut RecordedTable<F>>,
 }
 
-impl<F: Field> TableLayouter<F> for FootprintTable<'_> {
+impl<F> fmt::Debug for FootprintTable<'_, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FootprintTable").finish_non_exhaustive()
+    }
+}
+
+impl<F: Field> TableLayouter<F> for FootprintTable<'_, F> {
     fn assign_cell<'v, 'ann>(
         &'v mut self,
-        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: TableColumn,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<(), Error> {
-        if self.pass == Pass::KeyGeneration {
-            let _ = to();
-        }
+        let value = match self.pass {
+            Pass::KeyGeneration => to().into_option(),
+            Pass::Proving => None,
+        };
         *self.footprint.cells.entry((column, offset)).or_default() += 1;
+        if let Some(record) = self.record.as_deref_mut() {
+            record.cells.push(RecordedTableCell::new(
+                column,
+                offset,
+                annotation_name(annotation().as_str()),
+                value.map(Assigned::evaluate),
+            ));
+        }
         Ok(())
     }
 }
@@ -1026,6 +1185,7 @@ mod tests {
                 instance_value: &mut query,
                 pass: Pass::Proving,
                 unusable_offsets: BTreeSet::new(),
+                record: None,
             };
             if values.is_empty() {
                 assert!(matches!(
@@ -1070,6 +1230,7 @@ mod tests {
             instance_value: &mut query,
             pass: Pass::Proving,
             unusable_offsets: BTreeSet::new(),
+            record: None,
         };
         assert_value_eq(
             region.instance_value(instance, 0).unwrap(),
@@ -1111,8 +1272,12 @@ mod tests {
             instance_value: &mut |_, _| Err(Error::BoundsFailure),
             pass: Pass::Proving,
             unusable_offsets: BTreeSet::new(),
+            record: None,
         };
-        let assigned = region.record_assignment(advice.into(), 0);
+        let assigned =
+            region.record_assignment(|| AssignmentKind::Advice, advice.into(), 0, &|| {
+                Box::new("") as Box<dyn CellAnnotation>
+            });
         // A cell handle can refer to a local endpoint without assigning it here.
         // Change copies of an existing handle, keeping construction in the recorder.
         let mut local = assigned;

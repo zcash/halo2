@@ -75,6 +75,11 @@ and this project adheres to Rust's notion of
   intermediate value: one a circuit computes from its witnesses and public
   inputs, such as the output of a hash. Like `declare_value` it constrains
   nothing and does nothing by default.
+- `dev::lean::transcribe` runs a circuit's `configure` and synthesizes it once,
+  as key generation does and without invoking its floor planner, returning a
+  `Transcription`: the constraints and the logical layout of the circuit, by
+  region index and offset, with the annotations supplied through the assignment
+  API and the values the circuit fixes. A `Transcription` can only be rendered.
 
 ### Changed
 - **Breaking change:** `VerifyFailure::CellNotAssigned` names the gate or the
