@@ -36,7 +36,7 @@ mod gates;
 pub use gates::CircuitGates;
 
 mod placement;
-use placement::{Placed, RegionPlacement};
+use placement::{Placed, Placement, RegionPlacement};
 
 mod tfp;
 pub use tfp::TracingFloorPlanner;
@@ -389,9 +389,9 @@ pub struct MockProver<F: Field> {
     /// What the gates and the lookup inputs read in each region of the synthesis as
     /// key generation.
     region_reads: Vec<RegionReads>,
-    /// Where each region of the synthesis as key generation was placed, if the
-    /// region is matched to one that the floor planner placed.
-    region_placements: Vec<Option<Placed>>,
+    /// What the floor planner made of each region of the synthesis as key
+    /// generation.
+    region_placements: Vec<Placement>,
     /// The selectors in `region_reads`, by index.
     read_selectors: HashMap<usize, Selector>,
     /// The regions in the circuit.
@@ -849,6 +849,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
         }
         let empty_cells = Default::default();
         let empty_selectors = Default::default();
+        let mut mismatched = BTreeSet::new();
         for region_index in 0..key_generation.len().max(proving.len()) {
             let a = key_generation.get(region_index);
             let b = proving.get(region_index);
@@ -867,6 +868,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 let cell = |&(col, offset): &(Column<Any>, usize)| (col.into(), offset);
                 // A usable offset is below `2^31`.
                 let read = |&(col, offset): &(Column<Any>, usize)| (col.into(), offset as i64);
+                mismatched.insert(region_index);
                 errors.push(VerifyFailure::RegionShapeMismatch {
                     region_index,
                     without_witnesses: a.map(|r| r.name.clone()),
@@ -880,6 +882,21 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 });
             }
         }
+        // A floor planner places each region as the circuit requested it. A region
+        // that is one thing as key generation and another as proving is reported as
+        // that, and is placed as proving requested it.
+        errors.extend(
+            key_generation
+                .iter()
+                .zip(&self.region_placements)
+                .enumerate()
+                .filter(|(index, (_, placement))| {
+                    **placement == Placement::Absent && !mismatched.contains(index)
+                })
+                .map(|(index, (region, _))| VerifyFailure::RegionNotPlaced {
+                    region: (index, region.name.clone()).into(),
+                }),
+        );
         errors.extend(self.unusable_offsets.iter().map(|(index, name, offset)| {
             VerifyFailure::RegionOffsetOutOfRange {
                 region: (*index, name.clone()).into(),
@@ -923,7 +940,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .iter()
                 .zip(&self.region_placements)
                 .filter_map(|(reads, placement)| {
-                    let Placed { region, origin } = (*placement)?;
+                    let Placed { region, origin } = placement.placed()?;
                     Some((region, (reads, origin)))
                 })
                 .collect();
@@ -1491,6 +1508,7 @@ mod tests {
     #[cfg(not(debug_assertions))]
     mod region_offsets;
     mod region_overlap;
+    mod region_placement;
     mod region_shape;
     mod tables;
     mod value_dependent_shape;
@@ -1500,7 +1518,7 @@ mod tests {
     use group::ff::Field;
     use pasta_curves::Fp;
 
-    use super::{metadata, row_count, FailureLocation, MockProver, VerifyFailure};
+    use super::{metadata, row_count, FailureLocation, MockProver, Placement, VerifyFailure};
     use crate::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         plonk::{
@@ -1713,7 +1731,7 @@ mod tests {
         for kept in [false, true] {
             let mask = Fp::from(u64::from(kept));
             let prover = MockProver::run(4, &FixedCircuit { mask }, vec![]).unwrap();
-            assert_eq!(prover.region_placements, vec![None; 2]);
+            assert_eq!(prover.region_placements, vec![Placement::Unidentified; 2]);
             for reads in &prover.region_reads {
                 assert_eq!(reads.required.iter().any(|(_, row)| *row == -1), kept,);
             }

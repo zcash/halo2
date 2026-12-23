@@ -185,6 +185,18 @@ pub enum VerifyFailure {
         /// The absolute row of the cell.
         row: usize,
     },
+    /// A region that the circuit requests is not among the regions that the floor
+    /// planner placed.
+    ///
+    /// A floor planner chooses where a region goes, and never what is in it: the
+    /// cells that the region assigns and the selectors that it enables are placed
+    /// at one row per offset. No placed region has the cells and the selectors of
+    /// this one.
+    RegionNotPlaced {
+        /// The region, by its position among the regions that the circuit
+        /// requests.
+        region: metadata::Region,
+    },
     /// The footprints of two regions overlap, or the footprint of a region has a
     /// cell that was assigned outside any region.
     ///
@@ -400,6 +412,10 @@ impl fmt::Display for VerifyFailure {
                     "Column {column:?} at absolute row {row} was assigned more than once outside any region."
                 ),
             },
+            Self::RegionNotPlaced { region } => write!(
+                f,
+                "{region} of the circuit is not among the regions that the floor planner placed."
+            ),
             Self::RegionFootprintsOverlap {
                 first_region,
                 other_region,

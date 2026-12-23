@@ -54,6 +54,10 @@ and this project adheres to Rust's notion of
   enables, and the cells and the selectors that the gates and the lookups it
   uses read there. Exhaustive matches on `VerifyFailure` must handle the new
   variant.
+- `VerifyFailure::RegionNotPlaced`, which `MockProver::verify` reports for a
+  region that the circuit requests and that is not among the regions that the
+  floor planner placed. Exhaustive matches on `VerifyFailure` must handle the
+  new variant.
 - `VerifyFailure::EqualityOnUnassignedCell`, which `MockProver::verify` reports
   for an equality constraint, or a constraint to a constant, on a cell that was
   never assigned. Exhaustive matches on `VerifyFailure` must handle the new
