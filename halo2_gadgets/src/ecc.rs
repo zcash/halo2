@@ -80,6 +80,65 @@ pub trait EccInstructions<C: CurveAffine>:
         value: Value<C>,
     ) -> Result<Self::NonIdentityPoint, Error>;
 
+    /// Declares that `point` holds the protocol-level value `name`.
+    ///
+    /// A declaration constrains nothing; see [`Layouter::declare_value`]. A chip
+    /// that does not support declarations ignores it.
+    fn declare_point(
+        &self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+        point: &Self::Point,
+    ) -> Result<(), Error> {
+        let _ = (layouter, name, point);
+        Ok(())
+    }
+
+    /// Declares that `point` holds the intermediate value `name`.
+    ///
+    /// A declaration constrains nothing; see [`Layouter::declare_intermediate`].
+    /// A chip that does not support declarations ignores it.
+    fn declare_intermediate_point(
+        &self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+        point: &Self::Point,
+    ) -> Result<(), Error> {
+        let _ = (layouter, name, point);
+        Ok(())
+    }
+
+    /// Declares that `point` holds the protocol-level value `name`.
+    ///
+    /// A declaration constrains nothing; see [`Layouter::declare_value`]. A chip
+    /// that does not support declarations ignores it.
+    fn declare_point_non_id(
+        &self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+        point: &Self::NonIdentityPoint,
+    ) -> Result<(), Error> {
+        let _ = (layouter, name, point);
+        Ok(())
+    }
+
+    /// Declares that `scalar` holds the protocol-level value `name`, and returns
+    /// the scalar.
+    ///
+    /// A chip that witnesses a scalar lazily carries the declaration in the
+    /// returned scalar, and makes it where the scalar is first used. A
+    /// declaration constrains nothing; see [`Layouter::declare_value`]. A chip
+    /// that does not support declarations returns the scalar unchanged.
+    fn declare_scalar_fixed(
+        &self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+        scalar: Self::ScalarFixed,
+    ) -> Result<Self::ScalarFixed, Error> {
+        let _ = (layouter, name);
+        Ok(scalar)
+    }
+
     /// Witnesses the given constant point with both coordinates pinned via fixed columns.
     /// Returns an error if the point is the identity.
     fn witness_point_non_id_from_constant(
@@ -253,6 +312,23 @@ impl<C: CurveAffine, EccChip: EccInstructions<C>> ScalarFixed<C, EccChip> {
         let scalar = chip.witness_scalar_fixed(&mut layouter, value);
         scalar.map(|inner| ScalarFixed { chip, inner })
     }
+
+    /// Declares that this scalar is a witness to the circuit's statement: the
+    /// protocol-level value `name`.
+    ///
+    /// A scalar that is not declared is internal to the circuit. A declaration
+    /// constrains nothing; see [`Layouter::declare_value`].
+    pub fn declare(
+        self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+    ) -> Result<Self, Error> {
+        let inner = self.chip.declare_scalar_fixed(layouter, name, self.inner)?;
+        Ok(ScalarFixed {
+            chip: self.chip,
+            inner,
+        })
+    }
 }
 
 /// A signed short (64-bit) integer represented as an element of the scalar field for a
@@ -291,6 +367,21 @@ pub struct NonIdentityPoint<C: CurveAffine, EccChip: EccInstructions<C>> {
 }
 
 impl<C: CurveAffine, EccChip: EccInstructions<C>> NonIdentityPoint<C, EccChip> {
+    /// Declares that this point is a witness to the circuit's statement: the
+    /// protocol-level value `name`.
+    ///
+    /// A point that is not declared is internal to the circuit. A declaration
+    /// constrains nothing; see [`Layouter::declare_value`].
+    pub fn declare(
+        self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+    ) -> Result<Self, Error> {
+        self.chip
+            .declare_point_non_id(layouter, name, &self.inner)?;
+        Ok(self)
+    }
+
     /// Witnesses the given point with only on-curve / non-identity constraints.
     /// For known-constant points use [`NonIdentityPoint::new_from_constant`].
     pub fn new(
@@ -420,6 +511,34 @@ pub struct Point<C: CurveAffine, EccChip: EccInstructions<C> + Clone + Debug + E
 }
 
 impl<C: CurveAffine, EccChip: EccInstructions<C> + Clone + Debug + Eq> Point<C, EccChip> {
+    /// Declares that this point is a witness to the circuit's statement: the
+    /// protocol-level value `name`.
+    ///
+    /// A point that is not declared is internal to the circuit. A declaration
+    /// constrains nothing; see [`Layouter::declare_value`].
+    pub fn declare(
+        self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+    ) -> Result<Self, Error> {
+        self.chip.declare_point(layouter, name, &self.inner)?;
+        Ok(self)
+    }
+
+    /// Declares that this point is an intermediate value of the circuit's
+    /// statement, `name`: one the circuit computed, such as a commitment.
+    ///
+    /// A declaration constrains nothing; see [`Layouter::declare_intermediate`].
+    pub fn declare_intermediate(
+        self,
+        layouter: &mut impl Layouter<C::Base>,
+        name: &'static str,
+    ) -> Result<Self, Error> {
+        self.chip
+            .declare_intermediate_point(layouter, name, &self.inner)?;
+        Ok(self)
+    }
+
     /// Constructs a new point with the given value.
     pub fn new(
         chip: EccChip,

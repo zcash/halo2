@@ -6,7 +6,8 @@ use crate::{
     circuit::{
         layouter::{RegionColumn, RegionLayouter, RegionShape},
         table_layouter::{compute_table_lengths, SimpleTableLayouter},
-        Cell, Layouter, Region, RegionIndex, RegionStart, Table, TableLayouter, Value,
+        Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionIndex,
+        RegionStart, SelectorAnnotation, Table, TableLayouter, Value,
     },
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance,
@@ -166,7 +167,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for V1Pass<'p, 'a, F,
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         match &mut self.0 {
             Pass::Measurement(pass) => pass.assign_region(assignment),
@@ -178,7 +179,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for V1Pass<'p, 'a, F,
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         match &mut self.0 {
             Pass::Measurement(_) => Ok(()),
@@ -204,7 +205,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for V1Pass<'p, 'a, F,
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         if let Pass::Assignment(pass) = &mut self.0 {
@@ -268,7 +269,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> AssignmentPass<'p, 'a, F, CS> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         // Get the next region we are assigning.
         let region_index = self.region_index;
@@ -289,7 +290,7 @@ impl<'p, 'a, F: Field, CS: Assignment<F> + 'a> AssignmentPass<'p, 'a, F, CS> {
     where
         A: FnMut(Table<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         // Maintenance hazard: there is near-duplicate code in `SingleChipLayouter::assign_table`.
 
@@ -360,9 +361,9 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> V1Region<'r, 'a, F, CS> {
 }
 
 impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F> for V1Region<'r, 'a, F, CS> {
-    fn enable_selector<'v>(
+    fn enable_selector<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error> {
@@ -373,9 +374,9 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F> for V1Region<'r
         )
     }
 
-    fn assign_advice<'v>(
+    fn assign_advice<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -398,9 +399,9 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F> for V1Region<'r
         Ok(cell)
     }
 
-    fn assign_advice_from_constant<'v>(
+    fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Advice>,
         offset: usize,
         constant: Assigned<F>,
@@ -417,9 +418,9 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F> for V1Region<'r
         Ok(advice)
     }
 
-    fn assign_advice_from_instance<'v>(
+    fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         instance: Column<Instance>,
         row: usize,
         advice: Column<Advice>,
@@ -448,9 +449,9 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F> for V1Region<'r
         self.plan.cs.query_instance(instance, row)
     }
 
-    fn assign_fixed<'v>(
+    fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         column: Column<Fixed>,
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),

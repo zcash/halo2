@@ -12,7 +12,10 @@ use ff::{Field, PrimeField};
 use group::prime::PrimeGroup;
 
 use crate::{
-    circuit::{layouter::RegionColumn, Value},
+    circuit::{
+        layouter::RegionColumn, CellAnnotation, NamespaceAnnotation, RegionAnnotation,
+        SelectorAnnotation, Value,
+    },
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
         FloorPlanner, Instance, Selector,
@@ -149,13 +152,13 @@ impl Layout {
 impl<F: Field> Assignment<F> for Layout {
     fn enter_region<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         assert!(self.current_region.is_none());
         self.current_region = Some(self.regions.len());
         self.regions.push(LayoutRegion {
-            name: name_fn().into(),
+            name: name_fn().as_str().to_string(),
             columns: HashSet::default(),
             offset: None,
             rows: 0,
@@ -171,7 +174,7 @@ impl<F: Field> Assignment<F> for Layout {
     fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         if let Some(cell) = self.selectors[selector.0].get_mut(row) {
             *cell = true;
@@ -200,7 +203,7 @@ impl<F: Field> Assignment<F> for Layout {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.update(Column::<Any>::from(column).into(), row);
         Ok(())
@@ -217,7 +220,7 @@ impl<F: Field> Assignment<F> for Layout {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         self.update(Column::<Any>::from(column).into(), row);
         Ok(())
@@ -245,7 +248,7 @@ impl<F: Field> Assignment<F> for Layout {
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about namespaces in this context.

@@ -5,7 +5,10 @@ use super::super::{
     circuit::{Advice, Any, Assignment, Circuit, Column, Fixed, FloorPlanner, Instance, Selector},
     Error,
 };
-use crate::{circuit::Value, plonk::Assigned};
+use crate::{
+    circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation, Value},
+    plonk::Assigned,
+};
 
 pub(in crate::plonk) fn synthesize_advice_columns<'a, F, ConcreteCircuit>(
     k: u32,
@@ -50,7 +53,7 @@ pub(super) struct WitnessCollection<'a, F: Field> {
 impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {
     fn enter_region<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about regions in this context.
@@ -63,7 +66,7 @@ impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {
     fn enable_selector<A, AR>(&mut self, _: A, _: &Selector, _: usize) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: SelectorAnnotation,
     {
         // We only care about advice columns here
 
@@ -95,7 +98,7 @@ impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         if !self.usable_rows.contains(&row) {
             return Err(Error::not_enough_rows_available(self.k));
@@ -121,7 +124,7 @@ impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>,
+        AR: CellAnnotation,
     {
         // We only care about advice columns here
 
@@ -145,7 +148,7 @@ impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {
 
     fn push_namespace<NR, N>(&mut self, _: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         // Do nothing; we don't care about namespaces in this context.

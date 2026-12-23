@@ -9,6 +9,8 @@ use halo2_proofs::{
     plonk::Error,
 };
 
+use crate::utilities::Gadget;
+
 mod pow5;
 pub use pow5::{Pow5Chip, Pow5Config, StateWord};
 
@@ -270,6 +272,7 @@ impl<
         mut layouter: impl Layouter<F>,
         message: [AssignedCell<F, F>; L],
     ) -> Result<AssignedCell<F, F>, Error> {
+        let mut layouter = layouter.namespace(|| Gadget::new("poseidon.hash"));
         for (i, value) in message
             .into_iter()
             .map(PaddedWord::Message)
