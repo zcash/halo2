@@ -228,10 +228,10 @@ fn equal_writes_in_different_regions_are_an_error() {
     prover.exit_region();
     assert_eq!(
         prover.verify(),
-        Err(vec![VerifyFailure::CellAssignedInMultipleRegions {
+        Err(vec![VerifyFailure::RegionFootprintsOverlap {
             first_region: (0, "valid cell use".to_owned()).into(),
             other_region: (1, "valid cell use".to_owned()).into(),
-            column: column.into(),
+            column: Column::<Any>::from(column).into(),
             row: 0,
         }])
     );
@@ -671,10 +671,10 @@ fn self_copy_does_not_hide_overlapping_region_ownership() {
     assert_eq!(prover.regions[1].cells, vec![(advice.into(), 0)]);
     assert_eq!(
         prover.verify(),
-        Err(vec![VerifyFailure::CellAssignedInMultipleRegions {
+        Err(vec![VerifyFailure::RegionFootprintsOverlap {
             first_region: (0, "copy writes".to_owned()).into(),
             other_region: (1, "overlapping region".to_owned()).into(),
-            column: advice.into(),
+            column: Column::<Any>::from(advice).into(),
             row: 0,
         }])
     );
@@ -714,14 +714,12 @@ fn copy_from_another_region_at_same_physical_coordinate_is_not_a_self_copy() {
             row: 0,
         })
     );
-    assert!(
-        failures.contains(&VerifyFailure::CellAssignedInMultipleRegions {
-            first_region: (0, "copy writes".to_owned()).into(),
-            other_region: (1, "overlapping region".to_owned()).into(),
-            column: advice.into(),
-            row: 0,
-        })
-    );
+    assert!(failures.contains(&VerifyFailure::RegionFootprintsOverlap {
+        first_region: (0, "copy writes".to_owned()).into(),
+        other_region: (1, "overlapping region".to_owned()).into(),
+        column: Column::<Any>::from(advice).into(),
+        row: 0,
+    }));
 }
 
 struct FixedWrite;
@@ -768,10 +766,10 @@ fn equal_fixed_writes_in_different_regions_are_an_error() {
     prover.exit_region();
     assert_eq!(
         prover.verify(),
-        Err(vec![VerifyFailure::CellAssignedInMultipleRegions {
+        Err(vec![VerifyFailure::RegionFootprintsOverlap {
             first_region: (0, "fixed write".to_owned()).into(),
             other_region: (1, "second writer".to_owned()).into(),
-            column: column.into(),
+            column: Column::<Any>::from(column).into(),
             row: 0,
         }])
     );

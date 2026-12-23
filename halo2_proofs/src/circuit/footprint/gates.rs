@@ -8,7 +8,7 @@ use std::{
 
 use ff::Field;
 
-use crate::plonk::{Any, Column, ConstraintSystem, Expression, Fixed};
+use crate::plonk::{Any, Column, ConstraintSystem, Expression, Fixed, Selector};
 
 /// A constraint whose expressions read cells: a gate, or the input expressions of a
 /// lookup. A lookup's table expressions are fixed table columns, not region cells.
@@ -30,8 +30,8 @@ struct Read {
     owned: bool,
 }
 
-/// A surviving advice read in a gate polynomial or a lookup's input expressions,
-/// attributed to this region at this row.
+/// A surviving read of an advice or fixed cell in a gate polynomial or a lookup's
+/// input expressions, attributed to this region at this row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ConstraintRead {
     pub(crate) constraint: Constraint,
@@ -39,6 +39,39 @@ pub(crate) struct ConstraintRead {
     pub(crate) constraint_offset: usize,
     pub(crate) column: Column<Any>,
     pub(crate) cell_offset: i64,
+}
+
+/// A selector of a gate or of a lookup's input expressions at this row, where the
+/// constraint is attributed to this region. A selector of a constraint is never
+/// unassigned: the region that switches the constraint on sets each of them there,
+/// enabled or disabled, whether or not a term that it is in survives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SelectorRead {
+    pub(crate) constraint: Constraint,
+    /// The region-local row at which the constraint is applied.
+    pub(crate) constraint_offset: usize,
+    pub(crate) selector: usize,
+}
+
+/// The reads of the constraints at one row.
+#[derive(Default)]
+struct RowReads {
+    cells: Vec<Read>,
+    /// The selectors of each constraint attributed to the region.
+    selectors: Vec<(Constraint, usize)>,
+}
+
+/// What the gates and the lookup inputs read over the extent of a region.
+#[derive(Debug, Default)]
+pub(crate) struct RegionReads {
+    /// Every advice and fixed cell that a surviving term reads, in a constraint that
+    /// the region anchors or not. Negative offsets are retained.
+    pub(crate) required: BTreeSet<(Column<Any>, i64)>,
+    /// The advice and fixed cells that the constraints anchored by the region read.
+    pub(crate) cells: BTreeSet<ConstraintRead>,
+    /// The selectors of the constraints anchored by the region, enabled by the
+    /// region or not.
+    pub(crate) selectors: BTreeSet<SelectorRead>,
 }
 
 /// Returns the region-local cells read by gates and lookup inputs over the region's
@@ -87,21 +120,23 @@ pub(super) fn required_cells_with_fixed<F: Field>(
     height: usize,
     fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
 ) -> BTreeSet<(Column<Any>, i64)> {
-    required_cells_with_provenance(cs, selectors, height, fixed, &BTreeSet::new()).0
+    required_cells_with_provenance(cs, selectors, height, fixed, &BTreeSet::new()).required
 }
 
-/// Retain provenance only for advice reads anchored by this region's selectors or by
-/// its fixed cells in `local_cells`. The value of any other fixed cell can suppress
-/// reads, but cannot make a domain-wide gate or lookup belong to this region.
+/// Retain provenance only for the reads of a constraint anchored by this region's
+/// selectors or by its fixed cells in `local_cells`: the advice and fixed cells that
+/// the constraint reads, and the selectors that it reads. The value of any other
+/// fixed cell can suppress reads, but cannot make a domain-wide gate or lookup
+/// belong to this region.
 pub(super) fn required_cells_with_provenance<F: Field>(
     cs: &ConstraintSystem<F>,
     selectors: &BTreeSet<(usize, usize)>,
     height: usize,
     mut fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
-) -> (BTreeSet<(Column<Any>, i64)>, BTreeSet<ConstraintRead>) {
+) -> RegionReads {
     if height == 0 || (cs.gates.is_empty() && cs.lookups.is_empty()) {
-        return (BTreeSet::new(), BTreeSet::new());
+        return RegionReads::default();
     }
 
     // The input is ordered by selector index, so each row's selector list is sorted.
@@ -115,10 +150,9 @@ pub(super) fn required_cells_with_provenance<F: Field>(
     // Cache only conservative templates, with fixed values unknown. A template
     // without fixed reads is valid at every row of its selector pattern, and an
     // empty template lets us skip arbitrarily large spans without querying fixed.
-    let mut reads_by_pattern = BTreeMap::<Vec<usize>, Vec<Read>>::new();
+    let mut reads_by_pattern = BTreeMap::<Vec<usize>, RowReads>::new();
     let mut last_row = i64::try_from(height - 1).expect("region row does not fit in i64");
-    let mut required = BTreeSet::new();
-    let mut owned = BTreeSet::new();
+    let mut region = RegionReads::default();
     for (&row, enabled) in &selectors_by_row {
         let template = reads_by_pattern
             .entry(enabled.clone())
@@ -129,8 +163,7 @@ pub(super) fn required_cells_with_provenance<F: Field>(
             enabled,
             template,
             &mut fixed,
-            &mut required,
-            &mut owned,
+            &mut region,
             local_cells,
             &mut last_row,
             row,
@@ -150,8 +183,7 @@ pub(super) fn required_cells_with_provenance<F: Field>(
                 &[],
                 &empty_reads,
                 &mut fixed,
-                &mut required,
-                &mut owned,
+                &mut region,
                 local_cells,
                 &mut last_row,
                 start,
@@ -167,8 +199,7 @@ pub(super) fn required_cells_with_provenance<F: Field>(
             &[],
             &empty_reads,
             &mut fixed,
-            &mut required,
-            &mut owned,
+            &mut region,
             local_cells,
             &mut last_row,
             start,
@@ -187,8 +218,7 @@ pub(super) fn required_cells_with_provenance<F: Field>(
             &[],
             &empty_reads,
             &mut fixed,
-            &mut required,
-            &mut owned,
+            &mut region,
             local_cells,
             &mut last_row,
             start,
@@ -196,7 +226,7 @@ pub(super) fn required_cells_with_provenance<F: Field>(
             false,
         );
     }
-    (required, owned)
+    region
 }
 
 fn row_reads<F: Field>(
@@ -205,39 +235,103 @@ fn row_reads<F: Field>(
     row: i64,
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
-) -> Vec<Read> {
+) -> RowReads {
     let mut reads = Vec::new();
-    let mut attribute = |constraint, expressions: &mut dyn Iterator<Item = &Expression<F>>| {
-        let start = reads.len();
-        for expression in expressions {
-            let _ = evaluate(expression, cs, enabled, row, fixed, local_cells, &mut reads);
+    let mut selectors = Vec::new();
+    // Adds every selector of a constraint that the region anchors, or that it
+    // enables a selector of: a selector that the region enables is its own, as a
+    // cell that the constraint reads is.
+    let mut own = |constraint, expressions: &[Expression<F>], anchored: bool| {
+        let queried = expressions.iter().flat_map(selectors_of);
+        let queried = queried.map(|selector| selector.0).collect::<Vec<_>>();
+        if anchored || queried.iter().any(|selector| enabled.contains(selector)) {
+            selectors.extend(queried.into_iter().map(|selector| (constraint, selector)));
         }
-        let surviving = &mut reads[start..];
-        let owned = surviving.iter().any(|read| read.owned);
-        for read in surviving {
+    };
+    // Returns whether the region anchors the expressions.
+    let mut attribute = |constraint, expressions: &mut dyn Iterator<Item = &Expression<F>>| {
+        let mut surviving = Surviving::default();
+        for expression in expressions {
+            let _ = evaluate(
+                expression,
+                cs,
+                enabled,
+                row,
+                fixed,
+                local_cells,
+                &mut surviving,
+            );
+        }
+        let owned = surviving.reads.iter().any(|read| read.owned);
+        for read in &mut surviving.reads {
             read.constraint = constraint;
             read.owned = owned;
         }
+        reads.append(&mut surviving.reads);
+        owned
     };
     for (gate_index, gate) in cs.gates.iter().enumerate() {
         // In q * A[cur] + B[next], q anchors the polynomial, not just A.
         // Pruning has already removed reads in disabled terms. Do not carry
         // this attribution into a different polynomial in the same gate.
+        let constraint = Constraint::Gate(gate_index);
+        let mut anchored = false;
         for polynomial in gate.polynomials() {
-            attribute(Constraint::Gate(gate_index), &mut iter::once(polynomial));
+            anchored |= attribute(constraint, &mut iter::once(polynomial));
         }
+        // The selectors are the gate's, whichever polynomial each is in.
+        own(constraint, gate.polynomials(), anchored);
     }
     // A lookup constrains its input expressions together, as one tuple in the
     // table: a guard on one of them anchors the whole tuple.
     for (lookup_index, lookup) in cs.lookups.iter().enumerate() {
-        attribute(
-            Constraint::Lookup(lookup_index),
-            &mut lookup.input_expressions.iter(),
-        );
+        let constraint = Constraint::Lookup(lookup_index);
+        let anchored = attribute(constraint, &mut lookup.input_expressions.iter());
+        own(constraint, &lookup.input_expressions, anchored);
     }
     reads.sort_unstable();
     reads.dedup();
-    reads
+    selectors.sort_unstable();
+    selectors.dedup();
+    RowReads {
+        cells: reads,
+        selectors,
+    }
+}
+
+/// Returns the selector of `constraint` that has the index `selector`.
+pub(crate) fn selector_of<F: Field>(
+    cs: &ConstraintSystem<F>,
+    constraint: Constraint,
+    selector: usize,
+) -> Option<Selector> {
+    let expressions = match constraint {
+        Constraint::Gate(index) => cs.gates[index].polynomials(),
+        Constraint::Lookup(index) => &cs.lookups[index].input_expressions,
+    };
+    expressions
+        .iter()
+        .flat_map(selectors_of)
+        .find(|queried| queried.0 == selector)
+}
+
+/// Returns every selector that `expression` queries.
+fn selectors_of<F: Field>(expression: &Expression<F>) -> Vec<Selector> {
+    let both = |mut a: Vec<Selector>, mut b: Vec<Selector>| {
+        a.append(&mut b);
+        a
+    };
+    expression.evaluate(
+        &|_| vec![],
+        &|selector| vec![selector],
+        &|_| vec![],
+        &|_| vec![],
+        &|_| vec![],
+        &|a| a,
+        &both,
+        &both,
+        &|a, _| a,
+    )
 }
 
 /// Append a span whose selector pattern is constant. Only fixed-dependent
@@ -246,22 +340,22 @@ fn row_reads<F: Field>(
 fn append_span<F: Field>(
     cs: &ConstraintSystem<F>,
     enabled: &[usize],
-    template: &[Read],
+    template: &RowReads,
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
-    required: &mut BTreeSet<(Column<Any>, i64)>,
-    owned: &mut BTreeSet<ConstraintRead>,
+    region: &mut RegionReads,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
     last_row: &mut i64,
     start: i64,
     end: i64,
     extend: bool,
 ) {
-    let extend_through = |last_row: &mut i64, reads: &[Read], row| {
-        for read in reads.iter().filter(|read| read.guarded) {
+    let extend_through = |last_row: &mut i64, reads: &RowReads, row| {
+        for read in reads.cells.iter().filter(|read| read.guarded) {
             *last_row = (*last_row).max(rotated_row(row, read.rotation));
         }
     };
     if template
+        .cells
         .iter()
         .any(|read| read.column.column_type() == &Any::Fixed)
     {
@@ -270,13 +364,13 @@ fn append_span<F: Field>(
             if extend {
                 extend_through(last_row, &reads, row);
             }
-            append_rows(required, owned, &reads, row, row);
+            append_rows(region, &reads, row, row);
         }
     } else {
         if extend {
             extend_through(last_row, template, end);
         }
-        append_rows(required, owned, template, start, end);
+        append_rows(region, template, start, end);
     }
 }
 
@@ -285,31 +379,34 @@ fn rotated_row(row: i64, rotation: i64) -> i64 {
         .expect("rotated region row does not fit in i64")
 }
 
-fn append_rows(
-    required: &mut BTreeSet<(Column<Any>, i64)>,
-    owned: &mut BTreeSet<ConstraintRead>,
-    reads: &[Read],
-    start: i64,
-    end: i64,
-) {
-    // A sparse selector-only gate with a huge rotation must not scan billions of
-    // empty rows. If there are reads, work and storage scale with the output cells.
-    if reads.is_empty() {
+fn append_rows(region: &mut RegionReads, reads: &RowReads, start: i64, end: i64) {
+    // A span of rows at which the region has nothing must not be scanned: it may
+    // be billions of rows. If there are reads, work and storage scale with the
+    // output cells and selectors.
+    if reads.cells.is_empty() && reads.selectors.is_empty() {
         return;
     }
     for row in start..=end {
-        for read in reads {
+        let constraint_offset =
+            || usize::try_from(row).expect("constraint row does not fit in usize");
+        for read in &reads.cells {
             let cell_offset = rotated_row(row, read.rotation);
-            required.insert((read.column, cell_offset));
-            if read.owned && read.column.column_type() == &Any::Advice {
-                owned.insert(ConstraintRead {
+            region.required.insert((read.column, cell_offset));
+            if read.owned {
+                region.cells.insert(ConstraintRead {
                     constraint: read.constraint,
-                    constraint_offset: usize::try_from(row)
-                        .expect("constraint row does not fit in usize"),
+                    constraint_offset: constraint_offset(),
                     column: read.column,
                     cell_offset,
                 });
             }
+        }
+        for &(constraint, selector) in &reads.selectors {
+            region.selectors.insert(SelectorRead {
+                constraint,
+                constraint_offset: constraint_offset(),
+                selector,
+            });
         }
     }
 }
@@ -343,6 +440,12 @@ impl<F: Field> Scalars<F> {
     }
 }
 
+/// The cells that the surviving terms of an expression read.
+#[derive(Default)]
+struct Surviving {
+    reads: Vec<Read>,
+}
+
 /// Appends surviving reads, tracking guard dependence separately for each term.
 /// In a product, a factor known to vanish with all guards disabled makes the
 /// other factor's reads guarded. A sum does not transfer that property between
@@ -354,7 +457,7 @@ fn evaluate<F: Field>(
     row: i64,
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
-    reads: &mut Vec<Read>,
+    surviving: &mut Surviving,
 ) -> Scalars<F> {
     match expression {
         Expression::Constant(value) => Scalars::constant(*value),
@@ -370,7 +473,7 @@ fn evaluate<F: Field>(
         Expression::Fixed(query) => {
             let column = cs.fixed_queries[query.index].0;
             let rotation = i64::from(query.rotation.0);
-            reads.push(Read {
+            surviving.reads.push(Read {
                 constraint: Constraint::Gate(0),
                 column: column.into(),
                 rotation,
@@ -389,7 +492,7 @@ fn evaluate<F: Field>(
             }
         }
         Expression::Advice(query) => {
-            reads.push(Read {
+            surviving.reads.push(Read {
                 constraint: Constraint::Gate(0),
                 column: cs.advice_queries[query.index].0.into(),
                 rotation: i64::from(query.rotation.0),
@@ -400,7 +503,7 @@ fn evaluate<F: Field>(
         }
         Expression::Instance(_) => Scalars::unknown(),
         Expression::Negated(inner) => {
-            let inner = evaluate(inner, cs, enabled, row, fixed, local_cells, reads);
+            let inner = evaluate(inner, cs, enabled, row, fixed, local_cells, surviving);
             Scalars {
                 enabled: inner.enabled.map(|value| -value),
                 disabled: inner.disabled.map(|value| -value),
@@ -408,8 +511,8 @@ fn evaluate<F: Field>(
             }
         }
         Expression::Sum(left, right) => {
-            let left = evaluate(left, cs, enabled, row, fixed, local_cells, reads);
-            let right = evaluate(right, cs, enabled, row, fixed, local_cells, reads);
+            let left = evaluate(left, cs, enabled, row, fixed, local_cells, surviving);
+            let right = evaluate(right, cs, enabled, row, fixed, local_cells, surviving);
             Scalars {
                 enabled: left
                     .enabled
@@ -426,46 +529,54 @@ fn evaluate<F: Field>(
             }
         }
         Expression::Product(left, right) => {
-            let start = reads.len();
-            let left = evaluate(left, cs, enabled, row, fixed, local_cells, reads);
-            let middle = reads.len();
-            let right = evaluate(right, cs, enabled, row, fixed, local_cells, reads);
+            let start = surviving.reads.len();
+            let left = evaluate(left, cs, enabled, row, fixed, local_cells, surviving);
+            let middle = surviving.reads.len();
+            let right = evaluate(right, cs, enabled, row, fixed, local_cells, surviving);
             if left.enabled == Some(F::ZERO) || right.enabled == Some(F::ZERO) {
                 // Keep only a zero factor's proof of zero, never the other factor.
                 // If both vanish, retain both controls unless one needs no reads
                 // at all (e.g. a disabled selector or a literal zero).
                 let left_zero = left.enabled == Some(F::ZERO);
                 let right_zero = right.enabled == Some(F::ZERO);
-                if (left_zero && start == middle) || (right_zero && middle == reads.len()) {
-                    reads.truncate(start);
+                // The region reads the proof of zero where the factor that it keeps
+                // from being read is one that the region switched on: the region
+                // owns the cells of a constraint whose selector it enables, whatever
+                // value they give the constraint.
+                let mut owned = false;
+                if (left_zero && start == middle) || (right_zero && middle == surviving.reads.len())
+                {
+                    surviving.reads.truncate(start);
                 } else if left_zero && !right_zero {
-                    reads.truncate(middle);
+                    surviving.reads.truncate(middle);
+                    owned = right.local_disabled == Some(F::ZERO);
                 } else if right_zero && !left_zero {
-                    reads.drain(start..middle);
+                    surviving.reads.drain(start..middle);
+                    owned = left.local_disabled == Some(F::ZERO);
                 }
                 // A vanishing product supplies no active guard for forward extent.
-                for read in &mut reads[start..] {
+                for read in &mut surviving.reads[start..] {
                     read.guarded = false;
-                    read.owned = false;
+                    read.owned |= owned;
                 }
             } else {
                 if right.local_disabled == Some(F::ZERO) {
-                    for read in &mut reads[start..middle] {
+                    for read in &mut surviving.reads[start..middle] {
                         read.owned = true;
                     }
                 }
                 if left.local_disabled == Some(F::ZERO) {
-                    for read in &mut reads[middle..] {
+                    for read in &mut surviving.reads[middle..] {
                         read.owned = true;
                     }
                 }
                 if right.disabled == Some(F::ZERO) {
-                    for read in &mut reads[start..middle] {
+                    for read in &mut surviving.reads[start..middle] {
                         read.guarded = true;
                     }
                 }
                 if left.disabled == Some(F::ZERO) {
-                    for read in &mut reads[middle..] {
+                    for read in &mut surviving.reads[middle..] {
                         read.guarded = true;
                     }
                 }
@@ -487,7 +598,7 @@ fn evaluate<F: Field>(
             if *scalar == F::ZERO {
                 Scalars::constant(F::ZERO)
             } else {
-                let inner = evaluate(inner, cs, enabled, row, fixed, local_cells, reads);
+                let inner = evaluate(inner, cs, enabled, row, fixed, local_cells, surviving);
                 Scalars {
                     enabled: inner.enabled.map(|value| value * scalar),
                     disabled: inner.disabled.map(|value| value * scalar),
@@ -502,7 +613,7 @@ fn evaluate<F: Field>(
 mod tests {
     use super::{
         required_cells, required_cells_with_fixed, required_cells_with_provenance, Constraint,
-        ConstraintRead,
+        ConstraintRead, SelectorRead,
     };
     use crate::{
         pasta::Fp,
@@ -1273,7 +1384,7 @@ mod tests {
             let b = meta.query_advice(b, Rotation::cur());
             vec![(q * a + b, table)]
         });
-        let (required, owned) = required_cells_with_provenance(
+        let reads = required_cells_with_provenance(
             &cs,
             &BTreeSet::from([(q.0, 0)]),
             1,
@@ -1283,7 +1394,7 @@ mod tests {
         // The guarded read of `a` extends the extent to row 1, where the
         // unconditional read of `b` is also required.
         assert_eq!(
-            required,
+            reads.required,
             BTreeSet::from([(a.into(), 1), (b.into(), 0), (b.into(), 1)])
         );
         // The selector anchors the whole input at row 0 only.
@@ -1293,6 +1404,158 @@ mod tests {
             column: column.into(),
             cell_offset,
         };
-        assert_eq!(owned, BTreeSet::from([read(a, 1), read(b, 0)]));
+        assert_eq!(reads.cells, BTreeSet::from([read(a, 1), read(b, 0)]));
+        assert_eq!(
+            reads.selectors,
+            BTreeSet::from([SelectorRead {
+                constraint: Constraint::Lookup(0),
+                constraint_offset: 0,
+                selector: q.0,
+            }])
+        );
+    }
+
+    #[test]
+    fn an_anchored_constraint_reads_its_fixed_cells_and_its_selectors() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        let c = cs.advice_column();
+        let f = cs.fixed_column();
+        let g = cs.fixed_column();
+        let [q1, q2, q3, q4] = [(); 4].map(|()| cs.complex_selector());
+        cs.create_gate("anchored by q1", |meta| {
+            let q1 = meta.query_selector(q1);
+            let q2 = meta.query_selector(q2);
+            let q3 = meta.query_selector(q3);
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            let c = meta.query_advice(c, Rotation::cur());
+            let f = meta.query_fixed(f);
+            let g = meta.query_fixed(g);
+            // `q2` and `f` are zero here, and each is why its term vanishes. `g` is
+            // in a factor that a zero `q2` removes, so it is not read. `q3` is in
+            // that factor too, and is a selector of the gate all the same.
+            vec![q1 * a + q2 * (q3 * g * b) + f * c]
+        });
+        cs.create_gate("not anchored", |meta| {
+            let q4 = meta.query_selector(q4);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![q4 * a]
+        });
+        let reads = required_cells_with_provenance(
+            &cs,
+            &BTreeSet::from([(q1.0, 1)]),
+            2,
+            |_, _| Some(Fp::ZERO),
+            &BTreeSet::new(),
+        );
+        let constraint = Constraint::Gate(0);
+        assert_eq!(
+            reads.cells,
+            BTreeSet::from([
+                ConstraintRead {
+                    constraint,
+                    constraint_offset: 1,
+                    column: a.into(),
+                    cell_offset: 1,
+                },
+                ConstraintRead {
+                    constraint,
+                    constraint_offset: 1,
+                    column: f.into(),
+                    cell_offset: 1,
+                },
+            ])
+        );
+        assert_eq!(
+            reads.selectors,
+            [q1, q2, q3]
+                .into_iter()
+                .map(|selector| SelectorRead {
+                    constraint,
+                    constraint_offset: 1,
+                    selector: selector.0,
+                })
+                .collect()
+        );
+    }
+
+    #[test]
+    fn a_region_owns_the_fixed_cell_that_zeroes_a_term_that_it_switches_on() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let f = cs.fixed_column();
+        let g = cs.fixed_column();
+        let [q1, q2] = [(); 2].map(|()| cs.complex_selector());
+        cs.create_gate("switched on", |meta| {
+            let q1 = meta.query_selector(q1);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![(q1 * meta.query_fixed(f)) * a]
+        });
+        cs.create_gate("not switched on", |meta| {
+            let q2 = meta.query_selector(q2);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![
+                q2 * meta.query_fixed(f) * a,
+                meta.query_fixed(g) * meta.query_fixed(f),
+            ]
+        });
+        // The region enables `q1` and assigns no fixed cell, so `f` and `g` are zero.
+        let reads = required_cells_with_provenance(
+            &cs,
+            &BTreeSet::from([(q1.0, 0)]),
+            1,
+            |_, _| Some(Fp::ZERO),
+            &BTreeSet::new(),
+        );
+        let constraint = Constraint::Gate(0);
+        assert_eq!(
+            reads.cells,
+            BTreeSet::from([ConstraintRead {
+                constraint,
+                constraint_offset: 0,
+                column: f.into(),
+                cell_offset: 0,
+            }])
+        );
+        assert_eq!(
+            reads.selectors,
+            BTreeSet::from([SelectorRead {
+                constraint,
+                constraint_offset: 0,
+                selector: q1.0,
+            }])
+        );
+    }
+
+    #[test]
+    fn a_region_owns_every_selector_of_a_gate_that_reads_only_selectors() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let [q1, q2, q3] = [(); 3].map(|()| cs.complex_selector());
+        cs.create_gate("only selectors", |meta| {
+            vec![meta.query_selector(q1) * meta.query_selector(q2)]
+        });
+        cs.create_gate("not enabled", |meta| {
+            vec![meta.query_selector(q2) * meta.query_selector(q3)]
+        });
+        let reads = required_cells_with_provenance(
+            &cs,
+            &BTreeSet::from([(q1.0, 0)]),
+            1,
+            |_, _| Some(Fp::ZERO),
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            reads.selectors,
+            [q1, q2]
+                .into_iter()
+                .map(|selector| SelectorRead {
+                    constraint: Constraint::Gate(0),
+                    constraint_offset: 0,
+                    selector: selector.0,
+                })
+                .collect()
+        );
     }
 }

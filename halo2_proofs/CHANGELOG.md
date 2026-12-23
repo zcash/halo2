@@ -8,15 +8,16 @@ and this project adheres to Rust's notion of
 ## [Unreleased]
 ### Added
 - `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
-  requires a local cell at a negative offset. This is a region error even if
-  both synthesis passes agree. Exhaustive matches must handle the new variant.
+  requires a local cell at a negative offset. Exhaustive matches must handle
+  the new variant.
 - `MockProver::verify` reports `VerifyFailure::RegionShapeMismatch` alongside
   other failures when the shape of a circuit depends on its values: when the
-  region count, assignments, selector enables, or gate reads of the circuit
-  differ from those of its `without_witnesses()`, or depend on the value of a
-  cell. The shape of a circuit may depend only on what `without_witnesses()`
-  keeps. Names, witness values, and assignment order within a region are not
-  compared.
+  region count, assignments, selector enables, or the cells that a region
+  refers to differ between `without_witnesses()` synthesized as key generation
+  does and the circuit synthesized as proving does. Key generation computes
+  the fixed values and no advice or instance value, and proving computes the
+  advice and instance values and no fixed value. Names, witness values, and
+  assignment order within a region are not compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
   each lookup table column used by a lookup that is not assigned in every
@@ -26,10 +27,9 @@ and this project adheres to Rust's notion of
   lookup read where a region enables the lookup, as it does for a gate: the
   region must assign them. An unassigned input is reported as
   `VerifyFailure::CellNotAssigned`. A lookup constrains its inputs as one
-  tuple, so a selector on one of them makes the region read all of them. The
-  reads of lookup inputs are also part of the requested region shapes that
-  `VerifyFailure::RegionShapeMismatch` and `VerifyFailure::CellBeforeRegion`
-  compare.
+  tuple, so a selector on one of them makes the region read all of them. A
+  lookup input that requires a cell before the start of its region is reported
+  as `VerifyFailure::CellBeforeRegion`.
 - `VerifyFailure::RegionAbandoned`, which `MockProver::verify` reports for a
   region whose closure returned an error that the circuit did not return from
   its synthesis.
@@ -47,6 +47,21 @@ and this project adheres to Rust's notion of
   for a region that uses an offset of `2^31` or more, when the floor planner
   places the region. `MockProver::run` returns the error of a floor planner
   that does not.
+- `VerifyFailure::RegionFootprintsOverlap`, which `MockProver::verify` reports
+  for a cell or a selector that is in the footprints of two regions, and for a
+  cell in the footprint of a region that was assigned outside any region. The
+  footprint of a region is the cells that it assigns, the selectors that it
+  enables, and the cells and the selectors that the gates and the lookups it
+  uses read there. Exhaustive matches on `VerifyFailure` must handle the new
+  variant.
+- `VerifyFailure::RegionNotPlaced`, which `MockProver::verify` reports for a
+  region that the circuit requests and that is not among the regions that the
+  floor planner placed. Exhaustive matches on `VerifyFailure` must handle the
+  new variant.
+- `VerifyFailure::EqualityOnUnassignedCell`, which `MockProver::verify` reports
+  for an equality constraint, or a constraint to a constant, on a cell that was
+  never assigned. Exhaustive matches on `VerifyFailure` must handle the new
+  variant.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 
@@ -65,6 +80,9 @@ and this project adheres to Rust's notion of
   does not require its advice inputs to be assigned. A region that assigns
   only a nonzero fixed coefficient of a gate uses the gate, and must assign
   the advice cells that the gate reads there.
+- `MockProver::verify` no longer reports `VerifyFailure::CellNotAssigned` for
+  a fixed cell that a gate reads and its region did not assign. Such a cell is
+  zero, and is the region's own.
 - **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
   destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
   column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes
@@ -82,10 +100,7 @@ and this project adheres to Rust's notion of
   exempt only when the value is unchanged.
   This is a development check only; proof generation and verification are
   unchanged.
-  It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
-  regions write the same physical cell, or a region writes a fixed cell that
-  was also assigned outside any region, even if their values agree.
-  Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variant.
 - **Breaking change:** the rendering methods of
   `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
   `unstable-circuit-fixtures` feature flag) now require `F: PrimeFieldBits`
