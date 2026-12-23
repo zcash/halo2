@@ -21,6 +21,8 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+extern crate alloc;
+
 pub mod ecc;
 pub mod poseidon;
 pub mod sinsemilla;

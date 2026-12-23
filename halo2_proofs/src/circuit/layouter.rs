@@ -1,8 +1,8 @@
 //! Implementations of common circuit layouters.
 
-use std::cmp;
+use core::cmp;
+use core::fmt;
 use std::collections::HashSet;
-use std::fmt;
 
 use ff::Field;
 

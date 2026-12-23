@@ -29,7 +29,7 @@ pub fn current_num_threads() -> usize {
 // itself gated on `multicore`, so nothing references it in this configuration.
 #[cfg(not(feature = "multicore"))]
 #[allow(dead_code)]
-pub trait IndexedParallelIterator: std::iter::Iterator {}
+pub trait IndexedParallelIterator: core::iter::Iterator {}
 
 pub trait TryFoldAndReduce<T, E> {
     /// Implements `iter.try_fold().try_reduce()` for `rayon::iter::ParallelIterator`,
@@ -65,7 +65,7 @@ where
 #[cfg(not(feature = "multicore"))]
 impl<T, E, I> TryFoldAndReduce<T, E> for I
 where
-    I: std::iter::Iterator<Item = Result<T, E>>,
+    I: core::iter::Iterator<Item = Result<T, E>>,
 {
     fn try_fold_and_reduce(
         mut self,
@@ -106,9 +106,9 @@ where
 #[cfg(not(feature = "multicore"))]
 impl<I> TheBestReduce for I
 where
-    I: std::iter::Iterator,
+    I: core::iter::Iterator,
 {
-    type Item = <Self as std::iter::Iterator>::Item;
+    type Item = <Self as core::iter::Iterator>::Item;
 
     fn the_best_reduce(
         self,

@@ -10,12 +10,12 @@ use super::{
 use crate::arithmetic::{eval_polynomial, kate_division, CurveAffine};
 use crate::transcript::{EncodedChallenge, TranscriptWrite};
 
+use core::hash::Hash;
+use core::marker::PhantomData;
 use ff::Field;
 use pasta_curves::arithmetic::CurveExt;
 use rand_core::Rng;
-use std::hash::Hash;
 use std::io;
-use std::marker::PhantomData;
 
 /// Create a multi-opening proof
 pub fn create_proof<
@@ -132,15 +132,15 @@ pub struct PolynomialPointer<'a, C: CurveAffine> {
 
 impl<'a, C: CurveAffine> PartialEq for PolynomialPointer<'a, C> {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.poly, other.poly)
+        core::ptr::eq(self.poly, other.poly)
     }
 }
 
 impl<'a, C: CurveAffine> Eq for PolynomialPointer<'a, C> {}
 
 impl<'a, C: CurveAffine> Hash for PolynomialPointer<'a, C> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self.poly, state)
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::ptr::hash(self.poly, state)
     }
 }
 

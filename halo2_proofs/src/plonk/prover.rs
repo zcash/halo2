@@ -1,6 +1,6 @@
+use core::iter;
 use ff::Field;
 use rand_core::Rng;
-use std::iter;
 
 use super::{
     assigned,

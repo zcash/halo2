@@ -5,13 +5,13 @@ use crate::{
     ecc::{self, EccInstructions, FixedPoints},
     utilities::{FieldValue, RangeConstrained, Var},
 };
+use core::fmt::Debug;
 use group::ff::{Field, PrimeField};
 use halo2_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
 };
 use pasta_curves::arithmetic::CurveAffine;
-use std::fmt::Debug;
 
 pub mod chip;
 pub mod merkle;

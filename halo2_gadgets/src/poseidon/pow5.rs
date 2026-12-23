@@ -1,5 +1,5 @@
-use std::convert::TryInto;
-use std::iter;
+use core::convert::TryInto;
+use core::iter;
 
 use group::ff::Field;
 use halo2_proofs::{
@@ -149,7 +149,7 @@ impl<F: Field, const WIDTH: usize, const RATE: usize> Pow5Chip<F, WIDTH, RATE> {
 
             Constraints::with_selector(
                 s_partial,
-                std::iter::empty()
+                core::iter::empty()
                     // state[0] round a
                     .chain(Some(pow_5(cur_0 + rc_a0) - mid_0.clone()))
                     // state[0] round b
@@ -470,7 +470,7 @@ impl<F: Field, const WIDTH: usize> Pow5State<F, WIDTH> {
                     .iter()
                     .enumerate()
                     .map(|(i, p_i)| *p_i + config.round_constants[round][i + 1]);
-                std::iter::empty().chain(Some(r_0)).chain(r_i).collect()
+                core::iter::empty().chain(Some(r_0)).chain(r_i).collect()
             });
 
             region.assign_advice(
@@ -510,7 +510,7 @@ impl<F: Field, const WIDTH: usize> Pow5State<F, WIDTH> {
                     .iter()
                     .enumerate()
                     .map(|(i, p_i)| *p_i + config.round_constants[round + 1][i + 1]);
-                std::iter::empty().chain(Some(r_0)).chain(r_i).collect()
+                core::iter::empty().chain(Some(r_0)).chain(r_i).collect()
             });
 
             let state: Vec<Value<_>> = m

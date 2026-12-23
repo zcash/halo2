@@ -1,7 +1,7 @@
-use std::cmp;
+use core::cmp;
+use core::fmt;
+use core::marker::PhantomData;
 use std::collections::HashMap;
-use std::fmt;
-use std::marker::PhantomData;
 
 use ff::Field;
 

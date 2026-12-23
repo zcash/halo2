@@ -1,9 +1,9 @@
-use std::{
+use alloc::sync::Arc;
+use core::{
     cmp, fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
     ops::{Add, Mul, MulAssign, Neg, Sub},
-    sync::Arc,
 };
 
 use ff::WithSmallOrderMulGroup;

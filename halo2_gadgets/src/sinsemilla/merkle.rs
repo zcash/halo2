@@ -204,8 +204,8 @@ pub mod tests {
         plonk::{Circuit, ConstraintSystem, Error},
     };
 
+    use core::{convert::TryInto, iter, marker::PhantomData};
     use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
-    use std::{convert::TryInto, iter, marker::PhantomData};
 
     const MERKLE_DEPTH: usize = 32;
 

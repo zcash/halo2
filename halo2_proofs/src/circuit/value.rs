@@ -1,5 +1,5 @@
-use std::borrow::Borrow;
-use std::ops::{Add, Mul, Neg, Sub};
+use core::borrow::Borrow;
+use core::ops::{Add, Mul, Neg, Sub};
 
 use group::ff::Field;
 use pasta_curves::arithmetic::VartimeField;

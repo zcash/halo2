@@ -8,6 +8,8 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+extern crate alloc;
+
 pub mod arithmetic;
 pub mod circuit;
 pub use pasta_curves as pasta;

@@ -3,9 +3,9 @@ use crate::arithmetic::{best_multiexp_public, CurveAffine};
 use ff::{Field, PrimeField};
 use group::Group;
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::fmt;
+use alloc::collections::BTreeMap;
+use core::cmp::Ordering;
+use core::fmt;
 
 #[derive(Clone, Copy)]
 struct CanonicalFieldKey<F: PrimeField> {

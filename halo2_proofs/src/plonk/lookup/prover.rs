@@ -13,15 +13,15 @@ use crate::{
     },
     transcript::{EncodedChallenge, TranscriptWrite},
 };
+use alloc::collections::BTreeMap;
+use core::{
+    iter,
+    ops::{Mul, MulAssign},
+};
 use ff::WithSmallOrderMulGroup;
 use group::ff::Field;
 use pasta_curves::arithmetic::{CurveExt, VartimeBatchInvert};
 use rand_core::Rng;
-use std::{
-    collections::BTreeMap,
-    iter,
-    ops::{Mul, MulAssign},
-};
 
 #[derive(Debug)]
 pub(in crate::plonk) struct Permuted<C: CurveAffine, Ev> {

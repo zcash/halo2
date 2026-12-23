@@ -1,4 +1,4 @@
-use std::iter;
+use core::iter;
 
 use ff::Field;
 use pasta_curves::arithmetic::VartimeField;

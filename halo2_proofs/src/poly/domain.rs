@@ -9,7 +9,7 @@ use ff::WithSmallOrderMulGroup;
 use group::ff::Field;
 use pasta_curves::arithmetic::{VartimeBatchInvert, VartimeField};
 
-use std::marker::PhantomData;
+use core::marker::PhantomData;
 
 /// This structure contains precomputed constants and other details needed for
 /// performing operations on an evaluation domain of size $2^k$ and an extended

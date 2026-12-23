@@ -4,7 +4,8 @@ use super::{
 };
 use crate::utilities::decompose_running_sum::RunningSumConfig;
 
-use std::{marker::PhantomData, sync::LazyLock};
+use core::marker::PhantomData;
+use std::sync::LazyLock;
 
 use group::ff::{Field, PrimeField, PrimeFieldBits};
 use halo2_proofs::{

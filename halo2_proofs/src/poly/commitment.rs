@@ -9,9 +9,9 @@ use crate::arithmetic::{
 };
 use crate::helpers::CurveRead;
 
+use core::ops::{Add, AddAssign, Mul, MulAssign};
 use ff::{Field, PrimeField};
 use group::Group;
-use std::ops::{Add, AddAssign, Mul, MulAssign};
 
 mod msm;
 mod prover;

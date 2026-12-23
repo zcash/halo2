@@ -5,9 +5,9 @@
 use crate::arithmetic::parallelize;
 use group::ff::Field;
 
-use std::fmt::Debug;
-use std::marker::PhantomData;
-use std::ops::{Add, Deref, DerefMut, Index, IndexMut, Mul, RangeFrom, RangeFull};
+use core::fmt::Debug;
+use core::marker::PhantomData;
+use core::ops::{Add, Deref, DerefMut, Index, IndexMut, Mul, RangeFrom, RangeFull};
 
 pub mod commitment;
 mod domain;

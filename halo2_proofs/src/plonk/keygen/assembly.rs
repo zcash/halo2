@@ -1,4 +1,4 @@
-use std::ops::Range;
+use core::ops::Range;
 
 use ff::Field;
 use pasta_curves::arithmetic::VartimeField;

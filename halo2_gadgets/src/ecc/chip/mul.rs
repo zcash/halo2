@@ -3,7 +3,7 @@ use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
     {bool_check, ternary},
 };
-use std::{
+use core::{
     convert::TryInto,
     ops::{Deref, Range},
 };
@@ -312,7 +312,7 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
                 }
 
                 let zs = {
-                    let mut zs = std::iter::empty()
+                    let mut zs = core::iter::empty()
                         .chain(Some(z_init))
                         .chain(zs_incomplete_hi)
                         .chain(zs_incomplete_lo)
