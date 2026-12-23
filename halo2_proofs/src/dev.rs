@@ -25,7 +25,7 @@ mod util;
 
 mod failure;
 use crate::circuit::footprint::{
-    self, Constraint, RegionAdviceReads, RegionFootprint, RegionPlacement, TableFootprint,
+    self, Constraint, RegionAdviceReads, RegionFootprint, TableFootprint,
 };
 pub use failure::{FailureLocation, VerifyFailure};
 
@@ -34,6 +34,9 @@ pub use cost::CircuitCost;
 
 mod gates;
 pub use gates::CircuitGates;
+
+mod placement;
+use placement::RegionPlacement;
 
 mod tfp;
 pub use tfp::TracingFloorPlanner;
@@ -804,21 +807,25 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .and_then(|values| values.get(row))
                 .and_then(fixed_value)
         };
-        prover.requested_tables = (
+        let finish = |requests: footprint::RegionRequests| {
+            let origins = placement::origins(requests.regions(), requests.order(), &placements);
+            requests.finish(&prover.cs, |region, column, relative| {
+                fixed_at(origins[region], column, relative)
+            })
+        };
+        let requested_tables = (
             requested_regions.0.tables().to_vec(),
             requested_regions.1.tables().to_vec(),
         );
-        prover.unusable_offsets = [&requested_regions.0, &requested_regions.1]
+        let unusable_offsets = [&requested_regions.0, &requested_regions.1]
             .into_iter()
             .flat_map(|requests| requests.unusable_offsets())
             .map(|(index, name, offset)| (index, name.to_owned(), offset))
             .collect();
-        let (without, _) = requested_regions
-            .0
-            .finish(&prover.cs, &placements, fixed_at);
-        let (with, advice_reads) = requested_regions
-            .1
-            .finish(&prover.cs, &placements, fixed_at);
+        let (without, _) = finish(requested_regions.0);
+        let (with, advice_reads) = finish(requested_regions.1);
+        prover.requested_tables = requested_tables;
+        prover.unusable_offsets = unusable_offsets;
         prover.requested_regions = (without, with);
         prover.advice_reads = advice_reads;
 
