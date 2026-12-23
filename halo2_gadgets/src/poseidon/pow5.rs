@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::convert::TryInto;
 use core::iter;
 
@@ -589,6 +590,7 @@ impl<F: Field, const WIDTH: usize> Pow5State<F, WIDTH> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use group::ff::{Field, PrimeField};
     use halo2_proofs::{
         circuit::{Layouter, SimpleFloorPlanner, Value},

@@ -5,6 +5,7 @@ use crate::{
     ecc::{self, EccInstructions, FixedPoints},
     utilities::{FieldValue, RangeConstrained, Var},
 };
+use alloc::vec::Vec;
 use core::fmt::Debug;
 use group::ff::{Field, PrimeField};
 use halo2_proofs::{
@@ -533,6 +534,7 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use alloc::vec::Vec;
     use halo2_proofs::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         dev::MockProver,

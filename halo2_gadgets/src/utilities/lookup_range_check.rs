@@ -1,6 +1,7 @@
 //! Make use of a K-bit lookup table to decompose a field element into K-bit
 //! words.
 
+use alloc::vec::Vec;
 use core::{convert::TryInto, fmt::Debug, marker::PhantomData};
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, Region},
@@ -865,6 +866,7 @@ impl PallasLookupRangeCheck for PallasLookupRangeCheck4_5BConfig {}
 #[cfg(test)]
 mod tests {
     use super::super::lebs2ip;
+    use alloc::vec::Vec;
 
     use ff::{Field, PrimeFieldBits};
     use halo2_proofs::{

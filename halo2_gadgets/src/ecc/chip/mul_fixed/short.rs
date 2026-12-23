@@ -308,6 +308,8 @@ impl<Fixed: FixedPoints<pallas::Affine>> Config<Fixed> {
 
 #[cfg(test)]
 pub mod tests {
+    use alloc::string::String;
+    use alloc::string::ToString;
     use group::{ff::PrimeField, Group};
     use halo2_proofs::{
         arithmetic::CurveAffine,

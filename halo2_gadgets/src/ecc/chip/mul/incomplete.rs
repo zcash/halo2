@@ -1,6 +1,7 @@
 use super::super::{CircuitVersion, NonIdentityEccPoint};
 use super::{X, Y, Z};
 use crate::utilities::bool_check;
+use alloc::vec::Vec;
 
 use group::ff::PrimeField;
 use halo2_proofs::{

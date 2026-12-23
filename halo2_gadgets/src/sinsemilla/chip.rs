@@ -11,6 +11,7 @@ use crate::{
     },
     utilities::lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
 };
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use halo2_proofs::{

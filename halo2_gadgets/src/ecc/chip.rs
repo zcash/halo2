@@ -5,6 +5,7 @@ use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
     UtilitiesInstructions,
 };
+use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 
 use ff::PrimeField;

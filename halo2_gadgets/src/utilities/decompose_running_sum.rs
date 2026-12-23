@@ -34,6 +34,7 @@
 //! decomposition, you must add an overflow check external to this gadget,
 //! for example by constraining $\alpha < p$ via a comparison gadget.
 
+use alloc::vec::Vec;
 use ff::PrimeFieldBits;
 use halo2_proofs::{
     circuit::{AssignedCell, Region, Value},

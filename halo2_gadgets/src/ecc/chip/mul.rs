@@ -3,6 +3,7 @@ use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
     {bool_check, ternary},
 };
+use alloc::vec::Vec;
 use core::{
     convert::TryInto,
     ops::{Deref, Range},
@@ -638,6 +639,8 @@ pub mod tests {
                 UtilitiesInstructions,
             },
         };
+        use alloc::string::String;
+        use alloc::vec::Vec;
         use group::Group;
         use halo2_proofs::{
             circuit::{Layouter, SimpleFloorPlanner, Value},

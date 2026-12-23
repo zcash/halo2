@@ -8,6 +8,8 @@ and this project adheres to Rust's notion of
 ## [Unreleased]
 ### Changed
 - `rand` is no longer a dependency of this crate. Only the tests used `rand`.
+- The crate is now `no_std`. `arrayvec`, `subtle` and `uint` are depended on
+  without their default features.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

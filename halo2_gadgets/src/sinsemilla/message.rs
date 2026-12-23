@@ -1,4 +1,5 @@
 //! Gadget and chips for the Sinsemilla hash function.
+use alloc::vec::Vec;
 use core::fmt::Debug;
 use ff::{Field, PrimeFieldBits};
 use halo2_proofs::circuit::{AssignedCell, Cell, Value};

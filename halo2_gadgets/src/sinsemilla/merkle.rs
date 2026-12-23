@@ -177,6 +177,7 @@ pub mod tests {
         chip::{MerkleChip, MerkleConfig},
         MerklePath,
     };
+    use alloc::vec::Vec;
 
     use crate::{
         ecc::tests::TestFixedBases,
