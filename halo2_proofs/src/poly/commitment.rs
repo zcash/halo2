@@ -8,6 +8,7 @@ use crate::arithmetic::{
     best_fft, best_multiexp, best_multiexp_public, parallelize, CurveAffine, CurveExt,
 };
 use crate::helpers::CurveRead;
+use alloc::vec::Vec;
 
 use core::ops::{Add, AddAssign, Mul, MulAssign};
 use ff::{Field, PrimeField};
@@ -21,7 +22,7 @@ pub use msm::MSM;
 pub use prover::create_proof;
 pub use verifier::{verify_proof, Accumulator, Guard};
 
-use std::io;
+use corez::io;
 
 /// These are the public parameters for the polynomial commitment scheme.
 #[derive(Clone, Debug)]

@@ -1,4 +1,8 @@
+use alloc::string::String;
+use alloc::string::ToString;
 use std::collections::BTreeMap;
+use std::eprint;
+use std::eprintln;
 
 use group::ff::Field;
 

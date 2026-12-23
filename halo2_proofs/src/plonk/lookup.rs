@@ -1,4 +1,5 @@
 use super::circuit::Expression;
+use alloc::vec::Vec;
 use ff::Field;
 
 pub(crate) mod prover;

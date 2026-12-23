@@ -4,6 +4,7 @@
 //! [halo]: https://eprint.iacr.org/2019/1021
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 use core::hash::Hash;
 
 use indexmap::IndexMap;
@@ -133,6 +134,13 @@ impl<F, T: PartialEq> CommitmentData<F, T> {
     }
 }
 
+// `IndexMap::new` takes its hasher's random seed from `std`. Without `std`, the
+// map uses a fixed hasher. Iteration follows insertion order whatever the hasher.
+#[cfg(feature = "std")]
+type OrderedMap<K, V> = IndexMap<K, V>;
+#[cfg(not(feature = "std"))]
+type OrderedMap<K, V> = IndexMap<K, V, fnv::FnvBuildHasher>;
+
 trait Query<F>: Sized {
     type Commitment: Eq + Hash + Copy;
     type Eval: Clone + Default;
@@ -157,8 +165,8 @@ where
 {
     // Construct sets of unique commitments and corresponding information about
     // their queries.
-    let mut commitment_map: IndexMap<Q::Commitment, CommitmentData<Option<Q::Eval>, ()>> =
-        IndexMap::new();
+    let mut commitment_map: OrderedMap<Q::Commitment, CommitmentData<Option<Q::Eval>, ()>> =
+        OrderedMap::default();
 
     // Also construct mapping from a unique point to a point_index. This defines
     // an ordering on the points.
@@ -188,7 +196,7 @@ where
     // Construct map of unique ordered point_idx_sets to their set_idx
     let mut point_idx_sets = BTreeMap::new();
     // Also construct mapping from commitment to point_idx_set
-    let mut commitment_set_map = IndexMap::new();
+    let mut commitment_set_map = OrderedMap::default();
 
     for (commitment, commitment_data) in commitment_map.iter_mut() {
         let mut point_index_set = BTreeSet::new();
@@ -484,6 +492,7 @@ fn test_identical_queries() {
 
 #[cfg(test)]
 mod proptests {
+    use alloc::vec::Vec;
     use group::ff::FromUniformBytes;
     use proptest::{
         collection::{hash_set, vec},

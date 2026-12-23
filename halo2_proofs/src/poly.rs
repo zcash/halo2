@@ -3,6 +3,7 @@
 //! the committed polynomials at arbitrary points.
 
 use crate::arithmetic::parallelize;
+use alloc::vec::Vec;
 use group::ff::Field;
 
 use core::fmt::Debug;

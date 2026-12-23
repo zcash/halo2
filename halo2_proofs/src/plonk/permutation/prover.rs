@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::iter::{self, ExactSizeIterator};
 use group::ff::{Field, PrimeField};
 use pasta_curves::arithmetic::{CurveExt, VartimeBatchInvert};

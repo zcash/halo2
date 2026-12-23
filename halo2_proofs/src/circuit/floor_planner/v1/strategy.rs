@@ -1,4 +1,5 @@
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 use core::{cmp, ops::Range};
 
 use super::{RegionColumn, RegionShape};

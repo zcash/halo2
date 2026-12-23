@@ -1,6 +1,7 @@
+use alloc::string::String;
 use core::error;
 use core::fmt;
-use std::io;
+use corez::io;
 
 use super::TableColumn;
 use super::{Any, Column};

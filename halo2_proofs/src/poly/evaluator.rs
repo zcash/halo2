@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::{
     cmp, fmt,
     hash::{Hash, Hasher},
@@ -618,6 +619,7 @@ impl BasisOps for ExtendedLagrangeCoeff {
 mod tests {
     use group::ff::Field;
     use pasta_curves::pallas;
+    use std::eprintln;
 
     use super::{get_chunk_params, new_evaluator, Ast, BasisOps, Evaluator};
     use crate::poly::{Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff};

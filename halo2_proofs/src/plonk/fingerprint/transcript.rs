@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use group::ff::FromUniformBytes;
 use std::io::{self, Read};
 

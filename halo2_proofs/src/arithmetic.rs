@@ -1,11 +1,15 @@
 //! This module provides common utilities, traits and structures for group,
 //! field and polynomial arithmetic.
 
+use alloc::vec::Vec;
 pub use ff::Field;
 use group::{ff::PrimeField, Group as _, GroupOpsOwned, ScalarMulOwned};
+#[cfg(feature = "multicore")]
 use maybe_rayon::prelude::*;
 pub use pasta_curves::arithmetic::*;
 
+#[cfg(not(feature = "multicore"))]
+use crate::multicore::IntoParallelRefMutIterator;
 use crate::multicore::{self, TheBestReduce};
 
 /// This represents an element of a group with basic operations that can be

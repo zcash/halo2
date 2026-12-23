@@ -1,5 +1,7 @@
 //! Developer tools for investigating the cost of a circuit.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use std::{
     cmp,
     collections::{HashMap, HashSet},

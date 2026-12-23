@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::iter;
 use ff::Field;
 use pasta_curves::arithmetic::CurveExt;
@@ -397,6 +398,7 @@ mod tests {
         },
         transcript::{Blake2bRead, Blake2bWrite, Challenge255},
     };
+    use alloc::vec::Vec;
     use rand::rngs::SysRng;
     use rand_core::UnwrapErr;
 

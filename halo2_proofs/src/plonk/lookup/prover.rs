@@ -14,6 +14,7 @@ use crate::{
     transcript::{EncodedChallenge, TranscriptWrite},
 };
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::{
     iter,
     ops::{Mul, MulAssign},

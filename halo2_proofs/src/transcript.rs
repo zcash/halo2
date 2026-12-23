@@ -1,6 +1,11 @@
 //! This module contains utilities and traits for dealing with Fiat-Shamir
 //! transcripts.
 
+// `corez` has no `io::Error::other` without `std`, so these errors are built
+// with `io::Error::new`.
+#![allow(clippy::io_other_error)]
+
+use alloc::vec::Vec;
 use blake2b_simd::{Params as Blake2bParams, State as Blake2bState};
 use core::convert::TryInto;
 use group::ff::{FromUniformBytes, PrimeField};
@@ -8,7 +13,7 @@ use group::ff::{FromUniformBytes, PrimeField};
 use crate::arithmetic::{Coordinates, CurveAffine};
 
 use core::marker::PhantomData;
-use std::io::{self, Read, Write};
+use corez::io::{self, Read, Write};
 
 /// Prefix to a prover's message soliciting a challenge
 const BLAKE2B_PREFIX_CHALLENGE: u8 = 0;
@@ -91,8 +96,9 @@ where
     fn read_point(&mut self) -> io::Result<C> {
         let mut compressed = C::Repr::default();
         self.reader.read_exact(compressed.as_mut())?;
-        let point: C = Option::from(C::from_bytes(&compressed))
-            .ok_or_else(|| io::Error::other("invalid point encoding in proof"))?;
+        let point: C = Option::from(C::from_bytes(&compressed)).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "invalid point encoding in proof")
+        })?;
         self.common_point(point)?;
 
         Ok(point)
@@ -101,8 +107,12 @@ where
     fn read_scalar(&mut self) -> io::Result<C::Scalar> {
         let mut data = <C::Scalar as PrimeField>::Repr::default();
         self.reader.read_exact(data.as_mut())?;
-        let scalar: C::Scalar = Option::from(C::Scalar::from_repr(data))
-            .ok_or_else(|| io::Error::other("invalid field element encoding in proof"))?;
+        let scalar: C::Scalar = Option::from(C::Scalar::from_repr(data)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                "invalid field element encoding in proof",
+            )
+        })?;
         self.common_scalar(scalar)?;
 
         Ok(scalar)
@@ -122,8 +132,12 @@ where
 
     fn common_point(&mut self, point: C) -> io::Result<()> {
         self.state.update(&[BLAKE2B_PREFIX_POINT]);
-        let coords: Coordinates<C> = Option::from(point.coordinates())
-            .ok_or_else(|| io::Error::other("cannot write points at infinity to the transcript"))?;
+        let coords: Coordinates<C> = Option::from(point.coordinates()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                "cannot write points at infinity to the transcript",
+            )
+        })?;
         self.state.update(coords.x().to_repr().as_ref());
         self.state.update(coords.y().to_repr().as_ref());
 
@@ -197,8 +211,12 @@ where
 
     fn common_point(&mut self, point: C) -> io::Result<()> {
         self.state.update(&[BLAKE2B_PREFIX_POINT]);
-        let coords: Coordinates<C> = Option::from(point.coordinates())
-            .ok_or_else(|| io::Error::other("cannot write points at infinity to the transcript"))?;
+        let coords: Coordinates<C> = Option::from(point.coordinates()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                "cannot write points at infinity to the transcript",
+            )
+        })?;
         self.state.update(coords.x().to_repr().as_ref());
         self.state.update(coords.y().to_repr().as_ref());
 

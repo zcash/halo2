@@ -1,5 +1,6 @@
 //! Traits and structs for implementing circuit components.
 
+use alloc::string::String;
 use core::{fmt, marker::PhantomData};
 
 use ff::Field;
@@ -15,6 +16,7 @@ pub use floor_planner::single_pass::SimpleFloorPlanner;
 
 pub mod layouter;
 
+#[cfg(any(feature = "std", test))]
 pub(crate) mod footprint;
 
 #[cfg(test)]

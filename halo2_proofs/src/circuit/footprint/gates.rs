@@ -2,6 +2,7 @@
 //! compression.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 use core::iter;
 
 use ff::Field;

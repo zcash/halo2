@@ -1,6 +1,8 @@
 //! Implementations of common table layouters.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::{self, Debug};
 
 use ff::Field;

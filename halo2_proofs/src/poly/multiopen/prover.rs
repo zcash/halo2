@@ -6,16 +6,17 @@ use super::{
     construct_intermediate_sets, ChallengeX1, ChallengeX2, ChallengeX3, ChallengeX4, ProverQuery,
     Query,
 };
+use alloc::vec::Vec;
 
 use crate::arithmetic::{eval_polynomial, kate_division, CurveAffine};
 use crate::transcript::{EncodedChallenge, TranscriptWrite};
 
 use core::hash::Hash;
 use core::marker::PhantomData;
+use corez::io;
 use ff::Field;
 use pasta_curves::arithmetic::CurveExt;
 use rand_core::Rng;
-use std::io;
 
 /// Create a multi-opening proof
 pub fn create_proof<

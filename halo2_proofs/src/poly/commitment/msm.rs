@@ -4,6 +4,7 @@ use ff::{Field, PrimeField};
 use group::Group;
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 

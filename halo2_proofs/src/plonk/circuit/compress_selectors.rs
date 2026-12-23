@@ -1,4 +1,5 @@
 use super::Expression;
+use alloc::vec::Vec;
 use ff::Field;
 
 /// This describes a selector and where it is activated.

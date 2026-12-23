@@ -1,6 +1,8 @@
 //! Metadata about circuits.
 
 use crate::plonk::{self, Any};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
 use std::fmt;
 
 /// Metadata about a column within a circuit.

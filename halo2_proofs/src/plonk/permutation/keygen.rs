@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use group::ff::{Field, PrimeField};
 use pasta_curves::arithmetic::CurveExt;
 

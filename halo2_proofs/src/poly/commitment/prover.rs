@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use ff::Field;
 use pasta_curves::arithmetic::VartimeField;
 use rand_core::Rng;
@@ -9,7 +10,7 @@ use crate::arithmetic::{
 };
 use crate::transcript::{EncodedChallenge, TranscriptWrite};
 
-use std::io;
+use corez::io;
 
 /// Create a polynomial commitment opening proof for the polynomial defined
 /// by the coefficients `px`, the blinding factor `blind` used for the

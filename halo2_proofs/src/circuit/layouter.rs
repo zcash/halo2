@@ -1,6 +1,7 @@
 //! Implementations of common circuit layouters.
 
 use alloc::collections::BTreeSet;
+use alloc::string::String;
 use core::cmp;
 use core::fmt;
 

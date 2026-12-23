@@ -2,6 +2,7 @@
 //! domain that is of a suitable size for the application.
 
 use crate::arithmetic::{best_fft, parallelize};
+use alloc::vec::Vec;
 
 use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
 

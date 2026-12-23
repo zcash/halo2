@@ -1,5 +1,6 @@
 use super::CanonicalFieldKey;
 use crate::poly::commitment::Params;
+use alloc::vec::Vec;
 use ff::{Field, PrimeField};
 use group::Group;
 use pasta_curves::{

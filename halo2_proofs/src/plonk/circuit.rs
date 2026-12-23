@@ -1,3 +1,6 @@
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::cmp::max;
 use core::ops::{Add, Mul};
 use core::{
@@ -1575,6 +1578,7 @@ impl<'a, F: Field> VirtualCells<'a, F> {
 #[cfg(test)]
 mod tests {
     use super::{ConstraintSystem, Expression};
+    use alloc::vec::Vec;
     use ff::Field;
     use pasta_curves::Fp;
 

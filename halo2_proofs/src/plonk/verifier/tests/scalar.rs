@@ -1,6 +1,7 @@
 use super::super::pow_by_power_of_two;
 use super::*;
 use crate::{pasta::Fq, plonk::ProvingKey};
+use alloc::vec::Vec;
 use ff::{Field, PrimeField};
 
 #[test]

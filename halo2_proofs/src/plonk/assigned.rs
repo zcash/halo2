@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use group::ff::Field;
@@ -423,6 +424,7 @@ pub(crate) fn evaluate_columns_vartime<F: VartimeField>(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use group::ff::Field;
     use pasta_curves::Fp;
 
@@ -530,6 +532,7 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    use alloc::vec::Vec;
     use std::{
         cmp,
         ops::{Add, Mul, Neg, Sub},
