@@ -72,6 +72,9 @@ and this project adheres to Rust's notion of
   does not require its advice inputs to be assigned. A region that assigns
   only a nonzero fixed coefficient of a gate uses the gate, and must assign
   the advice cells that the gate reads there.
+- `MockProver::verify` no longer reports `VerifyFailure::CellNotAssigned` for
+  a fixed cell that a gate reads and its region did not assign. Such a cell is
+  zero, and is the region's own.
 - **Breaking change:** `plonk::Assignment::assign_advice` now takes the logical
   destination `Cell` and `copied_from: Option<Cell>` in addition to the physical
   column and row. `circuit::layouter::RegionLayouter::assign_advice` now takes

@@ -311,25 +311,110 @@ impl Circuit<Fp> for ConstantCircuit {
 fn a_constant_laid_over_a_region_is_reported() {
     // The region reads the constants column as zero, and the gate holds only
     // because the floor planner puts the constant seven in the cell that it reads.
-    let region = || metadata::Region::from((0, "reads the constants column"));
     assert_eq!(
         MockProver::run(4, &ConstantCircuit, vec![])
             .unwrap()
             .verify(),
-        Err(vec![
-            overlap(
-                metadata::CellOwner::OutsideRegion,
-                region(),
-                Column::new(0, Any::Fixed),
-            ),
-            VerifyFailure::CellNotAssigned {
-                user: (0, "a = constants").into(),
-                region: region(),
-                user_offset: 0,
-                column: Column::new(0, Any::Fixed),
-                offset: 0,
-            },
-        ])
+        Err(vec![overlap(
+            metadata::CellOwner::OutsideRegion,
+            (0, "reads the constants column").into(),
+            Column::new(0, Any::Fixed),
+        )])
+    );
+}
+
+/// Two regions that each use a gate that reads the fixed column `f`, which neither
+/// assigns. With `SAME_ROWS` the regions have no column in common, so a floor
+/// planner may place both at one row.
+struct SharedZeroCircuit<P, const SAME_ROWS: bool>(PhantomData<P>);
+
+impl<P: FloorPlanner, const SAME_ROWS: bool> Circuit<Fp> for SharedZeroCircuit<P, SAME_ROWS> {
+    type Config = ([Column<Advice>; 2], Column<Advice>, [Selector; 2]);
+    type FloorPlanner = P;
+
+    fn without_witnesses(&self) -> Self {
+        Self(PhantomData)
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let advice = [meta.advice_column(), meta.advice_column()];
+        let common = meta.advice_column();
+        let f = meta.fixed_column();
+        let selectors = [meta.selector(), meta.selector()];
+        for (name, advice, selector) in [
+            ("a = f", advice[0], selectors[0]),
+            ("b = f", advice[1], selectors[1]),
+        ] {
+            meta.create_gate(name, |meta| {
+                let q = meta.query_selector(selector);
+                let advice = meta.query_advice(advice, Rotation::cur());
+                let f = meta.query_fixed(f);
+                vec![q * (advice - f)]
+            });
+        }
+        (advice, common, selectors)
+    }
+
+    fn synthesize(
+        &self,
+        (advice, common, selectors): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        for (index, name) in ["first", "second"].into_iter().enumerate() {
+            layouter.assign_region(
+                || name,
+                |mut region| {
+                    selectors[index].enable(&mut region, 0)?;
+                    let zero = || Value::known(Fp::zero());
+                    region.assign_advice(|| "zero", advice[index], 0, zero)?;
+                    if !SAME_ROWS {
+                        region.assign_advice(|| "common", common, 0, zero)?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_fixed_cell_that_two_regions_read_and_neither_assigns_is_reported() {
+    // The cell is zero for both regions, so each gate holds, and the cell is in
+    // the footprint of each.
+    assert_eq!(
+        MockProver::run(
+            4,
+            &SharedZeroCircuit::<SimpleFloorPlanner, true>(PhantomData),
+            vec![]
+        )
+        .unwrap()
+        .verify(),
+        Err(vec![overlap(
+            metadata::Region::from((0, "first")),
+            (1, "second").into(),
+            Column::new(0, Any::Fixed),
+        )])
+    );
+}
+
+#[test]
+fn regions_at_different_rows_do_not_read_the_fixed_cells_of_each_other() {
+    assert_eq!(
+        MockProver::run(
+            4,
+            &SharedZeroCircuit::<SimpleFloorPlanner, false>(PhantomData),
+            vec![]
+        )
+        .unwrap()
+        .verify(),
+        Ok(())
+    );
+    assert_eq!(
+        MockProver::run(4, &SharedZeroCircuit::<V1, false>(PhantomData), vec![])
+            .unwrap()
+            .verify(),
+        Ok(())
     );
 }
 

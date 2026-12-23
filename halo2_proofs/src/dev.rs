@@ -1015,7 +1015,8 @@ impl<F: VartimeField + Ord> MockProver<F> {
             }
         }
 
-        // Preserve the existing fixed and instance assignment checks.
+        // An instance cell that a gate reads where a region enables its selector must
+        // be one that the circuit was given.
         let selector_errors = self.regions.iter().enumerate().flat_map(|(r_i, r)| {
             r.enabled_selectors.iter().flat_map(move |(selector, at)| {
                 // Find the gates enabled by this selector
@@ -1039,7 +1040,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                 let cell_row = util::rotated_row(n, *selector_row, cell.rotation);
 
                                 match cell.column.column_type() {
-                                    Any::Advice => None,
+                                    // The advice cells that a region must assign are
+                                    // checked above, and a fixed cell that a region
+                                    // does not assign is zero.
+                                    Any::Advice | Any::Fixed => None,
                                     Any::Instance => {
                                         // Handle instance cells, which are not in the region.
                                         let instance_value =
@@ -1053,23 +1057,6 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                                 column: cell.column.try_into().unwrap(),
                                                 row: cell_row,
                                             }),
-                                        }
-                                    }
-                                    _ => {
-                                        // Check that it was assigned!
-                                        if r.cells.binary_search(&(cell.column, cell_row)).is_ok() {
-                                            None
-                                        } else {
-                                            Some(VerifyFailure::CellNotAssigned {
-                                                user: (gate_index, gate.name()).into(),
-                                                region: (r_i, r.name.clone()).into(),
-                                                user_offset: *selector_row,
-                                                column: cell.column,
-                                                offset: cell_row as isize
-                                                    - r.rows
-                                                        .map_or(*selector_row, |(start, _)| start)
-                                                        as isize,
-                                            })
                                         }
                                     }
                                 }
