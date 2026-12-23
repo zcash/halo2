@@ -3,8 +3,9 @@
 //! The footprint recorder fills these types in when a caller asks for them, during
 //! the same synthesis pass that collects region footprints. They keep what a
 //! footprint discards: synthesis order, the annotations the assignment API accepts,
-//! the namespace stack, the values of tables, and the relations a circuit declares
-//! between cells. Witness values are never kept.
+//! the namespace stack, the values of tables, the relations a circuit declares
+//! between cells, and the values the circuit declares. Witness values are never
+//! kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +20,9 @@ pub(crate) struct LayoutRecord<F> {
     pub(crate) regions: Vec<RecordedRegion<F>>,
     pub(crate) tables: Vec<RecordedTable<F>>,
     pub(crate) instance_constraints: Vec<RecordedInstanceConstraint>,
+    pub(crate) values: Vec<RecordedValue>,
+    pub(crate) intermediate_values: Vec<RecordedValue>,
+    pub(crate) instance_values: Vec<RecordedInstanceValue>,
 }
 
 impl<F> Default for LayoutRecord<F> {
@@ -27,6 +31,9 @@ impl<F> Default for LayoutRecord<F> {
             regions: vec![],
             tables: vec![],
             instance_constraints: vec![],
+            values: vec![],
+            intermediate_values: vec![],
+            instance_values: vec![],
         }
     }
 }
@@ -184,6 +191,30 @@ pub(crate) struct RecordedInstanceConstraint {
     /// The instance column index.
     pub(crate) instance_column: usize,
     /// The absolute instance row.
+    pub(crate) row: usize,
+}
+
+/// A protocol-level value that a circuit declared some of its cells to hold.
+#[derive(Debug)]
+pub(crate) struct RecordedValue {
+    /// The name of the value.
+    pub(crate) name: String,
+    /// The type the annotation declared for the value, if any.
+    pub(crate) value_type: Option<String>,
+    /// The cells that hold the value, in the order the circuit gave them.
+    pub(crate) cells: Vec<Cell>,
+}
+
+/// A protocol-level value that a circuit declared an instance cell to hold.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RecordedInstanceValue {
+    /// The name of the value.
+    pub(crate) name: String,
+    /// The type the annotation declared for the value, if any.
+    pub(crate) value_type: Option<String>,
+    /// The index of the instance column.
+    pub(crate) instance_column: usize,
+    /// The absolute row of the instance cell.
     pub(crate) row: usize,
 }
 

@@ -61,9 +61,9 @@
 //!
 //! A pass as key generation can also keep what a description of the circuit needs
 //! and a footprint discards: the [`record`] of the annotations, the order of the
-//! assignments, the values of the tables, and the relations that the circuit
-//! declares between cells. The annotations of cells and of tables are only
-//! evaluated for a caller that asks for the record.
+//! assignments, the values of the tables, and the relations and values that the
+//! circuit declares. The annotations of cells, of tables, and of declared values
+//! are only evaluated for a caller that asks for the record.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -87,8 +87,8 @@ pub(crate) mod record;
 pub(crate) use gates::{selector_of, unguarded, Constraint, RegionReads, Unguarded};
 use record::{
     annotation_name, AssignmentKind, LayoutRecord, RecordedAssignment, RecordedConstraint,
-    RecordedInstanceConstraint, RecordedNamespace, RecordedRegion, RecordedTable,
-    RecordedTableCell,
+    RecordedInstanceConstraint, RecordedInstanceValue, RecordedNamespace, RecordedRegion,
+    RecordedTable, RecordedTableCell, RecordedValue,
 };
 
 /// The values that a synthesis computes.
@@ -423,6 +423,64 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
                     instance_column: column.index(),
                     row,
                 });
+        }
+        Ok(())
+    }
+
+    fn declare_value<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        if let Some(record) = self.record.as_deref_mut() {
+            let annotation = annotation();
+            record.values.push(RecordedValue {
+                name: annotation.as_str().to_owned(),
+                value_type: annotation.cell_type().map(str::to_owned),
+                cells: cells().into_iter().collect(),
+            });
+        }
+        Ok(())
+    }
+
+    fn declare_intermediate<A, AR, C, CI>(&mut self, annotation: A, cells: C) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+        C: FnOnce() -> CI,
+        CI: IntoIterator<Item = Cell>,
+    {
+        if let Some(record) = self.record.as_deref_mut() {
+            let annotation = annotation();
+            record.intermediate_values.push(RecordedValue {
+                name: annotation.as_str().to_owned(),
+                value_type: annotation.cell_type().map(str::to_owned),
+                cells: cells().into_iter().collect(),
+            });
+        }
+        Ok(())
+    }
+
+    fn declare_instance<A, AR>(
+        &mut self,
+        annotation: A,
+        column: Column<Instance>,
+        row: usize,
+    ) -> Result<(), Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        if let Some(record) = self.record.as_deref_mut() {
+            let annotation = annotation();
+            record.instance_values.push(RecordedInstanceValue {
+                name: annotation.as_str().to_owned(),
+                value_type: annotation.cell_type().map(str::to_owned),
+                instance_column: column.index(),
+                row,
+            });
         }
         Ok(())
     }
