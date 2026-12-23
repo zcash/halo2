@@ -5,27 +5,18 @@ use std::{
 };
 
 use super::{RegionColumn, RegionShape};
-use crate::{circuit::RegionStart, plonk::Any};
+use crate::{
+    circuit::RegionStart,
+    plonk::{Any, Error},
+};
 
 /// A region allocated within a column.
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct AllocatedRegion {
     // The starting position of the region.
     start: usize,
-    // The length of the region.
-    length: usize,
-}
-
-impl Ord for AllocatedRegion {
-    fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.start.cmp(&other.start)
-    }
-}
-
-impl PartialOrd for AllocatedRegion {
-    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+    // The exclusive end, checked before inserting the region into any column.
+    end: usize,
 }
 
 /// An area of empty space within a column.
@@ -51,11 +42,7 @@ pub struct Allocations(BTreeSet<AllocatedRegion>);
 impl Allocations {
     /// Returns the row that forms the unbounded unallocated interval [row, None).
     pub(crate) fn unbounded_interval_start(&self) -> usize {
-        self.0
-            .iter()
-            .last()
-            .map(|r| r.start + r.length)
-            .unwrap_or(0)
+        self.0.iter().last().map(|r| r.end).unwrap_or(0)
     }
 
     /// Return all the *unallocated* nonempty intervals intersecting [start, end).
@@ -84,7 +71,7 @@ impl Allocations {
                             None
                         };
 
-                        *row = cmp::max(*row, region.start + region.length);
+                        *row = cmp::max(*row, region.end);
 
                         ret
                     }
@@ -101,21 +88,25 @@ impl Allocations {
 /// Allocated rows within a circuit.
 pub type CircuitAllocations = HashMap<RegionColumn, Allocations>;
 
-/// - `start` is the current start row of the region (not of this column).
-/// - `slack` is the maximum number of rows the start could be moved down, taking into
-///   account prior columns.
+/// Find a placement in the intersection of the free intervals of all columns.
+/// Each recursive call narrows `[start, end)` to one interval of the next column.
 fn first_fit_region(
     column_allocations: &mut CircuitAllocations,
     region_columns: &[RegionColumn],
     region_length: usize,
     start: usize,
-    slack: Option<usize>,
-) -> Option<usize> {
-    let (c, remaining_columns) = match region_columns.split_first() {
-        Some(cols) => cols,
-        None => return Some(start),
+    end: Option<usize>,
+) -> Option<AllocatedRegion> {
+    let region_end = start.checked_add(region_length)?;
+    if end.is_some_and(|end| region_end > end) {
+        return None;
+    }
+    let Some((c, remaining_columns)) = region_columns.split_first() else {
+        return Some(AllocatedRegion {
+            start,
+            end: region_end,
+        });
     };
-    let end = slack.map(|slack| start + region_length + slack);
 
     // Iterate over the unallocated non-empty intervals in c that intersect [start, end).
     for space in column_allocations
@@ -124,35 +115,15 @@ fn first_fit_region(
         .clone()
         .free_intervals(start, end)
     {
-        // Do we have enough room for this column of the region in this interval?
-        let s_slack = space
-            .end
-            .map(|end| (end as isize - space.start as isize) - region_length as isize);
-        if let Some((slack, s_slack)) = slack.zip(s_slack) {
-            assert!(s_slack <= slack as isize);
-        }
-        if s_slack.unwrap_or(0) >= 0 {
-            let row = first_fit_region(
-                column_allocations,
-                remaining_columns,
-                region_length,
-                space.start,
-                s_slack.map(|s| s as usize),
-            );
-            if let Some(row) = row {
-                if let Some(end) = end {
-                    assert!(row + region_length <= end);
-                }
-                column_allocations
-                    .get_mut(c)
-                    .unwrap()
-                    .0
-                    .insert(AllocatedRegion {
-                        start: row,
-                        length: region_length,
-                    });
-                return Some(row);
-            }
+        if let Some(region) = first_fit_region(
+            column_allocations,
+            remaining_columns,
+            region_length,
+            space.start,
+            space.end,
+        ) {
+            column_allocations.get_mut(c).unwrap().0.insert(region);
+            return Some(region);
         }
     }
 
@@ -160,11 +131,11 @@ fn first_fit_region(
     None
 }
 
+type Placement = (Vec<(RegionStart, RegionShape)>, CircuitAllocations);
+
 /// Positions the regions starting at the earliest row for which none of the columns are
 /// in use, taking into account gaps between earlier regions.
-fn slot_in(
-    region_shapes: Vec<RegionShape>,
-) -> (Vec<(RegionStart, RegionShape)>, CircuitAllocations) {
+fn slot_in(region_shapes: Vec<RegionShape>) -> Result<Placement, Error> {
     // Tracks the empty regions for each column.
     let mut column_allocations: CircuitAllocations = Default::default();
 
@@ -177,28 +148,28 @@ fn slot_in(
             let mut region_columns: Vec<_> = region.columns().iter().cloned().collect();
             region_columns.sort_unstable();
 
-            let region_start = first_fit_region(
+            let placement = first_fit_region(
                 &mut column_allocations,
                 &region_columns,
                 region.row_count(),
                 0,
                 None,
             )
-            .expect("We can always fit a region somewhere");
+            .ok_or(Error::BoundsFailure)?;
 
-            (region_start.into(), region)
+            Ok((placement.start.into(), region))
         })
-        .collect();
+        .collect::<Result<_, Error>>()?;
 
     // Return the column allocations for potential further processing.
-    (regions, column_allocations)
+    Ok((regions, column_allocations))
 }
 
 /// Sorts the regions by advice area and then lays them out with the [`slot_in`] strategy.
-pub fn slot_in_biggest_advice_first(
+pub(super) fn slot_in_biggest_advice_first(
     region_shapes: Vec<RegionShape>,
-) -> (Vec<RegionStart>, CircuitAllocations) {
-    let mut sorted_regions: Vec<_> = region_shapes.into_iter().collect();
+) -> Result<Placement, Error> {
+    let mut sorted_regions = region_shapes;
     let sort_key = |shape: &RegionShape| {
         // Count the number of advice columns
         let advice_cols = shape
@@ -210,7 +181,7 @@ pub fn slot_in_biggest_advice_first(
             })
             .count();
         // Sort by advice area (since this has the most contention).
-        advice_cols * shape.row_count()
+        (advice_cols as u128) * (shape.row_count() as u128)
     };
 
     // This used to incorrectly use `sort_unstable_by_key` with non-unique keys, which gave
@@ -232,13 +203,11 @@ pub fn slot_in_biggest_advice_first(
     sorted_regions.reverse();
 
     // Lay out the sorted regions.
-    let (mut regions, column_allocations) = slot_in(sorted_regions);
+    let (mut regions, column_allocations) = slot_in(sorted_regions)?;
 
     // Un-sort the regions so they match the original indexing.
     regions.sort_unstable_by_key(|(_, region)| region.region_index().0);
-    let regions = regions.into_iter().map(|(start, _)| start).collect();
-
-    (regions, column_allocations)
+    Ok((regions, column_allocations))
 }
 
 #[test]
@@ -273,6 +242,7 @@ fn test_slot_in() {
     ];
     assert_eq!(
         slot_in(regions)
+            .unwrap()
             .0
             .into_iter()
             .map(|(i, _)| i)
