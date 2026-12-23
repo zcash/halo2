@@ -59,6 +59,8 @@ struct RowReads {
     cells: Vec<Read>,
     /// The selectors of each constraint attributed to the region.
     selectors: Vec<(Constraint, usize)>,
+    /// The constraints that the region applies.
+    applied: Vec<Constraint>,
 }
 
 /// What the gates and the lookup inputs read over the extent of a region.
@@ -72,6 +74,59 @@ pub(crate) struct RegionReads {
     /// The selectors of the constraints anchored by the region, enabled by the
     /// region or not.
     pub(crate) selectors: BTreeSet<SelectorRead>,
+    /// The offsets at which the region applies each constraint: where it anchors
+    /// one of the gate's polynomials or the lookup's inputs, or where its selectors
+    /// and its fixed cells give one of them a value that reads no cell, and is not
+    /// the value that it has with them switched off.
+    pub(crate) applied: BTreeSet<(usize, Constraint)>,
+}
+
+/// What the polynomials of a gate, or the inputs of a lookup, are at a row where no
+/// selector is enabled and every fixed cell is zero. Those are the rows that no
+/// region switches the constraint on at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unguarded<F> {
+    /// They are these constants, in order, whatever the advice and instance cells
+    /// hold.
+    Constants(Vec<F>),
+    /// One of them depends on an advice or an instance cell.
+    ReadsCells,
+}
+
+/// Evaluates each gate, and then the inputs of each lookup, where no selector is
+/// enabled and every fixed cell is zero. `cs` is the constraint system before
+/// selector compression.
+pub(crate) fn unguarded<F: Field>(cs: &ConstraintSystem<F>) -> Vec<(Constraint, Unguarded<F>)> {
+    let evaluate = |expressions: &mut dyn Iterator<Item = &Expression<F>>| {
+        expressions
+            .map(|expression| {
+                evaluate(
+                    expression,
+                    cs,
+                    &[],
+                    0,
+                    &mut |_, _| Some(F::ZERO),
+                    &BTreeSet::new(),
+                    &mut Surviving::default(),
+                )
+                .enabled
+            })
+            .collect::<Option<Vec<_>>>()
+            .map_or(Unguarded::ReadsCells, Unguarded::Constants)
+    };
+    let gates = cs.gates.iter().enumerate().map(|(index, gate)| {
+        (
+            Constraint::Gate(index),
+            evaluate(&mut gate.polynomials().iter()),
+        )
+    });
+    let lookups = cs.lookups.iter().enumerate().map(|(index, lookup)| {
+        (
+            Constraint::Lookup(index),
+            evaluate(&mut lookup.input_expressions.iter()),
+        )
+    });
+    gates.chain(lookups).collect()
 }
 
 /// Returns the region-local cells read by gates and lookup inputs over the region's
@@ -248,11 +303,15 @@ fn row_reads<F: Field>(
             selectors.extend(queried.into_iter().map(|selector| (constraint, selector)));
         }
     };
+    let mut applied = Vec::new();
     // Returns whether the region anchors the expressions.
     let mut attribute = |constraint, expressions: &mut dyn Iterator<Item = &Expression<F>>| {
         let mut surviving = Surviving::default();
+        // Whether the region's selectors and fixed cells give an expression a value
+        // that it does not have with them switched off.
+        let mut switched = false;
         for expression in expressions {
-            let _ = evaluate(
+            let value = evaluate(
                 expression,
                 cs,
                 enabled,
@@ -261,8 +320,15 @@ fn row_reads<F: Field>(
                 local_cells,
                 &mut surviving,
             );
+            switched |= value
+                .enabled
+                .zip(value.local_disabled)
+                .is_some_and(|(enabled, disabled)| enabled != disabled);
         }
         let owned = surviving.reads.iter().any(|read| read.owned);
+        if owned || switched {
+            applied.push(constraint);
+        }
         for read in &mut surviving.reads {
             read.constraint = constraint;
             read.owned = owned;
@@ -293,9 +359,11 @@ fn row_reads<F: Field>(
     reads.dedup();
     selectors.sort_unstable();
     selectors.dedup();
+    applied.dedup();
     RowReads {
         cells: reads,
         selectors,
+        applied,
     }
 }
 
@@ -383,7 +451,7 @@ fn append_rows(region: &mut RegionReads, reads: &RowReads, start: i64, end: i64)
     // A span of rows at which the region has nothing must not be scanned: it may
     // be billions of rows. If there are reads, work and storage scale with the
     // output cells and selectors.
-    if reads.cells.is_empty() && reads.selectors.is_empty() {
+    if reads.cells.is_empty() && reads.selectors.is_empty() && reads.applied.is_empty() {
         return;
     }
     for row in start..=end {
@@ -407,6 +475,9 @@ fn append_rows(region: &mut RegionReads, reads: &RowReads, start: i64, end: i64)
                 constraint_offset: constraint_offset(),
                 selector,
             });
+        }
+        for &constraint in &reads.applied {
+            region.applied.insert((constraint_offset(), constraint));
         }
     }
 }
@@ -612,12 +683,12 @@ fn evaluate<F: Field>(
 #[cfg(test)]
 mod tests {
     use super::{
-        required_cells, required_cells_with_fixed, required_cells_with_provenance, Constraint,
-        ConstraintRead, SelectorRead,
+        required_cells, required_cells_with_fixed, required_cells_with_provenance, unguarded,
+        Constraint, ConstraintRead, SelectorRead, Unguarded,
     };
     use crate::{
         pasta::Fp,
-        plonk::{Advice, Column, ConstraintSystem, Expression},
+        plonk::{Advice, Any, Column, ConstraintSystem, Expression},
         poly::Rotation,
     };
     use ff::Field;
@@ -1556,6 +1627,100 @@ mod tests {
                     selector: selector.0,
                 })
                 .collect()
+        );
+    }
+
+    #[test]
+    fn a_region_applies_a_constraint_where_it_switches_it_on() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let f = cs.fixed_column();
+        let t = cs.lookup_table_column();
+        let [q1, q2, q3] = [(); 3].map(|()| cs.complex_selector());
+        cs.create_gate("by a selector", |meta| {
+            let q1 = meta.query_selector(q1);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![q1 * a]
+        });
+        cs.create_gate("by a fixed cell", |meta| {
+            let f = meta.query_fixed(f);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![f * a]
+        });
+        // This gate reads no cell, and is not zero where `q2` is enabled.
+        cs.create_gate("a constant", |meta| vec![meta.query_selector(q2)]);
+        cs.lookup(|meta| {
+            let q3 = meta.query_selector(q3);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![(q3 * a, t)]
+        });
+        // This lookup reads no cell, and looks up a one where `q3` is enabled.
+        cs.lookup(|meta| vec![(meta.query_selector(q3), t)]);
+
+        let fixed: Column<Any> = f.into();
+        let reads = required_cells_with_provenance(
+            &cs,
+            &BTreeSet::from([(q1.0, 0), (q2.0, 2), (q3.0, 4)]),
+            5,
+            // The region assigns a one at offset one, and a zero at offset three.
+            |_, row| Some(if row == 1 { Fp::ONE } else { Fp::ZERO }),
+            &BTreeSet::from([(fixed, 1), (fixed, 3)]),
+        );
+        assert_eq!(
+            reads.applied,
+            BTreeSet::from([
+                (0, Constraint::Gate(0)),
+                (1, Constraint::Gate(1)),
+                (2, Constraint::Gate(2)),
+                (4, Constraint::Lookup(0)),
+                (4, Constraint::Lookup(1)),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_constraint_is_evaluated_where_nothing_switches_it_on() {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let i = cs.instance_column();
+        let f = cs.fixed_column();
+        let t = cs.lookup_table_column();
+        let q = cs.complex_selector();
+        let one = || Expression::Constant(Fp::ONE);
+        cs.create_gate("guarded", |meta| {
+            let q = meta.query_selector(q);
+            let f = meta.query_fixed(f);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![q * a.clone(), f * a]
+        });
+        cs.create_gate("not zero", |meta| vec![one() - meta.query_selector(q)]);
+        cs.create_gate("reads advice", |meta| {
+            let q = meta.query_selector(q);
+            vec![(one() - q) * meta.query_advice(a, Rotation::cur())]
+        });
+        cs.create_gate("reads an instance", |meta| {
+            vec![meta.query_instance(i, Rotation::cur())]
+        });
+        cs.lookup(|meta| {
+            let q = meta.query_selector(q);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![(q.clone() * a + (one() - q), t)]
+        });
+        cs.lookup(|meta| vec![(meta.query_advice(a, Rotation::cur()), t)]);
+
+        assert_eq!(
+            unguarded(&cs),
+            [
+                (
+                    Constraint::Gate(0),
+                    Unguarded::Constants(vec![Fp::ZERO, Fp::ZERO])
+                ),
+                (Constraint::Gate(1), Unguarded::Constants(vec![Fp::ONE])),
+                (Constraint::Gate(2), Unguarded::ReadsCells),
+                (Constraint::Gate(3), Unguarded::ReadsCells),
+                (Constraint::Lookup(0), Unguarded::Constants(vec![Fp::ONE])),
+                (Constraint::Lookup(1), Unguarded::ReadsCells),
+            ]
         );
     }
 }
