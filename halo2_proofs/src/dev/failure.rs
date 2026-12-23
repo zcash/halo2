@@ -119,39 +119,39 @@ pub enum VerifyFailure {
         /// The negative offset relative to the region origin, before floor planning.
         offset: i64,
     },
-    /// `Circuit::without_witnesses()` synthesized with no value computed, and the
-    /// circuit synthesized with its values, differ in which region-relative cells
-    /// were assigned, which selectors were enabled, or whether a region was
-    /// requested.
+    /// `Circuit::without_witnesses()` synthesized as key generation does, and the
+    /// circuit synthesized as proving does, differ in which region-relative cells
+    /// were assigned, which selectors were enabled, which of its cells a region
+    /// refers to, or whether a region was requested.
     ///
     /// Either `Circuit::without_witnesses()` changed what the circuit requests, or
     /// a region requests cells or selectors depending on whether a value has been
-    /// computed. In the synthesis without witnesses the closure of an assignment is
-    /// not run, and the value of every cell is unknown, including fixed and
-    /// instance cells. A floor planner may measure the regions that way, and then
-    /// synthesize the circuit again, with values, to assign each region in the
-    /// columns and rows that it measured. An assignment or selector that only the
-    /// second synthesis makes lies outside what the planner reserved for the
-    /// region, where it can overwrite another region, a constant, or the padding of
-    /// a lookup table.
+    /// computed. Key generation runs the closure of a fixed or a table assignment
+    /// and not that of an advice assignment, and the value of an instance cell is
+    /// unknown to it. Proving runs the closure of an advice assignment and not that
+    /// of a fixed or a table assignment, and has the value of each instance cell. A
+    /// proof is checked against a key, so a region that is not the same in both is
+    /// not the region that the key fixes.
     RegionShapeMismatch {
         /// Position among `assign_region` calls (tables are not counted).
         region_index: usize,
-        /// Name in witness-free synthesis, or `None` if absent.
+        /// Name in the synthesis as key generation, or `None` if absent.
         without_witnesses: Option<String>,
-        /// Name in witnessed synthesis, or `None` if absent.
+        /// Name in the synthesis as proving, or `None` if absent.
         with_witnesses: Option<String>,
-        /// (Column, offset) assignments made only without witnesses.
+        /// (Column, offset) assignments made only as key generation.
         only_without_cells: Vec<(metadata::Column, usize)>,
-        /// (Column, offset) assignments made only with witnesses.
+        /// (Column, offset) assignments made only as proving.
         only_with_cells: Vec<(metadata::Column, usize)>,
-        /// Required cells (column, signed region-relative offset) referenced only without witnesses.
+        /// Cells of the region (column, region-relative offset) that a copy or a
+        /// constraint refers to only as key generation.
         only_without_reads: Vec<(metadata::Column, i64)>,
-        /// Required cells (column, signed region-relative offset) referenced only with witnesses.
+        /// Cells of the region (column, region-relative offset) that a copy or a
+        /// constraint refers to only as proving.
         only_with_reads: Vec<(metadata::Column, i64)>,
-        /// (Selector index, offset) enables made only without witnesses.
+        /// (Selector index, offset) enables made only as key generation.
         only_without_selectors: Vec<(usize, usize)>,
-        /// (Selector index, offset) enables made only with witnesses.
+        /// (Selector index, offset) enables made only as proving.
         only_with_selectors: Vec<(usize, usize)>,
     },
     /// A region assigns a cell, enables a selector, or constrains one of its cells
@@ -366,8 +366,8 @@ impl fmt::Display for VerifyFailure {
         match self {
             Self::CellBeforeRegion { region, column, offset } => write!(f, "{region} requires {column} at offset {offset}, before the start of the region."),
             Self::RegionShapeMismatch { region_index, without_witnesses, with_witnesses, only_without_cells, only_with_cells, only_without_selectors, only_with_selectors, only_with_reads, only_without_reads } => {
-                write!(f, "Region {region_index} differs between without_witnesses() with no values computed ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
-                for (label, cells, selectors, reads) in [("without witnesses only", only_without_cells, only_without_selectors, only_without_reads), ("with witnesses only", only_with_cells, only_with_selectors, only_with_reads)] {
+                write!(f, "Region {region_index} differs between without_witnesses() synthesized as key generation ({}) and the circuit synthesized as proving ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
+                for (label, cells, selectors, reads) in [("as key generation only", only_without_cells, only_without_selectors, only_without_reads), ("as proving only", only_with_cells, only_with_selectors, only_with_reads)] {
                     for (column, offset) in reads { write!(f, "\n  {label}: requires {column} at offset {offset}")?; }
                     for (column, offset) in cells { write!(f, "\n  {label}: {column} at offset {offset}")?; }
                     for (selector, offset) in selectors { write!(f, "\n  {label}: selector {selector} at offset {offset}")?; }

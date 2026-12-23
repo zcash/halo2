@@ -35,8 +35,8 @@ pub(super) struct Placed {
 /// Returns where each region was placed, for the regions in `regions` that are
 /// matched to exactly one of `placements`. `order` is the name of each region and
 /// table in synthesis order, with the index of a region.
-pub(super) fn placed(
-    regions: &[RegionFootprint],
+pub(super) fn placed<F>(
+    regions: &[RegionFootprint<F>],
     order: &[(String, Option<usize>)],
     placements: &[RegionPlacement],
 ) -> Vec<Option<Placed>> {
@@ -74,7 +74,7 @@ pub(super) fn placed(
 
 /// Require one translation of the complete assignment and raw-selector signatures.
 /// The earliest assigned row is not the origin when a region has leading holes.
-fn translated_origin(region: &RegionFootprint, placed: &RegionPlacement) -> Option<usize> {
+fn translated_origin<F>(region: &RegionFootprint<F>, placed: &RegionPlacement) -> Option<usize> {
     if region.name != placed.name
         || region.cells.len() != placed.cells.len()
         || region.selectors.len() != placed.selectors.len()
@@ -110,6 +110,8 @@ fn translated_origin(region: &RegionFootprint, placed: &RegionPlacement) -> Opti
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use pasta_curves::Fp;
 
     use crate::plonk::ConstraintSystem;
@@ -126,17 +128,19 @@ mod tests {
         let fixed = cs.fixed_column();
         let selector = cs.selector();
         let regions = vec![
-            RegionFootprint {
+            RegionFootprint::<Fp> {
                 name: "fixed only".into(),
                 cells: BTreeSet::from([(fixed.into(), 3)]),
                 selectors: BTreeSet::new(),
-                required: BTreeSet::new(),
+                fixed: BTreeMap::new(),
+                references: BTreeSet::new(),
             },
             RegionFootprint {
                 name: "selector only".into(),
                 cells: BTreeSet::new(),
                 selectors: BTreeSet::from([(selector.0, 4)]),
-                required: BTreeSet::new(),
+                fixed: BTreeMap::new(),
+                references: BTreeSet::new(),
             },
         ];
         let order = vec![
@@ -187,11 +191,12 @@ mod tests {
         let advice = cs.advice_column();
         let selector = cs.selector();
         let regions = (0..2)
-            .map(|_| RegionFootprint {
+            .map(|_| RegionFootprint::<Fp> {
                 name: "repeated".into(),
                 cells: BTreeSet::from([(advice.into(), 2)]),
                 selectors: BTreeSet::from([(selector.0, 3)]),
-                required: BTreeSet::new(),
+                fixed: BTreeMap::new(),
+                references: BTreeSet::new(),
             })
             .collect::<Vec<_>>();
         let order = vec![("repeated".into(), Some(0)), ("repeated".into(), Some(1))];

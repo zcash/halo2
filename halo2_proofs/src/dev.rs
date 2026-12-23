@@ -25,7 +25,7 @@ mod util;
 
 mod failure;
 use crate::circuit::footprint::{
-    self, selector_of, Constraint, RegionFootprint, RegionReads, TableFootprint,
+    self, selector_of, Constraint, Pass, RegionFootprint, RegionReads, TableFootprint,
 };
 pub use failure::{FailureLocation, VerifyFailure};
 
@@ -380,15 +380,17 @@ pub struct MockProver<F: Field> {
     /// and the offset.
     unusable_offsets: BTreeSet<(usize, String, usize)>,
 
-    /// Region requests before placement: those of `without_witnesses()` when no
-    /// value is computed, and those of the circuit with its values, respectively.
-    requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
+    /// The regions that the circuit requests, before placement: those of
+    /// `without_witnesses()` synthesized as key generation does, and those of the
+    /// circuit synthesized as proving does, respectively.
+    requested_regions: (Vec<RegionFootprint<F>>, Vec<RegionFootprint<F>>),
     /// The lookup tables that the same two syntheses assign, respectively.
     requested_tables: (Vec<TableFootprint>, Vec<TableFootprint>),
-    /// What the constraints anchored by each witnessed logical region read.
+    /// What the gates and the lookup inputs read in each region of the synthesis as
+    /// key generation.
     region_reads: Vec<RegionReads>,
-    /// Where each witnessed logical region was placed, if the region is matched to
-    /// one that the floor planner placed.
+    /// Where each region of the synthesis as key generation was placed, if the
+    /// region is matched to one that the floor planner placed.
     region_placements: Vec<Option<Placed>>,
     /// The selectors in `region_reads`, by index.
     read_selectors: HashMap<usize, Selector>,
@@ -651,12 +653,13 @@ fn row_count(k: u32) -> Result<usize, Error> {
 impl<F: VartimeField + Ord> MockProver<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit, collecting data
     /// about the constraints and their assignments. Two additional syntheses record
-    /// the region-relative assignments and selector enables requested directly by
-    /// the circuit and by `without_witnesses()`, independently of floor planning.
-    /// The synthesis of `without_witnesses()` computes no value: the closure of an
-    /// assignment is not run, and the value of an instance cell is unknown, as when
-    /// a floor planner measures the regions before it places them. The synthesis of
-    /// the circuit computes every value.
+    /// the region-relative assignments and selector enables that the circuit
+    /// requests, independently of floor planning. One synthesizes
+    /// `without_witnesses()` as key generation does: the closure of a fixed or a
+    /// table assignment is run, the closure of an advice assignment is not, and the
+    /// value of an instance cell is unknown. The other synthesizes the circuit as
+    /// proving does: the closure of an advice assignment is run, that of a fixed or
+    /// a table assignment is not, and instance cells have their values.
     /// Differences are reported by [`Self::verify`], not as synthesis errors.
     ///
     /// An error is returned only when the arguments cannot be used, or the circuit
@@ -727,18 +730,17 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .map(|v| circuit::Value::known(v.value()))
                 .ok_or(Error::BoundsFailure)
         };
-        // The first synthesis computes no value, and the second computes them all.
-        // The regions of a circuit may not depend on which values are computed: key
-        // generation computes no advice or instance value, proving computes no fixed
-        // value, and a floor planner may measure a region computing none.
-        let requested_regions = (
-            footprint::collect_requests_without_values(
-                &circuit.without_witnesses(),
-                config.clone(),
-                |column, row| instance_value(column, row).map(|_| ()),
-            )?,
-            footprint::collect_requests(circuit, config.clone(), instance_value)?,
-        );
+        // The requests of a circuit may not depend on which values are computed: a
+        // proof is checked against a key that was generated computing no advice or
+        // instance value, and is created computing no fixed value.
+        let key_generation = footprint::collect_requests(
+            &circuit.without_witnesses(),
+            config.clone(),
+            Pass::KeyGeneration,
+            instance_value,
+        )?;
+        let proving =
+            footprint::collect_requests(circuit, config.clone(), Pass::Proving, instance_value)?;
 
         let mut prover = MockProver {
             requested_regions: (vec![], vec![]),
@@ -765,9 +767,8 @@ impl<F: VartimeField + Ord> MockProver<F> {
         ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
         prover.abandon_open_region();
 
-        // Fixed values are only final after placement, including table padding and
-        // constants assigned outside regions. Preserve the raw selectors until both
-        // request passes have evaluated their local gate and lookup input reads.
+        // Preserve the raw selectors until the gate and lookup input reads of the
+        // requested regions have been evaluated.
         let placements = prover
             .regions
             .iter()
@@ -782,60 +783,13 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 advice_origins: region.advice_origins.clone(),
             })
             .collect::<Vec<_>>();
-        let fixed_value = |cell: &CellValue<F>| match cell {
-            CellValue::Unassigned => Some(F::ZERO),
-            CellValue::Assigned(value) => Some(*value),
-            CellValue::Poison(_) => None,
-        };
-        let uniform_fixed = prover
-            .fixed
-            .iter()
-            .map(|column| {
-                let value = column.first().and_then(fixed_value)?;
-                column
-                    .iter()
-                    .all(|cell| fixed_value(cell) == Some(value))
-                    .then_some(value)
-            })
-            .collect::<Vec<_>>();
-        let fixed_at = |origin: Option<usize>, column: Column<Fixed>, relative: i64| {
-            // This is asked only of a cell that the region assigned. An absent
-            // mapping is not evidence of its value: only a globally uniform
-            // finalized column can be evaluated without an absolute origin.
-            let Some(origin) = origin else {
-                return uniform_fixed.get(column.index()).copied().flatten();
-            };
-            // The verifier evaluates rotations cyclically over the full domain.
-            // Use i128 so adding any i64 rotation to the origin cannot overflow.
-            let row = (origin as i128 + i128::from(relative)).rem_euclid(n as i128) as usize;
-            prover
-                .fixed
-                .get(column.index())
-                .and_then(|values| values.get(row))
-                .and_then(fixed_value)
-        };
-        let finish = |requests: footprint::RegionRequests| {
-            let placed = placement::placed(requests.regions(), requests.order(), &placements);
-            let (regions, reads) = requests.finish(&prover.cs, |region, column, relative| {
-                fixed_at(placed[region].map(|placed| placed.origin), column, relative)
-            });
-            (regions, reads, placed)
-        };
-        let requested_tables = (
-            requested_regions.0.tables().to_vec(),
-            requested_regions.1.tables().to_vec(),
-        );
-        let unusable_offsets = [&requested_regions.0, &requested_regions.1]
+        prover.requested_tables = (key_generation.tables().to_vec(), proving.tables().to_vec());
+        prover.unusable_offsets = [&key_generation, &proving]
             .into_iter()
             .flat_map(|requests| requests.unusable_offsets())
             .map(|(index, name, offset)| (index, name.to_owned(), offset))
             .collect();
-        let (without, _, _) = finish(requested_regions.0);
-        let (with, region_reads, region_placements) = finish(requested_regions.1);
-        prover.requested_tables = requested_tables;
-        prover.unusable_offsets = unusable_offsets;
-        prover.requested_regions = (without, with);
-        prover.region_reads = region_reads;
+        prover.region_reads = key_generation.reads(&prover.cs);
         prover.read_selectors = prover
             .region_reads
             .iter()
@@ -847,7 +801,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 ))
             })
             .collect();
-        prover.region_placements = region_placements;
+        prover.region_placements = placement::placed(
+            key_generation.regions(),
+            key_generation.order(),
+            &placements,
+        );
+        prover.requested_regions = (key_generation.into_regions(), proving.into_regions());
 
         let (cs, selector_polys) = prover.cs.compress_selectors(prover.selectors.clone());
         prover.cs = cs;
@@ -873,59 +832,49 @@ impl<F: VartimeField + Ord> MockProver<F> {
         let n = self.n;
 
         let mut errors = Vec::new();
-        let (without, with) = &self.requested_regions;
-        let empty_cells = Default::default();
-        let empty_selectors = Default::default();
-        let empty_reads = Default::default();
-        for region_index in 0..without.len().max(with.len()) {
-            let a = without.get(region_index);
-            let b = with.get(region_index);
-            let a_cells = a.map_or(&empty_cells, |r| &r.cells);
-            let b_cells = b.map_or(&empty_cells, |r| &r.cells);
-            let a_selectors = a.map_or(&empty_selectors, |r| &r.selectors);
-            let b_selectors = b.map_or(&empty_selectors, |r| &r.selectors);
-            let a_reads = a.map_or(&empty_reads, |r| &r.required);
-            let b_reads = b.map_or(&empty_reads, |r| &r.required);
-            // A region's origin is always offset zero. A read before it is an
-            // error even if the two synthesis passes agree, or placement happens
-            // to put an assigned cell at the corresponding physical address.
-            for &(column, offset) in a_reads.union(b_reads).filter(|(_, offset)| *offset < 0) {
-                let region = if b_reads.contains(&(column, offset)) {
-                    b
-                } else {
-                    a
-                };
+        let (key_generation, proving) = &self.requested_regions;
+        // A region's origin is always offset zero. A read before it is an error,
+        // even if placement happens to put an assigned cell at the corresponding
+        // physical address.
+        for (region_index, (region, reads)) in
+            key_generation.iter().zip(&self.region_reads).enumerate()
+        {
+            for &(column, offset) in reads.required.iter().filter(|(_, offset)| *offset < 0) {
                 errors.push(VerifyFailure::CellBeforeRegion {
-                    region: (
-                        region_index,
-                        region.expect("read belongs to a region").name.clone(),
-                    )
-                        .into(),
+                    region: (region_index, region.name.clone()).into(),
                     column: column.into(),
                     offset,
                 });
             }
+        }
+        let empty_cells = Default::default();
+        let empty_selectors = Default::default();
+        for region_index in 0..key_generation.len().max(proving.len()) {
+            let a = key_generation.get(region_index);
+            let b = proving.get(region_index);
+            let a_cells = a.map_or(&empty_cells, |r| &r.cells);
+            let b_cells = b.map_or(&empty_cells, |r| &r.cells);
+            let a_selectors = a.map_or(&empty_selectors, |r| &r.selectors);
+            let b_selectors = b.map_or(&empty_selectors, |r| &r.selectors);
+            let a_references = a.map_or(&empty_cells, |r| &r.references);
+            let b_references = b.map_or(&empty_cells, |r| &r.references);
             if a.is_none()
                 || b.is_none()
                 || a_cells != b_cells
                 || a_selectors != b_selectors
-                || a_reads != b_reads
+                || a_references != b_references
             {
                 let cell = |&(col, offset): &(Column<Any>, usize)| (col.into(), offset);
+                // A usable offset is below `2^31`.
+                let read = |&(col, offset): &(Column<Any>, usize)| (col.into(), offset as i64);
                 errors.push(VerifyFailure::RegionShapeMismatch {
                     region_index,
                     without_witnesses: a.map(|r| r.name.clone()),
                     with_witnesses: b.map(|r| r.name.clone()),
                     only_without_cells: a_cells.difference(b_cells).map(cell).collect(),
                     only_with_cells: b_cells.difference(a_cells).map(cell).collect(),
-                    only_without_reads: a_reads
-                        .difference(b_reads)
-                        .map(|&(c, r)| (c.into(), r))
-                        .collect(),
-                    only_with_reads: b_reads
-                        .difference(a_reads)
-                        .map(|&(c, r)| (c.into(), r))
-                        .collect(),
+                    only_without_reads: a_references.difference(b_references).map(read).collect(),
+                    only_with_reads: b_references.difference(a_references).map(read).collect(),
                     only_without_selectors: a_selectors.difference(b_selectors).copied().collect(),
                     only_with_selectors: b_selectors.difference(a_selectors).copied().collect(),
                 });
@@ -1028,9 +977,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
         );
 
         // Advice ownership follows surviving terms, not every query in a gate or a
-        // lookup input that happens to mention an enabled selector. Check the witnessed logical region's
-        // assignments, never a value supplied by another physical region.
-        for (region_index, (region, reads)) in with.iter().zip(&self.region_reads).enumerate() {
+        // lookup input that happens to mention an enabled selector. Check the
+        // assignments of the logical region, never a value supplied by another
+        // physical region.
+        for (region_index, (region, reads)) in
+            key_generation.iter().zip(&self.region_reads).enumerate()
+        {
             let advice_reads = reads
                 .cells
                 .iter()
@@ -1656,20 +1608,19 @@ mod tests {
             let mut cs = ConstraintSystem::<Fp>::default();
             FixedCircuit::configure(&mut cs).advice.into()
         };
-        // The physical origin of the target is 3, and the other region's mask is at
-        // the target's local row two. The gate stays off at every row of the target.
-        for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
-            let target = &requests[1];
-            assert_eq!(target.name, "target with leading holes");
-            assert!(target.required.iter().all(|(column, _)| *column != advice));
-            // The mask region has leading holes too: its origin is not the row of
-            // its only assignment, where its own coefficient switches the gate on.
-            let mask = &requests[2];
-            assert_eq!(mask.name, "later fixed mask");
-            assert!(mask.required.contains(&(advice, 4)));
-            assert!(mask.required.contains(&(advice, 5)));
-            assert!(!mask.required.contains(&(advice, 3)));
-        }
+        // The other region's mask is laid at the target's local row two. The gate
+        // stays off at every row of the target.
+        let (requests, _) = &prover.requested_regions;
+        assert_eq!(requests[1].name, "target with leading holes");
+        let target = &prover.region_reads[1];
+        assert!(target.required.iter().all(|(column, _)| *column != advice));
+        // The mask region has leading holes too: its origin is not the row of its
+        // only assignment, where its own coefficient switches the gate on.
+        assert_eq!(requests[2].name, "later fixed mask");
+        let mask = &prover.region_reads[2];
+        assert!(mask.required.contains(&(advice, 4)));
+        assert!(mask.required.contains(&(advice, 5)));
+        assert!(!mask.required.contains(&(advice, 3)));
         // The region that assigns the coefficient uses the gate, so it must assign
         // the advice cells that the gate reads there. One of them is a cell of the
         // target as well.
@@ -1697,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_footprints_keep_reads_that_an_unknown_coefficient_guards() {
+    fn a_footprint_that_matches_no_placed_region_uses_the_fixed_values_that_it_assigns() {
         #[derive(Clone)]
         struct FixedConfig {
             marker: Column<crate::plonk::Fixed>,
@@ -1733,7 +1684,7 @@ mod tests {
             ) -> Result<(), Error> {
                 // The two fixed-only signatures are indistinguishable under a
                 // translation, despite having an otherwise matching call order, so
-                // neither region has a known origin to read its own mask at.
+                // neither region is matched to one that the floor planner placed.
                 for _ in 0..2 {
                     layouter.assign_region(
                         || "ambiguous",
@@ -1758,20 +1709,17 @@ mod tests {
             }
         }
 
-        // A mask of zero in both regions leaves the column uniform, which is known
-        // without an origin. A mask of one does not, and its read is kept.
-        for nonuniform in [false, true] {
-            let mask = Fp::from(u64::from(nonuniform));
+        // A region has the value of the mask that it assigned, wherever it is placed.
+        // A mask of zero removes the read before the region, and a mask of one
+        // keeps it.
+        for kept in [false, true] {
+            let mask = Fp::from(u64::from(kept));
             let prover = MockProver::run(4, &FixedCircuit { mask }, vec![]).unwrap();
-            for requests in [&prover.requested_regions.0, &prover.requested_regions.1] {
-                for region in &requests[..2] {
-                    assert_eq!(
-                        region.required.iter().any(|(_, row)| *row == -1),
-                        nonuniform,
-                    );
-                }
+            assert_eq!(prover.region_placements, vec![None; 2]);
+            for reads in &prover.region_reads {
+                assert_eq!(reads.required.iter().any(|(_, row)| *row == -1), kept,);
             }
-            if nonuniform {
+            if kept {
                 assert!(prover
                     .verify()
                     .unwrap_err()

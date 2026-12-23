@@ -8,15 +8,16 @@ and this project adheres to Rust's notion of
 ## [Unreleased]
 ### Added
 - `MockProver::verify` reports `VerifyFailure::CellBeforeRegion` when a gate
-  requires a local cell at a negative offset. This is a region error even if
-  both synthesis passes agree. Exhaustive matches must handle the new variant.
+  requires a local cell at a negative offset. Exhaustive matches must handle
+  the new variant.
 - `MockProver::verify` reports `VerifyFailure::RegionShapeMismatch` alongside
   other failures when the shape of a circuit depends on its values: when the
-  region count, assignments, selector enables, or gate reads of the circuit
-  differ from those of its `without_witnesses()`, or depend on the value of a
-  cell. The shape of a circuit may depend only on what `without_witnesses()`
-  keeps. Names, witness values, and assignment order within a region are not
-  compared.
+  region count, assignments, selector enables, or the cells that a region
+  refers to differ between `without_witnesses()` synthesized as key generation
+  does and the circuit synthesized as proving does. Key generation computes
+  the fixed values and no advice or instance value, and proving computes the
+  advice and instance values and no fixed value. Names, witness values, and
+  assignment order within a region are not compared.
   Exhaustive matches on `VerifyFailure` must handle the new variant.
 - `MockProver::verify` reports `VerifyFailure::TableColumnNotAssigned` once for
   each lookup table column used by a lookup that is not assigned in every
@@ -26,10 +27,9 @@ and this project adheres to Rust's notion of
   lookup read where a region enables the lookup, as it does for a gate: the
   region must assign them. An unassigned input is reported as
   `VerifyFailure::CellNotAssigned`. A lookup constrains its inputs as one
-  tuple, so a selector on one of them makes the region read all of them. The
-  reads of lookup inputs are also part of the requested region shapes that
-  `VerifyFailure::RegionShapeMismatch` and `VerifyFailure::CellBeforeRegion`
-  compare.
+  tuple, so a selector on one of them makes the region read all of them. A
+  lookup input that requires a cell before the start of its region is reported
+  as `VerifyFailure::CellBeforeRegion`.
 - `VerifyFailure::RegionAbandoned`, which `MockProver::verify` reports for a
   region whose closure returned an error that the circuit did not return from
   its synthesis.

@@ -101,8 +101,8 @@ impl<P: FloorPlanner> Circuit<Fp> for Writes<P> {
     }
 }
 
-/// The failure for the second region, which sees the value of its fixed cell only
-/// when values are computed.
+/// The failure for the second region, which sees the value of its fixed cell as key
+/// generation computes it, and not as proving does.
 fn depends_on_values(
     cells: Vec<(metadata::Column, usize)>,
     selectors: Vec<(usize, usize)>,
@@ -111,12 +111,12 @@ fn depends_on_values(
         region_index: 1,
         without_witnesses: Some("second".to_owned()),
         with_witnesses: Some("second".to_owned()),
-        only_without_cells: vec![],
-        only_with_cells: cells,
+        only_without_cells: cells,
+        only_with_cells: vec![],
         only_without_reads: vec![],
         only_with_reads: vec![],
-        only_without_selectors: vec![],
-        only_with_selectors: selectors,
+        only_without_selectors: selectors,
+        only_with_selectors: vec![],
     }]
 }
 
@@ -142,15 +142,14 @@ fn check_writes<P: FloorPlanner>() {
 
     assert_eq!(verify(Write::Nothing, Fp::ONE), Ok(()));
 
-    // Both floor planners measured the second region as one cell of another fixed
-    // column, and so placed the constant of the first region where it then writes.
+    // The second region writes where the floor planner placed the constant of the
+    // first region.
     assert_eq!(
         verify(Write::Fixed, Fp::ONE),
         Err(late_fixed_write_failures())
     );
 
-    // The second region was measured without the advice column, and so was placed
-    // on the rows of the first.
+    // The second region writes the advice cell of the first.
     let mut expected = depends_on_values(vec![(advice.into(), 0)], vec![]);
     expected.push(VerifyFailure::RegionFootprintsOverlap {
         first_region: (0, "first").into(),
@@ -211,7 +210,7 @@ fn a_late_fixed_write_cannot_replace_an_unsatisfied_constant() {
 }
 
 /// A region that is requested only when the value of an earlier fixed cell has been
-/// computed.
+/// computed, as key generation computes it and proving does not.
 struct LateRegion;
 
 impl Circuit<Fp> for LateRegion {
@@ -257,10 +256,10 @@ fn a_region_may_not_be_requested_only_once_values_are_computed() {
         MockProver::run(4, &LateRegion, vec![]).unwrap().verify(),
         Err(vec![VerifyFailure::RegionShapeMismatch {
             region_index: 1,
-            without_witnesses: None,
-            with_witnesses: Some("late".to_owned()),
-            only_without_cells: vec![],
-            only_with_cells: vec![(fixed, 0)],
+            without_witnesses: Some("late".to_owned()),
+            with_witnesses: None,
+            only_without_cells: vec![(fixed, 0)],
+            only_with_cells: vec![],
             only_without_reads: vec![],
             only_with_reads: vec![],
             only_without_selectors: vec![],

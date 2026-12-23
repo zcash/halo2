@@ -61,16 +61,17 @@ struct RowReads {
     selectors: Vec<(Constraint, usize)>,
 }
 
-/// The reads of the constraints over the extent of a region.
-#[derive(Default)]
-pub(super) struct ExtentReads {
-    /// Every cell that a surviving term reads, attributed to the region or not.
-    pub(super) required: BTreeSet<(Column<Any>, i64)>,
-    /// The reads of advice and fixed cells that are attributed to the region.
-    pub(super) cells: BTreeSet<ConstraintRead>,
-    /// The selectors of the constraints attributed to the region, enabled by the
+/// What the gates and the lookup inputs read over the extent of a region.
+#[derive(Debug, Default)]
+pub(crate) struct RegionReads {
+    /// Every advice and fixed cell that a surviving term reads, in a constraint that
+    /// the region anchors or not. Negative offsets are retained.
+    pub(crate) required: BTreeSet<(Column<Any>, i64)>,
+    /// The advice and fixed cells that the constraints anchored by the region read.
+    pub(crate) cells: BTreeSet<ConstraintRead>,
+    /// The selectors of the constraints anchored by the region, enabled by the
     /// region or not.
-    pub(super) selectors: BTreeSet<SelectorRead>,
+    pub(crate) selectors: BTreeSet<SelectorRead>,
 }
 
 /// Returns the region-local cells read by gates and lookup inputs over the region's
@@ -133,9 +134,9 @@ pub(super) fn required_cells_with_provenance<F: Field>(
     height: usize,
     mut fixed: impl FnMut(Column<Fixed>, i64) -> Option<F>,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
-) -> ExtentReads {
+) -> RegionReads {
     if height == 0 || (cs.gates.is_empty() && cs.lookups.is_empty()) {
-        return ExtentReads::default();
+        return RegionReads::default();
     }
 
     // The input is ordered by selector index, so each row's selector list is sorted.
@@ -151,7 +152,7 @@ pub(super) fn required_cells_with_provenance<F: Field>(
     // empty template lets us skip arbitrarily large spans without querying fixed.
     let mut reads_by_pattern = BTreeMap::<Vec<usize>, RowReads>::new();
     let mut last_row = i64::try_from(height - 1).expect("region row does not fit in i64");
-    let mut region = ExtentReads::default();
+    let mut region = RegionReads::default();
     for (&row, enabled) in &selectors_by_row {
         let template = reads_by_pattern
             .entry(enabled.clone())
@@ -341,7 +342,7 @@ fn append_span<F: Field>(
     enabled: &[usize],
     template: &RowReads,
     fixed: &mut impl FnMut(Column<Fixed>, i64) -> Option<F>,
-    region: &mut ExtentReads,
+    region: &mut RegionReads,
     local_cells: &BTreeSet<(Column<Any>, usize)>,
     last_row: &mut i64,
     start: i64,
@@ -378,7 +379,7 @@ fn rotated_row(row: i64, rotation: i64) -> i64 {
         .expect("rotated region row does not fit in i64")
 }
 
-fn append_rows(region: &mut ExtentReads, reads: &RowReads, start: i64, end: i64) {
+fn append_rows(region: &mut RegionReads, reads: &RowReads, start: i64, end: i64) {
     // A span of rows at which the region has nothing must not be scanned: it may
     // be billions of rows. If there are reads, work and storage scale with the
     // output cells and selectors.
