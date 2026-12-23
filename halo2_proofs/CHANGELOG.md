@@ -90,6 +90,11 @@ and this project adheres to Rust's notion of
   `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
   `unstable-circuit-fixtures` feature flag) now require `F: PrimeFieldBits`
   instead of `F: PrimeField`.
+- **Breaking change:** `circuit::layouter::RegionShape::columns` returns
+  `&BTreeSet<RegionColumn>` instead of `&HashSet<RegionColumn>`.
+- When more than one lookup table column is unassigned, or the columns have
+  uneven lengths, the `TableError` names the same columns on every run. The
+  columns named previously depended on hash order.
 
 ### Fixed
 - `MockProver::run` returns `Error::BoundsFailure` for a `k` above 30, whose

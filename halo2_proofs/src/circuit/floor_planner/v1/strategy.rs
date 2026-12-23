@@ -1,6 +1,5 @@
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::{cmp, ops::Range};
-use std::collections::HashMap;
 
 use super::{RegionColumn, RegionShape};
 use crate::{circuit::RegionStart, plonk::Any};
@@ -97,7 +96,7 @@ impl Allocations {
 }
 
 /// Allocated rows within a circuit.
-pub type CircuitAllocations = HashMap<RegionColumn, Allocations>;
+pub type CircuitAllocations = BTreeMap<RegionColumn, Allocations>;
 
 /// - `start` is the current start row of the region (not of this column).
 /// - `slack` is the maximum number of rows the start could be moved down, taking into
