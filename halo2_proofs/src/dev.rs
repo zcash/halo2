@@ -20,7 +20,9 @@ pub mod metadata;
 mod util;
 
 mod failure;
-use crate::circuit::footprint::{self, RegionAdviceReads, RegionFootprint, RegionPlacement};
+use crate::circuit::footprint::{
+    self, Constraint, RegionAdviceReads, RegionFootprint, RegionPlacement,
+};
 pub use failure::{FailureLocation, VerifyFailure};
 
 pub mod cost;
@@ -693,7 +695,7 @@ impl<F: VartimeField + Ord> MockProver<F> {
 
         // Fixed values are only final after placement, including table padding and
         // constants assigned outside regions. Preserve the raw selectors until both
-        // request passes have evaluated their local gate reads.
+        // request passes have evaluated their local gate and lookup input reads.
         let placements = prover
             .regions
             .iter()
@@ -856,8 +858,8 @@ impl<F: VartimeField + Ord> MockProver<F> {
             }
         }
 
-        // Advice ownership follows surviving terms, not every query in a gate that
-        // happens to mention an enabled selector. Check the witnessed logical region's
+        // Advice ownership follows surviving terms, not every query in a gate or a
+        // lookup input that happens to mention an enabled selector. Check the witnessed logical region's
         // assignments, never a value supplied by another physical region.
         for (region_index, (region, advice)) in with.iter().zip(&self.advice_reads).enumerate() {
             for read in &advice.reads {
@@ -866,13 +868,23 @@ impl<F: VartimeField + Ord> MockProver<F> {
                     continue;
                 };
                 if !region.cells.contains(&(read.column, offset)) {
-                    let gate = &self.cs.gates[read.gate_index];
+                    let region = (region_index, region.name.clone()).into();
+                    let offset =
+                        isize::try_from(offset).expect("cell offset does not fit in isize");
+                    let user = match read.constraint {
+                        Constraint::Gate(gate_index) => {
+                            (gate_index, self.cs.gates[gate_index].name()).into()
+                        }
+                        Constraint::Lookup(lookup_index) => {
+                            metadata::Lookup::from(lookup_index).into()
+                        }
+                    };
                     errors.push(VerifyFailure::CellNotAssigned {
-                        gate: (read.gate_index, gate.name()).into(),
-                        region: (region_index, region.name.clone()).into(),
-                        gate_offset: read.gate_offset,
+                        user,
+                        region,
+                        user_offset: read.constraint_offset,
                         column: read.column,
-                        offset: isize::try_from(offset).expect("cell offset does not fit in isize"),
+                        offset,
                     });
                 }
             }
@@ -926,9 +938,9 @@ impl<F: VartimeField + Ord> MockProver<F> {
                                             None
                                         } else {
                                             Some(VerifyFailure::CellNotAssigned {
-                                                gate: (gate_index, gate.name()).into(),
+                                                user: (gate_index, gate.name()).into(),
                                                 region: (r_i, r.name.clone()).into(),
-                                                gate_offset: *selector_row,
+                                                user_offset: *selector_row,
                                                 column: cell.column,
                                                 offset: cell_row as isize
                                                     - r.rows
@@ -1393,9 +1405,9 @@ mod tests {
             Err([4, 5]
                 .into_iter()
                 .map(|offset| VerifyFailure::CellNotAssigned {
-                    gate: (0, "fixed mask").into(),
+                    user: (0, "fixed mask").into(),
                     region: (2, "later fixed mask".to_owned()).into(),
-                    gate_offset: 5,
+                    user_offset: 5,
                     column: advice,
                     offset,
                 })
@@ -1554,9 +1566,9 @@ mod tests {
         assert_eq!(
             prover.verify(),
             Err(vec![VerifyFailure::CellNotAssigned {
-                gate: (0, "Equality check").into(),
+                user: (0, "Equality check").into(),
                 region: (0, "Faulty synthesis".to_owned()).into(),
-                gate_offset: 1,
+                user_offset: 1,
                 column: Column::new(1, Any::Advice),
                 offset: 1,
             }])
@@ -1621,9 +1633,9 @@ mod tests {
         assert_eq!(
             prover.verify(),
             Err(vec![VerifyFailure::CellNotAssigned {
-                gate: (0, "Zero check").into(),
+                user: (0, "Zero check").into(),
                 region: (0, "Faulty synthesis".to_owned()).into(),
-                gate_offset: 0,
+                user_offset: 0,
                 column: Column::new(0, Any::Advice),
                 offset: 0,
             }])

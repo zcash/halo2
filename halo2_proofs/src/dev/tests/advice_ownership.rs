@@ -3,11 +3,11 @@ use std::marker::PhantomData;
 use pasta_curves::Fp;
 
 use crate::{
-    circuit::{floor_planner::V1, Layouter, SimpleFloorPlanner, Value},
-    dev::{MockProver, VerifyFailure},
+    circuit::{floor_planner::V1, Layouter, Region, SimpleFloorPlanner, Value},
+    dev::{metadata, MockProver, VerifyFailure},
     plonk::{
         Advice, Any, Circuit, Column, ConstraintSystem, Error, Expression, Fixed, FloorPlanner,
-        Selector,
+        Selector, TableColumn,
     },
     poly::Rotation,
 };
@@ -191,9 +191,9 @@ fn active_polynomial_requires_its_unguarded_sibling() {
         assert_eq!(
             missing,
             [VerifyFailure::CellNotAssigned {
-                gate: (0, "mixed polynomial").into(),
+                user: (0, "mixed polynomial").into(),
                 region: (0, "consumer".to_owned()).into(),
-                gate_offset: 0,
+                user_offset: 0,
                 column: Column::new(1, Any::Advice),
                 offset: 1,
             }]
@@ -205,9 +205,9 @@ fn active_polynomial_requires_its_unguarded_sibling() {
 
 fn missing_rotated_value() -> VerifyFailure {
     VerifyFailure::CellNotAssigned {
-        gate: (0, "owned rotated value").into(),
+        user: (0, "owned rotated value").into(),
         region: (1, "owning region".to_owned()).into(),
-        gate_offset: 1,
+        user_offset: 1,
         column: Column::new(0, Any::Advice),
         offset: 3,
     }
@@ -380,9 +380,9 @@ fn check_disabled_rotation<P: FloorPlanner, const FIXED: bool>(missing_sibling: 
         assert_eq!(
             prover.verify(),
             Err(vec![VerifyFailure::CellNotAssigned {
-                gate: (0, "disabled rotation and active sibling").into(),
+                user: (0, "disabled rotation and active sibling").into(),
                 region: (0, "partly disabled gate".to_owned()).into(),
-                gate_offset: 1,
+                user_offset: 1,
                 column: Column::new(1, Any::Advice),
                 offset: 1,
             }]),
@@ -476,9 +476,9 @@ fn check_fixed_only<P: FloorPlanner>(active: bool) {
         assert_eq!(
             prover.verify(),
             Err(vec![VerifyFailure::CellNotAssigned {
-                gate: (0, "fixed-only rotated value").into(),
+                user: (0, "fixed-only rotated value").into(),
                 region: (0, "fixed-only gate".to_owned()).into(),
-                gate_offset: 1,
+                user_offset: 1,
                 column: Column::new(0, Any::Advice),
                 offset: 3,
             }]),
@@ -558,9 +558,9 @@ fn check_coefficient_only<P: FloorPlanner>(coefficient: u64) {
         assert_eq!(
             prover.verify(),
             Err(vec![VerifyFailure::CellNotAssigned {
-                gate: (0, "fixed-only value").into(),
+                user: (0, "fixed-only value").into(),
                 region: (0, "coefficient only".to_owned()).into(),
-                gate_offset: 0,
+                user_offset: 0,
                 column: Column::new(0, Any::Advice),
                 offset: 0,
             }]),
@@ -573,5 +573,166 @@ fn a_region_that_assigns_only_a_nonzero_coefficient_uses_the_gate() {
     for coefficient in [0, 1] {
         check_coefficient_only::<SimpleFloorPlanner>(coefficient);
         check_coefficient_only::<V1>(coefficient);
+    }
+}
+
+#[derive(Clone)]
+struct LookupConfig {
+    a: Column<Advice>,
+    b: Column<Advice>,
+    q: Selector,
+    table: [TableColumn; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupCase {
+    /// The enabling region assigns both inputs.
+    Owned,
+    /// The enabling region assigns the guarded input but not the unguarded one.
+    MissingUnguarded,
+    /// Another region, on the same rows, assigns both inputs.
+    Foreign,
+}
+
+struct LookupCircuit<P> {
+    case: LookupCase,
+    planner: PhantomData<P>,
+}
+
+impl<P: FloorPlanner> Circuit<Fp> for LookupCircuit<P> {
+    type Config = LookupConfig;
+    type FloorPlanner = P;
+
+    fn without_witnesses(&self) -> Self {
+        Self {
+            case: self.case,
+            planner: PhantomData,
+        }
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let a = meta.advice_column();
+        let b = meta.advice_column();
+        let q = meta.complex_selector();
+        let table = [meta.lookup_table_column(), meta.lookup_table_column()];
+        // The selector guards only `a`, but it enables the tuple, so `b` is
+        // read by the region that enables it as well.
+        meta.lookup(|meta| {
+            let q = meta.query_selector(q);
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![(q * a, table[0]), (b, table[1])]
+        });
+        LookupConfig { a, b, q, table }
+    }
+
+    fn synthesize(
+        &self,
+        config: Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        layouter.assign_table(
+            || "pairs",
+            |mut table| {
+                for (offset, pair) in [[0, 0], [5, 7]].into_iter().enumerate() {
+                    for (column, value) in config.table.into_iter().zip(pair) {
+                        table.assign_cell(
+                            || "entry",
+                            column,
+                            offset,
+                            || Value::known(Fp::from(value)),
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let assign = |region: &mut Region<'_, Fp>, b: bool| {
+            region.assign_advice(|| "a", config.a, 0, || Value::known(Fp::from(5)))?;
+            if b {
+                region.assign_advice(|| "b", config.b, 0, || Value::known(Fp::from(7)))?;
+            }
+            Ok(())
+        };
+        layouter.assign_region(
+            || "consumer",
+            |mut region| {
+                config.q.enable(&mut region, 0)?;
+                match self.case {
+                    LookupCase::Owned => assign(&mut region, true),
+                    LookupCase::MissingUnguarded => assign(&mut region, false),
+                    LookupCase::Foreign => Ok(()),
+                }
+            },
+        )?;
+        if self.case == LookupCase::Foreign {
+            layouter.assign_region(|| "producer", |mut region| assign(&mut region, true))?;
+        }
+        Ok(())
+    }
+}
+
+fn lookup_input_not_assigned(column: usize) -> VerifyFailure {
+    VerifyFailure::CellNotAssigned {
+        user: metadata::Lookup::from(0).into(),
+        region: (0, "consumer".to_owned()).into(),
+        user_offset: 0,
+        column: Column::new(column, Any::Advice),
+        offset: 0,
+    }
+}
+
+fn check_lookup<P: FloorPlanner>(case: LookupCase) -> MockProver<Fp> {
+    MockProver::run(
+        4,
+        &LookupCircuit::<P> {
+            case,
+            planner: PhantomData,
+        },
+        vec![],
+    )
+    .unwrap()
+}
+
+#[test]
+fn lookup_inputs_assigned_by_the_enabling_region_are_owned() {
+    assert_eq!(
+        check_lookup::<SimpleFloorPlanner>(LookupCase::Owned).verify(),
+        Ok(())
+    );
+    assert_eq!(check_lookup::<V1>(LookupCase::Owned).verify(), Ok(()));
+}
+
+#[test]
+fn an_enabled_lookup_requires_its_unguarded_input() {
+    for prover in [
+        check_lookup::<SimpleFloorPlanner>(LookupCase::MissingUnguarded),
+        check_lookup::<V1>(LookupCase::MissingUnguarded),
+    ] {
+        let failures = prover.verify().unwrap_err();
+        let missing: Vec<_> = failures
+            .into_iter()
+            .filter(|e| matches!(e, VerifyFailure::CellNotAssigned { .. }))
+            .collect();
+        assert_eq!(missing, [lookup_input_not_assigned(1)]);
+    }
+}
+
+// The lookup is satisfied: the producer's cells are on the consumer's row and
+// hold a pair in the table. They are still not the consumer's.
+#[test]
+fn lookup_inputs_in_another_region_do_not_belong_to_the_enabling_region() {
+    let prover = check_lookup::<SimpleFloorPlanner>(LookupCase::Foreign);
+    // The table is the first physical region.
+    let (consumer, producer) = (&prover.regions[1], &prover.regions[2]);
+    assert_eq!(consumer.rows, producer.rows);
+    let failures = prover.verify().unwrap_err();
+    assert_eq!(
+        failures,
+        [lookup_input_not_assigned(0), lookup_input_not_assigned(1)]
+    );
+    // The rendering lays out the cells that the lookup's inputs query.
+    for failure in &failures {
+        failure.emit(&prover);
     }
 }

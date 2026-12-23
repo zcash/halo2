@@ -27,8 +27,23 @@ and this project adheres to Rust's notion of
   each lookup table column used by a lookup but never assigned. An explicitly
   loaded all-zero table is valid. Exhaustive matches on `VerifyFailure` must
   handle the new variant.
+- `MockProver::verify` checks the advice cells that the input expressions of a
+  lookup read where a region enables the lookup, as it does for a gate: the
+  region must assign them. An unassigned input is reported as
+  `VerifyFailure::CellNotAssigned`. A lookup constrains its inputs as one
+  tuple, so a selector on one of them makes the region read all of them. The
+  reads of lookup inputs are also part of the requested region shapes that
+  `VerifyFailure::RegionShapeMismatch` and `VerifyFailure::CellBeforeRegion`
+  compare.
+- `dev::metadata::Lookup`, which identifies a lookup by its index, and
+  `dev::metadata::CellUser`, a gate or a lookup.
 
 ### Changed
+- **Breaking change:** `VerifyFailure::CellNotAssigned` names the gate or the
+  lookup that reads the cell. Its `gate: metadata::Gate` field is now
+  `user: metadata::CellUser`, and its `gate_offset` field is now
+  `user_offset`. `CellUser` converts from a `(usize, &str)` gate index and
+  name, as `metadata::Gate` does.
 - When a gate reads blinded advice, `MockProver` reports `ConstraintPoisoned`
   unless the poisoned term is masked independently of advice and instance
   values. A witness or public input that happens to be zero no longer hides it.

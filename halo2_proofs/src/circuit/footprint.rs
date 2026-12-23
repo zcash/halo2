@@ -9,10 +9,12 @@
 //! and errors.
 //!
 //! After synthesis, the extent for evaluating gates starts at every row from zero
-//! through the region's largest assignment or selector offset. Surviving local gate
-//! reads in terms that require an enabled selector extend this extent forward. All
-//! gates are then evaluated over that fixed extent, including unconditional terms
-//! and terms active with selectors disabled. These subsequent reads and local
+//! through the region's largest assignment or selector offset. Gates here include
+//! the input expressions of each lookup, which the lookup argument applies at every
+//! row as it does a gate polynomial. Surviving local gate reads in terms that
+//! require an enabled selector extend this extent forward. All gates are then
+//! evaluated over that fixed extent, including unconditional terms and terms
+//! active with selectors disabled. These subsequent reads and local
 //! references do not extend it recursively. Unconditional reads cannot extend the
 //! extent merely because a selector happens to be enabled on their row.
 //!
@@ -50,12 +52,12 @@ use crate::plonk::{
 
 mod gates;
 
-pub(crate) use gates::GateRead;
+pub(crate) use gates::{Constraint, ConstraintRead};
 
 /// Logical footprint and attributable advice reads, kept separate from shape equality.
 #[derive(Debug)]
 pub(crate) struct RegionAdviceReads {
-    pub(crate) reads: BTreeSet<GateRead>,
+    pub(crate) reads: BTreeSet<ConstraintRead>,
 }
 
 /// A region's assignments, selectors, and required reads, at relative offsets.
