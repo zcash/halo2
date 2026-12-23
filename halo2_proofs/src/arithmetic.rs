@@ -213,7 +213,7 @@ pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Cu
     } else if bases.len() < 32 {
         3
     } else {
-        (f64::from(bases.len() as u32)).ln().ceil() as usize
+        ceil_ln(bases.len() as u32)
     };
 
     let mut multi_buckets: Vec<BoothBuckets<C>> =
@@ -243,6 +243,20 @@ pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Cu
                 sum + bucket
             })
     }
+}
+
+/// `floor(e^c)` for `c` in `4..=22`: the largest `n` for which `ceil(ln(n))` is `c`.
+///
+/// Smaller `c` cannot occur because [`ceil_ln`] is only used for `n >= 32`, and
+/// `e^23` is larger than `u32::MAX`.
+const EXP_FLOORS: [u32; 19] = [
+    54, 148, 403, 1096, 2980, 8103, 22026, 59874, 162754, 442413, 1202604, 3269017, 8886110,
+    24154952, 65659969, 178482300, 485165195, 1318815734, 3584912846,
+];
+
+/// Returns `ceil(ln(n))` for `n >= 32`, without floating point.
+fn ceil_ln(n: u32) -> usize {
+    4 + EXP_FLOORS.iter().take_while(|&&t| t < n).count()
 }
 
 fn should_parallelize_multiexp(num_coeffs: usize, num_threads: usize) -> bool {
