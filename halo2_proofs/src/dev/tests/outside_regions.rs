@@ -93,10 +93,10 @@ fn a_region_may_not_assign_a_constant_that_the_planner_placed() {
     // The region writes the value that the constant already has.
     assert_eq!(
         overlapping_region(constants(), 0, 7).verify(),
-        Err(vec![VerifyFailure::CellAssignedInMultipleRegions {
+        Err(vec![VerifyFailure::RegionFootprintsOverlap {
             first_region: CellOwner::OutsideRegion,
             other_region: (2, "overlap").into(),
-            column: constants().into(),
+            column: Column::<Any>::from(constants()).into(),
             row: 0,
         }])
     );
@@ -203,10 +203,10 @@ fn table_and_region<const SHARED: bool, const OFFSET: usize>() -> Result<(), Vec
 
 /// The failure of the region that writes a row of the table column.
 fn shared_cell(first_region: CellOwner, row: usize) -> Result<(), Vec<VerifyFailure>> {
-    Err(vec![VerifyFailure::CellAssignedInMultipleRegions {
+    Err(vec![VerifyFailure::RegionFootprintsOverlap {
         first_region,
         other_region: (1, "region").into(),
-        column: Column::new(0, Any::Fixed),
+        column: Column::new(0, Any::Fixed).into(),
         row,
     }])
 }

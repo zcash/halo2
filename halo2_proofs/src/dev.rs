@@ -13,7 +13,7 @@ use pasta_curves::arithmetic::VartimeField;
 
 use crate::plonk::Assigned;
 use crate::{
-    circuit,
+    circuit::{self, layouter::RegionColumn},
     plonk::{
         permutation, Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Error, Expression,
         Fixed, FloorPlanner, Instance, Selector, TableColumn,
@@ -25,7 +25,7 @@ mod util;
 
 mod failure;
 use crate::circuit::footprint::{
-    self, Constraint, RegionAdviceReads, RegionFootprint, TableFootprint,
+    self, selector_of, Constraint, RegionFootprint, RegionReads, TableFootprint,
 };
 pub use failure::{FailureLocation, VerifyFailure};
 
@@ -36,7 +36,7 @@ mod gates;
 pub use gates::CircuitGates;
 
 mod placement;
-use placement::RegionPlacement;
+use placement::{Placed, RegionPlacement};
 
 mod tfp;
 pub use tfp::TracingFloorPlanner;
@@ -385,8 +385,13 @@ pub struct MockProver<F: Field> {
     requested_regions: (Vec<RegionFootprint>, Vec<RegionFootprint>),
     /// The lookup tables that the same two syntheses assign, respectively.
     requested_tables: (Vec<TableFootprint>, Vec<TableFootprint>),
-    /// Attributable advice reads from the witnessed logical regions.
-    advice_reads: Vec<RegionAdviceReads>,
+    /// What the constraints anchored by each witnessed logical region read.
+    region_reads: Vec<RegionReads>,
+    /// Where each witnessed logical region was placed, if the region is matched to
+    /// one that the floor planner placed.
+    region_placements: Vec<Option<Placed>>,
+    /// The selectors in `region_reads`, by index.
+    read_selectors: HashMap<usize, Selector>,
     /// The regions in the circuit.
     regions: Vec<Region>,
     /// The current region being assigned to. Will be `None` after the circuit has been
@@ -738,7 +743,9 @@ impl<F: VartimeField + Ord> MockProver<F> {
         let mut prover = MockProver {
             requested_regions: (vec![], vec![]),
             requested_tables: (vec![], vec![]),
-            advice_reads: vec![],
+            region_reads: vec![],
+            region_placements: vec![],
+            read_selectors: HashMap::new(),
             k,
             n: n as u32,
             cs,
@@ -808,10 +815,11 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 .and_then(fixed_value)
         };
         let finish = |requests: footprint::RegionRequests| {
-            let origins = placement::origins(requests.regions(), requests.order(), &placements);
-            requests.finish(&prover.cs, |region, column, relative| {
-                fixed_at(origins[region], column, relative)
-            })
+            let placed = placement::placed(requests.regions(), requests.order(), &placements);
+            let (regions, reads) = requests.finish(&prover.cs, |region, column, relative| {
+                fixed_at(placed[region].map(|placed| placed.origin), column, relative)
+            });
+            (regions, reads, placed)
         };
         let requested_tables = (
             requested_regions.0.tables().to_vec(),
@@ -822,12 +830,24 @@ impl<F: VartimeField + Ord> MockProver<F> {
             .flat_map(|requests| requests.unusable_offsets())
             .map(|(index, name, offset)| (index, name.to_owned(), offset))
             .collect();
-        let (without, _) = finish(requested_regions.0);
-        let (with, advice_reads) = finish(requested_regions.1);
+        let (without, _, _) = finish(requested_regions.0);
+        let (with, region_reads, region_placements) = finish(requested_regions.1);
         prover.requested_tables = requested_tables;
         prover.unusable_offsets = unusable_offsets;
         prover.requested_regions = (without, with);
-        prover.advice_reads = advice_reads;
+        prover.region_reads = region_reads;
+        prover.read_selectors = prover
+            .region_reads
+            .iter()
+            .flat_map(|reads| &reads.selectors)
+            .filter_map(|read| {
+                Some((
+                    read.selector,
+                    selector_of(&prover.cs, read.constraint, read.selector)?,
+                ))
+            })
+            .collect();
+        prover.region_placements = region_placements;
 
         let (cs, selector_polys) = prover.cs.compress_selectors(prover.selectors.clone());
         prover.cs = cs;
@@ -927,7 +947,6 @@ impl<F: VartimeField + Ord> MockProver<F> {
                 Some(index) => metadata::CellOwner::Region(region(index).into()),
                 None => metadata::CellOwner::OutsideRegion,
             };
-            let mut owners = HashMap::new();
             for (index, cells) in iter::once((None, &outside)).chain(
                 self.regions
                     .iter()
@@ -936,18 +955,62 @@ impl<F: VartimeField + Ord> MockProver<F> {
             ) {
                 for writes in cells.chunk_by(|a, b| a == b) {
                     let (column, row) = writes[0];
-                    let owner = *owners.entry((column, row)).or_insert(index);
-                    if let (Some(other), true) = (index, owner != index) {
-                        errors.push(VerifyFailure::CellAssignedInMultipleRegions {
-                            first_region: cell_owner(owner),
-                            other_region: region(other).into(),
+                    if writes.len() > 1 {
+                        errors.push(VerifyFailure::CellAssignedMultipleTimes {
+                            region: cell_owner(index),
                             column,
                             row,
                         });
                     }
-                    if writes.len() > 1 {
-                        errors.push(VerifyFailure::CellAssignedMultipleTimes {
-                            region: cell_owner(index),
+                }
+            }
+
+            // The footprint of a region is the cells that it assigns, the selectors
+            // that it enables, and the cells and the selectors that the constraints it
+            // uses read, assigned and enabled by it or not. No two footprints share a
+            // cell or a selector, and none has a cell assigned outside any region.
+            let reads: HashMap<_, _> = self
+                .region_reads
+                .iter()
+                .zip(&self.region_placements)
+                .filter_map(|(reads, placement)| {
+                    let Placed { region, origin } = (*placement)?;
+                    Some((region, (reads, origin)))
+                })
+                .collect();
+            let mut holders: HashMap<(RegionColumn, usize), Option<usize>> = outside
+                .iter()
+                .map(|&(column, row)| ((column.into(), row), None))
+                .collect();
+            for (index, placed) in self.regions.iter().enumerate() {
+                let mut footprint: BTreeSet<(RegionColumn, usize)> = placed
+                    .cells
+                    .iter()
+                    .map(|&(column, row)| (column.into(), row))
+                    .collect();
+                footprint.extend(
+                    placed
+                        .enabled_selectors
+                        .iter()
+                        .flat_map(|(&selector, rows)| rows.iter().map(move |&row| (selector, row)))
+                        .map(|(selector, row)| (selector.into(), row)),
+                );
+                if let Some(&(reads, origin)) = reads.get(&index) {
+                    footprint.extend(reads.cells.iter().filter_map(|read| {
+                        let offset = usize::try_from(read.cell_offset).ok()?;
+                        Some((read.column.into(), origin + offset))
+                    }));
+                    footprint.extend(reads.selectors.iter().filter_map(|read| {
+                        let selector = *self.read_selectors.get(&read.selector)?;
+                        Some((selector.into(), origin + read.constraint_offset))
+                    }));
+                }
+                for (column, row) in footprint {
+                    let first = *holders.entry((column, row)).or_insert(Some(index));
+                    if first != Some(index) {
+                        errors.push(VerifyFailure::RegionFootprintsOverlap {
+                            first_region: cell_owner(first),
+                            other_region: region(index).into(),
                             column,
                             row,
                         });
@@ -967,8 +1030,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
         // Advice ownership follows surviving terms, not every query in a gate or a
         // lookup input that happens to mention an enabled selector. Check the witnessed logical region's
         // assignments, never a value supplied by another physical region.
-        for (region_index, (region, advice)) in with.iter().zip(&self.advice_reads).enumerate() {
-            for read in &advice.reads {
+        for (region_index, (region, reads)) in with.iter().zip(&self.region_reads).enumerate() {
+            let advice_reads = reads
+                .cells
+                .iter()
+                .filter(|read| read.column.column_type() == &Any::Advice);
+            for read in advice_reads {
                 // Negative reads already have one CellBeforeRegion diagnostic above.
                 let Ok(offset) = usize::try_from(read.cell_offset) else {
                     continue;
@@ -1473,14 +1540,17 @@ mod tests {
     // the build has them, as they do in the default profiles.
     #[cfg(not(debug_assertions))]
     mod region_offsets;
+    mod region_overlap;
     mod region_shape;
     mod tables;
     mod value_dependent_shape;
 
+    use std::iter;
+
     use group::ff::Field;
     use pasta_curves::Fp;
 
-    use super::{row_count, FailureLocation, MockProver, VerifyFailure};
+    use super::{metadata, row_count, FailureLocation, MockProver, VerifyFailure};
     use crate::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         plonk::{
@@ -1601,19 +1671,28 @@ mod tests {
             assert!(!mask.required.contains(&(advice, 3)));
         }
         // The region that assigns the coefficient uses the gate, so it must assign
-        // the advice cells that the gate reads there.
+        // the advice cells that the gate reads there. One of them is a cell of the
+        // target as well.
         assert_eq!(
             prover.verify(),
-            Err([4, 5]
-                .into_iter()
-                .map(|offset| VerifyFailure::CellNotAssigned {
-                    user: (0, "fixed mask").into(),
-                    region: (2, "later fixed mask".to_owned()).into(),
-                    user_offset: 5,
-                    column: advice,
-                    offset,
-                })
-                .collect())
+            Err(iter::once(VerifyFailure::RegionFootprintsOverlap {
+                first_region: metadata::Region::from((2, "target with leading holes")).into(),
+                other_region: (3, "later fixed mask").into(),
+                column: advice.into(),
+                row: 5,
+            })
+            .chain(
+                [4, 5]
+                    .into_iter()
+                    .map(|offset| VerifyFailure::CellNotAssigned {
+                        user: (0, "fixed mask").into(),
+                        region: (2, "later fixed mask".to_owned()).into(),
+                        user_offset: 5,
+                        column: advice,
+                        offset,
+                    })
+            )
+            .collect())
         );
     }
 

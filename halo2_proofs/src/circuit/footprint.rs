@@ -38,6 +38,15 @@
 //! one there has laid one region over another. Advice and instance witnesses are
 //! not used.
 //!
+//! A region anchors a constraint at an offset where a selector that it enables, or
+//! a fixed cell that it assigns, keeps a term of the constraint from vanishing.
+//! Every cell that the surviving terms of that constraint read there is the
+//! region's own, and so is the value of every selector that they read. A fixed cell
+//! among them that the region does not assign is the region's cell, and is zero. A
+//! selector among them that the region does not enable is the region's too, and is
+//! disabled. A cell or a selector that vanishes with a zero factor is not read,
+//! while the cells and selectors of the factor that is zero are.
+//!
 //! Only fixed cells are zero when they are not assigned. An advice cell that a
 //! region does not assign is never taken to be zero, because the prover fills it
 //! as it likes: a gate that reads one is reported, whatever value it would hold.
@@ -45,8 +54,9 @@
 //! The fixed values that a region assigned are read once the circuit has them. The
 //! caller supplies them, and may not know the value of a cell, which can
 //! conservatively retain reads.
-//! The verifier uses reads attributable to this region to check advice assignments.
-//! Instance and fixed-column assignments are checked separately.
+//! The verifier uses the reads of the constraints that a region anchors to check
+//! that the region assigns the advice cells among them, and that nothing else
+//! assigns the fixed cells or enables the selectors among them.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -65,12 +75,16 @@ use crate::plonk::{
 
 mod gates;
 
-pub(crate) use gates::{Constraint, ConstraintRead};
+pub(crate) use gates::{selector_of, Constraint, ConstraintRead, SelectorRead};
 
-/// Logical footprint and attributable advice reads, kept separate from shape equality.
+/// What the constraints that a region anchors read, kept separate from shape
+/// equality.
 #[derive(Debug)]
-pub(crate) struct RegionAdviceReads {
-    pub(crate) reads: BTreeSet<ConstraintRead>,
+pub(crate) struct RegionReads {
+    /// The advice and fixed cells that the constraints read.
+    pub(crate) cells: BTreeSet<ConstraintRead>,
+    /// The selectors that the constraints read, enabled by the region or not.
+    pub(crate) selectors: BTreeSet<SelectorRead>,
 }
 
 /// A region's assignments, selectors, and required reads, at relative offsets.
@@ -151,12 +165,12 @@ impl RegionRequests {
         mut self,
         cs: &ConstraintSystem<F>,
         mut fixed_value: impl FnMut(usize, Column<Fixed>, i64) -> Option<F>,
-    ) -> (Vec<RegionFootprint>, Vec<RegionAdviceReads>) {
-        let mut advice_reads = Vec::with_capacity(self.regions.len());
+    ) -> (Vec<RegionFootprint>, Vec<RegionReads>) {
+        let mut region_reads = Vec::with_capacity(self.regions.len());
         for (index, region) in self.regions.iter_mut().enumerate() {
             let height = region_height(region);
             let cells = &region.cells;
-            let (required, reads) = gates::required_cells_with_provenance(
+            let reads = gates::required_cells_with_provenance(
                 cs,
                 &region.selectors,
                 height,
@@ -173,10 +187,13 @@ impl RegionRequests {
                 },
                 cells,
             );
-            region.required.extend(required);
-            advice_reads.push(RegionAdviceReads { reads });
+            region.required.extend(reads.required);
+            region_reads.push(RegionReads {
+                cells: reads.cells,
+                selectors: reads.selectors,
+            });
         }
-        (self.regions, advice_reads)
+        (self.regions, region_reads)
     }
 }
 

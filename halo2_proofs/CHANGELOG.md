@@ -47,6 +47,13 @@ and this project adheres to Rust's notion of
   for a region that uses an offset of `2^31` or more, when the floor planner
   places the region. `MockProver::run` returns the error of a floor planner
   that does not.
+- `VerifyFailure::RegionFootprintsOverlap`, which `MockProver::verify` reports
+  for a cell or a selector that is in the footprints of two regions, and for a
+  cell in the footprint of a region that was assigned outside any region. The
+  footprint of a region is the cells that it assigns, the selectors that it
+  enables, and the cells and the selectors that the gates and the lookups it
+  uses read there. Exhaustive matches on `VerifyFailure` must handle the new
+  variant.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 
@@ -82,10 +89,7 @@ and this project adheres to Rust's notion of
   exempt only when the value is unchanged.
   This is a development check only; proof generation and verification are
   unchanged.
-  It also reports `VerifyFailure::CellAssignedInMultipleRegions` when two
-  regions write the same physical cell, or a region writes a fixed cell that
-  was also assigned outside any region, even if their values agree.
-  Downstream exhaustive matches on `VerifyFailure` must handle the new variants.
+  Downstream exhaustive matches on `VerifyFailure` must handle the new variant.
 - **Breaking change:** the rendering methods of
   `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
   `unstable-circuit-fixtures` feature flag) now require `F: PrimeFieldBits`

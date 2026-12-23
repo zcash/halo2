@@ -382,16 +382,25 @@ fn before_region_uses_the_coefficient_that_its_region_assigns() {
         }]
     );
     // Another region's coefficient is not the consumer's, and that region does
-    // not assign the cell that its gate reads.
+    // not assign the cell that its gate reads, which is a cell of the region
+    // before it.
     assert_eq!(
         failures(false),
-        vec![VerifyFailure::CellNotAssigned {
-            user: (0, "guarded previous row").into(),
-            region: (2, "fixed coefficients".to_owned()).into(),
-            user_offset: 1,
-            column: Column::new(0, Any::Advice),
-            offset: 0,
-        }]
+        vec![
+            VerifyFailure::RegionFootprintsOverlap {
+                first_region: metadata::Region::from((0, "preceding row")).into(),
+                other_region: (2, "fixed coefficients").into(),
+                column: Column::new(0, Any::Advice).into(),
+                row: 0,
+            },
+            VerifyFailure::CellNotAssigned {
+                user: (0, "guarded previous row").into(),
+                region: (2, "fixed coefficients".to_owned()).into(),
+                user_offset: 1,
+                column: Column::new(0, Any::Advice),
+                offset: 0,
+            }
+        ]
     );
 }
 

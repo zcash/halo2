@@ -123,10 +123,10 @@ fn depends_on_values(
 fn late_fixed_write_failures() -> Vec<VerifyFailure> {
     let constants = Column::new(0, Any::Fixed);
     let mut failures = depends_on_values(vec![(constants.into(), 0)], vec![]);
-    failures.push(VerifyFailure::CellAssignedInMultipleRegions {
+    failures.push(VerifyFailure::RegionFootprintsOverlap {
         first_region: metadata::CellOwner::OutsideRegion,
         other_region: (1, "second").into(),
-        column: constants,
+        column: constants.into(),
         row: 0,
     });
     failures
@@ -152,10 +152,10 @@ fn check_writes<P: FloorPlanner>() {
     // The second region was measured without the advice column, and so was placed
     // on the rows of the first.
     let mut expected = depends_on_values(vec![(advice.into(), 0)], vec![]);
-    expected.push(VerifyFailure::CellAssignedInMultipleRegions {
+    expected.push(VerifyFailure::RegionFootprintsOverlap {
         first_region: (0, "first").into(),
         other_region: (1, "second").into(),
-        column: advice,
+        column: advice.into(),
         row: 0,
     });
     assert_eq!(verify(Write::Advice, Fp::ONE), Err(expected));

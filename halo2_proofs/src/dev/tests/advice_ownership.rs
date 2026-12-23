@@ -249,11 +249,24 @@ fn check_ownership<P: FloorPlanner>(case: OwnershipCase) {
 
     match case {
         OwnershipCase::ExplicitZero => assert_eq!(prover.verify(), Ok(())),
-        OwnershipCase::Missing | OwnershipCase::ForeignNeighbor => {
-            // The full diagnostic identifies the consumer, not the writer, and
-            // uses region-relative gate and cell offsets despite the spacer.
+        // The full diagnostic identifies the consumer, not the writer, and uses
+        // region-relative gate and cell offsets despite the spacer.
+        OwnershipCase::Missing => {
             assert_eq!(prover.verify(), Err(vec![missing_rotated_value()]));
         }
+        // The cell is in the footprint of each region.
+        OwnershipCase::ForeignNeighbor => assert_eq!(
+            prover.verify(),
+            Err(vec![
+                VerifyFailure::RegionFootprintsOverlap {
+                    first_region: metadata::Region::from((1, "owning region")).into(),
+                    other_region: (2, "foreign neighbor").into(),
+                    column: Column::new(0, Any::Advice).into(),
+                    row: prover.regions[2].rows.unwrap().0,
+                },
+                missing_rotated_value(),
+            ])
+        ),
     }
 }
 
@@ -727,9 +740,21 @@ fn lookup_inputs_in_another_region_do_not_belong_to_the_enabling_region() {
     let (consumer, producer) = (&prover.regions[1], &prover.regions[2]);
     assert_eq!(consumer.rows, producer.rows);
     let failures = prover.verify().unwrap_err();
+    // The cells are in the footprint of each region.
+    let overlap = |column| VerifyFailure::RegionFootprintsOverlap {
+        first_region: metadata::Region::from((1, "consumer")).into(),
+        other_region: (2, "producer").into(),
+        column: Column::new(column, Any::Advice).into(),
+        row: 0,
+    };
     assert_eq!(
         failures,
-        [lookup_input_not_assigned(0), lookup_input_not_assigned(1)]
+        [
+            overlap(0),
+            overlap(1),
+            lookup_input_not_assigned(0),
+            lookup_input_not_assigned(1)
+        ]
     );
     // The rendering lays out the cells that the lookup's inputs query.
     for failure in &failures {

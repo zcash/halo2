@@ -9,6 +9,7 @@ use super::{
     MockProver, Region,
 };
 use crate::{
+    circuit::layouter::RegionColumn,
     dev::Value,
     plonk::{Any, Column, ConstraintSystem, Expression, Gate, Instance},
 };
@@ -167,26 +168,6 @@ pub enum VerifyFailure {
         /// The offset (relative to the start of the region).
         offset: usize,
     },
-    /// Two different regions wrote to the same physical advice or fixed cell, or a
-    /// region wrote to a fixed cell that was also assigned outside any region.
-    ///
-    /// A floor planner assigns fixed cells outside regions: the constants that it
-    /// places, and the padding of each lookup table from its last row through the
-    /// last usable row. Such a cell belongs to no region, so a region that assigns
-    /// it overwrites the constant or the padding, or is overwritten by it, even if
-    /// the values agree.
-    CellAssignedInMultipleRegions {
-        /// The first region to assign this cell, or
-        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for a
-        /// cell that was assigned outside any region, whenever that was.
-        first_region: metadata::CellOwner,
-        /// A subsequent region to assign this cell.
-        other_region: metadata::Region,
-        /// The column containing the cell.
-        column: Column<Any>,
-        /// The absolute row of the cell.
-        row: usize,
-    },
     /// An advice or fixed cell was assigned more than once within one region, or a
     /// fixed cell was assigned more than once outside any region, where a floor
     /// planner places constants and pads lookup tables.
@@ -202,6 +183,33 @@ pub enum VerifyFailure {
         /// The column containing the cell.
         column: Column<Any>,
         /// The absolute row of the cell.
+        row: usize,
+    },
+    /// The footprints of two regions overlap, or the footprint of a region has a
+    /// cell that was assigned outside any region.
+    ///
+    /// The footprint of a region is the cells that it assigns, the selectors that
+    /// it enables, and the cells and the selectors that the gates and the lookups
+    /// it uses read there, whether or not the region assigns or enables them: a
+    /// fixed cell that it does not assign is zero, and a selector that it does not
+    /// enable is disabled. A floor planner that puts a cell or a selector of two
+    /// footprints at one row has laid one region over the other, and whether the
+    /// circuit is satisfied depends on the layout, even if both assign the cell
+    /// the same value.
+    ///
+    /// A floor planner assigns fixed cells outside regions: the constants that it
+    /// places, and the padding of each lookup table from its last row through the
+    /// last usable row. Such a cell belongs to no region, so it is in no footprint.
+    RegionFootprintsOverlap {
+        /// The first region with this cell or selector in its footprint, or
+        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for a
+        /// cell that was assigned outside any region, whenever that was.
+        first_region: metadata::CellOwner,
+        /// A subsequent region with it in its footprint.
+        other_region: metadata::Region,
+        /// The column or the selector.
+        column: RegionColumn,
+        /// The absolute row.
         row: usize,
     },
     /// The closure of a region returned an error after the region was entered, and
@@ -370,16 +378,6 @@ impl fmt::Display for VerifyFailure {
                 f,
                 "{region} uses offset {offset}, which no row can have."
             ),
-            Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => match first_region {
-                metadata::CellOwner::Region(first_region) => write!(
-                    f,
-                    "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
-                ),
-                metadata::CellOwner::OutsideRegion => write!(
-                    f,
-                    "{other_region} assigned column {column:?} at absolute row {row}, which was also assigned outside any region."
-                ),
-            },
             Self::CellAssignedMultipleTimes {
                 region,
                 column,
@@ -392,6 +390,21 @@ impl fmt::Display for VerifyFailure {
                 metadata::CellOwner::OutsideRegion => write!(
                     f,
                     "Column {column:?} at absolute row {row} was assigned more than once outside any region."
+                ),
+            },
+            Self::RegionFootprintsOverlap {
+                first_region,
+                other_region,
+                column,
+                row,
+            } => match first_region {
+                metadata::CellOwner::Region(first_region) => write!(
+                    f,
+                    "The footprints of {first_region} and {other_region} overlap: both have {column:?} at absolute row {row}."
+                ),
+                metadata::CellOwner::OutsideRegion => write!(
+                    f,
+                    "The footprint of {other_region} has {column:?} at absolute row {row}, which was assigned outside any region."
                 ),
             },
             Self::RegionAbandoned { region } => write!(

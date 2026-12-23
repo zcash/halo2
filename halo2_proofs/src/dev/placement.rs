@@ -23,14 +23,23 @@ pub(super) struct RegionPlacement {
     pub(super) advice_origins: BTreeSet<(usize, Option<usize>)>,
 }
 
-/// Returns the row at which each region was placed, for the regions in `regions`
-/// that are matched to exactly one of `placements`. `order` is the name of each
-/// region and table in synthesis order, with the index of a region.
-pub(super) fn origins(
+/// Where a floor planner placed a region that a circuit requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Placed {
+    /// The index of the region among the regions that the floor planner placed.
+    pub(super) region: usize,
+    /// The row of the region's offset zero.
+    pub(super) origin: usize,
+}
+
+/// Returns where each region was placed, for the regions in `regions` that are
+/// matched to exactly one of `placements`. `order` is the name of each region and
+/// table in synthesis order, with the index of a region.
+pub(super) fn placed(
     regions: &[RegionFootprint],
     order: &[(String, Option<usize>)],
     placements: &[RegionPlacement],
-) -> Vec<Option<usize>> {
+) -> Vec<Option<Placed>> {
     // Order is supporting evidence, not a way to disambiguate identical signatures.
     // In particular, tables must not shift the indices of later logical regions.
     let same_order = order.len() == placements.len()
@@ -53,15 +62,12 @@ pub(super) fn origins(
                 }
                 Some((i, origin, anchored))
             });
-            let (physical, origin, anchored) = candidates.next()?;
+            let (region, origin, anchored) = candidates.next()?;
             if candidates.next().is_some() {
                 return None;
             }
-            if anchored || (same_order && order[physical].1 == Some(index)) {
-                Some(origin)
-            } else {
-                None
-            }
+            (anchored || (same_order && order[region].1 == Some(index)))
+                .then_some(Placed { region, origin })
         })
         .collect()
 }
@@ -110,6 +116,10 @@ mod tests {
 
     use super::*;
 
+    fn at(region: usize, origin: usize) -> Option<Placed> {
+        Some(Placed { region, origin })
+    }
+
     #[test]
     fn placement_matching_preserves_holes_tables_and_raw_selectors() {
         let mut cs = ConstraintSystem::<Fp>::default();
@@ -155,8 +165,8 @@ mod tests {
             },
         ];
         assert_eq!(
-            origins(&regions, &order, &placements),
-            vec![Some(10), Some(20)]
+            placed(&regions, &order, &placements),
+            vec![at(1, 10), at(2, 20)]
         );
         // No guessed pairing after an unrecorded physical region is inserted.
         placements.insert(
@@ -168,7 +178,7 @@ mod tests {
                 advice_origins: BTreeSet::new(),
             },
         );
-        assert_eq!(origins(&regions, &order, &placements), vec![None, None]);
+        assert_eq!(placed(&regions, &order, &placements), vec![None, None]);
     }
 
     #[test]
@@ -191,16 +201,16 @@ mod tests {
             selectors: BTreeSet::from([(selector.0, origin + 3)]),
             advice_origins: BTreeSet::new(),
         });
-        assert_eq!(origins(&regions, &order, &placements), vec![None, None]);
+        assert_eq!(placed(&regions, &order, &placements), vec![None, None]);
         for (index, placed) in placements.iter_mut().enumerate() {
             placed.advice_origins.insert((index, Some([7, 12][index])));
         }
         assert_eq!(
-            origins(&regions, &order, &placements),
-            vec![Some(7), Some(12)]
+            placed(&regions, &order, &placements),
+            vec![at(0, 7), at(1, 12)]
         );
         // Even matching advice metadata cannot excuse a mismatched raw selector.
         placements[0].selectors = BTreeSet::from([(selector.0, 11)]);
-        assert_eq!(origins(&regions, &order, &placements), vec![None, Some(12)]);
+        assert_eq!(placed(&regions, &order, &placements), vec![None, at(1, 12)]);
     }
 }
