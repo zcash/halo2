@@ -477,7 +477,6 @@ pub struct BinaryCircuitBuilder {
     circuit: BinaryCircuit,
     owner: Arc<()>,
     shared_forms: HashMap<u64, Span, FormBuild>,
-    fold_constants: bool,
     word_addition_budgets: [usize; 2],
     word_operands: HashMap<AffineBuilder, u32, FormBuild>,
 }
@@ -486,19 +485,6 @@ impl BinaryCircuitBuilder {
     /// Construct an empty builder.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Enable constant folding in participating hash gadgets.
-    ///
-    /// This can change the allocated wire layout and the resulting circuit digest.
-    pub fn with_constant_folding(mut self) -> Self {
-        self.fold_constants = true;
-        self
-    }
-
-    /// Whether participating hash gadgets should fold constant inputs.
-    pub fn folds_constants(&self) -> bool {
-        self.fold_constants
     }
 
     fn store_affine(&mut self, mut expression: AffineBuilder) -> Result<Affine, &'static str> {
@@ -637,10 +623,12 @@ impl BinaryCircuitBuilder {
         self.assign(BinaryWire::default(), Some([left.clone(), right.clone()]))
     }
 
-    /// Allocate a gate computing `linear + left * right` in characteristic two.
+    /// The bit `linear + left * right` in characteristic two.
     ///
-    /// Omitting the product allocates an affine gate. Constant factors are folded
-    /// into the linear expression, retaining the same allocated output slot.
+    /// Omitting the product allocates an affine gate. A product that folds
+    /// allocates nothing, and the result is an affine form of the operands: a
+    /// product with a constant factor, of a form with itself, or of a form with
+    /// its complement. Any other product allocates a gate.
     pub fn assign(
         &mut self,
         linear: BinaryWire,
@@ -652,18 +640,26 @@ impl BinaryCircuitBuilder {
             self.validate(right)?;
         }
         let mut linear = linear.value;
-        let mut product = product.map(|[left, right]| [left.value, right.value]);
+        let product = product.map(|[left, right]| [left.value, right.value]);
         if let Some([left, right]) = &product {
-            if left.wires.is_empty() {
-                if left.constant {
-                    linear = linear.xor(right);
-                }
-                product = None;
+            let folded = if left.wires.is_empty() {
+                Some(left.constant.then_some(right))
             } else if right.wires.is_empty() {
-                if right.constant {
-                    linear = linear.xor(left);
+                Some(right.constant.then_some(left))
+            } else if left.wires == right.wires {
+                // A bit is idempotent, and a bit times its complement is zero.
+                Some((left.constant == right.constant).then_some(left))
+            } else {
+                None
+            };
+            if let Some(term) = folded {
+                if let Some(term) = term {
+                    linear = linear.xor(term);
                 }
-                product = None;
+                return Ok(BinaryWire {
+                    owner: (!linear.wires.is_empty()).then(|| self.owner.clone()),
+                    value: linear,
+                });
             }
         }
         let linear = self.store_affine(linear)?;
@@ -913,20 +909,56 @@ mod tests {
     }
 
     #[test]
-    fn constant_factors_fold_into_affine_gates() {
+    fn folded_products_allocate_nothing() {
         let mut builder = BinaryCircuit::builder();
         let input = builder.input().unwrap();
+        let other = builder.input().unwrap();
         let true_bit = BinaryWire::constant(true);
         let false_bit = BinaryWire::constant(false);
-        builder.and(&input, &true_bit).unwrap();
-        builder.and(&false_bit, &input).unwrap();
-        builder
-            .assign(true_bit.clone(), Some([true_bit, input]))
-            .unwrap();
+        let not_input = input.clone().xor(&true_bit).unwrap();
+
+        let same = |wire: &BinaryWire, expected: &BinaryWire| {
+            assert_eq!(wire.value, expected.value);
+        };
+        same(&builder.and(&input, &true_bit).unwrap(), &input);
+        same(&builder.and(&false_bit, &input).unwrap(), &false_bit);
+        same(&builder.and(&input, &input).unwrap(), &input);
+        same(&builder.and(&input, &not_input).unwrap(), &false_bit);
+        same(
+            &builder
+                .assign(true_bit.clone(), Some([true_bit.clone(), input.clone()]))
+                .unwrap(),
+            &not_input,
+        );
+        // The majority of a bit and two constants is one of the three.
+        let majority = |builder: &mut BinaryCircuitBuilder, a: &BinaryWire, b, c| {
+            let left = a.clone().xor(b).unwrap();
+            let right = a.clone().xor(c).unwrap();
+            builder.assign(a.clone(), Some([left, right])).unwrap()
+        };
+        same(
+            &majority(&mut builder, &input, &true_bit, &true_bit),
+            &true_bit,
+        );
+        same(
+            &majority(&mut builder, &input, &true_bit, &false_bit),
+            &input,
+        );
+        same(
+            &majority(&mut builder, &true_bit, &false_bit, &input),
+            &input,
+        );
+        assert_eq!(builder.bit_count(), 2);
+
+        let product = builder.and(&input, &other).unwrap();
+        assert_eq!(builder.bit_count(), 3);
+        let index = builder.wire_index(&product).unwrap();
         let circuit = builder.build();
-        assert!(circuit.products.is_empty());
-        for bit in [false, true] {
-            assert_eq!(circuit.evaluate(&[bit]).unwrap(), [bit, bit, false, !bit]);
+        assert_eq!(circuit.products.len(), 1);
+        for a in [false, true] {
+            for b in [false, true] {
+                assert_eq!(circuit.evaluate(&[a, b]).unwrap()[index], a & b);
+            }
         }
     }
 }
