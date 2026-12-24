@@ -50,6 +50,12 @@ pub enum Error {
     /// [`ConstraintSystem::require_binary_binding`]: crate::plonk::ConstraintSystem::require_binary_binding
     #[cfg(feature = "unstable-binary-circuits")]
     BinaryBindingRequired,
+    /// The circuit uses a binary circuit, which this backend does not support.
+    #[cfg(feature = "unstable-binary-circuits")]
+    BinaryCircuitUnsupported,
+    /// An operation of a binary circuit was given operands that it cannot take.
+    #[cfg(feature = "unstable-binary-circuits")]
+    BinaryCircuit(&'static str),
 }
 
 impl From<io::Error> for Error {
@@ -100,6 +106,13 @@ impl fmt::Display for Error {
                 f,
                 "The circuit requires a binary circuit to bind cells, which this key generation cannot check"
             ),
+            #[cfg(feature = "unstable-binary-circuits")]
+            Error::BinaryCircuitUnsupported => write!(
+                f,
+                "The circuit uses a binary circuit, which this backend does not support"
+            ),
+            #[cfg(feature = "unstable-binary-circuits")]
+            Error::BinaryCircuit(error) => write!(f, "Invalid binary circuit operation: {error}"),
         }
     }
 }

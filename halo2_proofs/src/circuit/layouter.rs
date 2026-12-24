@@ -9,6 +9,8 @@ use ff::Field;
 #[deprecated(note = "use halo2_proofs::circuit::TableLayouter instead")]
 pub use super::table_layouter::TableLayouter;
 
+#[cfg(feature = "unstable-binary-circuits")]
+use super::binary::AssignedBits;
 use super::{Cell, CellAnnotation, RegionIndex, SelectorAnnotation, Value};
 use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Selector};
 
@@ -98,6 +100,23 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
     /// Returns the value of the instance column's cell at absolute location `row`.
     fn instance_value(&mut self, instance: Column<Instance>, row: usize)
         -> Result<Value<F>, Error>;
+
+    /// Assign to the column `advice` at `offset` within this region the integer
+    /// whose little-endian bits are `bits`, a run of bits of a binary circuit.
+    ///
+    /// Returns the advice cell, which is constrained to equal the bits, and its
+    /// value if known. A region of a backend that does not support binary
+    /// circuits returns [`Error::BinaryCircuitUnsupported`].
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn assign_advice_from_bits<'v, 'ann>(
+        &mut self,
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        _advice: Column<Advice>,
+        _offset: usize,
+        _bits: &AssignedBits,
+    ) -> Result<(Cell, Value<F>), Error> {
+        Err(Error::BinaryCircuitUnsupported)
+    }
 
     /// Assigns a fixed value
     fn assign_fixed<'v, 'ann>(

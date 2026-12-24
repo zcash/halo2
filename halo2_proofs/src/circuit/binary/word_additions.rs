@@ -141,7 +141,7 @@ impl BinaryCircuitBuilder {
         let mut carry = BinaryWire::default();
         let mut sum = array::from_fn(|_| BinaryWire::default());
         for i in 0..N {
-            let bit = a[i].clone().xor(&b[i])?.xor(&carry)?;
+            let bit = a[i].clone().checked_xor(&b[i])?.checked_xor(&carry)?;
             if i + 1 < N {
                 carry = self.majority(&carry, &a[i], &b[i])?;
             }
@@ -182,7 +182,7 @@ impl BinaryCircuitBuilder {
         let mut parity = array::from_fn(|_| BinaryWire::default());
         let mut majority = array::from_fn(|_| BinaryWire::default());
         for i in 0..N {
-            parity[i] = a[i].clone().xor(&b[i])?.xor(&c[i])?;
+            parity[i] = a[i].clone().checked_xor(&b[i])?.checked_xor(&c[i])?;
         }
         for i in 1..N {
             majority[i] = self.majority(&a[i - 1], &b[i - 1], &c[i - 1])?;
@@ -199,7 +199,10 @@ impl BinaryCircuitBuilder {
         b: &BinaryWire,
         c: &BinaryWire,
     ) -> Result<BinaryWire, &'static str> {
-        self.assign(a.clone(), Some([a.clone().xor(b)?, a.clone().xor(c)?]))
+        self.assign(
+            a.clone(),
+            Some([a.clone().checked_xor(b)?, a.clone().checked_xor(c)?]),
+        )
     }
 
     /// Allocate the wrapping sum of two or three words as a word addition. The

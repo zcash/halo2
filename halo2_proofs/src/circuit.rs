@@ -3,6 +3,8 @@
 use std::{fmt, marker::PhantomData};
 
 use ff::Field;
+#[cfg(feature = "unstable-binary-circuits")]
+use ff::PrimeField;
 use pasta_curves::arithmetic::VartimeField;
 
 use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Selector, TableColumn};
@@ -15,6 +17,8 @@ pub use annotation::{
 #[cfg(feature = "unstable-binary-circuits")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
 pub mod binary;
+#[cfg(feature = "unstable-binary-circuits")]
+use binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
 
 mod value;
 pub use value::Value;
@@ -372,6 +376,66 @@ impl<'r, F: Field> Region<'r, F> {
         })
     }
 
+    /// Assign to the column `advice` at `offset` within this region the integer
+    /// whose little-endian bits are `bits`, a run of bits of a binary circuit.
+    ///
+    /// Returns the advice cell, which is constrained to equal the bits, and its
+    /// value if known. The backend computes the value from the binary circuit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there are more bits than the capacity of the field,
+    /// because a cell cannot then hold every integer that the bits can.
+    #[cfg(feature = "unstable-binary-circuits")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+    pub fn assign_advice_from_bits<A, AR>(
+        &mut self,
+        annotation: A,
+        advice: Column<Advice>,
+        offset: usize,
+        bits: &AssignedBits,
+    ) -> Result<AssignedCell<F, F>, Error>
+    where
+        F: PrimeField,
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        if bits.len() > F::CAPACITY as usize {
+            return Err(Error::BinaryCircuit(
+                "a cell is assigned from more bits than the capacity of the field",
+            ));
+        }
+        self.assign_advice_from_checked_bits(annotation, advice, offset, bits)
+    }
+
+    /// As [`Self::assign_advice_from_bits`], for a region that wraps this one
+    /// and that was asked through that method, which checked the bits.
+    #[cfg(feature = "unstable-binary-circuits")]
+    pub(crate) fn assign_advice_from_checked_bits<A, AR>(
+        &mut self,
+        annotation: A,
+        advice: Column<Advice>,
+        offset: usize,
+        bits: &AssignedBits,
+    ) -> Result<AssignedCell<F, F>, Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        let (cell, value) = self.region.assign_advice_from_bits(
+            &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
+            advice,
+            offset,
+            bits,
+        )?;
+
+        Ok(AssignedCell {
+            value,
+            cell,
+            _marker: PhantomData,
+        })
+    }
+
     /// Assign the value of the instance column's cell at absolute location
     /// `row` to the column `advice` at `offset` within this region.
     ///
@@ -553,6 +617,37 @@ pub trait Layouter<F: Field> {
         N: Fn() -> NR,
         NR: RegionAnnotation;
 
+    /// Builds a part of the binary circuit that computes its outputs from
+    /// `inputs`.
+    ///
+    /// `assignment` receives one [`AssignedBits`] for each input, in order, and
+    /// returns the bits of each output. The call returns one [`AssignedBits`]
+    /// for each output, in order, which [`Region::assign_advice_from_bits`]
+    /// turns into cells. At most `word_additions` of the additions that
+    /// `assignment` builds are word additions.
+    ///
+    /// A backend may keep what `assignment` built and not call it again, so
+    /// `assignment` must build the same gates whenever it is called.
+    ///
+    /// A layouter of a backend that does not support binary circuits returns
+    /// [`Error::BinaryCircuitUnsupported`].
+    #[cfg(feature = "unstable-binary-circuits")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+    fn assign_segment<A, N, NR>(
+        &mut self,
+        _name: N,
+        _word_additions: WordAdditions,
+        _inputs: &[SegmentInput<'_, F>],
+        _assignment: A,
+    ) -> Result<Vec<AssignedBits>, Error>
+    where
+        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        N: Fn() -> NR,
+        NR: RegionAnnotation,
+    {
+        Err(Error::BinaryCircuitUnsupported)
+    }
+
     /// Constrains a [`Cell`] to equal an instance column's row value at an
     /// absolute position.
     fn constrain_instance(
@@ -672,6 +767,23 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
         NR: RegionAnnotation,
     {
         self.0.assign_table(name, assignment)
+    }
+
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn assign_segment<A, N, NR>(
+        &mut self,
+        name: N,
+        word_additions: WordAdditions,
+        inputs: &[SegmentInput<'_, F>],
+        assignment: A,
+    ) -> Result<Vec<AssignedBits>, Error>
+    where
+        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        N: Fn() -> NR,
+        NR: RegionAnnotation,
+    {
+        self.0
+            .assign_segment(name, word_additions, inputs, assignment)
     }
 
     fn constrain_instance(

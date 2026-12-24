@@ -5,10 +5,17 @@ use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 use ff::PrimeField;
 use pasta_curves::Fp;
 
+use crate::plonk::Error;
+
 mod annotations;
+mod segment;
 mod span;
 pub(crate) mod word_additions;
 use annotations::Annotations;
+pub use segment::{
+    input, output, AssignedBits, Named, NamedBits, NestedInput, NestedInputs, NestedOutput,
+    NestedOutputs, Segment, SegmentAssignment, SegmentInput, SegmentOutput, WordAdditions,
+};
 use span::Span;
 
 /// A fixture cell's advice column and row.
@@ -124,12 +131,24 @@ impl BinaryWire {
     }
 
     /// The bit value when this wire is a literal constant.
-    pub fn constant_value(&self) -> Option<bool> {
+    pub(crate) fn constant_value(&self) -> Option<bool> {
         self.value.wires.is_empty().then_some(self.value.constant)
     }
 
-    /// XOR two affine expressions without allocating a gate.
-    pub fn xor(self, rhs: &Self) -> Result<Self, &'static str> {
+    /// The XOR of two bits, which allocates nothing.
+    ///
+    /// Returns an error if the bits belong to different builders.
+    pub fn xor(self, rhs: &Self) -> Result<Self, Error> {
+        self.checked_xor(rhs).map_err(Error::BinaryCircuit)
+    }
+
+    /// The complement of a bit, which allocates nothing.
+    pub fn not(mut self) -> Self {
+        self.value.constant ^= true;
+        self
+    }
+
+    pub(crate) fn checked_xor(self, rhs: &Self) -> Result<Self, &'static str> {
         if let (Some(left), Some(right)) = (&self.owner, &rhs.owner) {
             if !Arc::ptr_eq(left, right) {
                 return Err("binary wire belongs to another builder");
@@ -482,6 +501,8 @@ pub struct BinaryCircuitBuilder {
     owner: Arc<()>,
     shared_forms: HashMap<u64, Span, FormBuild>,
     word_addition_budgets: [usize; 2],
+    /// The index of the segment that is open.
+    segment: usize,
     word_operands: HashMap<AffineBuilder, u32, FormBuild>,
 }
 
@@ -592,7 +613,7 @@ impl BinaryCircuitBuilder {
     pub fn xor(&self, left: &BinaryWire, right: &BinaryWire) -> Result<BinaryWire, &'static str> {
         self.validate(left)?;
         self.validate(right)?;
-        left.clone().xor(right)
+        left.clone().checked_xor(right)
     }
 
     /// Retain an affine expression as a single wire without committing another bit.

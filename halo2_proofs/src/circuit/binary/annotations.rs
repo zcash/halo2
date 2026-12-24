@@ -129,7 +129,7 @@ impl BinaryCircuitBuilder {
         }
     }
 
-    fn bits_of(wires: &[BinaryWire]) -> Vec<(bool, Vec<Wire>)> {
+    pub(super) fn bits_of(wires: &[BinaryWire]) -> Vec<(bool, Vec<Wire>)> {
         wires
             .iter()
             .map(|wire| (wire.value.constant, wire.value.wires.clone()))
