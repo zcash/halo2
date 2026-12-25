@@ -340,24 +340,46 @@ impl BinaryCircuit {
     pub(crate) fn evaluate_recording_products(
         &self,
         values: &[bool],
-        mut record: impl FnMut([bool; 2]),
+        record: impl FnMut([bool; 2]),
     ) -> Result<Vec<bool>, &'static str> {
         if values.len() != self.inputs.len() {
             return Err("binary input length mismatch");
         }
-        // Append derived values in evaluation order so future values remain
-        // outside the initialized witness buffer.
-        let capacity = self
-            .bits
+        self.bits
             .checked_add(self.derived.len())
             .ok_or("binary witness too large")?;
-        let mut bits = Vec::with_capacity(capacity);
-        bits.resize(self.bits, false);
+        let mut evaluation = Evaluation::new(self);
         for (&slot, &value) in self.inputs.iter().zip(values) {
-            bits[slot as usize] = value;
+            evaluation.bits[slot as usize] = value;
         }
-        let mut additions = self.additions.iter().peekable();
-        for (index, (gate, factors, through)) in self.scheduled_gates().enumerate() {
+        self.evaluate_part(
+            &mut evaluation,
+            self.gates.len(),
+            self.additions.len(),
+            record,
+        );
+        evaluation.bits.truncate(self.bits);
+        Ok(evaluation.bits)
+    }
+
+    /// Evaluates every gate before index `gates` and every word addition
+    /// before index `additions` that `evaluation` has not yet evaluated, in
+    /// construction order, and gives `record` the operands of each product
+    /// gate. `evaluation` is of this circuit.
+    fn evaluate_part(
+        &self,
+        evaluation: &mut Evaluation<'_>,
+        gates: usize,
+        additions: usize,
+        mut record: impl FnMut([bool; 2]),
+    ) {
+        let from = evaluation.gate.min(gates);
+        let pending = evaluation.addition.min(additions)..additions;
+        let bits = &mut evaluation.bits;
+        let mut additions = self.additions[pending.clone()].iter().peekable();
+        for (index, (gate, factors, through)) in
+            (from..gates).zip(self.scheduled_gates_in(from..gates))
+        {
             while let Some(addition) = additions.next_if(|add| add.before_gate == index) {
                 addition.evaluate(&mut bits[..self.bits]);
             }
@@ -375,8 +397,8 @@ impl BinaryCircuit {
         for addition in additions {
             addition.evaluate(&mut bits[..self.bits]);
         }
-        bits.truncate(self.bits);
-        Ok(bits)
+        evaluation.gate = evaluation.gate.max(gates);
+        evaluation.addition = pending.end.max(evaluation.addition);
     }
 
     pub(crate) fn gates_with_products(
@@ -417,11 +439,28 @@ impl BinaryCircuit {
     }
 
     fn scheduled_gates(&self) -> impl Iterator<Item = (&Gate, Option<&[Affine; 2]>, usize)> {
-        let mut schedule = self.derivation_steps.iter().copied();
+        self.scheduled_gates_in(0..self.gates.len())
+    }
+
+    /// The gates of a contiguous block, each with its product factors and the
+    /// number of derived forms that it may read.
+    fn scheduled_gates_in(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (&Gate, Option<&[Affine; 2]>, usize)> {
+        // The steps before the block give what its first gate may read.
+        let done = self
+            .derivation_steps
+            .partition_point(|&(gate, _)| (gate as usize) < range.start);
+        let mut schedule = self.derivation_steps[done..].iter().copied();
         let mut next = schedule.next();
-        let mut through = 0;
-        self.gates_with_products()
-            .enumerate()
+        let mut through = match done.checked_sub(1) {
+            Some(step) => self.derivation_steps[step].1 as usize + 1,
+            None => 0,
+        };
+        range
+            .clone()
+            .zip(self.gates_in(range).1)
             .map(move |(i, (gate, factors))| {
                 if let Some((index, last)) = next {
                     if index as usize == i {
@@ -493,6 +532,57 @@ impl std::hash::Hasher for FormHasher {
 }
 
 type FormBuild = std::hash::BuildHasherDefault<FormHasher>;
+
+/// An evaluation of a binary circuit that proceeds a part at a time.
+///
+/// A segment of the circuit computes the bits that a later segment takes as
+/// its inputs, by way of cells. So the inputs of the circuit are not all known
+/// at once, and a backend that computes a witness evaluates each segment when
+/// the segment's inputs are.
+#[derive(Clone, Debug)]
+pub(crate) struct Evaluation<'a> {
+    circuit: &'a BinaryCircuit,
+    /// The value of each slot of the circuit, which is `false` until the slot
+    /// is set or evaluated. After the slots come the values of the derived
+    /// forms that the gates evaluated so far may read, which each part of the
+    /// evaluation appends to.
+    bits: Vec<bool>,
+    /// The number of gates evaluated: those before this index.
+    gate: usize,
+    /// The number of word additions evaluated: those before this index.
+    addition: usize,
+}
+
+impl<'a> Evaluation<'a> {
+    pub(crate) fn new(circuit: &'a BinaryCircuit) -> Self {
+        let mut bits = Vec::with_capacity(circuit.bits.saturating_add(circuit.derived.len()));
+        bits.resize(circuit.bits, false);
+        Self {
+            circuit,
+            bits,
+            gate: 0,
+            addition: 0,
+        }
+    }
+
+    /// Sets the values of input slots that no gate evaluated so far reads.
+    pub(crate) fn set_inputs(&mut self, start: usize, values: &[bool]) {
+        self.bits[start..start + values.len()].copy_from_slice(values);
+    }
+
+    /// Evaluates every gate before index `gates` and every word addition
+    /// before index `additions` that is not yet evaluated, in construction
+    /// order. Afterwards the first `gates` gates and the first `additions`
+    /// word additions of the circuit are evaluated.
+    pub(crate) fn advance(&mut self, gates: usize, additions: usize) {
+        self.circuit.evaluate_part(self, gates, additions, |_| {});
+    }
+
+    /// The values of slots that have been set or evaluated.
+    pub(crate) fn slots(&self, slots: Range<usize>) -> Option<&[bool]> {
+        self.bits[..self.circuit.bits].get(slots)
+    }
+}
 
 /// Constructs a binary circuit while checking every wire's origin and range.
 #[derive(Debug, Default)]
@@ -931,6 +1021,46 @@ mod tests {
         assert!(circuit.bind_range((3, 8), circuit.bits, 1).is_err());
         assert!(circuit.bind_range((3, 8), 0, 0).is_err());
         assert_eq!(circuit.bindings.len(), 1);
+    }
+
+    #[test]
+    fn an_evaluation_in_parts_agrees_with_one_of_the_whole() {
+        let mut builder = BinaryCircuit::builder().with_word_additions(1, 0);
+        let mut cuts = vec![];
+        let mut inputs = vec![];
+        for _ in 0..3 {
+            let start = builder.bit_count();
+            let a: [BinaryWire; 32] = std::array::from_fn(|_| builder.input().unwrap());
+            let b: [BinaryWire; 32] = std::array::from_fn(|_| builder.input().unwrap());
+            inputs.push(start..builder.bit_count());
+            let sum = builder.add_words(&[&a, &b]).unwrap();
+            let mixed = builder
+                .derive(
+                    sum[0]
+                        .clone()
+                        .checked_xor(&a[1])
+                        .unwrap()
+                        .checked_xor(&b[2])
+                        .unwrap(),
+                )
+                .unwrap();
+            for i in 0..32 {
+                builder.and(&sum[i], &mixed).unwrap();
+            }
+            let circuit = &builder.circuit;
+            cuts.push((circuit.gates.len(), circuit.additions.len()));
+        }
+        let circuit = builder.build();
+        let values: Vec<bool> = (0..circuit.input_count()).map(|i| i % 3 != 1).collect();
+        let whole = circuit.evaluate(&values).unwrap();
+
+        let mut evaluation = Evaluation::new(&circuit);
+        let mut given = values.chunks(64);
+        for (slots, (gates, additions)) in inputs.into_iter().zip(cuts) {
+            evaluation.set_inputs(slots.start, given.next().unwrap());
+            evaluation.advance(gates, additions);
+        }
+        assert_eq!(evaluation.slots(0..circuit.bit_count()), Some(&whole[..]));
     }
 
     #[test]
