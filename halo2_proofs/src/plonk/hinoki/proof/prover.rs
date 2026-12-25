@@ -9,7 +9,6 @@ use crate::plonk::{
         circuit::{layouter::witness, relation::Packed},
         pcs::{bitz::COLUMNS, CommittedWitness},
     },
-    prover::witness::synthesize_selected_advice,
     Circuit, ConstraintSystem,
 };
 
@@ -50,24 +49,6 @@ impl HinokiKey {
         // A cell that the circuit does not assign has a free value.
         self.prove_witness(instance, &witness.inputs, |cell| {
             advice.get(cell).copied().unwrap_or(Fp::ZERO)
-        })
-    }
-
-    /// Synthesize and prove using the masked fp64 path.
-    pub fn prove_circuit_with_binary<C: Circuit<Fp>>(
-        &self,
-        circuit: &C,
-        instance: &[&[Fp]],
-        inputs: &[bool],
-    ) -> Result<HinokiProof, String> {
-        stage("fp64 synthesis start");
-        let advice = self.circuit_advice(circuit, instance)?;
-        stage("fp64 synthesis");
-        self.prove_witness(instance, inputs, |cell| {
-            advice[self
-                .advice_selection
-                .rank(cell)
-                .expect("compiled advice read")]
         })
     }
 
@@ -149,33 +130,6 @@ impl HinokiKey {
             bits,
             opening,
         })
-    }
-
-    fn circuit_advice<C: Circuit<Fp>>(
-        &self,
-        circuit: &C,
-        instance: &[&[Fp]],
-    ) -> Result<Vec<Fp>, String> {
-        if !self.accepts_instance(instance) {
-            return Err("wrong instance or advice shape".into());
-        }
-        let mut cs = ConstraintSystem::default();
-        let config = C::configure(&mut cs);
-        let advice = synthesize_selected_advice(
-            self.relation.rows.trailing_zeros(),
-            circuit,
-            instance,
-            config,
-            cs.constants,
-            cs.num_advice_columns,
-            self.relation.usable_rows_end,
-            &self.advice_selection,
-        )
-        .map_err(|err| err.to_string())?;
-        let [advice] = evaluate_columns_vartime(vec![advice])
-            .try_into()
-            .expect("one column of selected advice");
-        Ok(advice)
     }
 }
 

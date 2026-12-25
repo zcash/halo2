@@ -3,8 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::circuit::binary::CellAddress;
-use crate::plonk::{keygen::assembly::Assembled, Any, ConstraintSystem, Expression};
+use crate::plonk::{ConstraintSystem, Expression};
 use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
@@ -229,8 +228,9 @@ pub struct Layout {
     pub gates: Vec<(usize, Expr)>,
     pub lookups: Vec<Lookup>,
     pub widths: Vec<u8>,
-    pub rows: usize,
-    pub active: usize,
+    /// The length of an instance column, which is the number of positions
+    /// that a public input can have in it.
+    pub instance_rows: usize,
     pub advice_len: usize,
 }
 
@@ -341,309 +341,6 @@ impl CopyAliases {
 }
 
 impl Layout {
-    pub(super) fn compile(
-        data: &Assembled<Fp>,
-        instance: Option<&InstanceShape>,
-        bound: &BTreeSet<CellAddress>,
-    ) -> Result<(Self, CopyAliases), &'static str> {
-        let cs = &data.cs;
-        let rows = data.rows;
-        let active = data.usable_rows.end;
-        let perm = &data.permutation.0;
-        if rows == 0 || active > rows {
-            return Err("invalid layout rows");
-        }
-        if data.fixed.len() != cs.num_fixed_columns {
-            return Err("inconsistent Halo 2 query metadata");
-        }
-        // Synthesis records assignments, but a rotated query can also read a
-        // cell that was never assigned. Each physical cell needs its own binding.
-        let mut delegated = vec![false; cs.num_advice_columns];
-        for column in &cs.binary_bound_advice {
-            *delegated
-                .get_mut(column.index())
-                .ok_or("inconsistent Halo 2 query metadata")? = true;
-        }
-        let missing_binding =
-            |column: usize, row| delegated[column] && !bound.contains(&(column, row));
-        const MISSING_BINDING: &str = "a cell that requires a binary binding has none";
-        if data
-            .binary_bound_cells
-            .iter()
-            .any(|cell| !bound.contains(cell))
-        {
-            return Err(MISSING_BINDING);
-        }
-        // As in Halo 2, public inputs occupy usable rows only.
-        if instance.is_some_and(|shape| !shape.fits(cs.num_instance_columns, active)) {
-            return Err("unexpected instance layout");
-        }
-        let advice_len = cs
-            .num_advice_columns
-            .checked_mul(rows)
-            .ok_or("layout too large")?;
-        let cell_count = cs
-            .num_instance_columns
-            .checked_mul(rows)
-            .and_then(|count| advice_len.checked_add(count))
-            .filter(|&count| count <= Cell::MAX as usize)
-            .ok_or("layout too large")?;
-        // A zero-width instance cell is zero for every accepted instance.
-        // Fold it and the zero padding before checking for blinded advice,
-        // including when the cell is reached through a copy cycle.
-        let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
-        for (column, cells) in widths[advice_len..].chunks_exact_mut(rows).enumerate() {
-            if let Some(shape) = instance {
-                for (row, width) in cells[..active].iter_mut().enumerate() {
-                    *width = shape.width(column, row);
-                }
-            }
-            cells[active..].fill(0);
-        }
-        let public_cell = |column: usize, row: usize, widths: &[u8]| {
-            let index = advice_len + column * rows + row;
-            if widths[index] == 0 {
-                Atom::Const(Fp::ZERO)
-            } else {
-                Atom::Cell(index as Cell)
-            }
-        };
-        let mut aliases = CopyAliases::new(advice_len);
-        let copy_columns = cs.permutation.get_columns();
-        if perm.len() != copy_columns.len()
-            || perm.iter().any(|mapping| mapping.len() != rows)
-            || copy_columns.iter().any(|column| {
-                column.index()
-                    >= match column.column_type() {
-                        Any::Advice => cs.num_advice_columns,
-                        Any::Instance => cs.num_instance_columns,
-                        Any::Fixed => data.fixed.len(),
-                    }
-            })
-            || data.fixed.iter().any(|column| column.len() != rows)
-        {
-            return Err("invalid copy layout");
-        }
-        let mut seen = vec![
-            false;
-            copy_columns
-                .len()
-                .checked_mul(rows)
-                .ok_or("layout too large")?
-        ];
-        let mut gates = Vec::new();
-        for (column, mapping) in perm.iter().enumerate() {
-            for (row, &target) in mapping.iter().enumerate() {
-                let start = (column, row);
-                if target == start || seen[column * rows + row] {
-                    continue;
-                }
-                let mut current = start;
-                let mut advice = Vec::new();
-                let mut public = Vec::new();
-                let mut constant = None;
-                loop {
-                    let (column, row) = current;
-                    if column >= copy_columns.len()
-                        || row >= active
-                        || std::mem::replace(&mut seen[column * rows + row], true)
-                    {
-                        return Err("invalid active copy cycle");
-                    }
-                    let copy_column = copy_columns[column];
-                    let kind = *copy_column.column_type();
-                    let index = copy_column.index();
-                    let atom = match kind {
-                        // A copy may replace the original address by a constant,
-                        // public input or another advice cell during specialization.
-                        Any::Advice if missing_binding(index, row) => return Err(MISSING_BINDING),
-                        Any::Advice => Atom::Cell((index * rows + row) as Cell),
-                        Any::Instance => public_cell(index, row, &widths),
-                        Any::Fixed => Atom::Const(data.fixed[index][row]),
-                    };
-                    match atom {
-                        Atom::Cell(cell) if kind == Any::Advice => advice.push(cell),
-                        Atom::Cell(cell) => public.push(cell),
-                        Atom::Const(value) => {
-                            if constant.replace(value).is_some_and(|other| value != other) {
-                                return Err("copy constants disagree");
-                            }
-                        }
-                    }
-                    current = perm[column][row];
-                    if current == start {
-                        break;
-                    }
-                }
-                let head = match constant {
-                    Some(value) => Atom::Const(value),
-                    None => Atom::Cell(*public.first().or_else(|| advice.first()).unwrap()),
-                };
-                aliases.set(&advice, head);
-                for cell in public {
-                    let value = Atom::Cell(cell);
-                    if value != head {
-                        // Keep the public equality even when subsequent queries
-                        // can use the zero forced by this cycle.
-                        if head == Atom::Const(Fp::ZERO) {
-                            widths[cell as usize] = 0;
-                        }
-                        gates.push((
-                            usize::MAX,
-                            Expr::add(Expr::Atom(value), Expr::neg(Expr::Atom(head))),
-                        ));
-                    }
-                }
-            }
-        }
-
-        let specialize = |expr: &Expression<Fp>, row| {
-            let at = |rotation| (row as i64 + i64::from(rotation)).rem_euclid(rows as i64) as usize;
-            specialize_with(expr, &|leaf| match leaf {
-                Expression::Constant(value) => Expr::constant(*value),
-                Expression::Selector(_) => unreachable!("compressed selectors"),
-                Expression::Fixed(query) => {
-                    Expr::constant(data.fixed[query.column_index][at(query.rotation.0)])
-                }
-                Expression::Advice(query) => {
-                    Expr::Atom(aliases.get(query.column_index * rows + at(query.rotation.0)))
-                }
-                Expression::Instance(query) => Expr::Atom(public_cell(
-                    query.column_index,
-                    at(query.rotation.0),
-                    &widths,
-                )),
-                _ => unreachable!("interior nodes are handled by the caller"),
-            })
-        };
-        // Check surviving reads after disabled terms have folded away and before
-        // linear elimination can remove a cell and its defining gate.
-        let check_advice = |expr: &Expr, blinded| {
-            let mut result = Ok(());
-            expr.visit_cells(&mut |cell| {
-                let cell = cell as usize;
-                if cell < advice_len {
-                    let row = cell % rows;
-                    if row >= active {
-                        result = Err(blinded);
-                    } else if missing_binding(cell / rows, row) {
-                        result = Err(MISSING_BINDING);
-                    }
-                }
-            });
-            result
-        };
-        // A custom gate on a final row can still query a usable cell by rotation.
-        // Rows are independent. Each block keeps its rows in order, and the
-        // blocks are joined in order, so the gates and the first error are
-        // those of a single pass.
-        const BLOCK: usize = 256;
-        let blocks: Vec<Result<Vec<(usize, Expr)>, &'static str>> = (0..rows.div_ceil(BLOCK))
-            .into_par_iter()
-            .map(|block| {
-                let mut kept = Vec::new();
-                for row in block * BLOCK..rows.min((block + 1) * BLOCK) {
-                    for (id, gate) in cs
-                        .gates
-                        .iter()
-                        .flat_map(|gate| gate.polynomials())
-                        .enumerate()
-                    {
-                        let expression = specialize(gate, row);
-                        match expression.constant_value() {
-                            Some(c) if c == Fp::ZERO => {}
-                            Some(_) => return Err("constant gate fails"),
-                            None => {
-                                check_advice(&expression, "gate queries blinded advice")?;
-                                kept.push((id, expression));
-                            }
-                        }
-                    }
-                }
-                Ok(kept)
-            })
-            .collect();
-        for block in blocks {
-            gates.extend(block?);
-        }
-        let mut groups = BTreeMap::new();
-        for lookup in &cs.lookups {
-            let mut table = BTreeSet::new();
-            let table_rows: Vec<_> = (0..active)
-                .into_par_iter()
-                .map(|row| {
-                    lookup
-                        .table_expressions
-                        .iter()
-                        .map(|expr| specialize(expr, row).constant_value().map(|c| c.to_repr()))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .collect();
-            for values in table_rows {
-                table.insert(values.ok_or("private table")?);
-            }
-            let tuples: Vec<_> = table.iter().cloned().collect();
-            let inputs = groups
-                .entry((tuples, lookup.key_positions.clone()))
-                .or_insert_with(Vec::new);
-            let input_rows: Vec<_> = (0..active)
-                .into_par_iter()
-                .map(|row| {
-                    let values = lookup
-                        .input_expressions
-                        .iter()
-                        .map(|expr| specialize(expr, row))
-                        .collect::<Vec<_>>();
-                    let constants = values
-                        .iter()
-                        .map(|expr| expr.constant_value().map(|value| value.to_repr()))
-                        .collect::<Option<Vec<_>>>();
-                    (values, constants)
-                })
-                .collect();
-            for (values, constants) in input_rows {
-                if let Some(constants) = constants {
-                    if !table.contains(&constants) {
-                        return Err("constant lookup fails");
-                    }
-                } else {
-                    for value in &values {
-                        check_advice(value, "lookup queries blinded advice")?;
-                    }
-                    inputs.push(values);
-                }
-            }
-        }
-        let lookups: Vec<_> = groups
-            .into_iter()
-            .filter(|(_, inputs)| !inputs.is_empty())
-            .map(|((table, key_positions), inputs)| Lookup {
-                key_positions,
-                table: table
-                    .into_iter()
-                    .map(|row| {
-                        row.into_iter()
-                            .map(|encoded| Fp::from_repr_vartime(encoded).unwrap())
-                            .collect()
-                    })
-                    .collect(),
-                inputs,
-            })
-            .collect();
-        narrow_widths(&gates, &lookups, &mut widths);
-        Ok((
-            Self {
-                gates,
-                lookups,
-                widths,
-                rows,
-                active,
-                advice_len,
-            },
-            aliases,
-        ))
-    }
-
     /// Specializes the gates and the lookups of `cs` on what a circuit fixes,
     /// as Hinoki's layouter collected it.
     ///
@@ -1024,8 +721,7 @@ impl Layout {
                 gates,
                 lookups,
                 widths,
-                rows,
-                active: rows,
+                instance_rows: rows,
                 advice_len,
             },
             aliases,
@@ -1035,18 +731,6 @@ impl Layout {
     /// The wire of an advice cell that the circuit assigned.
     pub(super) fn resolve_cell(&self, aliases: &CopyAliases, cell: Cell) -> Atom {
         aliases.get(cell as usize)
-    }
-
-    /// Resolve an active advice address through the same aliases as gate queries.
-    pub(super) fn resolve(
-        &self,
-        aliases: &CopyAliases,
-        (column, row): CellAddress,
-    ) -> Result<Atom, &'static str> {
-        if column >= self.advice_len / self.rows || row >= self.active {
-            return Err("binary binding outside active advice");
-        }
-        Ok(aliases.get(column * self.rows + row))
     }
 
     pub(crate) fn bound(&mut self, atom: Atom, width: usize) -> Result<(), &'static str> {
@@ -1248,8 +932,7 @@ mod elimination_tests {
             widths: vec![
                 full_width, full_width, full_width, 8, full_width, full_width,
             ],
-            rows: 1,
-            active: 1,
+            instance_rows: 1,
             advice_len: 4,
         };
         layout.eliminate_linear_advice([1, 2].into_iter());

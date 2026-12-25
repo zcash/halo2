@@ -6,12 +6,12 @@ mod split_lookup;
 pub(in crate::plonk::hinoki) use separated_binary::{BoundBits, SeparatedBinary};
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     ops::Range,
     sync::Arc,
 };
 
-use crate::plonk::{keygen::assembly::Assembled, ConstraintSystem};
+use crate::plonk::ConstraintSystem;
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
@@ -415,8 +415,8 @@ pub(crate) struct Relation {
     pub(in crate::plonk::hinoki) separated_binary: Option<SeparatedBinary>,
     pub(crate) instance_shape: Option<InstanceShape>,
     pub(crate) instance_columns: usize,
-    pub(crate) rows: usize,
-    pub(crate) usable_rows_end: usize,
+    /// The length of an instance column.
+    pub(crate) instance_rows: usize,
     pub(crate) advice_len: usize,
     steps: Vec<Step>,
     // Keep the larger payloads out of the common read and bit-product steps.
@@ -436,57 +436,6 @@ struct Compiler {
 }
 
 impl Relation {
-    #[cfg(test)]
-    pub(crate) fn compile(
-        data: &Assembled<Fp>,
-        instance_shape: Option<InstanceShape>,
-    ) -> Result<Self, &'static str> {
-        if !data.cs.binary_bound_advice.is_empty() {
-            return Err("the circuit requires a binary circuit to bind some of its cells");
-        }
-        Self::compile_with_binary(data, instance_shape, BinaryCircuit::default(), false)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn compile_with_binary(
-        data: &Assembled<Fp>,
-        instance_shape: Option<InstanceShape>,
-        binary: BinaryCircuit,
-        eliminate_linear_advice: bool,
-    ) -> Result<Self, &'static str> {
-        Self::compile_binary(data, instance_shape, binary, eliminate_linear_advice, None)
-    }
-
-    pub(in crate::plonk::hinoki) fn compile_binary(
-        data: &Assembled<Fp>,
-        instance_shape: Option<InstanceShape>,
-        binary: BinaryCircuit,
-        eliminate_linear_advice: bool,
-        separate_at: Option<usize>,
-    ) -> Result<Self, &'static str> {
-        let bound: BTreeSet<_> = binary.bindings.iter().map(|binding| binding.cell).collect();
-        let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref(), &bound)?;
-        let bindings = binary
-            .bindings
-            .iter()
-            .map(|binding| {
-                let atom = layout.resolve(&aliases, binding.cell)?;
-                layout.bound(atom, binding.bits)?;
-                Ok((binding.start, binding.bits, atom))
-            })
-            .collect::<Result<Vec<_>, &'static str>>()?;
-        drop(aliases);
-        Self::compile_layout(
-            layout,
-            bindings,
-            binary,
-            instance_shape,
-            data.cs.num_instance_columns,
-            eliminate_linear_advice,
-            separate_at,
-        )
-    }
-
     /// Compile the relation of a circuit from what Hinoki's layouter collected
     /// of it, and from its constraint system before selector compression.
     pub(in crate::plonk::hinoki) fn compile_collected(
@@ -561,8 +510,7 @@ impl Relation {
                 separated_binary: None,
                 instance_shape,
                 instance_columns,
-                rows: layout.rows,
-                usable_rows_end: layout.active,
+                instance_rows: layout.instance_rows,
                 advice_len: layout.advice_len,
                 steps: Vec::new(),
                 witness_polys: Vec::new(),
@@ -623,11 +571,7 @@ impl Relation {
             .bit_products
             .sort_unstable_by_key(|p| (p.right, p.equation));
         if std::env::var_os("HALO2_FULL_BITZ_CENSUS").is_some() {
-            println!(
-                "layout active_rows={} materialized_fields={}",
-                layout.active,
-                c.materialized.len(),
-            );
+            println!("layout materialized_fields={}", c.materialized.len());
         }
         c.relation.steps.shrink_to_fit();
         c.relation.witness_polys.shrink_to_fit();
@@ -648,12 +592,11 @@ impl Relation {
     }
 
     /// Check public-input dimensions and any declared lengths and value bounds.
-    /// As in Halo 2, public inputs occupy usable rows only.
     pub(crate) fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
         instance.len() == self.instance_columns
             && instance
                 .iter()
-                .all(|column| column.len() <= self.usable_rows_end)
+                .all(|column| column.len() <= self.instance_rows)
             && self
                 .instance_shape
                 .as_ref()
@@ -662,8 +605,8 @@ impl Relation {
 
     pub(crate) fn public_cell(&self, instance: &[&[Fp]], cell: Cell) -> Fp {
         let index = cell as usize - self.advice_len;
-        instance[index / self.rows]
-            .get(index % self.rows)
+        instance[index / self.instance_rows]
+            .get(index % self.instance_rows)
             .copied()
             .unwrap_or(Fp::ZERO)
     }
@@ -679,14 +622,6 @@ impl Relation {
         self.terms[range.clone()]
             .iter()
             .map(|&(var, coefficient)| (var, self.coefficient(coefficient)))
-    }
-
-    /// Physical advice cells read by the compiled witness program.
-    pub(crate) fn advice_cells(&self) -> impl Iterator<Item = usize> + '_ {
-        self.steps.iter().filter_map(|step| match step {
-            Step::Read(_, cell) if (*cell as usize) < self.advice_len => Some(*cell as usize),
-            _ => None,
-        })
     }
 
     pub(crate) fn witness_from_advice(

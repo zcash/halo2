@@ -16,16 +16,11 @@ use std::fmt;
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
-use crate::plonk::{
-    hinoki::{
-        circuit::{layouter::SegmentSlots, relation::Relation},
-        fp64_field::Fq2,
-        pcs::{
-            bitz, BinaryMasks, Binding, MaskedCircuit, Opening, PairedProof, Policy, Root, Shape,
-        },
-        transcript::Blake3Transcript,
-    },
-    prover::witness::AdviceSelection,
+use crate::plonk::hinoki::{
+    circuit::{layouter::SegmentSlots, relation::Relation},
+    fp64_field::Fq2,
+    pcs::{bitz, BinaryMasks, Binding, MaskedCircuit, Opening, PairedProof, Policy, Root, Shape},
+    transcript::Blake3Transcript,
 };
 
 use self::reductions::{
@@ -56,7 +51,6 @@ pub struct OpeningProfile<'a> {
 /// Key for masked fp64 proofs with prime fingerprints.
 pub struct HinokiKey {
     relation: Relation,
-    advice_selection: AdviceSelection,
     /// The segments of the binary circuit, in the order in which the circuit
     /// opens them.
     segments: Vec<SegmentSlots>,

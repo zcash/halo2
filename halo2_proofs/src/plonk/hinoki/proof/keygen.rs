@@ -1,4 +1,4 @@
-//! Build the Hinoki key from a Halo 2 circuit and its binary bindings.
+//! Build the Hinoki key from a Halo 2 circuit.
 
 use ff::PrimeField;
 use pasta_curves::pallas::Base as Fp;
@@ -7,10 +7,8 @@ use crate::plonk::{
     hinoki::{
         circuit::{layouter::collect, relation::Relation},
         pcs::{BinaryMasks, Policy, Shape},
-        BinaryCircuit, InstanceShape,
+        InstanceShape,
     },
-    keygen::assembly::assemble,
-    prover::witness::AdviceSelection,
     Circuit, ConstraintSystem,
 };
 
@@ -20,29 +18,6 @@ use super::{
 };
 
 impl HinokiKey {
-    /// Compile a compact masked proof with hash-only columns outside the
-    /// arithmetic opening. Keep the word additions in the arithmetic prefix
-    /// and check hash bindings as bit equalities in the binary opening.
-    /// Pass an empty binary circuit for a circuit with only Pallas constraints.
-    pub fn from_circuit_with_separated_binary<C: Circuit<Fp>>(
-        k: u32,
-        circuit: &C,
-        domain: &'static [u8],
-        instance_shape: Option<InstanceShape>,
-        binary: BinaryCircuit,
-        profile: OpeningProfile<'_>,
-    ) -> Result<Self, String> {
-        let rows = profile
-            .row_log
-            .and_then(|log| 1usize.checked_shl(log.try_into().ok()?))
-            .ok_or("separated binary layout requires an explicit opening row log")?;
-        let mut cs = ConstraintSystem::default();
-        let config = C::configure(&mut cs);
-        let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
-        let relation = Relation::compile_binary(&data, instance_shape, binary, true, Some(rows))?;
-        Self::from_relation(relation, domain, profile)
-    }
-
     /// Compile a compact masked proof of `circuit`, with the columns that only
     /// the binary circuit reads outside the arithmetic opening.
     ///
@@ -109,11 +84,8 @@ impl HinokiKey {
             return Err("invalid BEEP final message length".into());
         }
         let digest = relation_digest(&relation);
-        let advice_selection =
-            AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
         Ok(Self {
             relation,
-            advice_selection,
             segments: vec![],
             assigned_advice: 0,
             domain,
@@ -192,7 +164,7 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
     };
     for n in [
         relation.bits,
-        relation.rows,
+        relation.instance_rows,
         relation.advice_len,
         relation.slots.len(),
         relation.equations.len(),
@@ -242,11 +214,6 @@ pub(super) fn relation_digest(relation: &Relation) -> [u8; 32] {
     }
     if let Some(instance_shape) = &relation.instance_shape {
         instance_shape.bind(h.hasher());
-    } else if relation.instance_columns != 0 {
-        // The number of usable rows depends on the original queries, even
-        // those eliminated when specializing an always-disabled gate.
-        h.update(b"BitZ instance row limit v1");
-        number(&mut h, relation.usable_rows_end);
     }
     if relation.binary.bits != 0 {
         h.update(b"binary circuit placement v1");
