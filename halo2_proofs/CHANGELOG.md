@@ -98,6 +98,10 @@ and this project adheres to Rust's notion of
   the decimal of its canonical value. It read the bytes of
   `PrimeField::to_repr` as little-endian, and so rendered every value of a
   field whose representation is big-endian as a different number.
+- `plonk::create_proof` no longer panics on a circuit that queries a column at a
+  rotation of more than `2^k` rows. Rotations wrap around the rows of the
+  circuit, as they do for the verifier. `poly::Polynomial::rotate` and
+  `poly::EvaluationDomain::rotate_extended` accept any `Rotation`.
 
 ## [0.4.2] - 2026-11-26
 ### Added

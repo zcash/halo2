@@ -251,17 +251,15 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         poly: &Polynomial<F, ExtendedLagrangeCoeff>,
         rotation: Rotation,
     ) -> Polynomial<F, ExtendedLagrangeCoeff> {
-        let new_rotation = ((1 << (self.extended_k - self.k)) * rotation.0.abs()) as usize;
-
         let mut poly = poly.clone();
-
-        if rotation.0 >= 0 {
-            poly.values.rotate_left(new_rotation);
-        } else {
-            poly.values.rotate_right(new_rotation);
-        }
-
+        poly.values.rotate_left(self.extended_offset(rotation));
         poly
+    }
+
+    /// Returns the index in an extended domain polynomial that a rotation over the
+    /// original domain moves to the start.
+    fn extended_offset(&self, rotation: Rotation) -> usize {
+        rotation.offset(1 << self.k) << (self.extended_k - self.k)
     }
 
     /// Gets the specified chunk of the rotated version of this polynomial.
@@ -281,8 +279,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         chunk_size: usize,
         chunk_index: usize,
     ) -> Vec<F> {
-        let new_rotation = ((1 << (self.extended_k - self.k)) * rotation.0.abs()) as usize;
-        poly.get_chunk_of_rotated_helper(rotation.0 < 0, new_rotation, chunk_size, chunk_index)
+        poly.get_chunk_of_rotated_helper(self.extended_offset(rotation), chunk_size, chunk_index)
     }
 
     /// This takes us from the extended evaluation domain and gets us the
