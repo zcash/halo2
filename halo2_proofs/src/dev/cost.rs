@@ -306,15 +306,22 @@ where
             point_sets.insert(query_set);
         }
 
+        // Include vanishing argument polynomials in point sets.
+        point_sets.insert(vec![0]); // h_poly, random_poly
+
         // Include lookup polynomials in point sets:
-        point_sets.insert(vec![0, 1]); // product_poly
-        point_sets.insert(vec![-1, 0]); // permuted_input_poly
-        point_sets.insert(vec![0]); // permuted_table_poly
+        if !cs.lookups.is_empty() {
+            point_sets.insert(vec![0, 1]); // product_poly
+            point_sets.insert(vec![-1, 0]); // permuted_input_poly
+            point_sets.insert(vec![0]); // permuted_table_poly
+        }
 
         // Include permutation polynomials in point sets.
-        point_sets.insert(vec![0, 1]); // permutation_product_poly
         let max_deg = cs.degree();
         let permutation_cols = cs.permutation.get_columns().len();
+        if permutation_cols > 0 {
+            point_sets.insert(vec![0, 1]); // permutation_product_poly
+        }
         if permutation_cols > max_deg - 2 {
             // permutation_product_poly for chaining chunks.
             point_sets.insert(vec![-((cs.blinding_factors() + 1) as i32), 0, 1]);
@@ -517,9 +524,16 @@ impl<G: PrimeGroup> From<ProofSize<G>> for usize {
 
 #[cfg(test)]
 mod tests {
-    use pasta_curves::{Eq, Fp};
+    use pasta_curves::{Eq, EqAffine, Fp};
+    use rand::rngs::SysRng;
+    use rand_core::UnwrapErr;
 
-    use crate::circuit::SimpleFloorPlanner;
+    use crate::{
+        circuit::{Layouter, SimpleFloorPlanner},
+        plonk::{create_proof, keygen_pk, keygen_vk, TableColumn},
+        poly::commitment::Params,
+        transcript::{Blake2bWrite, Challenge255},
+    };
 
     use super::*;
 
@@ -547,5 +561,100 @@ mod tests {
             }
         }
         CircuitCost::<Eq, MyCircuit>::measure(K, &MyCircuit).proof_size(1);
+    }
+
+    /// A circuit with an optional lookup, and `EQUALITY` columns in the permutation.
+    #[derive(Clone, Copy)]
+    struct Arguments<const LOOKUP: bool, const EQUALITY: usize>;
+
+    impl<const LOOKUP: bool, const EQUALITY: usize> Circuit<Fp> for Arguments<LOOKUP, EQUALITY> {
+        type Config = (Column<Advice>, Option<TableColumn>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            *self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let advice = meta.advice_column();
+            for _ in 0..EQUALITY {
+                let column = meta.advice_column();
+                meta.enable_equality(column);
+            }
+            meta.create_gate("zero", |cells| {
+                vec![cells.query_advice(advice, Rotation::cur())]
+            });
+            let table = LOOKUP.then(|| {
+                let table = meta.lookup_table_column();
+                meta.lookup(|cells| vec![(cells.query_advice(advice, Rotation::cur()), table)]);
+                table
+            });
+            (advice, table)
+        }
+
+        fn synthesize(
+            &self,
+            (advice, table): Self::Config,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            let zero = || Value::known(Fp::zero());
+            if let Some(table) = table {
+                layouter.assign_table(
+                    || "table",
+                    |mut cells| cells.assign_cell(|| "zero", table, 0, zero),
+                )?;
+            }
+            layouter.assign_region(
+                || "region",
+                |mut region| region.assign_advice(|| "zero", advice, 0, zero).map(|_| ()),
+            )
+        }
+    }
+
+    fn check_proof_size<const LOOKUP: bool, const EQUALITY: usize>() {
+        const K: u32 = 4;
+        let circuit = Arguments::<LOOKUP, EQUALITY>;
+
+        let params = Params::<EqAffine>::new(K);
+        let vk = keygen_vk(&params, &circuit).unwrap();
+        let pk = keygen_pk(&params, vk, &circuit).unwrap();
+
+        for instances in 1..=2 {
+            let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
+            create_proof(
+                &params,
+                &pk,
+                &vec![circuit; instances],
+                &vec![&[][..]; instances],
+                UnwrapErr(SysRng),
+                &mut transcript,
+            )
+            .unwrap();
+
+            assert_eq!(
+                usize::from(CircuitCost::<Eq, _>::measure(K, &circuit).proof_size(instances)),
+                transcript.finalize().len(),
+                "lookup: {LOOKUP}, equality: {EQUALITY}, instances: {instances}",
+            );
+        }
+    }
+
+    #[test]
+    fn proof_size_with_lookup() {
+        check_proof_size::<true, 0>();
+        check_proof_size::<true, 1>();
+        check_proof_size::<true, 4>();
+    }
+
+    #[test]
+    fn proof_size_without_lookup() {
+        check_proof_size::<false, 1>();
+        // Enough columns that the permutation argument is split into chunks.
+        check_proof_size::<false, 4>();
+    }
+
+    #[test]
+    fn proof_size_without_lookup_or_permutation() {
+        check_proof_size::<false, 0>();
     }
 }
