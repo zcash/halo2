@@ -251,17 +251,15 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         poly: &Polynomial<F, ExtendedLagrangeCoeff>,
         rotation: Rotation,
     ) -> Polynomial<F, ExtendedLagrangeCoeff> {
-        let new_rotation = ((1 << (self.extended_k - self.k)) * rotation.0.abs()) as usize;
-
         let mut poly = poly.clone();
-
-        if rotation.0 >= 0 {
-            poly.values.rotate_left(new_rotation);
-        } else {
-            poly.values.rotate_right(new_rotation);
-        }
-
+        poly.values.rotate_left(self.extended_offset(rotation));
         poly
+    }
+
+    /// Returns the index in an extended domain polynomial that a rotation over the
+    /// original domain moves to the start.
+    fn extended_offset(&self, rotation: Rotation) -> usize {
+        rotation.offset(1 << self.k) << (self.extended_k - self.k)
     }
 
     /// Gets the specified chunk of the rotated version of this polynomial.
@@ -281,8 +279,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         chunk_size: usize,
         chunk_index: usize,
     ) -> Vec<F> {
-        let new_rotation = ((1 << (self.extended_k - self.k)) * rotation.0.abs()) as usize;
-        poly.get_chunk_of_rotated_helper(rotation.0 < 0, new_rotation, chunk_size, chunk_index)
+        poly.get_chunk_of_rotated_helper(self.extended_offset(rotation), chunk_size, chunk_index)
     }
 
     /// This takes us from the extended evaluation domain and gets us the
@@ -590,12 +587,22 @@ fn test_get_chunk_of_rotated_extended() {
         Rotation::cur(),
         Rotation::next(),
         Rotation(12),
+        Rotation(1 << k),
+        Rotation(-(1 << k)),
+        Rotation((1 << k) + 1),
+        Rotation(-(1 << k) - 1),
+        Rotation(i32::MIN),
+        Rotation(i32::MAX),
     ] {
-        for (chunk_index, chunk) in domain
-            .rotate_extended(&poly, rotation)
-            .chunks(chunk_size)
-            .enumerate()
-        {
+        let rotated = domain.rotate_extended(&poly, rotation);
+        let extended_len = domain.extended_len() as i64;
+        for (index, value) in rotated.iter().enumerate() {
+            let offset = i64::from(rotation.0) * (extended_len >> k);
+            let source = (index as i64 + offset).rem_euclid(extended_len);
+            assert_eq!(*value, poly[source as usize]);
+        }
+
+        for (chunk_index, chunk) in rotated.chunks(chunk_size).enumerate() {
             assert_eq!(
                 domain.get_chunk_of_rotated_extended(&poly, rotation, chunk_size, chunk_index),
                 chunk

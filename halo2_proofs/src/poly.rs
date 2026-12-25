@@ -148,11 +148,7 @@ impl<F: Field> Polynomial<F, LagrangeCoeff> {
     /// Rotates the values in a Lagrange basis polynomial by `Rotation`
     pub fn rotate(&self, rotation: Rotation) -> Polynomial<F, LagrangeCoeff> {
         let mut values = self.values.clone();
-        if rotation.0 < 0 {
-            values.rotate_right((-rotation.0) as usize);
-        } else {
-            values.rotate_left(rotation.0 as usize);
-        }
+        values.rotate_left(rotation.offset(self.len()));
         Polynomial {
             values,
             _marker: PhantomData,
@@ -175,39 +171,24 @@ impl<F: Field> Polynomial<F, LagrangeCoeff> {
         chunk_size: usize,
         chunk_index: usize,
     ) -> Vec<F> {
-        self.get_chunk_of_rotated_helper(
-            rotation.0 < 0,
-            rotation.0.unsigned_abs() as usize,
-            chunk_size,
-            chunk_index,
-        )
+        self.get_chunk_of_rotated_helper(rotation.offset(self.len()), chunk_size, chunk_index)
     }
 }
 
 impl<F: Clone + Copy, B> Polynomial<F, B> {
+    /// Gets the specified chunk of this polynomial rotated to start at index `mid`.
     pub(crate) fn get_chunk_of_rotated_helper(
         &self,
-        rotation_is_negative: bool,
-        rotation_abs: usize,
+        mid: usize,
         chunk_size: usize,
         chunk_index: usize,
     ) -> Vec<F> {
-        // Compute the lengths such that when applying the rotation, the first `mid`
-        // coefficients move to the end, and the last `k` coefficients move to the front.
-        // The coefficient previously at `mid` will be the first coefficient in the
-        // rotated polynomial, and the position from which chunk indexing begins.
-        #[allow(clippy::branches_sharing_code)]
-        let (mid, k) = if rotation_is_negative {
-            let k = rotation_abs;
-            assert!(k <= self.len());
-            let mid = self.len() - k;
-            (mid, k)
-        } else {
-            let mid = rotation_abs;
-            assert!(mid <= self.len());
-            let k = self.len() - mid;
-            (mid, k)
-        };
+        // Applying the rotation moves the first `mid` coefficients to the end, and the
+        // last `k` coefficients to the front. The coefficient previously at `mid` will be
+        // the first coefficient in the rotated polynomial, and the position from which
+        // chunk indexing begins.
+        assert!(mid <= self.len());
+        let k = self.len() - mid;
 
         // Compute [chunk_start..chunk_end], the range of the chunk within the rotated
         // polynomial.
@@ -252,7 +233,8 @@ impl<F: Field, B: Basis> Mul<F> for Polynomial<F, B> {
 
 /// Describes the relative rotation of a vector. Negative numbers represent
 /// reverse (leftmost) rotations and positive numbers represent forward (rightmost)
-/// rotations. Zero represents no rotation.
+/// rotations. Zero represents no rotation. A rotation that reaches past either end of
+/// the vector wraps around.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Rotation(pub i32);
 
@@ -270,6 +252,12 @@ impl Rotation {
     /// The next location in the evaluation domain
     pub fn next() -> Rotation {
         Rotation(1)
+    }
+
+    /// Returns the index in a vector of length `len` that this rotation moves to the
+    /// start of the vector.
+    pub(crate) fn offset(self, len: usize) -> usize {
+        i64::from(self.0).rem_euclid(len as i64) as usize
     }
 }
 
@@ -303,8 +291,20 @@ mod tests {
             Rotation::cur(),
             Rotation::next(),
             Rotation(12),
+            Rotation(1 << k),
+            Rotation(-(1 << k)),
+            Rotation((1 << k) + 1),
+            Rotation(-(1 << k) - 1),
+            Rotation(i32::MIN),
+            Rotation(i32::MAX),
         ] {
-            for (chunk_index, chunk) in poly.rotate(rotation).chunks(chunk_size).enumerate() {
+            let rotated = poly.rotate(rotation);
+            for (row, value) in rotated.iter().enumerate() {
+                let source = (row as i64 + i64::from(rotation.0)).rem_euclid(1 << k);
+                assert_eq!(*value, poly[source as usize]);
+            }
+
+            for (chunk_index, chunk) in rotated.chunks(chunk_size).enumerate() {
                 assert_eq!(
                     poly.get_chunk_of_rotated(rotation, chunk_size, chunk_index),
                     chunk
