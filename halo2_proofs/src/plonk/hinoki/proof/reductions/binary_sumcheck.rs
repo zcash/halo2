@@ -843,39 +843,45 @@ mod tests {
     #[test]
     fn separated_bindings_reject_mismatched_bits() {
         use crate::plonk::{
-            hinoki::circuit::relation::{Packed, Relation},
-            keygen::assembly::Assembly,
-            Assignment, ConstraintSystem,
+            hinoki::circuit::{
+                layouter::{Binding, Collected, Endpoint, RegionCells},
+                relation::{Packed, Relation},
+            },
+            ConstraintSystem,
         };
         use pasta_curves::pallas::Base as Fp;
 
-        // Advice row 0 is free and row 1 is copied from the fixed value 5.
+        // The first advice cell is free and the second is copied from the
+        // fixed value 5.
         let mut cs = ConstraintSystem::default();
         let advice = cs.advice_column();
         let fixed = cs.fixed_column();
         cs.enable_equality(advice);
         cs.enable_equality(fixed);
-        let mut assembly = Assembly::new(4, &cs).unwrap();
-        assembly
-            .assign_fixed(
-                || "fixed binding",
-                fixed,
-                1,
-                || crate::circuit::Value::known(Fp::from(5)),
-            )
-            .unwrap();
-        assembly.copy(advice.into(), 1, fixed.into(), 1).unwrap();
-        let data = assembly.finish(cs);
+        let region = RegionCells {
+            height: 2,
+            selectors: Default::default(),
+            fixed: [((fixed.index(), 1), Fp::from(5))].into(),
+            advice: [((advice.index(), 0), 0), ((advice.index(), 1), 1)].into(),
+        };
 
         // No gates, so the projected claim holds only the bit equalities. The
         // narrower second binding gives the cell a four-bit slot, and the
         // first binding zero-extends it to a byte.
         let mut builder = BinaryCircuitBuilder::new();
         let bits: Vec<_> = (0..16).map(|_| builder.input().unwrap()).collect();
-        builder.bind((0, 0), &bits[..8]).unwrap();
-        builder.bind((0, 0), &bits[8..12]).unwrap();
-        builder.bind((0, 1), &bits[12..]).unwrap();
-        let relation = Relation::compile_binary(&data, None, builder.build(), false, Some(128))
+        assert_eq!(bits.len(), 16);
+        let binding = |cell, start, bits| Binding { cell, start, bits };
+        let collected = Collected {
+            regions: vec![region],
+            advice_cells: 2,
+            tables: Default::default(),
+            equalities: vec![(Endpoint::Advice(1), Endpoint::Fixed(0, fixed.index(), 1))],
+            binary: builder.build(),
+            bindings: vec![binding(0, 0, 8), binding(0, 8, 4), binding(1, 12, 4)],
+            segments: vec![],
+        };
+        let relation = Relation::compile_collected(&cs, collected, None, false, Some(128))
             .expect("separated relation");
         let placement = relation.separated_binary.as_ref().unwrap();
         let BoundBits::Cell(cell) = &placement.bindings[0].bits else {

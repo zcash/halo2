@@ -63,7 +63,7 @@ pub(in crate::plonk::hinoki) enum Endpoint {
 }
 
 /// What a region fixes, by the index of a column or a selector and an offset.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::plonk::hinoki) struct RegionCells {
     /// One more than the largest offset that the region assigned or enabled a
     /// selector at.
@@ -96,7 +96,7 @@ pub(in crate::plonk::hinoki) struct SegmentSlots {
 }
 
 /// What a circuit fixes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::plonk::hinoki) struct Collected {
     pub(in crate::plonk::hinoki) regions: Vec<RegionCells>,
     /// The number of advice cells that the circuit assigns.

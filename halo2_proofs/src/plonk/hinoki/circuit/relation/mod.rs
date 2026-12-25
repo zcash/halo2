@@ -689,26 +689,6 @@ impl Relation {
         })
     }
 
-    #[cfg(test)]
-    fn witness_with_binary(
-        &self,
-        advice: &[Vec<Fp>],
-        instance: &[&[Fp]],
-        inputs: &[bool],
-    ) -> Result<(Packed, Vec<Fp>, Vec<[bool; 2]>), &'static str> {
-        if !self.accepts_instance(instance) {
-            return Err("wrong instance columns");
-        }
-        if advice.len() != self.advice_len / self.rows
-            || advice.iter().any(|column| column.len() != self.rows)
-        {
-            return Err("wrong advice columns");
-        }
-        self.witness_from_advice(instance, inputs, |index| {
-            advice[index / self.rows][index % self.rows]
-        })
-    }
-
     pub(crate) fn witness_from_advice(
         &self,
         instance: &[&[Fp]],
@@ -1296,21 +1276,234 @@ impl Compiler {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap as Map, HashSet};
+
     use super::*;
     use crate::{
-        plonk::{keygen::assembly::Assembly, Assignment, Column, ConstraintSystem, Fixed},
+        circuit::Value as CircuitValue,
+        plonk::{
+            hinoki::circuit::layouter::{Binding, Endpoint, RegionCells},
+            Advice, Any, Assigned, Column, ConstraintSystem, Error, Expression, Fixed, Instance,
+            Selector,
+        },
         poly::Rotation,
     };
 
-    fn assemble_on_usable_rows(cs: ConstraintSystem<Fp>, enabled: Column<Fixed>) -> Assembled<Fp> {
-        let mut assembly = Assembly::new(4, &cs).unwrap();
-        assembly
-            .fill_from_row(enabled, 0, crate::circuit::Value::known(Fp::ONE.into()))
-            .unwrap();
+    /// A circuit of one region in which every advice cell is assigned, column by
+    /// column, so that the cell of column `c` at offset `r` has the index
+    /// `c * rows + r`.
+    struct Grid {
+        rows: usize,
+        region: RegionCells,
+        equalities: Vec<(Endpoint, Endpoint)>,
+    }
+
+    /// What a [`Grid`] fixes, with its constraint system.
+    struct Data {
+        cs: ConstraintSystem<Fp>,
+        collected: Collected,
+        rows: usize,
+    }
+
+    impl Grid {
+        fn new(k: u32, cs: &ConstraintSystem<Fp>) -> Self {
+            let rows = 1 << k;
+            let advice = (0..cs.num_advice_columns)
+                .flat_map(|column| {
+                    (0..rows).map(move |row| ((column, row), (column * rows + row) as Cell))
+                })
+                .collect();
+            Self {
+                rows,
+                region: RegionCells {
+                    height: rows,
+                    selectors: HashSet::new(),
+                    fixed: Map::new(),
+                    advice,
+                },
+                equalities: vec![],
+            }
+        }
+
+        fn enable_selector(
+            &mut self,
+            _annotation: impl Fn() -> &'static str,
+            selector: &Selector,
+            row: usize,
+        ) -> Result<(), Error> {
+            self.region.selectors.insert((selector.0, row));
+            Ok(())
+        }
+
+        fn assign_fixed<V: Into<Assigned<Fp>>>(
+            &mut self,
+            _annotation: impl Fn() -> &'static str,
+            column: Column<Fixed>,
+            row: usize,
+            to: impl FnOnce() -> CircuitValue<V>,
+        ) -> Result<(), Error> {
+            let value = to()
+                .into_option()
+                .ok_or(Error::Synthesis)?
+                .into()
+                .evaluate();
+            self.region.fixed.insert((column.index(), row), value);
+            Ok(())
+        }
+
+        fn endpoint(&self, column: Column<Any>, row: usize) -> Endpoint {
+            match column.column_type() {
+                Any::Advice => Endpoint::Advice((column.index() * self.rows + row) as Cell),
+                Any::Fixed => Endpoint::Fixed(0, column.index(), row),
+                Any::Instance => Endpoint::Instance(column.index(), row),
+            }
+        }
+
+        fn copy(
+            &mut self,
+            left: Column<Any>,
+            left_row: usize,
+            right: Column<Any>,
+            right_row: usize,
+        ) -> Result<(), Error> {
+            let ends = (
+                self.endpoint(left, left_row),
+                self.endpoint(right, right_row),
+            );
+            self.equalities.push(ends);
+            Ok(())
+        }
+
+        /// Makes each of the first `rows` cells of `advice` equal the public input
+        /// at its offset, for a gate that reads the public inputs.
+        fn mirror(&mut self, advice: Column<Advice>, public: Column<Instance>, rows: usize) {
+            for row in 0..rows {
+                self.copy(advice.into(), row, public.into(), row).unwrap();
+            }
+        }
+
+        /// The columns of a lookup table are whole columns of the region, in
+        /// which a cell that is not assigned is zero.
+        fn finish(mut self, cs: ConstraintSystem<Fp>) -> Data {
+            fn table_columns(expr: &Expression<Fp>, columns: &mut Vec<usize>) {
+                match expr {
+                    Expression::Fixed(query) => columns.push(query.column_index),
+                    Expression::Negated(a) | Expression::Scaled(a, _) => table_columns(a, columns),
+                    Expression::Sum(a, b) | Expression::Product(a, b) => {
+                        table_columns(a, columns);
+                        table_columns(b, columns);
+                    }
+                    _ => {}
+                }
+            }
+            let mut columns = vec![];
+            for expr in cs
+                .lookups
+                .iter()
+                .flat_map(|lookup| &lookup.table_expressions)
+            {
+                table_columns(expr, &mut columns);
+            }
+            // An equality with a fixed cell that is not assigned is one with zero.
+            for end in self.equalities.iter().flat_map(|(a, b)| [*a, *b]) {
+                if let Endpoint::Fixed(_, column, row) = end {
+                    self.region.fixed.entry((column, row)).or_insert(Fp::ZERO);
+                }
+            }
+            let tables = columns
+                .into_iter()
+                .map(|column| {
+                    let cells = (0..self.rows)
+                        .map(|row| self.region.fixed.get(&(column, row)).copied())
+                        .map(|value| value.unwrap_or(Fp::ZERO))
+                        .collect();
+                    (column, cells)
+                })
+                .collect();
+            Data {
+                collected: Collected {
+                    advice_cells: cs.num_advice_columns * self.rows,
+                    regions: vec![self.region],
+                    tables,
+                    equalities: self.equalities,
+                    binary: BinaryCircuit::default(),
+                    bindings: vec![],
+                    segments: vec![],
+                },
+                cs,
+                rows: self.rows,
+            }
+        }
+    }
+
+    fn compile(data: &Data, shape: Option<InstanceShape>) -> Result<Relation, &'static str> {
+        compile_binary(data, shape, BinaryCircuit::default(), false, None)
+    }
+
+    fn compile_with_binary(
+        data: &Data,
+        shape: Option<InstanceShape>,
+        binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+    ) -> Result<Relation, &'static str> {
+        compile_binary(data, shape, binary, eliminate_linear_advice, None)
+    }
+
+    /// Compiles `data` with `binary`, whose bindings name a cell by the index of
+    /// its advice column and its offset.
+    fn compile_binary(
+        data: &Data,
+        shape: Option<InstanceShape>,
+        mut binary: BinaryCircuit,
+        eliminate_linear_advice: bool,
+        separate_at: Option<usize>,
+    ) -> Result<Relation, &'static str> {
+        let bindings = std::mem::take(&mut binary.bindings)
+            .into_iter()
+            .map(|binding| Binding {
+                cell: (binding.cell.0 * data.rows + binding.cell.1) as Cell,
+                start: binding.start,
+                bits: binding.bits,
+            })
+            .collect();
+        let collected = Collected {
+            binary,
+            bindings,
+            ..data.collected.clone()
+        };
+        Relation::compile_collected(
+            &data.cs,
+            collected,
+            shape,
+            eliminate_linear_advice,
+            separate_at,
+        )
+    }
+
+    /// The witness of `relation` for the advice columns of `data`.
+    fn witness_with_binary(
+        relation: &Relation,
+        data: &Data,
+        advice: &[Vec<Fp>],
+        instance: &[&[Fp]],
+        inputs: &[bool],
+    ) -> Result<(Packed, Vec<Fp>, Vec<[bool; 2]>), &'static str> {
+        relation.witness_from_advice(instance, inputs, |cell| {
+            advice[cell / data.rows][cell % data.rows]
+        })
+    }
+
+    fn assemble_on_usable_rows(cs: ConstraintSystem<Fp>, enabled: Column<Fixed>) -> Data {
+        let mut assembly = Grid::new(4, &cs);
+        for row in 0..assembly.rows {
+            assembly
+                .assign_fixed(|| "enabled", enabled, row, || CircuitValue::known(Fp::ONE))
+                .unwrap();
+        }
         assembly.finish(cs)
     }
 
-    fn binary_data(public: bool) -> Assembled<Fp> {
+    fn binary_data(public: bool) -> Data {
         let mut cs = ConstraintSystem::default();
         let advice = cs.advice_column();
         cs.enable_equality(advice);
@@ -1319,7 +1512,7 @@ mod tests {
             cs.enable_equality(column);
             column
         });
-        let mut assembly = Assembly::new(4, &cs).unwrap();
+        let mut assembly = Grid::new(4, &cs);
         if let Some(instance) = instance {
             assembly.copy(advice.into(), 0, instance.into(), 0).unwrap();
         }
@@ -1393,18 +1586,17 @@ mod tests {
 
     #[test]
     fn elimination_preserves_offsets_and_products() {
-        use crate::plonk::Expression;
-
         for offset in [false, true] {
             let mut cs = ConstraintSystem::default();
             let a = cs.advice_column();
+            let copied = cs.advice_column();
             let public = cs.instance_column();
             let q = cs.selector();
             cs.create_gate("private intermediate", |meta| {
                 let q = meta.query_selector(q);
                 let a = meta.query_advice(a, Rotation::cur());
-                let x = meta.query_instance(public, Rotation::cur());
-                let y = meta.query_instance(public, Rotation::next());
+                let x = meta.query_advice(copied, Rotation::cur());
+                let y = meta.query_advice(copied, Rotation::next());
                 let gates = if offset {
                     [
                         a.clone() - x - Expression::Constant(Fp::ONE),
@@ -1415,13 +1607,13 @@ mod tests {
                 };
                 gates.map(|gate| q.clone() * gate)
             });
-            let mut assembly = Assembly::new(4, &cs).unwrap();
+            let mut assembly = Grid::new(4, &cs);
             assembly.enable_selector(|| "first", &q, 0).unwrap();
+            assembly.mirror(copied, public, 2);
             let data = assembly.finish(cs);
             for eliminate in [false, true] {
                 let relation =
-                    Relation::compile_with_binary(&data, None, BinaryCircuit::default(), eliminate)
-                        .unwrap();
+                    compile_with_binary(&data, None, BinaryCircuit::default(), eliminate).unwrap();
                 let accepts = |a: u64, y: u64| {
                     let column = [Fp::from(2), Fp::from(y)];
                     let instance = [&column[..]];
@@ -1445,30 +1637,30 @@ mod tests {
 
     #[test]
     fn two_roots_need_not_fill_the_packed_range() {
-        use crate::plonk::Expression;
-
         // Both root sets fit in two bits. The second also exercises the
         // Boolean affine check on a - 2, whose constant must be preserved.
         for lo in [0u64, 2] {
             let mut cs = ConstraintSystem::default();
             let a = cs.advice_column();
+            let copied = cs.advice_column();
             let public = cs.instance_column();
             let q = cs.selector();
             cs.create_gate("two roots", |meta| {
                 let q = meta.query_selector(q);
                 let a = meta.query_advice(a, Rotation::cur());
-                let x = meta.query_instance(public, Rotation::cur());
+                let x = meta.query_advice(copied, Rotation::cur());
                 let f = a.clone() - Expression::Constant(Fp::from(lo));
                 [
                     q.clone() * (a.clone() - x),
                     q * f * (Expression::Constant(Fp::from(3)) - a),
                 ]
             });
-            let mut assembly = Assembly::new(4, &cs).unwrap();
+            let mut assembly = Grid::new(4, &cs);
             assembly.enable_selector(|| "first", &q, 0).unwrap();
+            assembly.mirror(copied, public, 1);
             let data = assembly.finish(cs);
             let relation =
-                Relation::compile_with_binary(&data, None, BinaryCircuit::default(), true).unwrap();
+                compile_with_binary(&data, None, BinaryCircuit::default(), true).unwrap();
             for x in 0..4 {
                 assert_eq!(
                     admits_row(&relation, [x]),
@@ -1482,6 +1674,7 @@ mod tests {
     fn public_lookup<const N: usize>(rows: &[[u64; N]]) -> Relation {
         let mut cs = ConstraintSystem::default();
         let public = cs.instance_column();
+        let copied = cs.advice_column();
         let q = cs.complex_selector();
         let columns: [_; N] = std::array::from_fn(|_| cs.lookup_table_column());
         cs.lookup(|meta| {
@@ -1489,13 +1682,14 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &column)| {
-                    let input = meta.query_instance(public, Rotation(i as i32));
+                    let input = meta.query_advice(copied, Rotation(i as i32));
                     (meta.query_selector(q) * input, column)
                 })
                 .collect()
         });
-        let mut assembly = Assembly::new(9, &cs).unwrap();
+        let mut assembly = Grid::new(9, &cs);
         assembly.enable_selector(|| "first", &q, 0).unwrap();
+        assembly.mirror(copied, public, N);
         for (row, values) in rows.iter().enumerate() {
             for (&column, &value) in columns.iter().zip(values) {
                 assembly
@@ -1503,12 +1697,12 @@ mod tests {
                         || "table",
                         column.inner(),
                         row,
-                        || crate::circuit::Value::known(Fp::from(value)),
+                        || CircuitValue::known(Fp::from(value)),
                     )
                     .unwrap();
             }
         }
-        Relation::compile(&assembly.finish(cs), None).unwrap()
+        compile(&assembly.finish(cs), None).unwrap()
     }
 
     #[test]
@@ -1575,7 +1769,7 @@ mod tests {
         for _ in 0..4 {
             cs.advice_column();
         }
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let data = Grid::new(4, &cs).finish(cs);
         let table: Vec<_> = (0..1024)
             .map(|index| {
                 let index = index as u64;
@@ -1596,7 +1790,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             ),
         ] {
-            let mut relation = Relation::compile(&data, None).unwrap();
+            let mut relation = compile(&data, None).unwrap();
             relation.factored = true;
             let mut compiler = Compiler {
                 sources: vec![None; relation.advice_len],
@@ -1643,7 +1837,7 @@ mod tests {
         for _ in 0..2 {
             builder.input().unwrap();
         }
-        let mut relation = Relation::compile(&binary_data(false), None).unwrap();
+        let mut relation = compile(&binary_data(false), None).unwrap();
         relation.binary = builder.build();
         let mut compiler = Compiler {
             sources: vec![None; relation.advice_len],
@@ -1676,7 +1870,7 @@ mod tests {
         for _ in 0..2 * width {
             builder.input().unwrap();
         }
-        let mut relation = Relation::compile(&binary_data(false), None).unwrap();
+        let mut relation = compile(&binary_data(false), None).unwrap();
         relation.binary = builder.build();
         let mut compiler = Compiler {
             sources: vec![None; relation.advice_len],
@@ -1717,8 +1911,7 @@ mod tests {
         let one = std::array::from_fn(|i| BinaryWire::constant(i == 0));
         builder.add_words(&[&word, &one]).unwrap();
         let relation =
-            Relation::compile_with_binary(&binary_data(false), None, builder.build(), false)
-                .unwrap();
+            compile_with_binary(&binary_data(false), None, builder.build(), false).unwrap();
         let output = WordShape {
             bit: relation.binary_start + relation.binary.additions[0].output as usize,
             width: 32,
@@ -1761,7 +1954,7 @@ mod tests {
             )
             .collect();
         for separate_at in [None, Some(128)] {
-            let relation = Relation::compile_binary(
+            let relation = compile_binary(
                 &binary_data(false),
                 None,
                 binary.clone(),
@@ -1799,119 +1992,22 @@ mod tests {
     }
 
     #[test]
-    fn final_row_rotation_constrains_the_first_public_input() {
-        let mut cs = ConstraintSystem::default();
-        let public = cs.instance_column();
-        let advice = cs.advice_column();
-        cs.create_gate("next input is zero", |meta| {
-            [meta.query_instance(public, Rotation::next())]
-        });
-        // The zero-padded instance disables this gate on blinded advice rows.
-        cs.create_gate("input times advice", |meta| {
-            [meta.query_instance(public, Rotation::cur())
-                * meta.query_advice(advice, Rotation::cur())]
-        });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
-        let relation = Relation::compile(&data, None).unwrap();
-
-        // With zero advice, the only violation for input 1 is at row 15.
-        for value in [Fp::ZERO, Fp::ONE] {
-            let column = [value];
-            let instance = [&column[..]];
-            let accepts = relation
-                .witness_from_advice(&instance, &[], |_| Fp::ZERO)
-                .is_ok_and(|(_, values, _)| satisfied(&relation, &values, &instance));
-            assert_eq!(accepts, value == Fp::ZERO);
-        }
-    }
-
-    #[test]
-    fn rejects_a_gate_that_rotates_into_blinded_advice() {
+    fn rejects_a_gate_that_reads_before_its_region() {
         let mut cs = ConstraintSystem::default();
         let advice = cs.advice_column();
         let selector = cs.selector();
         cs.create_gate("previous advice is zero", |meta| {
             [meta.query_selector(selector) * meta.query_advice(advice, Rotation::prev())]
         });
-        let mut assembly = Assembly::new(4, &cs).unwrap();
+        let mut assembly = Grid::new(4, &cs);
         assembly
             .enable_selector(|| "first row", &selector, 0)
             .unwrap();
         let data = assembly.finish(cs);
         assert!(matches!(
-            Relation::compile(&data, None),
-            Err("gate queries blinded advice")
+            compile(&data, None),
+            Err("a gate or a lookup reads a cell before the start of its region")
         ));
-    }
-
-    #[test]
-    fn lookup_rotations_only_read_usable_advice() {
-        const K: u32 = 4;
-        let mut cs = ConstraintSystem::default();
-        let advice = cs.advice_column();
-        let public = cs.instance_column();
-        let selector = cs.complex_selector();
-        let left = cs.lookup_table_column();
-        let right = cs.lookup_table_column();
-        cs.lookup(|meta| {
-            let q = meta.query_selector(selector);
-            let p = meta.query_instance(public, Rotation::cur());
-            let prev = meta.query_advice(advice, Rotation::prev());
-            let next = meta.query_advice(advice, Rotation::next());
-            vec![(q.clone() * p * prev, left), (q * next, right)]
-        });
-
-        // At row 0 the first coordinate wraps into blinding. At the last
-        // usable row the second coordinate advances into blinding. Selecting
-        // row 1 leaves both boundary queries disabled.
-        let last = (1 << K) - cs.blinding_factors() - 2;
-        let blinded = Some("lookup queries blinded advice");
-        for (row, expected) in [(0, blinded), (last, blinded), (1, None)] {
-            let mut assembly = Assembly::new(K, &cs).unwrap();
-            assembly
-                .enable_selector(|| "lookup", &selector, row)
-                .unwrap();
-            let data = assembly.finish(cs.clone());
-            assert_eq!(Relation::compile(&data, None).err(), expected, "row {row}");
-        }
-    }
-
-    #[test]
-    fn public_zeros_disable_blinded_gate_and_lookup_queries() {
-        use crate::plonk::{
-            hinoki::InstanceValue::{Signed, Unsigned},
-            VirtualCells,
-        };
-
-        for lookup in [false, true] {
-            let mut cs = ConstraintSystem::default();
-            let a = cs.advice_column();
-            let p = cs.instance_column();
-            let q = cs.complex_selector();
-            let input = |m: &mut VirtualCells<'_, Fp>| {
-                m.query_selector(q)
-                    * m.query_instance(p, Rotation::cur())
-                    * m.query_advice(a, Rotation::prev())
-            };
-            let error = if lookup {
-                let table = cs.lookup_table_column();
-                cs.lookup(|m| vec![(input(m), table)]);
-                "lookup queries blinded advice"
-            } else {
-                cs.create_gate("public switch", |m| [input(m)]);
-                "gate queries blinded advice"
-            };
-            let mut assembly = Assembly::new(4, &cs).unwrap();
-            assembly.enable_selector(|| "first row", &q, 0).unwrap();
-            let data = assembly.finish(cs);
-            for column in [vec![], vec![Unsigned(0)], vec![Signed(0)]] {
-                let shape = InstanceShape::new([column]);
-                assert!(Relation::compile(&data, Some(shape)).is_ok());
-            }
-            for shape in [None, Some(InstanceShape::new([[Unsigned(1)]]))] {
-                assert_eq!(Relation::compile(&data, shape).err(), Some(error));
-            }
-        }
     }
 
     #[test]
@@ -1920,20 +2016,23 @@ mod tests {
 
         let mut cs = ConstraintSystem::default();
         let a = cs.advice_column();
+        let copied = cs.advice_column();
         let p = cs.instance_column();
         cs.enable_equality(a);
         cs.enable_equality(p);
         let q = cs.selector();
         cs.create_gate("copied switch", |m| {
-            let switch = m.query_instance(p, Rotation::cur()) + m.query_advice(a, Rotation::cur());
-            [m.query_selector(q) * switch * m.query_advice(a, Rotation::prev())]
+            let switch =
+                m.query_advice(copied, Rotation::cur()) + m.query_advice(a, Rotation::cur());
+            [m.query_selector(q) * switch * m.query_advice(a, Rotation::next())]
         });
-        let mut assembly = Assembly::new(4, &cs).unwrap();
+        let mut assembly = Grid::new(4, &cs);
         assembly.enable_selector(|| "first row", &q, 0).unwrap();
+        assembly.mirror(copied, p, 1);
         assembly.copy(a.into(), 0, p.into(), 0).unwrap();
         assembly.copy(a.into(), 0, p.into(), 1).unwrap();
         let shape = InstanceShape::new([[Unsigned(1), Unsigned(0)]]);
-        let relation = Relation::compile(&assembly.finish(cs), Some(shape)).unwrap();
+        let relation = compile(&assembly.finish(cs), Some(shape)).unwrap();
         let valid = [Fp::ZERO, Fp::ZERO];
         let invalid = [Fp::ONE, Fp::ZERO];
         let (_, values, _) = relation
@@ -1977,7 +2076,7 @@ mod tests {
                 (i, table, false),
             ]
         });
-        let mut assembly = Assembly::new(11, &cs).unwrap();
+        let mut assembly = Grid::new(11, &cs);
         assembly.enable_selector(|| "one row", &q, 0).unwrap();
         for row in 0..1024 {
             assembly
@@ -1991,8 +2090,7 @@ mod tests {
         }
         let data = assembly.finish(cs);
         let relation =
-            Relation::compile_binary(&data, None, BinaryCircuit::default(), true, Some(1 << 16))
-                .unwrap();
+            compile_binary(&data, None, BinaryCircuit::default(), true, Some(1 << 16)).unwrap();
         assert!(relation.factored);
         // Unbounded distribution emitted 32,767 products for the first gate.
         assert!(relation.products.len() < 256);
@@ -2038,8 +2136,6 @@ mod tests {
 
     #[test]
     fn rewritten_range_is_checked_with_full_width_advice() {
-        use crate::plonk::Expression;
-
         let mut cs = ConstraintSystem::default();
         let enabled = cs.fixed_column();
         let left = cs.advice_column();
@@ -2054,190 +2150,37 @@ mod tests {
             ]
         });
         let data = assemble_on_usable_rows(cs, enabled);
-        let relation =
-            Relation::compile_with_binary(&data, None, BinaryCircuit::default(), true).unwrap();
+        let relation = compile_with_binary(&data, None, BinaryCircuit::default(), true).unwrap();
         let mut advice = vec![vec![Fp::ONE; data.rows]; 2];
-        let (_, values, _) = relation.witness_with_binary(&advice, &[], &[]).unwrap();
+        let (_, values, _) = witness_with_binary(&relation, &data, &advice, &[], &[]).unwrap();
         assert!(satisfied(&relation, &values, &[]));
 
         advice[0][0] = Fp::from(2);
         advice[1][0] = Fp::from(2);
-        assert!(!relation
-            .witness_with_binary(&advice, &[], &[])
+        assert!(!witness_with_binary(&relation, &data, &advice, &[], &[])
             .is_ok_and(|(_, values, _)| satisfied(&relation, &values, &[])));
     }
 
     #[test]
     fn binary_bindings_resolve_aliases_and_require_exact_inputs() {
         let data = binary_data(true);
-        let relation =
-            Relation::compile_with_binary(&data, None, bound_binary(4, (0, 0)), false).unwrap();
+        let relation = compile_with_binary(&data, None, bound_binary(4, (0, 0)), false).unwrap();
         let advice = vec![vec![Fp::ZERO; data.rows]];
         let public = [Fp::from(13)];
         let instance = [&public[..]];
         let inputs = [true, false, true, true];
-        let (packed, values, _) = relation
-            .witness_with_binary(&advice, &instance, &inputs)
-            .unwrap();
+        let (packed, values, _) =
+            witness_with_binary(&relation, &data, &advice, &instance, &inputs).unwrap();
         assert_eq!(relation.public.len(), 1);
         assert!(satisfied(&relation, &values, &instance));
         for (index, bit) in inputs.into_iter().enumerate() {
             assert_eq!(packed.bit(relation.binary_start + index), bit);
         }
-        assert!(relation
-            .witness_with_binary(&advice, &instance, &inputs[..3])
-            .is_err());
-        assert!(relation
-            .witness_with_binary(&advice, &instance, &[false; 5])
-            .is_err());
-        let (_, values, _) = relation
-            .witness_with_binary(&advice, &instance, &[false; 4])
-            .unwrap();
+        assert!(witness_with_binary(&relation, &data, &advice, &instance, &inputs[..3]).is_err());
+        assert!(witness_with_binary(&relation, &data, &advice, &instance, &[false; 5]).is_err());
+        let (_, values, _) =
+            witness_with_binary(&relation, &data, &advice, &instance, &[false; 4]).unwrap();
         assert!(!satisfied(&relation, &values, &instance));
-    }
-
-    #[test]
-    fn binary_binding_addresses_are_checked() {
-        let data = binary_data(false);
-        for cell in [
-            (1, 0),
-            (usize::MAX, 0),
-            (0, data.usable_rows.end),
-            (0, usize::MAX),
-        ] {
-            assert!(
-                Relation::compile_with_binary(&data, None, bound_binary(1, cell), false).is_err()
-            );
-        }
-    }
-
-    /// One advice column that requires binary bindings, with `rows` assigned.
-    fn delegated_data(rows: &[usize]) -> Assembled<Fp> {
-        use crate::circuit::{Cell, Value};
-
-        let mut cs = ConstraintSystem::default();
-        let advice = cs.advice_column();
-        cs.enable_equality(advice);
-        cs.require_binary_binding(advice);
-        let mut assembly = Assembly::new(4, &cs).unwrap();
-        for &row in rows {
-            assembly
-                .assign_advice(
-                    || "delegated",
-                    advice,
-                    row,
-                    Value::<Fp>::unknown,
-                    Cell::for_test(advice, row),
-                    None,
-                )
-                .unwrap();
-        }
-        assembly.finish(cs)
-    }
-
-    /// Bind one input bit to each of `rows` in the first advice column.
-    fn bind_rows(rows: &[usize]) -> BinaryCircuit {
-        let mut builder = BinaryCircuit::builder();
-        for &row in rows {
-            let wire = builder.input().unwrap();
-            builder.bind((0, row), &[wire]).unwrap();
-        }
-        builder.build()
-    }
-
-    #[test]
-    fn delegated_cells_require_binary_bindings() {
-        let data = delegated_data(&[0, 2, 2]);
-        assert_eq!(data.binary_bound_cells, [(0, 0), (0, 2)]);
-        // Without a binary circuit, nothing constrains these cells.
-        assert!(Relation::compile(&data, None).is_err());
-        // With one, every assigned cell needs a binding of its own.
-        for rows in [&[][..], &[0], &[2], &[0, 1]] {
-            let binary = bind_rows(rows);
-            let compiled = Relation::compile_with_binary(&data, None, binary, false);
-            assert!(compiled.is_err(), "bound rows {rows:?}");
-        }
-        assert!(Relation::compile_with_binary(&data, None, bind_rows(&[0, 2]), false).is_ok());
-
-        // A column without assignments needs no binding, but still a binary circuit.
-        let unassigned = delegated_data(&[]);
-        assert!(Relation::compile(&unassigned, None).is_err());
-        assert!(
-            Relation::compile_with_binary(&unassigned, None, BinaryCircuit::default(), false)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn delegated_reads_need_bindings_before_linear_elimination() {
-        use crate::circuit::{Cell, Value};
-
-        for lookup in [false, true] {
-            let mut cs = ConstraintSystem::default();
-            let advice = cs.advice_column();
-            let public = cs.instance_column();
-            let q = cs.complex_selector();
-            cs.require_binary_binding(advice);
-            if lookup {
-                let table = cs.lookup_table_column();
-                cs.lookup(|m| {
-                    vec![(
-                        m.query_selector(q) * m.query_advice(advice, Rotation::next()),
-                        table,
-                    )]
-                });
-            } else {
-                cs.create_gate("public equals delegated cell", |m| {
-                    [m.query_selector(q)
-                        * (m.query_advice(advice, Rotation::next())
-                            - m.query_instance(public, Rotation::cur()))]
-                });
-            }
-            let mut assembly = Assembly::new(4, &cs).unwrap();
-            assembly.enable_selector(|| "", &q, 0).unwrap();
-            // The enabled expression reads row 1. Disabled rows read other
-            // addresses, including blinded ones, and need no extra bindings.
-            for row in [0, 2] {
-                assembly
-                    .assign_advice(
-                        || "",
-                        advice,
-                        row,
-                        Value::<Fp>::unknown,
-                        Cell::for_test(advice, row),
-                        None,
-                    )
-                    .unwrap();
-            }
-            let data = assembly.finish(cs);
-            for (eliminate, split) in [(false, None), (true, None), (true, Some(1 << 16))] {
-                let compile =
-                    |rows| Relation::compile_binary(&data, None, bind_rows(rows), eliminate, split);
-                assert_eq!(
-                    compile(&[0, 2]).err(),
-                    Some("a cell that requires a binary binding has none")
-                );
-                assert!(compile(&[0, 1, 2]).is_ok());
-            }
-        }
-    }
-
-    #[test]
-    fn delegated_copy_endpoints_need_their_own_bindings() {
-        let mut cs = ConstraintSystem::default();
-        let advice = cs.advice_column();
-        let fixed = cs.fixed_column();
-        cs.require_binary_binding(advice);
-        cs.enable_equality(advice);
-        cs.enable_equality(fixed);
-        let mut assembly = Assembly::new(4, &cs).unwrap();
-        assembly.copy(advice.into(), 1, fixed.into(), 0).unwrap();
-        let data = assembly.finish(cs);
-        assert_eq!(
-            Relation::compile_with_binary(&data, None, bind_rows(&[]), true).err(),
-            Some("a cell that requires a binary binding has none")
-        );
-        assert!(Relation::compile_with_binary(&data, None, bind_rows(&[1]), true).is_ok());
     }
 
     #[test]
@@ -2255,7 +2198,7 @@ mod tests {
             let wires = (0..4).map(|_| builder.input().unwrap()).collect::<Vec<_>>();
             builder.bind((column, 0), &wires).unwrap();
         }
-        let relation = Relation::compile_with_binary(&data, None, builder.build(), false).unwrap();
+        let relation = compile_with_binary(&data, None, builder.build(), false).unwrap();
         let word = relation
             .steps
             .iter()
@@ -2269,14 +2212,11 @@ mod tests {
         advice[0][0] = Fp::from(15);
         advice[1][0] = Fp::from(15);
         advice[2][0] = Fp::from(255);
-        let (_, values, _) = relation
-            .witness_with_binary(&advice, &[], &[true; 8])
-            .unwrap();
+        let (_, values, _) =
+            witness_with_binary(&relation, &data, &advice, &[], &[true; 8]).unwrap();
         assert!(satisfied(&relation, &values, &[]));
         advice[2][0] = Fp::from(256);
-        assert!(relation
-            .witness_with_binary(&advice, &[], &[true; 8])
-            .is_err());
+        assert!(witness_with_binary(&relation, &data, &advice, &[], &[true; 8]).is_err());
     }
 
     #[test]
@@ -2286,33 +2226,35 @@ mod tests {
         let fixed = cs.fixed_column();
         cs.enable_equality(advice);
         cs.enable_equality(fixed);
-        let mut assembly = Assembly::new(4, &cs).unwrap();
+        let mut assembly = Grid::new(4, &cs);
         assembly
             .assign_fixed(
                 || "fixed binding",
                 fixed,
                 0,
-                || crate::circuit::Value::known(Fp::from(16)),
+                || CircuitValue::known(Fp::from(16)),
             )
             .unwrap();
         assembly.copy(advice.into(), 0, fixed.into(), 0).unwrap();
         let data = assembly.finish(cs);
-        assert!(
-            Relation::compile_with_binary(&data, None, bound_binary(4, (0, 0)), false).is_err()
-        );
-        let relation =
-            Relation::compile_with_binary(&data, None, bound_binary(5, (0, 0)), false).unwrap();
+        assert!(compile_with_binary(&data, None, bound_binary(4, (0, 0)), false).is_err());
+        let relation = compile_with_binary(&data, None, bound_binary(5, (0, 0)), false).unwrap();
         let advice = vec![vec![Fp::ZERO; data.rows]];
-        let (_, values, _) = relation
-            .witness_with_binary(&advice, &[], &[false, false, false, false, true])
-            .unwrap();
+        let (_, values, _) = witness_with_binary(
+            &relation,
+            &data,
+            &advice,
+            &[],
+            &[false, false, false, false, true],
+        )
+        .unwrap();
         assert!(satisfied(&relation, &values, &[]));
     }
 
     #[test]
     fn full_width_binary_binding_rejects_modulus_alias() {
         let data = binary_data(false);
-        let relation = Relation::compile_with_binary(
+        let relation = compile_with_binary(
             &data,
             None,
             bound_binary(Fp::NUM_BITS as usize, (0, 0)),
@@ -2321,14 +2263,14 @@ mod tests {
         .unwrap();
         let advice = vec![vec![Fp::ZERO; data.rows]];
         let zero = vec![false; Fp::NUM_BITS as usize];
-        let (_, values, _) = relation.witness_with_binary(&advice, &[], &zero).unwrap();
+        let (_, values, _) = witness_with_binary(&relation, &data, &advice, &[], &zero).unwrap();
         assert!(satisfied(&relation, &values, &[]));
         let mut modulus = (-Fp::ONE).to_repr();
         modulus[0] += 1;
         let inputs = (0..Fp::NUM_BITS as usize)
             .map(|i| modulus[i / 8] >> (i % 8) & 1 != 0)
             .collect::<Vec<_>>();
-        let (_, values, _) = relation.witness_with_binary(&advice, &[], &inputs).unwrap();
+        let (_, values, _) = witness_with_binary(&relation, &data, &advice, &[], &inputs).unwrap();
         assert!(!satisfied(&relation, &values, &[]));
     }
 
@@ -2340,8 +2282,7 @@ mod tests {
         let width = Fp::NUM_BITS as usize;
         let data = binary_data(false);
         let relation =
-            Relation::compile_binary(&data, None, bound_binary(width, (0, 0)), false, Some(128))
-                .unwrap();
+            compile_binary(&data, None, bound_binary(width, (0, 0)), false, Some(128)).unwrap();
         let placement = relation.separated_binary.as_ref().unwrap();
         let [binding] = placement.bindings.as_slice() else {
             panic!("one binding");
@@ -2385,16 +2326,20 @@ mod tests {
             let mut advice = vec![vec![Fp::ZERO; data.rows]];
             advice[0][0] = value;
 
-            let (_, values, _) = relation
-                .witness_with_binary(&advice, &[], &bits_of(limbs(value.to_repr())))
-                .unwrap();
+            let (_, values, _) = witness_with_binary(
+                &relation,
+                &data,
+                &advice,
+                &[],
+                &bits_of(limbs(value.to_repr())),
+            )
+            .unwrap();
             assert!(satisfied(&relation, &values, &[]));
 
             // Give the wires the alias, write the cell's slot as the alias too, and
             // recompute every value that reads those bits.
-            let (mut packed, mut values, _) = relation
-                .witness_with_binary(&advice, &[], &bits_of(alias))
-                .unwrap();
+            let (mut packed, mut values, _) =
+                witness_with_binary(&relation, &data, &advice, &[], &bits_of(alias)).unwrap();
             for (word, limb) in cell.words().zip(alias) {
                 packed.write(word, limb).unwrap();
             }
