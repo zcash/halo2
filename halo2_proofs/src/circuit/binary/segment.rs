@@ -45,6 +45,17 @@ pub struct AssignedBits {
 }
 
 impl AssignedBits {
+    /// The run of `width` bits at `start` in segment `segment` of a binary
+    /// circuit that a backend has kept, for a backend that does not build the
+    /// circuit again. The bits are placeholders that no operation accepts.
+    pub(crate) fn kept(segment: usize, slots: Range<usize>) -> Self {
+        Self {
+            wires: vec![BinaryWire::default(); slots.len()],
+            segment,
+            start: slots.start,
+        }
+    }
+
     /// The index of the segment that these bits are an input or an output of,
     /// as the backend numbered it when it opened the segment.
     pub fn segment(&self) -> usize {
