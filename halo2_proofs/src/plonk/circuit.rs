@@ -1581,6 +1581,12 @@ mod tests {
     use crate::poly::Rotation;
 
     #[test]
+    #[should_panic(expected = "Lookups must contain at least one input expression.")]
+    fn empty_lookup_is_rejected() {
+        ConstraintSystem::<Fp>::default().lookup(|_| vec![]);
+    }
+
+    #[test]
     fn lookup_key_positions_survive_selector_compression() {
         fn configure(keyed: bool) -> ConstraintSystem<Fp> {
             let mut meta = ConstraintSystem::default();
