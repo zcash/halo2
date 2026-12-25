@@ -90,6 +90,10 @@ and this project adheres to Rust's notion of
   `dev::circuit_fixture::CircuitFixtureRecorder` (behind the
   `unstable-circuit-fixtures` feature flag) now require `F: PrimeFieldBits`
   instead of `F: PrimeField`.
+- **Breaking change:** `plonk::ConstraintSystem::{lookup, lookup_with_key}` now
+  panic if the lookup has no input expressions, as `create_gate` does for a gate
+  with no constraints. `MockProver` and key generation accepted such a lookup,
+  but `create_proof` panicked on it if the circuit had no columns.
 
 ### Fixed
 - `MockProver::run` returns `Error::BoundsFailure` for a `k` above 30, whose
