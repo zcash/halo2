@@ -98,6 +98,9 @@ and this project adheres to Rust's notion of
   the decimal of its canonical value. It read the bytes of
   `PrimeField::to_repr` as little-endian, and so rendered every value of a
   field whose representation is big-endian as a different number.
+- `MockProver::assert_satisfied` panicked with "entered unreachable code" while
+  rendering a failed lookup whose inputs read a blinded row. It now renders the
+  cell as `poison`, as it does for a gate.
 
 ## [0.4.2] - 2026-11-26
 ### Added
