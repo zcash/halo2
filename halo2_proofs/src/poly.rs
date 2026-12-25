@@ -303,8 +303,20 @@ mod tests {
             Rotation::cur(),
             Rotation::next(),
             Rotation(12),
+            Rotation(1 << k),
+            Rotation(-(1 << k)),
+            Rotation((1 << k) + 1),
+            Rotation(-(1 << k) - 1),
+            Rotation(i32::MIN),
+            Rotation(i32::MAX),
         ] {
-            for (chunk_index, chunk) in poly.rotate(rotation).chunks(chunk_size).enumerate() {
+            let rotated = poly.rotate(rotation);
+            for (row, value) in rotated.iter().enumerate() {
+                let source = (row as i64 + i64::from(rotation.0)).rem_euclid(1 << k);
+                assert_eq!(*value, poly[source as usize]);
+            }
+
+            for (chunk_index, chunk) in rotated.chunks(chunk_size).enumerate() {
                 assert_eq!(
                     poly.get_chunk_of_rotated(rotation, chunk_size, chunk_index),
                     chunk

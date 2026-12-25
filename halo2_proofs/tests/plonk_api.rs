@@ -11,7 +11,8 @@ use halo2_proofs::pasta::{Eq, EqAffine, Fp};
 use halo2_proofs::plonk::fingerprint::{capture_proof_fingerprint, ChallengeRecorder};
 use halo2_proofs::plonk::{
     create_proof, keygen_pk, keygen_vk, verify_proof, Advice, Assigned, BatchVerifier, Circuit,
-    Column, ConstraintSystem, Error, Fixed, SingleVerifier, TableColumn, VerificationStrategy,
+    Column, ConstraintSystem, Error, Fixed, Instance, Selector, SingleVerifier, TableColumn,
+    VerificationStrategy,
 };
 use halo2_proofs::poly::commitment::{Guard, MSM};
 use halo2_proofs::poly::{commitment::Params, Rotation};
@@ -1068,4 +1069,157 @@ fn plonk_api() {
 }"#####
         );
     }
+}
+
+/// Rotations wrap around the rows of the circuit, for the prover as for the verifier.
+#[test]
+fn rotations_wrap_around() {
+    const K: u32 = 4;
+    const VALUES: [u64; 4] = [1, 2, 3, 4];
+    /// The row that enables the gate and the lookup.
+    const ROW: usize = 2;
+
+    #[derive(Clone)]
+    struct Config {
+        advice: Column<Advice>,
+        expected: Column<Advice>,
+        instance: Column<Instance>,
+        gate: Selector,
+        lookup: Selector,
+        table: [TableColumn; 2],
+    }
+
+    /// Constrains the cells at `Rotation(R)` from `ROW` to equal the value that `VALUES`
+    /// has there.
+    #[derive(Clone)]
+    struct MyCircuit<const R: i32>;
+
+    impl<const R: i32> Circuit<Fp> for MyCircuit<R> {
+        type Config = Config;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
+            let config = Config {
+                advice: meta.advice_column(),
+                expected: meta.advice_column(),
+                instance: meta.instance_column(),
+                gate: meta.selector(),
+                lookup: meta.complex_selector(),
+                table: [meta.lookup_table_column(), meta.lookup_table_column()],
+            };
+
+            meta.create_gate("rotated cells", |meta| {
+                let gate = meta.query_selector(config.gate);
+                let expected = meta.query_advice(config.expected, Rotation::cur());
+                let advice = meta.query_advice(config.advice, Rotation(R));
+                let instance = meta.query_instance(config.instance, Rotation(R));
+                vec![
+                    gate.clone() * (advice - expected.clone()),
+                    gate * (instance - expected),
+                ]
+            });
+
+            meta.lookup(|meta| {
+                let lookup = meta.query_selector(config.lookup);
+                let expected = meta.query_advice(config.expected, Rotation::cur());
+                let advice = meta.query_advice(config.advice, Rotation(R));
+                vec![
+                    (lookup.clone() * advice, config.table[0]),
+                    (lookup * expected, config.table[1]),
+                ]
+            });
+
+            config
+        }
+
+        fn synthesize(&self, config: Config, mut layouter: impl Layouter<Fp>) -> Result<(), Error> {
+            layouter.assign_table(
+                || "equal pairs",
+                |mut table| {
+                    for value in 0..=VALUES.len() {
+                        for column in config.table {
+                            table.assign_cell(
+                                || "value",
+                                column,
+                                value,
+                                || Value::known(Fp::from(value as u64)),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+
+            layouter.assign_region(
+                || "values",
+                |mut region| {
+                    for (row, value) in VALUES.into_iter().enumerate() {
+                        region.assign_advice(
+                            || "advice",
+                            config.advice,
+                            row,
+                            || Value::known(Fp::from(value)),
+                        )?;
+                    }
+
+                    config.gate.enable(&mut region, ROW)?;
+                    config.lookup.enable(&mut region, ROW)?;
+                    let rotated = (ROW as i64 + i64::from(R)).rem_euclid(1 << K);
+                    region.assign_advice(
+                        || "expected",
+                        config.expected,
+                        ROW,
+                        || Value::known(Fp::from(VALUES[rotated as usize])),
+                    )?;
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    fn test_rotation<const R: i32>(params: &Params<EqAffine>) {
+        let circuit = MyCircuit::<R>;
+        let vk = keygen_vk(params, &circuit).expect("keygen_vk should not fail");
+        let pk = keygen_pk(params, vk, &circuit).expect("keygen_pk should not fail");
+        let instance = VALUES.map(Fp::from);
+
+        let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
+        create_proof(
+            params,
+            &pk,
+            &[circuit],
+            &[&[&instance]],
+            &mut UnwrapErr(SysRng),
+            &mut transcript,
+        )
+        .expect("proof generation should not fail");
+        let proof = transcript.finalize();
+
+        let strategy = SingleVerifier::new(params);
+        let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&proof[..]);
+        assert!(
+            verify_proof(
+                params,
+                pk.get_vk(),
+                strategy,
+                &[&[&instance]],
+                &mut transcript,
+            )
+            .is_ok(),
+            "Rotation({R})",
+        );
+    }
+
+    let params: Params<EqAffine> = Params::new(K);
+    test_rotation::<1>(&params);
+    test_rotation::<16>(&params);
+    test_rotation::<-16>(&params);
+    test_rotation::<17>(&params);
+    test_rotation::<-17>(&params);
+    test_rotation::<{ i32::MIN }>(&params);
+    test_rotation::<{ i32::MAX }>(&params);
 }

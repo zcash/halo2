@@ -590,12 +590,22 @@ fn test_get_chunk_of_rotated_extended() {
         Rotation::cur(),
         Rotation::next(),
         Rotation(12),
+        Rotation(1 << k),
+        Rotation(-(1 << k)),
+        Rotation((1 << k) + 1),
+        Rotation(-(1 << k) - 1),
+        Rotation(i32::MIN),
+        Rotation(i32::MAX),
     ] {
-        for (chunk_index, chunk) in domain
-            .rotate_extended(&poly, rotation)
-            .chunks(chunk_size)
-            .enumerate()
-        {
+        let rotated = domain.rotate_extended(&poly, rotation);
+        let extended_len = domain.extended_len() as i64;
+        for (index, value) in rotated.iter().enumerate() {
+            let offset = i64::from(rotation.0) * (extended_len >> k);
+            let source = (index as i64 + offset).rem_euclid(extended_len);
+            assert_eq!(*value, poly[source as usize]);
+        }
+
+        for (chunk_index, chunk) in rotated.chunks(chunk_size).enumerate() {
             assert_eq!(
                 domain.get_chunk_of_rotated_extended(&poly, rotation, chunk_size, chunk_index),
                 chunk
