@@ -726,7 +726,7 @@ fn render_lookup<F: Field>(
                 ((column_type, column_index).into(), rotation.0).into(),
                 match load(query) {
                     Value::Real(v) => util::format_value(v),
-                    Value::Poison => unreachable!(),
+                    Value::Poison => "poison".into(),
                 },
             ))
             .into_iter()
