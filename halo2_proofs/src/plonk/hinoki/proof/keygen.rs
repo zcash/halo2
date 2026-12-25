@@ -59,13 +59,32 @@ impl HinokiKey {
             .row_log
             .and_then(|log| 1usize.checked_shl(log.try_into().ok()?))
             .ok_or("separated binary layout requires an explicit opening row log")?;
+        Self::compile(circuit, domain, instance_shape, profile, true, Some(rows))
+    }
+
+    /// Compile a proof of `circuit`, substituting linear definitions of advice
+    /// if `eliminate_linear_advice` is set, and with the binary circuit in
+    /// columns of `separate_at` rows of its own if that is given.
+    pub(super) fn compile<C: Circuit<Fp>>(
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        profile: OpeningProfile<'_>,
+        eliminate_linear_advice: bool,
+        separate_at: Option<usize>,
+    ) -> Result<Self, String> {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let collected = collect(circuit, config).map_err(debug_error)?;
         let segments = collected.segments.clone();
         let assigned_advice = collected.advice_cells;
-        let relation =
-            Relation::compile_collected(&cs, collected, instance_shape, true, Some(rows))?;
+        let relation = Relation::compile_collected(
+            &cs,
+            collected,
+            instance_shape,
+            eliminate_linear_advice,
+            separate_at,
+        )?;
         Ok(Self {
             segments,
             assigned_advice,

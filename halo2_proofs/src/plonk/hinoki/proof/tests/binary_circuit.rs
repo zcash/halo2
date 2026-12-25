@@ -1,19 +1,28 @@
-use super::super::{HinokiKey, HinokiProof, OpeningProfile, Relation};
+use super::super::{HinokiKey, HinokiProof, OpeningProfile};
 use crate::{
-    circuit::{Layouter, SimpleFloorPlanner, Value},
-    plonk::{
-        hinoki::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire},
-        Advice, Circuit, Column, ConstraintSystem, Error, Instance,
+    circuit::{
+        binary::{BinaryWire, SegmentInput, SegmentOutput, WordAdditions},
+        Layouter, SimpleFloorPlanner, Value,
     },
+    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Instance},
 };
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
-// Halo2 only copies the third cell to the instance. The AND is enforced by BitZ.
-#[derive(Default)]
-struct Cells([bool; 3]);
+fn configure(meta: &mut ConstraintSystem<Fp>) -> (Column<Advice>, Column<Instance>) {
+    let advice = meta.advice_column();
+    let instance = meta.instance_column();
+    meta.enable_equality(advice);
+    meta.enable_equality(instance);
+    (advice, instance)
+}
 
-impl Circuit<Fp> for Cells {
+/// The AND of two bit cells, which is the public input. The arithmetic circuit
+/// has no gate: the binary circuit computes the output cell.
+#[derive(Default)]
+struct And([Value<bool>; 2]);
+
+impl Circuit<Fp> for And {
     type Config = (Column<Advice>, Column<Instance>);
     type FloorPlanner = SimpleFloorPlanner;
 
@@ -22,11 +31,7 @@ impl Circuit<Fp> for Cells {
     }
 
     fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
-        let advice = meta.advice_column();
-        let instance = meta.instance_column();
-        meta.enable_equality(advice);
-        meta.enable_equality(instance);
-        (advice, instance)
+        configure(meta)
     }
 
     fn synthesize(
@@ -34,79 +39,130 @@ impl Circuit<Fp> for Cells {
         (advice, instance): Self::Config,
         mut layouter: impl Layouter<Fp>,
     ) -> Result<(), Error> {
-        let output = layouter.assign_region(
-            || "binary inputs and output",
+        let operands = layouter.assign_region(
+            || "operands",
             |mut region| {
-                let assign = |region: &mut crate::circuit::Region<'_, Fp>, row: usize| {
-                    region.assign_advice(
-                        || "bit",
-                        advice,
-                        row,
-                        || Value::known(Fp::from(u64::from(self.0[row]))),
-                    )
-                };
-                assign(&mut region, 0)?;
-                assign(&mut region, 1)?;
-                Ok(assign(&mut region, 2)?.cell())
+                (0..2)
+                    .map(|offset| {
+                        region.assign_advice(
+                            || "bit",
+                            advice,
+                            offset,
+                            || self.0[offset].map(|bit| Fp::from(u64::from(bit))),
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
             },
         )?;
-        layouter.constrain_instance(output, instance, 0)
+        let outputs = layouter.assign_segment(
+            || "and",
+            WordAdditions::default(),
+            &[
+                SegmentInput::from_cell(&|| "left".into(), &operands[0], 1),
+                SegmentInput::from_cell(&|| "right".into(), &operands[1], 1),
+            ],
+            |mut segment, inputs| {
+                let output = segment.and(&inputs[0][0], &inputs[1][0])?;
+                Ok(vec![SegmentOutput::new(|| "output".into(), &[output])])
+            },
+        )?;
+        let output = layouter.assign_region(
+            || "output",
+            |mut region| region.assign_advice_from_bits(|| "output", advice, 0, &outputs[0]),
+        )?;
+        layouter.constrain_instance(output.cell(), instance, 0)
     }
 }
 
 #[test]
 fn separated_binary_claim_binds_halo2_cells() {
-    let mut builder = BinaryCircuitBuilder::new();
-    let left = builder.input().unwrap();
-    let right = builder.input().unwrap();
-    let output = builder.and(&left, &right).unwrap();
-    for (row, bit) in [left, right, output].into_iter().enumerate() {
-        builder.bind((0, row), &[bit]).unwrap();
-    }
-    let key = HinokiKey::from_circuit_with_separated_binary(
-        4,
-        &Cells::default(),
+    let key = HinokiKey::from_circuit(
+        &And::default(),
         b"test separated binary bindings",
         None,
-        builder.build(),
-        OpeningProfile {
-            ladder: "beep-mask-pallas-compact:6-8",
-            row_log: Some(16),
-            recursive_k: 3,
-            query_grinding: 0,
-            final_log: 0,
-        },
+        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
     )
     .unwrap();
     assert_eq!(key.opening_columns(), (1, 16));
-    let inputs = [true, true];
+    let circuit = And([Value::known(true); 2]);
     let public = [Fp::from(1)];
-    let proof = key
-        .prove_circuit_with_binary(&Cells([true, true, true]), &[&public], &inputs)
-        .unwrap();
+    let proof = key.prove_circuit(&circuit, &[&public]).unwrap();
     let proof = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(&[&public], &proof));
 
     let zero = [Fp::from(0)];
     assert!(!key.verify(&[&zero], &proof));
-    // Both witnesses satisfy their own relations, but their bound bits differ.
-    // The opening has no accepting transcript for them, so the prover stops.
-    // `separated_bindings_reject_mismatched_bits` checks the claim directly.
-    assert!(key
-        .prove_circuit_with_binary(&Cells([true, true, false]), &[&zero], &inputs)
-        .is_err());
+    // The output cell is the AND of the operands, so no witness has it equal a
+    // public input of zero, and the prover stops.
+    assert!(key.prove_circuit(&circuit, &[&zero]).is_err());
+    // An operand cell that is not a bit does not equal the bit that the
+    // binary circuit is given for it.
+    let two = TwoAnd(Fp::from(2));
+    assert!(key.prove_circuit(&two, &[&zero]).is_err());
+}
+
+/// [`And`] with a left operand cell of any value, and a right operand of one.
+struct TwoAnd(Fp);
+
+impl Circuit<Fp> for TwoAnd {
+    type Config = (Column<Advice>, Column<Instance>);
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn without_witnesses(&self) -> Self {
+        Self(Fp::ZERO)
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        configure(meta)
+    }
+
+    fn synthesize(
+        &self,
+        (advice, instance): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        let operands = layouter.assign_region(
+            || "operands",
+            |mut region| {
+                [self.0, Fp::ONE]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(offset, value)| {
+                        region.assign_advice(|| "bit", advice, offset, || Value::known(value))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            },
+        )?;
+        let outputs = layouter.assign_segment(
+            || "and",
+            WordAdditions::default(),
+            &[
+                SegmentInput::from_cell(&|| "left".into(), &operands[0], 1),
+                SegmentInput::from_cell(&|| "right".into(), &operands[1], 1),
+            ],
+            |mut segment, inputs| {
+                let output = segment.and(&inputs[0][0], &inputs[1][0])?;
+                Ok(vec![SegmentOutput::new(|| "output".into(), &[output])])
+            },
+        )?;
+        let output = layouter.assign_region(
+            || "output",
+            |mut region| region.assign_advice_from_bits(|| "output", advice, 0, &outputs[0]),
+        )?;
+        layouter.constrain_instance(output.cell(), instance, 0)
+    }
 }
 
 const BYTE: usize = 8;
 
-/// Two byte operands, their mixed byte, and a full-width field element. Halo2
-/// only copies the mixed byte to the instance. BitZ enforces the gates.
+/// Two byte operands and a full-width field element in cells, and the mixed
+/// byte of the operands, which is the public input. The binary circuit takes
+/// the three cells and computes the mixed byte.
 #[derive(Clone, Default)]
 struct Words {
-    x: u8,
-    y: u8,
-    z: u8,
-    w: Fp,
+    x: Value<Fp>,
+    y: Value<u8>,
+    w: Value<Fp>,
 }
 
 impl Circuit<Fp> for Words {
@@ -118,7 +174,7 @@ impl Circuit<Fp> for Words {
     }
 
     fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
-        Cells::configure(meta)
+        configure(meta)
     }
 
     fn synthesize(
@@ -126,26 +182,47 @@ impl Circuit<Fp> for Words {
         (advice, instance): Self::Config,
         mut layouter: impl Layouter<Fp>,
     ) -> Result<(), Error> {
-        let values = [self.x, self.y, self.z]
-            .map(|byte| Fp::from(u64::from(byte)))
-            .into_iter()
-            .chain([self.w]);
-        let output = layouter.assign_region(
+        let values = [self.x, self.y.map(|y| Fp::from(u64::from(y))), self.w];
+        let cells = layouter.assign_region(
             || "bound words",
             |mut region| {
-                let mut cells = Vec::new();
-                for (row, value) in values.clone().enumerate() {
-                    cells.push(region.assign_advice(
-                        || "word",
-                        advice,
-                        row,
-                        || Value::known(value),
-                    )?);
-                }
-                Ok(cells[2].cell())
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, value)| {
+                        region.assign_advice(|| "word", advice, offset, || *value)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
             },
         )?;
-        layouter.constrain_instance(output, instance, 0)
+        // Eight product gates with a derived operand, a committed operand, and
+        // an affine part that has a constant.
+        let outputs = layouter.assign_segment(
+            || "mix",
+            WordAdditions::default(),
+            &[
+                SegmentInput::from_cell(&|| "x".into(), &cells[0], BYTE),
+                SegmentInput::from_cell(&|| "y".into(), &cells[1], BYTE),
+                SegmentInput::from_cell(&|| "w".into(), &cells[2], Fp::NUM_BITS as usize),
+            ],
+            |mut segment, inputs| {
+                let (x, y) = (&inputs[0], &inputs[1]);
+                let z = (0..BYTE)
+                    .map(|i| {
+                        let parity = x[i].clone().xor(&y[(i + 3) % BYTE])?;
+                        let left = segment.derive(&parity)?;
+                        let linear = x[(i + 1) % BYTE].clone().not();
+                        segment.assign(&linear, [&left, &y[i]])
+                    })
+                    .collect::<Result<Vec<BinaryWire>, _>>()?;
+                Ok(vec![SegmentOutput::new(|| "z".into(), &z)])
+            },
+        )?;
+        let output = layouter.assign_region(
+            || "mixed",
+            |mut region| region.assign_advice_from_bits(|| "z", advice, 0, &outputs[0]),
+        )?;
+        layouter.constrain_instance(output.cell(), instance, 0)
     }
 }
 
@@ -155,56 +232,6 @@ fn mix(x: u8, y: u8) -> u8 {
     (0..BYTE).fold(0, |z, i| {
         z | ((((bit(x, i) ^ bit(y, i + 3)) & bit(y, i)) ^ bit(x, i + 1) ^ 1) << i)
     })
-}
-
-/// Eight product gates with a derived operand, a committed operand and an
-/// affine part that has a constant. Rows 0 to 3 hold `x`, `y`, `z` and `w`.
-fn word_circuit() -> BinaryCircuit {
-    let mut builder = BinaryCircuitBuilder::new();
-    let mut inputs = |count: usize| -> Vec<BinaryWire> {
-        (0..count).map(|_| builder.input().unwrap()).collect()
-    };
-    let x = inputs(BYTE);
-    let y = inputs(BYTE);
-    let w = inputs(Fp::NUM_BITS as usize);
-    let z: Vec<_> = (0..BYTE)
-        .map(|i| {
-            let parity = builder.xor(&x[i], &y[(i + 3) % BYTE]).unwrap();
-            let left = builder.derive(parity).unwrap();
-            let linear = builder
-                .xor(&x[(i + 1) % BYTE], &BinaryWire::constant(true))
-                .unwrap();
-            builder.assign(linear, Some([left, y[i].clone()])).unwrap()
-        })
-        .collect();
-    for (row, bits) in [&x, &y, &z, &w].into_iter().enumerate() {
-        builder.bind((0, row), bits).unwrap();
-    }
-    builder.build()
-}
-
-/// The binary inputs in allocation order, with `w` as a 255-bit integer.
-fn word_inputs(x: u8, y: u8, w: [u8; 32]) -> Vec<bool> {
-    let bits = |bytes: &[u8], count: usize| {
-        (0..count)
-            .map(|i| (bytes[i / 8] >> (i % 8)) & 1 != 0)
-            .collect::<Vec<_>>()
-    };
-    [
-        bits(&[x], BYTE),
-        bits(&[y], BYTE),
-        bits(&w, Fp::NUM_BITS as usize),
-    ]
-    .concat()
-}
-
-/// The integer `w + p`, which fits in 255 bits and reduces to `w`.
-fn modulus_alias(w: u32) -> [u8; 32] {
-    let mut bytes = (-Fp::ONE).to_repr();
-    let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let sum = low.checked_add(u64::from(w) + 1).expect("no carry");
-    bytes[..8].copy_from_slice(&sum.to_le_bytes());
-    bytes
 }
 
 fn word_profile(ladder: &str, row_log: Option<usize>) -> OpeningProfile<'_> {
@@ -217,22 +244,33 @@ fn word_profile(ladder: &str, row_log: Option<usize>) -> OpeningProfile<'_> {
     }
 }
 
-/// Exercise one key with several batched gates and multi-bit bindings.
-fn check_words(
-    prove: impl Fn(&Words, &[Fp], &[bool]) -> Option<Vec<u8>>,
-    verify: impl Fn(&[Fp], &[u8]) -> bool,
-) {
+#[test]
+fn separated_binary_gates_bind_words_and_reject_tampering() {
+    let key = HinokiKey::from_circuit(
+        &Words::default(),
+        b"test separated words",
+        None,
+        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
+    )
+    .unwrap();
+    let prove = |cells: &Words, public: &[Fp]| {
+        let proof = key.prove_circuit(cells, &[public]);
+        proof.ok().map(|proof| proof.to_bytes())
+    };
+    let verify = |public: &[Fp], bytes: &[u8]| {
+        HinokiProof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
+    };
+
     let (x, y) = (0xb5, 0x6e);
     let z = mix(x, y);
+    // A full-width cell is bound to all of its bits.
     let cells = Words {
-        x,
-        y,
-        z,
-        w: -Fp::from(7),
+        x: Value::known(Fp::from(u64::from(x))),
+        y: Value::known(y),
+        w: Value::known(-Fp::from(7)),
     };
     let public = [Fp::from(u64::from(z))];
-    let inputs = word_inputs(x, y, cells.w.to_repr());
-    let bytes = prove(&cells, &public, &inputs).expect("consistent words");
+    let bytes = prove(&cells, &public).expect("consistent words");
     assert!(verify(&public, &bytes));
 
     // A different public output and every changed proof byte are rejected.
@@ -245,86 +283,106 @@ fn check_words(
         assert!(!verify(&public, &tampered), "byte {position}");
     }
 
-    // The prover has no accepting transcript when a Halo2 cell disagrees
-    // with a gate output or with the operand bits bound to it.
-    let wrong_output = Words {
-        z: z ^ 1,
+    // The prover has no accepting transcript when the mixed byte is not the
+    // public input, or when an operand cell is wider than the bits that the
+    // binary circuit takes of it.
+    assert!(prove(&cells, &[Fp::from(u64::from(z ^ 1))]).is_none());
+    let wide_operand = Words {
+        x: Value::known(Fp::from(u64::from(x) + 0x100)),
         ..cells.clone()
     };
-    let wrong_public = [Fp::from(u64::from(z ^ 1))];
-    assert!(prove(&wrong_output, &wrong_public, &inputs).is_none());
-    let wrong_operand = Words {
-        x: x ^ 0x10,
-        ..cells.clone()
-    };
-    assert!(prove(&wrong_operand, &public, &inputs).is_none());
+    assert!(prove(&wide_operand, &public).is_none());
 
-    // A full-width binding accepts only the canonical 255-bit encoding.
     let small = Words {
-        w: Fp::from(5),
+        w: Value::known(Fp::from(5)),
         ..cells
     };
-    let canonical = word_inputs(x, y, small.w.to_repr());
-    assert!(prove(&small, &public, &canonical).is_some_and(|bytes| verify(&public, &bytes)));
-    let alias = word_inputs(x, y, modulus_alias(5));
-    assert!(prove(&small, &public, &alias).is_none());
+    assert!(prove(&small, &public).is_some_and(|bytes| verify(&public, &bytes)));
 }
 
-#[test]
-fn separated_binary_gates_bind_words_and_reject_tampering() {
-    let key = HinokiKey::from_circuit_with_separated_binary(
-        4,
-        &Words::default(),
-        b"test separated words",
-        None,
-        word_circuit(),
-        word_profile("beep-mask-pallas-compact:6-8", Some(16)),
-    )
-    .unwrap();
-    check_words(
-        |cells, public, inputs| {
-            let proof = key.prove_circuit_with_binary(cells, &[public], inputs);
-            proof.ok().map(|proof| proof.to_bytes())
-        },
-        |public, bytes| {
-            HinokiProof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
-        },
-    );
+/// A public bit cell that is the last of `inputs` input bits of the binary
+/// circuit. The other input bits are witness bits, which are zero.
+#[derive(Clone, Copy)]
+struct Padded {
+    inputs: usize,
+    bit: Value<bool>,
+}
+
+impl Circuit<Fp> for Padded {
+    type Config = (Column<Advice>, Column<Instance>);
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn without_witnesses(&self) -> Self {
+        Self {
+            inputs: self.inputs,
+            bit: Value::unknown(),
+        }
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        configure(meta)
+    }
+
+    fn synthesize(
+        &self,
+        (advice, instance): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        let bit = layouter.assign_region(
+            || "public bit",
+            |mut region| {
+                region.assign_advice(
+                    || "bit",
+                    advice,
+                    0,
+                    || self.bit.map(|bit| Fp::from(u64::from(bit))),
+                )
+            },
+        )?;
+        layouter.constrain_instance(bit.cell(), instance, 0)?;
+        if self.inputs == 0 {
+            return Ok(());
+        }
+        let padding = SegmentInput::from_witness(&|| "padding".into(), self.inputs - 1, &|_| {
+            Value::known(false)
+        });
+        let bit = SegmentInput::from_cell(&|| "bit".into(), &bit, 1);
+        let inputs = if self.inputs == 1 {
+            vec![bit]
+        } else {
+            vec![padding, bit]
+        };
+        layouter
+            .assign_segment(
+                || "padding",
+                WordAdditions::default(),
+                &inputs,
+                |_, _| Ok(vec![]),
+            )
+            .map(|_| ())
+    }
 }
 
 #[test]
 fn fp64_reserves_bridge_pads_when_the_witness_fills_the_grid() {
     let profile = word_profile("beep-mask-pallas-compact:6-8", Some(16));
-    let cells = Cells([false, false, true]);
     for separated in [false, true] {
         // The one-bit public cell occupies a whole column in the separated layout.
         let prefix = if separated { 1 << 16 } else { 1 };
-        let count = (1 << 20) - prefix;
-        let mut builder = BinaryCircuitBuilder::new();
-        for _ in 1..count {
-            builder.input().unwrap();
-        }
-        let last = builder.input().unwrap();
-        builder.bind((0, 2), &[last]).unwrap();
-        let binary = builder.build();
+        let circuit = Padded {
+            inputs: (1 << 20) - prefix,
+            bit: Value::known(true),
+        };
         let key = if separated {
-            HinokiKey::from_circuit_with_separated_binary(4, &cells, b"grid", None, binary, profile)
-                .unwrap()
+            HinokiKey::from_circuit(&circuit, b"grid", None, profile).unwrap()
         } else {
-            let mut cs = ConstraintSystem::default();
-            let config = Cells::configure(&mut cs);
-            let data = crate::plonk::keygen::assembly::assemble(4, cs, config, &cells).unwrap();
-            let relation = Relation::compile_with_binary(&data, None, binary, false).unwrap();
-            assert_eq!(relation.bits, 1 << 20);
-            HinokiKey::from_relation(relation, b"grid", profile).unwrap()
+            let key = HinokiKey::compile(&circuit, b"grid", None, profile, false, None).unwrap();
+            assert_eq!(key.relation.bits, 1 << 20);
+            key
         };
         assert_eq!(key.opening_columns(), (if separated { 1 } else { 32 }, 32));
-        let mut inputs = vec![false; count];
-        inputs[count - 1] = true;
         let public = [Fp::ONE];
-        let proof = key
-            .prove_circuit_with_binary(&cells, &[&public], &inputs)
-            .unwrap();
+        let proof = key.prove_circuit(&circuit, &[&public]).unwrap();
         let proof = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
         assert!(key.verify(&[&public], &proof));
         assert!(!key.verify(&[&[Fp::ZERO]], &proof));
@@ -337,23 +395,13 @@ fn separated_fp64_sizes_only_the_actual_bridge() {
         recursive_k: 4,
         ..word_profile("beep-mask-pallas-compact:4-5", Some(16))
     };
-    let cells = Cells([false, false, true]);
-    let compile = |bits| {
+    let compile = |bits: usize| {
         // The arithmetic prefix takes one column. Only the last input is public.
-        let mut builder = BinaryCircuitBuilder::new();
-        for _ in 1..bits - (1 << 16) {
-            builder.input().unwrap();
-        }
-        let last = builder.input().unwrap();
-        builder.bind((0, 2), &[last]).unwrap();
-        HinokiKey::from_circuit_with_separated_binary(
-            4,
-            &cells,
-            b"grid",
-            None,
-            builder.build(),
-            profile,
-        )
+        let circuit = Padded {
+            inputs: bits - (1 << 16),
+            bit: Value::unknown(),
+        };
+        HinokiKey::from_circuit(&circuit, b"grid", None, profile)
     };
     // Sizing every column for the arithmetic opening rejected even the first of these.
     for bits in [1_710_337, 1_725_824] {
@@ -369,17 +417,11 @@ fn separated_fp64_sizes_only_the_actual_bridge() {
 fn fp64_checks_the_final_message_length_after_sizing() {
     // A four-column witness needs eight columns to hold the bridge lanes.
     let mut profile = word_profile("beep-mask-pallas-compact:6-8", Some(18));
-    let cells = Cells::default();
-    let compile = |profile| {
-        HinokiKey::from_circuit_with_separated_binary(
-            4,
-            &cells,
-            b"grid",
-            None,
-            BinaryCircuit::default(),
-            profile,
-        )
+    let circuit = Padded {
+        inputs: 0,
+        bit: Value::unknown(),
     };
+    let compile = |profile| HinokiKey::from_circuit(&circuit, b"grid", None, profile);
     // Use the final length for the grid before widening.
     let expected = compile(profile).unwrap();
     profile.final_log = expected.beep.final_log() - 1;
@@ -401,15 +443,7 @@ fn fp64_rejects_retired_opening_schedules() {
     ] {
         let profile = word_profile(ladder, Some(16));
         assert_eq!(
-            HinokiKey::from_circuit_with_separated_binary(
-                4,
-                &Words::default(),
-                b"test words",
-                None,
-                word_circuit(),
-                profile,
-            )
-            .unwrap_err(),
+            HinokiKey::from_circuit(&Words::default(), b"test words", None, profile).unwrap_err(),
             "fp64 requires the compact masked BEEP schedule",
         );
     }

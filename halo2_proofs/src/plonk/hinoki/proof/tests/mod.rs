@@ -2,12 +2,12 @@ mod binary_circuit;
 mod indexed_lookup;
 mod segments;
 
-use super::{keygen::relation_digest, *};
+use super::*;
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value as CircuitValue},
     plonk::{
-        hinoki::{BinaryCircuit, InstanceShape},
-        Advice, Assigned, Circuit, Column, ConstraintSystem, Error, Expression, Instance, Selector,
+        hinoki::InstanceShape, Advice, Assigned, Circuit, Column, ConstraintSystem, Error,
+        Expression, Instance, Selector,
     },
     poly::Rotation,
 };
@@ -18,14 +18,7 @@ fn keygen(
     shape: Option<InstanceShape>,
     profile: OpeningProfile<'_>,
 ) -> Result<HinokiKey, String> {
-    HinokiKey::from_circuit_with_separated_binary(
-        4,
-        circuit,
-        domain,
-        shape,
-        BinaryCircuit::default(),
-        profile,
-    )
+    HinokiKey::from_circuit(circuit, domain, shape, profile)
 }
 
 #[derive(Clone)]
@@ -119,10 +112,12 @@ impl Circuit<Fp> for PublicIncrementCircuit {
         let advice = cs.advice_column();
         let public = cs.instance_column();
         let selector = cs.selector();
+        cs.enable_equality(advice);
+        cs.enable_equality(public);
         cs.create_gate("public increment", |meta| {
             let q = meta.query_selector(selector);
             let a = meta.query_advice(advice, Rotation::cur());
-            let p = meta.query_instance(public, Rotation(1));
+            let p = meta.query_advice(advice, Rotation::next());
             [
                 q.clone() * (a.clone() - p.clone() - Expression::Constant(Fp::ONE)),
                 q * (a * p - Expression::Constant(Fp::from(6))),
@@ -133,7 +128,7 @@ impl Circuit<Fp> for PublicIncrementCircuit {
 
     fn synthesize(
         &self,
-        (advice, _, selector): Self::Config,
+        (advice, public, selector): Self::Config,
         mut layouter: impl Layouter<Fp>,
     ) -> Result<(), Error> {
         layouter.assign_region(
@@ -146,6 +141,7 @@ impl Circuit<Fp> for PublicIncrementCircuit {
                     0,
                     || CircuitValue::known(self.0),
                 )?;
+                region.assign_advice_from_instance(|| "public input", public, 1, advice, 1)?;
                 Ok(())
             },
         )
@@ -185,7 +181,7 @@ impl Circuit<Fp> for PublicRangeCircuit {
         cs.enable_equality(config.public);
         cs.create_gate("public bit", |meta| {
             let q = meta.query_selector(config.bit);
-            let p = meta.query_instance(config.public, Rotation::cur());
+            let p = meta.query_advice(config.advice, Rotation::cur());
             [q * p.clone() * (Expression::Constant(Fp::ONE) - p)]
         });
         cs.lookup(|meta| {
@@ -220,6 +216,13 @@ impl Circuit<Fp> for PublicRangeCircuit {
             |mut region| {
                 config.bit.enable(&mut region, 0)?;
                 config.lookup.enable(&mut region, 1)?;
+                region.assign_advice_from_instance(
+                    || "public bit",
+                    config.public,
+                    0,
+                    config.advice,
+                    0,
+                )?;
                 region.assign_advice(
                     || "copied public input",
                     config.advice,
@@ -277,23 +280,6 @@ impl<const LINEAR: bool> Circuit<Fp> for NoProductCircuit<LINEAR> {
 }
 
 #[test]
-fn circuit_layout_reports_assigned_advice_locations() {
-    let circuit = StaticCircuit;
-    let mut locations = Vec::new();
-    crate::plonk::hinoki::CircuitLayout::from_circuit(4, &circuit, |index, name, address| {
-        locations.push((index, name.to_owned(), address));
-    })
-    .unwrap();
-    assert_eq!(
-        locations,
-        [
-            (0, "static rows".to_owned(), (0, 0)),
-            (0, "static rows".to_owned(), (0, 1)),
-        ]
-    );
-}
-
-#[test]
 fn direct_circuit_proof_round_trip_and_invalid_input() {
     let circuit = StaticCircuit;
     let column = [Fp::ZERO, Fp::ZERO, Fp::from(3)];
@@ -309,9 +295,7 @@ fn direct_circuit_proof_round_trip_and_invalid_input() {
     let other_domain_key = keygen(&circuit, b"other test circuit", None, profile).unwrap();
     assert_eq!(key.circuit_digest(), other_domain_key.circuit_digest());
     assert_ne!(key.key_digest(), other_domain_key.key_digest());
-    let proof = key
-        .prove_circuit_with_binary(&circuit, instance, &[])
-        .unwrap();
+    let proof = key.prove_circuit(&circuit, instance).unwrap();
     assert!(!other_domain_key.verify(instance, &proof));
     assert!(key.verify(instance, &proof));
     let decoded = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
@@ -319,42 +303,7 @@ fn direct_circuit_proof_round_trip_and_invalid_input() {
 
     let invalid = [Fp::ZERO, Fp::ZERO, Fp::from(4)];
     assert!(!key.verify(&[&invalid], &proof));
-    assert!(key
-        .prove_circuit_with_binary(&circuit, &[&[Fp::from(3)]], &[])
-        .is_err());
-    assert!(key
-        .prove_circuit_with_binary(&circuit, instance, &[true])
-        .is_err());
-
-    for affine in [false, true] {
-        let mut builder = crate::plonk::hinoki::BinaryCircuitBuilder::new();
-        let input = builder.input().unwrap();
-        if affine {
-            builder.assign(input, None).unwrap();
-        }
-        let binary_key = HinokiKey::from_circuit_with_separated_binary(
-            4,
-            &circuit,
-            b"test circuit",
-            None,
-            builder.build(),
-            profile,
-        )
-        .unwrap();
-        assert_ne!(key.circuit_digest(), binary_key.circuit_digest());
-        assert!(!binary_key.verify(instance, &proof));
-        assert!(binary_key
-            .prove_circuit_with_binary(&circuit, instance, &[])
-            .is_err());
-        assert!(binary_key
-            .prove_circuit_with_binary(&circuit, instance, &[true, false])
-            .is_err());
-        let binary_proof = binary_key
-            .prove_circuit_with_binary(&circuit, instance, &[true])
-            .unwrap();
-        let binary_proof = HinokiProof::from_bytes(&binary_key, &binary_proof.to_bytes()).unwrap();
-        assert!(binary_key.verify(instance, &binary_proof));
-    }
+    assert!(key.prove_circuit(&circuit, &[&[Fp::from(3)]]).is_err());
     let mut extra = decoded.to_bytes();
     extra.push(0);
     assert!(HinokiProof::from_bytes(&key, &extra).is_none());
@@ -374,7 +323,7 @@ fn circuits_without_product_constraints_prove_and_verify() {
     let key = keygen(&circuit, b"no products", None, profile).unwrap();
     assert!(key.relation.products.is_empty());
     assert_eq!(key.relation.bits, 0);
-    let proof = key.prove_circuit_with_binary(&circuit, &[], &[]).unwrap();
+    let proof = key.prove_circuit(&circuit, &[]).unwrap();
     assert!(key.verify(&[], &proof));
 
     // A linear gate keeps its witness and still constrains it.
@@ -382,12 +331,10 @@ fn circuits_without_product_constraints_prove_and_verify() {
     let key = keygen(&circuit, b"no products", None, profile).unwrap();
     assert!(key.relation.products.is_empty());
     assert_ne!(key.relation.bits, 0);
-    let proof = key.prove_circuit_with_binary(&circuit, &[], &[]).unwrap();
+    let proof = key.prove_circuit(&circuit, &[]).unwrap();
     assert!(key.verify(&[], &proof));
     let unsatisfied = NoProductCircuit::<true>(Fp::from(3));
-    assert!(key
-        .prove_circuit_with_binary(&unsatisfied, &[], &[])
-        .is_err());
+    assert!(key.prove_circuit(&unsatisfied, &[]).is_err());
 }
 
 #[test]
@@ -463,9 +410,7 @@ fn decoding_and_verification_check_framed_stream_lengths() {
     };
     let key = keygen(&StaticCircuit, b"proof framing", None, profile).unwrap();
     let instance: &[&[Fp]] = &[&[Fp::ZERO, Fp::ZERO, Fp::from(3)]];
-    let proof = key
-        .prove_circuit_with_binary(&StaticCircuit, instance, &[])
-        .unwrap();
+    let proof = key.prove_circuit(&StaticCircuit, instance).unwrap();
     let bytes = proof.to_bytes();
     assert!(key.verify(instance, &proof));
     let check = |stream: fn(&mut HinokiProof) -> &mut Vec<u8>| {
@@ -501,13 +446,8 @@ fn compact_beep_round_trips_and_binds_the_mixer_seed() {
         final_log: 0,
     };
     let key = keygen(&circuit, b"compact BEEP test", None, profile).unwrap();
-    let bytes = key
-        .prove_circuit_with_binary(&circuit, instance, &[])
-        .unwrap()
-        .to_bytes();
-    let fresh = key
-        .prove_circuit_with_binary(&circuit, instance, &[])
-        .unwrap();
+    let bytes = key.prove_circuit(&circuit, instance).unwrap().to_bytes();
+    let fresh = key.prove_circuit(&circuit, instance).unwrap();
     assert_ne!(fresh.to_bytes(), bytes);
     let proof = HinokiProof::from_bytes(&key, &bytes).unwrap();
     assert_eq!(proof.to_bytes(), bytes);
@@ -560,9 +500,7 @@ fn instance_shape_reduces_widths_and_rejects_invalid_inputs() {
 
     let column = [Fp::ZERO, Fp::from(2), -Fp::ONE, -Fp::ONE];
     let instance: &[&[Fp]] = &[&column];
-    let proof = key
-        .prove_circuit_with_binary(&circuit, instance, &[])
-        .unwrap();
+    let proof = key.prove_circuit(&circuit, instance).unwrap();
     assert!(key.verify(instance, &proof));
     let decoded = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(instance, &decoded));
@@ -576,24 +514,17 @@ fn instance_shape_reduces_widths_and_rejects_invalid_inputs() {
     for column in &invalid {
         let instance: &[&[Fp]] = &[column];
         assert!(!key.accepts_instance(instance));
-        assert!(key
-            .prove_circuit_with_binary(&circuit, instance, &[])
-            .is_err());
+        assert!(key.prove_circuit(&circuit, instance).is_err());
         assert!(!key.verify(instance, &proof));
     }
     let longer = [column[0], column[1], column[2], column[3], Fp::ZERO];
-    assert!(unshaped.accepts_instance(&[&column[..3]]));
-    assert!(unshaped.accepts_instance(&[&longer]));
-    // As in Halo 2, public inputs cannot extend past the usable rows.
-    let usable = unshaped.relation.usable_rows_end;
-    assert!(usable < unshaped.relation.rows);
-    assert!(unshaped.accepts_instance(&[&vec![Fp::ZERO; usable]]));
-    assert!(!unshaped.accepts_instance(&[&vec![Fp::ZERO; usable + 1]]));
+    // Without a shape, a column is as long as the circuit reaches into it.
+    assert!(unshaped.accepts_instance(&[&column[..2]]));
+    assert!(unshaped.accepts_instance(&[&column[..1]]));
+    assert!(!unshaped.accepts_instance(&[&column[..3]]));
     for instance in [&[&column[..3]][..], &[&longer[..]][..], &[][..]] {
         assert!(!key.accepts_instance(instance));
-        assert!(key
-            .prove_circuit_with_binary(&circuit, instance, &[])
-            .is_err());
+        assert!(key.prove_circuit(&circuit, instance).is_err());
         assert!(!key.verify(instance, &proof));
     }
 }
@@ -614,46 +545,16 @@ fn range_checks_bind_public_cells_without_other_readers() {
     // The gate and the lookup each leave one public cell with no other
     // reader. Both still need a slot and an instance equation.
     assert_eq!(key.relation.public.len(), 2);
-    let proof = key
-        .prove_circuit_with_binary(&circuit, instance, &[])
-        .unwrap();
+    let proof = key.prove_circuit(&circuit, instance).unwrap();
     assert!(key.verify(instance, &proof));
 
     for invalid in [[Fp::from(2), column[1]], [column[0], Fp::from(4)]] {
         let instance: &[&[Fp]] = &[&invalid];
         assert!(key
-            .prove_circuit_with_binary(&PublicRangeCircuit(invalid[1]), instance, &[])
+            .prove_circuit(&PublicRangeCircuit(invalid[1]), instance)
             .is_err());
         assert!(!key.verify(instance, &proof));
     }
-}
-
-#[test]
-fn unshaped_digest_binds_the_usable_instance_rows() {
-    use crate::plonk::keygen::assembly::Assembly;
-
-    // Extra rotations in a disabled gate change the blinding rows but
-    // produce no additional equations.
-    let compile = |rotations: i32| {
-        let mut cs = ConstraintSystem::default();
-        cs.instance_column();
-        let a = cs.advice_column();
-        let off = cs.selector();
-        cs.create_gate("disabled", |m| {
-            let q = m.query_selector(off);
-            (0..rotations)
-                .map(|i| q.clone() * m.query_advice(a, Rotation(i)))
-                .collect::<Vec<_>>()
-        });
-        let data = Assembly::new(4, &cs).unwrap().finish(cs);
-        Relation::compile(&data, None).unwrap()
-    };
-    let longer = compile(1);
-    let shorter = compile(6);
-    let column = vec![Fp::ZERO; longer.usable_rows_end];
-    assert!(longer.accepts_instance(&[&column]));
-    assert!(!shorter.accepts_instance(&[&column]));
-    assert_ne!(relation_digest(&longer), relation_digest(&shorter));
 }
 
 #[test]
@@ -671,18 +572,10 @@ fn instance_shape_dimensions_and_descriptor_are_bound_to_key() {
     for shape in [
         InstanceShape::new(Vec::<Vec<_>>::new()),
         InstanceShape::new([[Field], [Field]]),
-        InstanceShape::new([vec![Field; 17]]),
     ] {
         assert!(keygen(&circuit, b"test circuit", Some(shape), profile).is_err());
     }
     let unshaped = keygen(&circuit, b"test circuit", None, profile).unwrap();
-    // A declared column may fill the usable rows but not the rows after them.
-    let usable = unshaped.relation.usable_rows_end;
-    for (len, accepted) in [(usable, true), (usable + 1, false)] {
-        let shape = InstanceShape::new([vec![Field; len]]);
-        let key = keygen(&circuit, b"test circuit", Some(shape), profile);
-        assert_eq!(key.is_ok(), accepted);
-    }
     let field = keygen(
         &circuit,
         b"test circuit",

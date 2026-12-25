@@ -1,5 +1,4 @@
-use super::super::{HinokiKey, HinokiProof, OpeningProfile, Relation};
-use crate::plonk::{hinoki::BinaryCircuit, keygen::assembly::assemble};
+use super::super::{HinokiKey, HinokiProof, OpeningProfile};
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Expression, Selector, TableColumn},
@@ -178,19 +177,13 @@ fn split_indexed_tables_round_trip_with_masked_gates() {
         final_log: 0,
     };
     let keygen = |circuit: &MixedLookups| {
-        let mut cs = ConstraintSystem::default();
-        let config = MixedLookups::configure(&mut cs);
-        let data = assemble(11, cs, config, circuit).unwrap();
-        let relation =
-            Relation::compile_binary(&data, None, BinaryCircuit::default(), false, Some(128))
-                .unwrap();
-        HinokiKey::from_relation(relation, b"test circuit", profile).unwrap()
+        HinokiKey::from_circuit(circuit, b"test circuit", None, profile).unwrap()
     };
     let key = keygen(&circuit.without_witnesses());
     // Each indexed table lowers to one selection shared by its queries.
     assert_eq!(key.relation.selections.len(), 2);
 
-    let proof = key.prove_circuit_with_binary(&circuit, &[], &[]).unwrap();
+    let proof = key.prove_circuit(&circuit, &[]).unwrap();
     assert!(key.verify(&[], &proof));
     let decoded = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(&[], &decoded));
@@ -202,7 +195,7 @@ fn split_indexed_tables_round_trip_with_masked_gates() {
     assert!(!other_key.verify(&[], &proof));
 
     let check_rejected = |candidate: &MixedLookups| {
-        let proof = key.prove_circuit_with_binary(candidate, &[], &[]);
+        let proof = key.prove_circuit(candidate, &[]);
         assert!(!proof.is_ok_and(|proof| key.verify(&[], &proof)));
     };
     // Each wrong tuple uses coordinates from the other table at the same index.
