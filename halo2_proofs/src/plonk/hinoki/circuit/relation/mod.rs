@@ -1378,27 +1378,42 @@ mod tests {
     fn compile_with_binary(
         data: &Data,
         shape: Option<InstanceShape>,
-        binary: BinaryCircuit,
+        bound: impl Into<Bound>,
         eliminate_linear_advice: bool,
     ) -> Result<Relation, &'static str> {
-        compile_binary(data, shape, binary, eliminate_linear_advice, None)
+        compile_binary(data, shape, bound, eliminate_linear_advice, None)
     }
 
-    /// Compiles `data` with `binary`, whose bindings name a cell by the index of
-    /// its advice column and its offset.
+    /// A binary circuit, and the runs of its slots that are bound to cells. A
+    /// cell is named by the index of its advice column and its offset.
+    struct Bound {
+        binary: BinaryCircuit,
+        runs: Vec<((usize, usize), Range<usize>)>,
+    }
+
+    impl From<BinaryCircuit> for Bound {
+        fn from(binary: BinaryCircuit) -> Self {
+            Self {
+                binary,
+                runs: vec![],
+            }
+        }
+    }
+
     fn compile_binary(
         data: &Data,
         shape: Option<InstanceShape>,
-        mut binary: BinaryCircuit,
+        bound: impl Into<Bound>,
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
     ) -> Result<Relation, &'static str> {
-        let bindings = std::mem::take(&mut binary.bindings)
+        let Bound { binary, runs } = bound.into();
+        let bindings = runs
             .into_iter()
-            .map(|binding| Binding {
-                cell: (binding.cell.0 * data.rows + binding.cell.1) as Cell,
-                start: binding.start,
-                bits: binding.bits,
+            .map(|((column, offset), slots)| Binding {
+                cell: (column * data.rows + offset) as Cell,
+                start: slots.start,
+                bits: slots.len(),
             })
             .collect();
         let collected = Collected {
@@ -1454,13 +1469,16 @@ mod tests {
         assembly.finish(cs)
     }
 
-    fn bound_binary(width: usize, cell: crate::circuit::binary::CellAddress) -> BinaryCircuit {
+    /// A binary circuit of `width` inputs, which are the bits of `cell`.
+    fn bound_binary(width: usize, cell: (usize, usize)) -> Bound {
         let mut builder = BinaryCircuit::builder();
-        let wires = (0..width)
-            .map(|_| builder.input().unwrap())
-            .collect::<Vec<_>>();
-        builder.bind(cell, &wires).unwrap();
-        builder.build()
+        for _ in 0..width {
+            builder.input().unwrap();
+        }
+        Bound {
+            binary: builder.build(),
+            runs: vec![(cell, 0..width)],
+        }
     }
 
     fn satisfied(relation: &Relation, values: &[Fp], instance: &[&[Fp]]) -> bool {
@@ -2129,11 +2147,14 @@ mod tests {
         });
         let data = assemble_on_usable_rows(cs, enabled);
         let mut builder = BinaryCircuit::builder();
-        for column in 0..2 {
-            let wires = (0..4).map(|_| builder.input().unwrap()).collect::<Vec<_>>();
-            builder.bind((column, 0), &wires).unwrap();
+        for _ in 0..8 {
+            builder.input().unwrap();
         }
-        let relation = compile_with_binary(&data, None, builder.build(), false).unwrap();
+        let bound = Bound {
+            binary: builder.build(),
+            runs: vec![((0, 0), 0..4), ((1, 0), 4..8)],
+        };
+        let relation = compile_with_binary(&data, None, bound, false).unwrap();
         let word = relation
             .steps
             .iter()

@@ -24,11 +24,6 @@ pub(in crate::plonk) struct Assembly<F: Field> {
     pub(super) selectors: Vec<Vec<bool>>,
     // A range of available rows for assignment and copies.
     pub(super) usable_rows: Range<usize>,
-    // The advice columns that require binary bindings, and their assigned cells.
-    #[cfg(feature = "unstable-binary-circuits")]
-    binary_bound: Vec<Column<Advice>>,
-    #[cfg(feature = "unstable-binary-circuits")]
-    binary_bound_cells: Vec<(usize, usize)>,
 }
 
 pub(in crate::plonk) struct Assembled<F: Field> {
@@ -37,10 +32,6 @@ pub(in crate::plonk) struct Assembled<F: Field> {
     pub(in crate::plonk) permutation: permutation::keygen::Mapping,
     pub(in crate::plonk) usable_rows: Range<usize>,
     pub(in crate::plonk) rows: usize,
-    // The assigned cells, as distinct (column index, row) pairs in order, of the
-    // advice columns that require binary bindings.
-    #[cfg(feature = "unstable-binary-circuits")]
-    pub(in crate::plonk) binary_bound_cells: Vec<(usize, usize)>,
 }
 
 pub(in crate::plonk) fn assemble<F, ConcreteCircuit>(
@@ -79,10 +70,6 @@ impl<F: Field> Assembly<F> {
             permutation: permutation::keygen::Assembly::new(rows, &cs.permutation),
             selectors: vec![vec![false; rows]; cs.num_selectors],
             usable_rows: 0..rows - (cs.blinding_factors() + 1),
-            #[cfg(feature = "unstable-binary-circuits")]
-            binary_bound: cs.binary_bound_advice.clone(),
-            #[cfg(feature = "unstable-binary-circuits")]
-            binary_bound_cells: Vec::new(),
         })
     }
 }
@@ -93,13 +80,6 @@ impl<F: VartimeField> Assembly<F> {
         let mut fixed = evaluate_columns_vartime(self.fixed);
         let (cs, selector_polys) = cs.compress_selectors(self.selectors);
         fixed.extend(selector_polys);
-        #[cfg(feature = "unstable-binary-circuits")]
-        let binary_bound_cells = {
-            let mut cells = self.binary_bound_cells;
-            cells.sort_unstable();
-            cells.dedup();
-            cells
-        };
 
         Assembled {
             cs,
@@ -107,8 +87,6 @@ impl<F: VartimeField> Assembly<F> {
             permutation: self.permutation.into_mapping(),
             usable_rows: self.usable_rows,
             rows,
-            #[cfg(feature = "unstable-binary-circuits")]
-            binary_bound_cells,
         }
     }
 }
@@ -149,12 +127,11 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         Ok(Value::unknown())
     }
 
-    #[cfg_attr(not(feature = "unstable-binary-circuits"), expect(unused_variables))]
     fn assign_advice<V, VR, A, AR>(
         &mut self,
         _: A,
-        column: Column<Advice>,
-        row: usize,
+        _: Column<Advice>,
+        _: usize,
         _: V,
         _: crate::circuit::Cell,
         _: Option<crate::circuit::Cell>,
@@ -165,12 +142,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
         A: FnOnce() -> AR,
         AR: CellAnnotation,
     {
-        // We only care about fixed columns here, and about which cells of the
-        // advice columns that require binary bindings are assigned.
-        #[cfg(feature = "unstable-binary-circuits")]
-        if self.binary_bound.contains(&column) {
-            self.binary_bound_cells.push((column.index(), row));
-        }
+        // We only care about fixed columns here
         Ok(())
     }
 

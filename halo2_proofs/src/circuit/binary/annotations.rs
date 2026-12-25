@@ -21,7 +21,6 @@ pub(crate) struct Mark {
     pub(crate) derived: usize,
     pub(crate) gates: usize,
     pub(crate) additions: usize,
-    pub(crate) bindings: usize,
 }
 
 /// A name, in the order in which the construction gave it.
@@ -56,7 +55,7 @@ impl BinaryCircuitBuilder {
     /// Record the names that the construction gives, for developer tooling.
     ///
     /// The circuit that [`Self::build`] returns has the same slots, gates,
-    /// derived forms, word additions, and bindings as it has without this call.
+    /// derived forms, and word additions as it has without this call.
     pub fn with_annotations(mut self) -> Self {
         self.circuit.annotations = Some(Annotations::default());
         self
@@ -68,7 +67,6 @@ impl BinaryCircuitBuilder {
             derived: self.circuit.derived.len(),
             gates: self.circuit.gates.len(),
             additions: self.circuit.additions.len(),
-            bindings: self.circuit.bindings.len(),
         }
     }
 
@@ -243,7 +241,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!((at.slots, at.gates, at.derived), (5, 1, 1));
-        assert_eq!((at.additions, at.bindings), (0, 0));
+        assert_eq!(at.additions, 0);
     }
 
     #[test]

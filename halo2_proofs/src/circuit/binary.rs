@@ -2,9 +2,6 @@
 
 use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 
-use ff::PrimeField;
-use pasta_curves::Fp;
-
 use crate::plonk::Error;
 
 mod annotations;
@@ -17,9 +14,6 @@ pub use segment::{
     NestedOutputs, Segment, SegmentAssignment, SegmentInput, SegmentOutput, WordAdditions,
 };
 use span::Span;
-
-/// A fixture cell's advice column and row.
-pub type CellAddress = (usize, usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Wire {
@@ -186,15 +180,7 @@ pub(crate) struct Gate {
     pub(crate) linear: Affine,
 }
 
-/// A contiguous, little-endian group of bits bound to a field cell.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Binding {
-    pub(crate) start: usize,
-    pub(crate) bits: usize,
-    pub(crate) cell: CellAddress,
-}
-
-/// A binary relation and its connections to cells in a field circuit.
+/// A binary relation.
 ///
 /// Inputs are supplied in allocation order. Gate outputs occupy the same bit
 /// vector as inputs, and are evaluated in construction order. Empty circuits and
@@ -213,7 +199,6 @@ pub struct BinaryCircuit {
     wide_spans: Vec<Range<usize>>,
     pub(crate) bits: usize,
     pub(crate) inputs: Vec<u32>,
-    pub(crate) bindings: Vec<Binding>,
     pub(crate) additions: Vec<word_additions::Addition>,
     /// The names that the construction gave, if the builder recorded them.
     pub(crate) annotations: Option<Annotations>,
@@ -602,28 +587,6 @@ impl BinaryCircuit {
                 addition.absorb(hash.hasher());
             }
         }
-        hash.update(&(self.bindings.len() as u64).to_le_bytes());
-        for binding in &self.bindings {
-            for value in [binding.start, binding.bits, binding.cell.0, binding.cell.1] {
-                hash.update(&(value as u64).to_le_bytes());
-            }
-        }
-    }
-
-    pub(crate) fn bind_range(
-        &mut self,
-        cell: CellAddress,
-        start: usize,
-        bits: usize,
-    ) -> Result<(), &'static str> {
-        if bits == 0 || bits > Fp::NUM_BITS as usize {
-            return Err("binary binding width must be between 1 and Fp::NUM_BITS");
-        }
-        if start.checked_add(bits).is_none_or(|end| end > self.bits) {
-            return Err("binary binding range out of bounds");
-        }
-        self.bindings.push(Binding { start, bits, cell });
-        Ok(())
     }
 }
 
@@ -978,25 +941,6 @@ impl BinaryCircuitBuilder {
         }
     }
 
-    /// Bind contiguous slots, least-significant bit first, to a field cell.
-    ///
-    /// Widths from one through `Fp::NUM_BITS` are accepted, including a full-width
-    /// canonical field representation. Field-relation compilation must enforce
-    /// that a full-width value is below the modulus, not just equal modulo it.
-    /// Repeated or noncontiguous slots and unassigned affine forms are rejected.
-    pub fn bind(&mut self, cell: CellAddress, wires: &[BinaryWire]) -> Result<(), &'static str> {
-        if wires.is_empty() || wires.len() > Fp::NUM_BITS as usize {
-            return Err("binary binding width must be between 1 and Fp::NUM_BITS");
-        }
-        let start = self.wire_index(&wires[0])?;
-        for (offset, wire) in wires.iter().enumerate() {
-            if self.wire_index(wire)? != start + offset {
-                return Err("binary binding slots must be contiguous");
-            }
-        }
-        self.circuit.bind_range(cell, start, wires.len())
-    }
-
     /// Finish construction. All stored indices have already been checked.
     pub fn build(self) -> BinaryCircuit {
         let mut circuit = self.circuit;
@@ -1010,7 +954,6 @@ impl BinaryCircuitBuilder {
         circuit.wire_offsets.shrink_to_fit();
         circuit.wide_spans.shrink_to_fit();
         circuit.inputs.shrink_to_fit();
-        circuit.bindings.shrink_to_fit();
         circuit.additions.shrink_to_fit();
         circuit
     }
@@ -1151,7 +1094,6 @@ mod tests {
         assert!(own.clone().xor(&foreign).is_err());
         assert!(builder.and(&own, &foreign).is_err());
         assert!(builder.assign(foreign.clone(), None).is_err());
-        assert!(builder.bind((0, 0), &[foreign]).is_err());
         let invalid = builder.wire(5);
         assert!(builder.wire_index(&invalid).is_err());
         assert!(builder.assign(invalid, None).is_err());
@@ -1159,48 +1101,14 @@ mod tests {
         assert_eq!(builder.build().evaluate(&[true]).unwrap(), [true]);
     }
 
-    #[test]
-    fn bindings_accept_full_width_but_require_contiguous_slots() {
-        let mut builder = BinaryCircuit::builder();
-        let wires: Vec<_> = (0..Fp::NUM_BITS)
-            .map(|_| builder.input().unwrap())
-            .collect();
-        builder.bind((3, 7), &wires).unwrap();
-        assert!(builder.bind((3, 8), &[]).is_err());
-        assert!(builder
-            .bind((3, 8), &[wires[1].clone(), wires[0].clone()])
-            .is_err());
-        let affine = wires[0].clone().xor(&wires[1]).unwrap();
-        assert!(builder.bind((3, 8), &[affine]).is_err());
-        let extra = builder.input().unwrap();
-        let mut too_wide = wires;
-        too_wide.push(extra);
-        assert!(builder.bind((3, 8), &too_wide).is_err());
-        let mut circuit = builder.build();
-        assert_eq!(circuit.bindings[0].bits, Fp::NUM_BITS as usize);
-        assert!(circuit.bind_range((3, 8), usize::MAX, 1).is_err());
-        assert!(circuit.bind_range((3, 8), circuit.bits, 1).is_err());
-        assert!(circuit.bind_range((3, 8), 0, 0).is_err());
-        assert_eq!(circuit.bindings.len(), 1);
-    }
-
     #[cfg(feature = "unstable-hinoki")]
     #[test]
-    fn absorption_includes_input_order_and_cell_bindings() {
-        let mut builder = BinaryCircuit::builder();
-        let bit = builder.input().unwrap();
-        let unbound = builder.circuit.clone();
-        builder.bind((2, 3), &[bit]).unwrap();
-        let bound = builder.build();
+    fn absorption_includes_input_order() {
         let digest = |circuit: &BinaryCircuit| {
             let mut hash = blake3::Hasher::new();
             circuit.absorb(&mut hash);
             hash.finalize()
         };
-        assert_ne!(digest(&unbound), digest(&bound));
-        let mut changed = bound.clone();
-        changed.bindings[0].cell.1 += 1;
-        assert_ne!(digest(&bound), digest(&changed));
         let mut builder = BinaryCircuit::builder();
         builder.input().unwrap();
         builder.input().unwrap();

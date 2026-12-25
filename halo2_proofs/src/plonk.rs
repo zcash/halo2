@@ -26,10 +26,6 @@ mod vanishing;
 mod prover;
 mod verifier;
 
-#[cfg(feature = "unstable-binary-circuits")]
-#[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
-pub mod binary_layout;
-
 #[cfg(feature = "unstable-hinoki")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki")))]
 pub mod hinoki;

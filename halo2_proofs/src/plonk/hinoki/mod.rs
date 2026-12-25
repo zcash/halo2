@@ -12,7 +12,6 @@ mod pcs;
 mod proof;
 pub(crate) mod transcript;
 
-pub use crate::circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire, CellAddress};
-pub use crate::plonk::binary_layout::{advice_column_index, CircuitLayout};
+pub use crate::circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 pub use instance::{InstanceShape, InstanceValue};
 pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
