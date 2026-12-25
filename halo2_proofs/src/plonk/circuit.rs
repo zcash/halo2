@@ -1066,6 +1066,12 @@ impl<F: Field> ConstraintSystem<F> {
     ///
     /// `table_map` returns a map between input expressions and the table columns
     /// they need to match.
+    ///
+    /// # Panics
+    ///
+    /// A lookup is required to match at least one input expression to a table column.
+    /// This method will panic if `table_map` returns an empty vector, or if an input
+    /// expression contains a simple selector.
     pub fn lookup(
         &mut self,
         table_map: impl FnOnce(&mut VirtualCells<'_, F>) -> Vec<(Expression<F>, TableColumn)>,
@@ -1084,12 +1090,16 @@ impl<F: Field> ConstraintSystem<F> {
     /// entries are `false`, no key is declared. The declaration applies only to this
     /// lookup, even when another lookup uses the same columns. All inputs must still
     /// match one complete table tuple; the native lookup argument ignores the key.
+    ///
+    /// # Panics
+    ///
+    /// Panics in the same cases as [`ConstraintSystem::lookup`].
     pub fn lookup_with_key(
         &mut self,
         table_map: impl FnOnce(&mut VirtualCells<'_, F>) -> Vec<(Expression<F>, TableColumn, bool)>,
     ) -> usize {
         let mut cells = VirtualCells::new(self);
-        let table_map = table_map(&mut cells)
+        let table_map: Vec<_> = table_map(&mut cells)
             .into_iter()
             .map(|(input, table, is_key)| {
                 if input.contains_simple_selector() {
@@ -1101,6 +1111,11 @@ impl<F: Field> ConstraintSystem<F> {
                 (input, table, is_key)
             })
             .collect();
+
+        assert!(
+            !table_map.is_empty(),
+            "Lookups must contain at least one input expression."
+        );
 
         let index = self.lookups.len();
 
