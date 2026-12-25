@@ -26,6 +26,11 @@ impl InstanceShape {
         self.columns.len() == columns && self.columns.iter().all(|c| c.len() <= rows)
     }
 
+    /// The length of the longest column.
+    pub(super) fn rows(&self) -> usize {
+        self.columns.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
     /// Outside the declared prefix, the instance polynomial is padded with zeros.
     pub(super) fn width(&self, col: usize, row: usize) -> u8 {
         match self.columns[col].get(row) {

@@ -18,7 +18,7 @@ use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::{
     hinoki::{
-        circuit::relation::Relation,
+        circuit::{layouter::SegmentSlots, relation::Relation},
         fp64_field::Fq2,
         pcs::{
             bitz, BinaryMasks, Binding, MaskedCircuit, Opening, PairedProof, Policy, Root, Shape,
@@ -57,6 +57,11 @@ pub struct OpeningProfile<'a> {
 pub struct HinokiKey {
     relation: Relation,
     advice_selection: AdviceSelection,
+    /// The segments of the binary circuit, in the order in which the circuit
+    /// opens them.
+    segments: Vec<SegmentSlots>,
+    /// The number of advice cells that the circuit assigns.
+    assigned_advice: usize,
     domain: &'static [u8],
     digest: [u8; 32],
     shape: Shape,

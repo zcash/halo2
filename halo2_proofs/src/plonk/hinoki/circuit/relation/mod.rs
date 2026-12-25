@@ -11,13 +11,16 @@ use std::{
     sync::Arc,
 };
 
-use crate::plonk::keygen::assembly::Assembled;
+use crate::plonk::{keygen::assembly::Assembled, ConstraintSystem};
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::hinoki::{BinaryCircuit, InstanceShape};
 
-use super::layout::{self, Atom, Cell, Expr, Layout};
+use super::{
+    layout::{self, Atom, Cell, Expr, Layout},
+    layouter::Collected,
+};
 #[cfg(test)]
 pub(in crate::plonk::hinoki) use split_lookup::SelectionRow;
 
@@ -473,6 +476,58 @@ impl Relation {
             })
             .collect::<Result<Vec<_>, &'static str>>()?;
         drop(aliases);
+        Self::compile_layout(
+            layout,
+            bindings,
+            binary,
+            instance_shape,
+            data.cs.num_instance_columns,
+            eliminate_linear_advice,
+            separate_at,
+        )
+    }
+
+    /// Compile the relation of a circuit from what Hinoki's layouter collected
+    /// of it, and from its constraint system before selector compression.
+    pub(in crate::plonk::hinoki) fn compile_collected(
+        cs: &ConstraintSystem<Fp>,
+        collected: Collected,
+        instance_shape: Option<InstanceShape>,
+        eliminate_linear_advice: bool,
+        separate_at: Option<usize>,
+    ) -> Result<Self, &'static str> {
+        let (mut layout, aliases) =
+            Layout::compile_collected(cs, &collected, instance_shape.as_ref())?;
+        let bindings = collected
+            .bindings
+            .iter()
+            .map(|binding| {
+                let atom = layout.resolve_cell(&aliases, binding.cell);
+                layout.bound(atom, binding.bits)?;
+                Ok((binding.start, binding.bits, atom))
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
+        drop(aliases);
+        Self::compile_layout(
+            layout,
+            bindings,
+            collected.binary,
+            instance_shape,
+            cs.num_instance_columns,
+            eliminate_linear_advice,
+            separate_at,
+        )
+    }
+
+    fn compile_layout(
+        mut layout: Layout,
+        bindings: Vec<(usize, usize, Atom)>,
+        binary: BinaryCircuit,
+        instance_shape: Option<InstanceShape>,
+        instance_columns: usize,
+        eliminate_linear_advice: bool,
+        separate_at: Option<usize>,
+    ) -> Result<Self, &'static str> {
         layout.propagate_widths();
         if eliminate_linear_advice {
             layout.eliminate_linear_advice(bindings.iter().filter_map(
@@ -505,7 +560,7 @@ impl Relation {
                 binary,
                 separated_binary: None,
                 instance_shape,
-                instance_columns: data.cs.num_instance_columns,
+                instance_columns,
                 rows: layout.rows,
                 usable_rows_end: layout.active,
                 advice_len: layout.advice_len,

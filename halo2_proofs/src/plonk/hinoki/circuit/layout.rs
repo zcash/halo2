@@ -1,15 +1,17 @@
 //! Specialize Halo 2 gates on the full domain and lookups on the usable rows.
 //! Resolve each copy cycle to a wire, including its fixed and instance endpoints.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::circuit::binary::CellAddress;
-use crate::plonk::{keygen::assembly::Assembled, Any, Expression};
+use crate::plonk::{keygen::assembly::Assembled, Any, ConstraintSystem, Expression};
 use ff::{Field, PrimeField};
 use maybe_rayon::prelude::*;
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::hinoki::InstanceShape;
+
+use super::layouter::{Collected, Endpoint};
 
 pub type Cell = u32;
 
@@ -495,25 +497,6 @@ impl Layout {
             }
         }
 
-        // A fixed factor disables most gates on most rows. A product whose
-        // left factor is zero is zero without specializing the right one.
-        fn specialize_with(expr: &Expression<Fp>, leaf: &impl Fn(&Expression<Fp>) -> Expr) -> Expr {
-            match expr {
-                Expression::Negated(a) => Expr::neg(specialize_with(a, leaf)),
-                Expression::Sum(a, b) => {
-                    Expr::add(specialize_with(a, leaf), specialize_with(b, leaf))
-                }
-                Expression::Product(a, b) => {
-                    let a = specialize_with(a, leaf);
-                    if a.constant_value() == Some(Fp::ZERO) {
-                        return a;
-                    }
-                    Expr::mul(a, specialize_with(b, leaf))
-                }
-                Expression::Scaled(a, factor) => Expr::scale(specialize_with(a, leaf), *factor),
-                leaf_expression => leaf(leaf_expression),
-            }
-        }
         let specialize = |expr: &Expression<Fp>, row| {
             let at = |rotation| (row as i64 + i64::from(rotation)).rem_euclid(rows as i64) as usize;
             specialize_with(expr, &|leaf| match leaf {
@@ -647,22 +630,7 @@ impl Layout {
                 inputs,
             })
             .collect();
-        for lookup in &lookups {
-            let widths_by_column = lookup.column_widths();
-            for input in &lookup.inputs {
-                for (expr, &width) in input.iter().zip(&widths_by_column) {
-                    if let Some(Atom::Cell(cell)) = expr.atom() {
-                        widths[cell as usize] = widths[cell as usize].min(width);
-                    }
-                }
-            }
-        }
-        for (_, gate) in &gates {
-            if let Some((cell, mask)) = gate.range() {
-                let high = u16::BITS - mask.leading_zeros() - 1;
-                widths[cell as usize] = widths[cell as usize].min(high_bits(u64::from(high)));
-            }
-        }
+        narrow_widths(&gates, &lookups, &mut widths);
         Ok((
             Self {
                 gates,
@@ -674,6 +642,399 @@ impl Layout {
             },
             aliases,
         ))
+    }
+
+    /// Specializes the gates and the lookups of `cs` on what a circuit fixes,
+    /// as Hinoki's layouter collected it.
+    ///
+    /// A region has no rows. A gate applies at each offset of a region, from
+    /// zero through the largest that the region assigned or enabled a selector
+    /// at, and a query reads the region's own cell at the offset plus the
+    /// rotation. A fixed cell that the region did not assign is zero, and a
+    /// selector that it did not enable is disabled. An advice cell that it did
+    /// not assign is a cell of the region with a free value, which gets an
+    /// index after those of the assigned cells.
+    ///
+    /// No gate applies outside a region. The gates of a circuit that would not
+    /// hold on a row that nothing was assigned on are rejected, because such a
+    /// circuit states something about rows, which it does not have here.
+    pub(super) fn compile_collected(
+        cs: &ConstraintSystem<Fp>,
+        collected: &Collected,
+        instance: Option<&InstanceShape>,
+    ) -> Result<(Self, CopyAliases), &'static str> {
+        const BEFORE_REGION: Cell = Cell::MAX;
+        fn queries_instance(expr: &Expression<Fp>) -> bool {
+            match expr {
+                Expression::Instance(_) => true,
+                Expression::Negated(a) | Expression::Scaled(a, _) => queries_instance(a),
+                Expression::Sum(a, b) | Expression::Product(a, b) => {
+                    queries_instance(a) || queries_instance(b)
+                }
+                _ => false,
+            }
+        }
+        let gate_polys = || cs.gates.iter().flat_map(|gate| gate.polynomials());
+        if gate_polys().any(queries_instance)
+            || cs.lookups.iter().any(|lookup| {
+                lookup
+                    .input_expressions
+                    .iter()
+                    .chain(&lookup.table_expressions)
+                    .any(queries_instance)
+            })
+        {
+            return Err("a gate or a lookup queries an instance column");
+        }
+
+        // The free cells of each region: those that a query can read at an
+        // offset of the region and that the region did not assign.
+        let mut advice_len = collected.advice_cells;
+        let mut free = Vec::with_capacity(collected.regions.len());
+        for region in &collected.regions {
+            let mut cells = HashMap::new();
+            for offset in 0..region.height {
+                for (column, rotation) in &cs.advice_queries {
+                    let Some(target) = rotated(offset, rotation.0) else {
+                        continue;
+                    };
+                    let key = (column.index(), target);
+                    if !region.advice.contains_key(&key) {
+                        cells.entry(key).or_insert_with(|| {
+                            advice_len += 1;
+                            advice_len - 1
+                        });
+                    }
+                }
+            }
+            free.push(cells);
+        }
+
+        // An instance column has rows, which are the positions of the public
+        // inputs. It is as long as the circuit or the declared shape reaches.
+        let referenced = collected
+            .equalities
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .filter_map(|end| match end {
+                Endpoint::Instance(column, row) => Some((column, row)),
+                _ => None,
+            });
+        let mut rows = 1;
+        for (column, row) in referenced {
+            if column >= cs.num_instance_columns {
+                return Err("invalid copy layout");
+            }
+            rows = rows.max(row.checked_add(1).ok_or("layout too large")?);
+        }
+        if let Some(shape) = instance {
+            if !shape.fits(cs.num_instance_columns, usize::MAX) {
+                return Err("unexpected instance layout");
+            }
+            rows = rows.max(shape.rows());
+        }
+        let cell_count = cs
+            .num_instance_columns
+            .checked_mul(rows)
+            .and_then(|count| advice_len.checked_add(count))
+            .filter(|&count| count < BEFORE_REGION as usize)
+            .ok_or("layout too large")?;
+        let mut widths = vec![Fp::NUM_BITS as u8; cell_count];
+        if let Some(shape) = instance {
+            for (column, cells) in widths[advice_len..].chunks_exact_mut(rows).enumerate() {
+                for (row, width) in cells.iter_mut().enumerate() {
+                    *width = shape.width(column, row);
+                }
+            }
+        }
+        let public_cell = |column: usize, row: usize, widths: &[u8]| {
+            let index = advice_len + column * rows + row;
+            if widths[index] == 0 {
+                Atom::Const(Fp::ZERO)
+            } else {
+                Atom::Cell(index as Cell)
+            }
+        };
+
+        // The cells that the equalities join are one wire: a constant if one of
+        // them is, else a public input if one of them is, else the first of the
+        // advice cells.
+        let mut ends = Vec::<Atom>::new();
+        let mut end_index = HashMap::<([u8; 32], bool), usize>::new();
+        let mut parent = Vec::<usize>::new();
+        let mut node = |end: Endpoint| -> Result<usize, &'static str> {
+            let atom = match end {
+                Endpoint::Advice(cell) => Atom::Cell(cell),
+                Endpoint::Constant(value) => Atom::Const(value),
+                Endpoint::Fixed(region, column, offset) => Atom::Const(
+                    *collected
+                        .regions
+                        .get(region)
+                        .and_then(|region| region.fixed.get(&(column, offset)))
+                        .ok_or("an equality names a fixed cell that is not assigned")?,
+                ),
+                Endpoint::Instance(column, row) => public_cell(column, row, &widths),
+            };
+            let key = match atom {
+                Atom::Cell(cell) => {
+                    let mut repr = [0; 32];
+                    repr[..4].copy_from_slice(&cell.to_le_bytes());
+                    (repr, false)
+                }
+                Atom::Const(value) => (value.to_repr(), true),
+            };
+            Ok(*end_index.entry(key).or_insert_with(|| {
+                ends.push(atom);
+                parent.push(parent.len());
+                parent.len() - 1
+            }))
+        };
+        let mut pairs = Vec::with_capacity(collected.equalities.len());
+        for &(a, b) in &collected.equalities {
+            pairs.push((node(a)?, node(b)?));
+        }
+        fn find(parent: &mut [usize], mut node: usize) -> usize {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        }
+        for (a, b) in pairs {
+            let (a, b) = (find(&mut parent, a), find(&mut parent, b));
+            // The earlier node is the root, so that a class is found in the
+            // order in which the circuit first named one of its cells.
+            parent[a.max(b)] = a.min(b);
+        }
+        let mut classes = BTreeMap::<usize, Vec<Atom>>::new();
+        for node in 0..ends.len() {
+            classes
+                .entry(find(&mut parent, node))
+                .or_default()
+                .push(ends[node]);
+        }
+        let mut aliases = CopyAliases::new(advice_len);
+        let mut gates = Vec::new();
+        for members in classes.into_values() {
+            let mut constant = None;
+            let mut advice = Vec::new();
+            let mut public = Vec::new();
+            for atom in members {
+                match atom {
+                    Atom::Const(value) => {
+                        if constant.replace(value).is_some_and(|other| value != other) {
+                            return Err("copy constants disagree");
+                        }
+                    }
+                    Atom::Cell(cell) if (cell as usize) < advice_len => advice.push(cell),
+                    Atom::Cell(cell) => public.push(cell),
+                }
+            }
+            let head = match constant {
+                Some(value) => Atom::Const(value),
+                None => Atom::Cell(*public.first().or_else(|| advice.first()).unwrap()),
+            };
+            aliases.set(&advice, head);
+            for cell in public {
+                let value = Atom::Cell(cell);
+                if value != head {
+                    // Keep the public equality even when subsequent queries
+                    // can use the zero forced by this class.
+                    if head == Atom::Const(Fp::ZERO) {
+                        widths[cell as usize] = 0;
+                    }
+                    gates.push((
+                        usize::MAX,
+                        Expr::add(Expr::Atom(value), Expr::neg(Expr::Atom(head))),
+                    ));
+                }
+            }
+        }
+
+        // The cells of a region at an offset, or those of a row that nothing was
+        // assigned on.
+        let specialize = |expr: &Expression<Fp>, at: Option<(usize, usize)>| {
+            specialize_with(expr, &|leaf| match leaf {
+                Expression::Constant(value) => Expr::constant(*value),
+                Expression::Selector(selector) => Expr::constant(
+                    if at.is_some_and(|(region, offset)| {
+                        collected.regions[region]
+                            .selectors
+                            .contains(&(selector.0, offset))
+                    }) {
+                        Fp::ONE
+                    } else {
+                        Fp::ZERO
+                    },
+                ),
+                Expression::Fixed(query) => Expr::constant(
+                    at.and_then(|(region, offset)| {
+                        let offset = rotated(offset, query.rotation.0)?;
+                        collected.regions[region]
+                            .fixed
+                            .get(&(query.column_index, offset))
+                            .copied()
+                    })
+                    .unwrap_or(Fp::ZERO),
+                ),
+                Expression::Advice(query) => Expr::Atom(
+                    at.and_then(|(region, offset)| {
+                        let key = (query.column_index, rotated(offset, query.rotation.0)?);
+                        Some(match collected.regions[region].advice.get(&key) {
+                            Some(&cell) => aliases.get(cell as usize),
+                            None => Atom::Cell(free[region][&key] as Cell),
+                        })
+                    })
+                    .unwrap_or(Atom::Cell(BEFORE_REGION)),
+                ),
+                _ => unreachable!("instance queries are rejected, and the caller handles the rest"),
+            })
+        };
+        let check_advice = |expr: &Expr| {
+            let mut result = Ok(());
+            expr.visit_cells(&mut |cell| {
+                if cell == BEFORE_REGION {
+                    result = Err("a gate or a lookup reads a cell before the start of its region");
+                }
+            });
+            result
+        };
+        if gate_polys().any(|gate| {
+            specialize(gate, None)
+                .constant_value()
+                .is_some_and(|value| value != Fp::ZERO)
+        }) {
+            return Err("constant gate fails");
+        }
+
+        let offsets: Vec<(usize, usize)> = collected
+            .regions
+            .iter()
+            .enumerate()
+            .flat_map(|(index, region)| (0..region.height).map(move |offset| (index, offset)))
+            .collect();
+        // Offsets are independent. Each block keeps its offsets in order, and
+        // the blocks are joined in order, so the gates and the first error are
+        // those of a single pass.
+        const BLOCK: usize = 256;
+        let blocks: Vec<Result<Vec<(usize, Expr)>, &'static str>> =
+            (0..offsets.len().div_ceil(BLOCK))
+                .into_par_iter()
+                .map(|block| {
+                    let mut kept = Vec::new();
+                    let end = offsets.len().min((block + 1) * BLOCK);
+                    for &at in &offsets[block * BLOCK..end] {
+                        for (id, gate) in gate_polys().enumerate() {
+                            let expression = specialize(gate, Some(at));
+                            match expression.constant_value() {
+                                Some(c) if c == Fp::ZERO => {}
+                                Some(_) => return Err("constant gate fails"),
+                                None => {
+                                    check_advice(&expression)?;
+                                    kept.push((id, expression));
+                                }
+                            }
+                        }
+                    }
+                    Ok(kept)
+                })
+                .collect();
+        for block in blocks {
+            gates.extend(block?);
+        }
+
+        let mut groups = BTreeMap::new();
+        for lookup in &cs.lookups {
+            // A table is the cells of its columns, which one `assign_table` call
+            // assigned, so the columns of a lookup have one length.
+            let column_of = |expr: &Expression<Fp>| match expr {
+                Expression::Fixed(query) if query.rotation.0 == 0 => {
+                    collected.tables.get(&query.column_index)
+                }
+                _ => None,
+            };
+            let columns = lookup
+                .table_expressions
+                .iter()
+                .map(column_of)
+                .collect::<Option<Vec<_>>>()
+                .ok_or("private table")?;
+            let length = columns.first().map_or(0, |column| column.len());
+            if columns.iter().any(|column| column.len() != length) {
+                return Err("the columns of a lookup table differ in length");
+            }
+            let table: BTreeSet<Vec<_>> = (0..length)
+                .map(|row| columns.iter().map(|column| column[row].to_repr()).collect())
+                .collect();
+            let tuples: Vec<_> = table.iter().cloned().collect();
+            let inputs = groups
+                .entry((tuples, lookup.key_positions.clone()))
+                .or_insert_with(Vec::new);
+            let input_at = |at| {
+                let values = lookup
+                    .input_expressions
+                    .iter()
+                    .map(|expr| specialize(expr, at))
+                    .collect::<Vec<_>>();
+                let constants = values
+                    .iter()
+                    .map(|expr| expr.constant_value().map(|value| value.to_repr()))
+                    .collect::<Option<Vec<_>>>();
+                (values, constants)
+            };
+            if input_at(None).1.is_some_and(|row| !table.contains(&row)) {
+                return Err("constant lookup fails");
+            }
+            let input_rows: Vec<_> = (0..offsets.len())
+                .into_par_iter()
+                .map(|index| input_at(Some(offsets[index])))
+                .collect();
+            for (values, constants) in input_rows {
+                if let Some(constants) = constants {
+                    if !table.contains(&constants) {
+                        return Err("constant lookup fails");
+                    }
+                } else {
+                    for value in &values {
+                        check_advice(value)?;
+                    }
+                    inputs.push(values);
+                }
+            }
+        }
+        let lookups: Vec<_> = groups
+            .into_iter()
+            .filter(|(_, inputs)| !inputs.is_empty())
+            .map(|((table, key_positions), inputs)| Lookup {
+                key_positions,
+                table: table
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|encoded| Fp::from_repr_vartime(encoded).unwrap())
+                            .collect()
+                    })
+                    .collect(),
+                inputs,
+            })
+            .collect();
+        narrow_widths(&gates, &lookups, &mut widths);
+        Ok((
+            Self {
+                gates,
+                lookups,
+                widths,
+                rows,
+                active: rows,
+                advice_len,
+            },
+            aliases,
+        ))
+    }
+
+    /// The wire of an advice cell that the circuit assigned.
+    pub(super) fn resolve_cell(&self, aliases: &CopyAliases, cell: Cell) -> Atom {
+        aliases.get(cell as usize)
     }
 
     /// Resolve an active advice address through the same aliases as gate queries.
@@ -706,6 +1067,50 @@ impl Layout {
 
     pub(crate) fn propagate_widths(&mut self) {
         propagate_narrow_words(&self.gates, &mut self.widths);
+    }
+}
+
+/// A fixed factor disables most gates on most rows. A product whose
+/// left factor is zero is zero without specializing the right one.
+fn specialize_with(expr: &Expression<Fp>, leaf: &impl Fn(&Expression<Fp>) -> Expr) -> Expr {
+    match expr {
+        Expression::Negated(a) => Expr::neg(specialize_with(a, leaf)),
+        Expression::Sum(a, b) => Expr::add(specialize_with(a, leaf), specialize_with(b, leaf)),
+        Expression::Product(a, b) => {
+            let a = specialize_with(a, leaf);
+            if a.constant_value() == Some(Fp::ZERO) {
+                return a;
+            }
+            Expr::mul(a, specialize_with(b, leaf))
+        }
+        Expression::Scaled(a, factor) => Expr::scale(specialize_with(a, leaf), *factor),
+        leaf_expression => leaf(leaf_expression),
+    }
+}
+
+/// The offset that a query with `rotation` reads from `offset`, if it is not
+/// before the start of the region.
+fn rotated(offset: usize, rotation: i32) -> Option<usize> {
+    usize::try_from(i64::try_from(offset).ok()? + i64::from(rotation)).ok()
+}
+
+/// Narrows each cell to the width that a lookup column or a range gate gives it.
+fn narrow_widths(gates: &[(usize, Expr)], lookups: &[Lookup], widths: &mut [u8]) {
+    for lookup in lookups {
+        let widths_by_column = lookup.column_widths();
+        for input in &lookup.inputs {
+            for (expr, &width) in input.iter().zip(&widths_by_column) {
+                if let Some(Atom::Cell(cell)) = expr.atom() {
+                    widths[cell as usize] = widths[cell as usize].min(width);
+                }
+            }
+        }
+    }
+    for (_, gate) in gates {
+        if let Some((cell, mask)) = gate.range() {
+            let high = u16::BITS - mask.leading_zeros() - 1;
+            widths[cell as usize] = widths[cell as usize].min(high_bits(u64::from(high)));
+        }
     }
 }
 

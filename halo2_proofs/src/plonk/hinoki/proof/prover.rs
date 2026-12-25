@@ -1,11 +1,12 @@
 //! Synthesize the circuit witness and construct a Hinoki proof.
 
+use ff::Field;
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::{
     assigned::evaluate_columns_vartime,
     hinoki::{
-        circuit::relation::Packed,
+        circuit::{layouter::witness, relation::Packed},
         pcs::{bitz::COLUMNS, CommittedWitness},
     },
     prover::witness::synthesize_selected_advice,
@@ -19,6 +20,39 @@ use super::{
 };
 
 impl HinokiKey {
+    /// Synthesize `circuit` and prove it, for a key that
+    /// [`Self::from_circuit`] made of the same circuit.
+    pub fn prove_circuit<C: Circuit<Fp>>(
+        &self,
+        circuit: &C,
+        instance: &[&[Fp]],
+    ) -> Result<HinokiProof, String> {
+        stage("fp64 synthesis start");
+        if !self.accepts_instance(instance) {
+            return Err("wrong instance or advice shape".into());
+        }
+        let config = C::configure(&mut ConstraintSystem::default());
+        let witness = witness(
+            circuit,
+            config,
+            instance,
+            &self.relation.binary,
+            &self.segments,
+        )
+        .map_err(|err| err.to_string())?;
+        if witness.advice.len() != self.assigned_advice {
+            return Err("the circuit is not the circuit of the key".into());
+        }
+        let [advice] = evaluate_columns_vartime(vec![witness.advice])
+            .try_into()
+            .expect("one column of advice");
+        stage("fp64 synthesis");
+        // A cell that the circuit does not assign has a free value.
+        self.prove_witness(instance, &witness.inputs, |cell| {
+            advice.get(cell).copied().unwrap_or(Fp::ZERO)
+        })
+    }
+
     /// Synthesize and prove using the masked fp64 path.
     pub fn prove_circuit_with_binary<C: Circuit<Fp>>(
         &self,
@@ -29,15 +63,23 @@ impl HinokiKey {
         stage("fp64 synthesis start");
         let advice = self.circuit_advice(circuit, instance)?;
         stage("fp64 synthesis");
-        let (mut witness, values, operands) =
-            self.relation
-                .witness_from_advice(instance, inputs, |cell| {
-                    advice[self
-                        .advice_selection
-                        .rank(cell)
-                        .expect("compiled advice read")]
-                })?;
-        drop(advice);
+        self.prove_witness(instance, inputs, |cell| {
+            advice[self
+                .advice_selection
+                .rank(cell)
+                .expect("compiled advice read")]
+        })
+    }
+
+    fn prove_witness(
+        &self,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+        advice: impl Fn(usize) -> Fp,
+    ) -> Result<HinokiProof, String> {
+        let (mut witness, values, operands) = self
+            .relation
+            .witness_from_advice(instance, inputs, advice)?;
         stage("fp64 witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
         let padding = self

@@ -5,7 +5,7 @@ use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::{
     hinoki::{
-        circuit::relation::Relation,
+        circuit::{layouter::collect, relation::Relation},
         pcs::{BinaryMasks, Policy, Shape},
         BinaryCircuit, InstanceShape,
     },
@@ -43,6 +43,36 @@ impl HinokiKey {
         Self::from_relation(relation, domain, profile)
     }
 
+    /// Compile a compact masked proof of `circuit`, with the columns that only
+    /// the binary circuit reads outside the arithmetic opening.
+    ///
+    /// The circuit is synthesized without its floor planner: Hinoki gives a
+    /// circuit no rows. The binary circuit is the one that the segments of the
+    /// circuit build.
+    pub fn from_circuit<C: Circuit<Fp>>(
+        circuit: &C,
+        domain: &'static [u8],
+        instance_shape: Option<InstanceShape>,
+        profile: OpeningProfile<'_>,
+    ) -> Result<Self, String> {
+        let rows = profile
+            .row_log
+            .and_then(|log| 1usize.checked_shl(log.try_into().ok()?))
+            .ok_or("separated binary layout requires an explicit opening row log")?;
+        let mut cs = ConstraintSystem::default();
+        let config = C::configure(&mut cs);
+        let collected = collect(circuit, config).map_err(debug_error)?;
+        let segments = collected.segments.clone();
+        let assigned_advice = collected.advice_cells;
+        let relation =
+            Relation::compile_collected(&cs, collected, instance_shape, true, Some(rows))?;
+        Ok(Self {
+            segments,
+            assigned_advice,
+            ..Self::from_relation(relation, domain, profile)?
+        })
+    }
+
     pub(super) fn from_relation(
         relation: Relation,
         domain: &'static [u8],
@@ -65,6 +95,8 @@ impl HinokiKey {
         Ok(Self {
             relation,
             advice_selection,
+            segments: vec![],
+            assigned_advice: 0,
             domain,
             digest,
             shape,

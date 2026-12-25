@@ -1,5 +1,6 @@
 mod binary_circuit;
 mod indexed_lookup;
+mod segments;
 
 use super::{keygen::relation_digest, *};
 use crate::{
