@@ -84,6 +84,9 @@ pub(crate) struct Layout {
     pub(crate) total_advice_rows: usize,
     /// Total fixed rows
     pub(crate) total_fixed_rows: usize,
+    /// The number of usable rows that the circuit needs. Unlike `total_rows`, this
+    /// counts the rows of equality constraints and column fills.
+    required_rows: usize,
     /// Any cells assigned outside of a region.
     pub(crate) loose_cells: Vec<(RegionColumn, usize)>,
     /// Pairs of cells between which we have equality constraints.
@@ -102,6 +105,7 @@ impl Layout {
             total_rows: 0,
             total_advice_rows: 0,
             total_fixed_rows: 0,
+            required_rows: 0,
             // Any cells assigned outside of a region.
             loose_cells: vec![],
             // Pairs of cells between which we have equality constraints.
@@ -111,8 +115,13 @@ impl Layout {
         }
     }
 
+    fn require_row(&mut self, row: usize) {
+        self.required_rows = cmp::max(self.required_rows, row + 1);
+    }
+
     /// Update layout metadata
     pub fn update(&mut self, column: RegionColumn, row: usize) {
+        self.require_row(row);
         self.total_rows = cmp::max(self.total_rows, row + 1);
 
         if let RegionColumn::Column(col) = column {
@@ -230,6 +239,7 @@ impl<F: Field> Assignment<F> for Layout {
         r_col: Column<Any>,
         r_row: usize,
     ) -> Result<(), crate::plonk::Error> {
+        self.require_row(cmp::max(l_row, r_row));
         self.equality.push((l_col, l_row, r_col, r_row));
         Ok(())
     }
@@ -237,9 +247,10 @@ impl<F: Field> Assignment<F> for Layout {
     fn fill_from_row(
         &mut self,
         _: Column<Fixed>,
-        _: usize,
+        from_row: usize,
         _: Value<Assigned<F>>,
     ) -> Result<(), Error> {
+        self.require_row(from_row);
         Ok(())
     }
 
@@ -278,6 +289,11 @@ where
         let (cs, _) = cs.compress_selectors(layout.selectors);
 
         assert!((1 << k) >= cs.minimum_rows());
+        let usable_rows = (1 << k) - (cs.blinding_factors() + 1);
+        assert!(
+            layout.required_rows <= usable_rows,
+            "k = {k} is not large enough for the circuit",
+        );
 
         // Figure out how many point sets we have due to queried cells.
         let mut column_queries: HashMap<Column<Any>, HashSet<i32>> = HashMap::new();
@@ -519,7 +535,11 @@ impl<G: PrimeGroup> From<ProofSize<G>> for usize {
 mod tests {
     use pasta_curves::{Eq, Fp};
 
-    use crate::circuit::SimpleFloorPlanner;
+    use crate::{
+        circuit::{Layouter, SimpleFloorPlanner},
+        dev::MockProver,
+        plonk::TableColumn,
+    };
 
     use super::*;
 
@@ -547,5 +567,130 @@ mod tests {
             }
         }
         CircuitCost::<Eq, MyCircuit>::measure(K, &MyCircuit).proof_size(1);
+    }
+
+    /// A circuit that uses the given number of rows of each kind of column.
+    #[derive(Clone, Copy, Default)]
+    struct Rows {
+        advice: usize,
+        instance: usize,
+        table: usize,
+    }
+
+    impl Circuit<Fp> for Rows {
+        type Config = (Column<Advice>, Column<Instance>, TableColumn);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            *self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let advice = meta.advice_column();
+            let instance = meta.instance_column();
+            meta.enable_equality(advice);
+            meta.enable_equality(instance);
+            (advice, instance, meta.lookup_table_column())
+        }
+
+        fn synthesize(
+            &self,
+            (advice, instance, table): Self::Config,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            let zero = || Value::known(Fp::zero());
+            if self.table > 0 {
+                layouter.assign_table(
+                    || "table",
+                    |mut cells| {
+                        (0..self.table)
+                            .try_for_each(|row| cells.assign_cell(|| "zero", table, row, zero))
+                    },
+                )?;
+            }
+            let first = layouter.assign_region(
+                || "region",
+                |mut region| {
+                    let first = region.assign_advice(|| "zero", advice, 0, zero)?;
+                    for row in 1..self.advice {
+                        region.assign_advice(|| "zero", advice, row, zero)?;
+                    }
+                    Ok(first)
+                },
+            )?;
+            if self.instance > 0 {
+                layouter.constrain_instance(first.cell(), instance, self.instance - 1)?;
+            }
+            Ok(())
+        }
+    }
+
+    const ROWS_K: u32 = 4;
+
+    /// The number of rows of a `Rows` circuit that are not reserved for blinding.
+    fn usable_rows() -> usize {
+        let mut cs = ConstraintSystem::<Fp>::default();
+        Rows::configure(&mut cs);
+        (1 << ROWS_K) - (cs.blinding_factors() + 1)
+    }
+
+    /// Measures a circuit that `MockProver` finds too large.
+    fn measure_too_large(circuit: Rows) {
+        assert!(matches!(
+            MockProver::run(ROWS_K, &circuit, vec![vec![Fp::zero(); usable_rows()]]),
+            Err(Error::NotEnoughRowsAvailable { current_k: ROWS_K })
+        ));
+        CircuitCost::<Eq, _>::measure(ROWS_K, &circuit);
+    }
+
+    #[test]
+    fn measure_accepts_a_circuit_that_uses_every_usable_row() {
+        let circuit = Rows {
+            advice: usable_rows(),
+            instance: usable_rows(),
+            // The rest of a table column is filled with a default value, which needs
+            // a row.
+            table: usable_rows() - 1,
+        };
+        MockProver::run(ROWS_K, &circuit, vec![vec![Fp::zero(); usable_rows()]])
+            .unwrap()
+            .assert_satisfied();
+        CircuitCost::<Eq, _>::measure(ROWS_K, &circuit);
+    }
+
+    #[test]
+    #[should_panic(expected = "k = 4 is not large enough for the circuit")]
+    fn measure_rejects_advice_in_a_blinding_row() {
+        measure_too_large(Rows {
+            advice: usable_rows() + 1,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "k = 4 is not large enough for the circuit")]
+    fn measure_rejects_advice_past_the_last_row() {
+        measure_too_large(Rows {
+            advice: (1 << ROWS_K) + 1,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "k = 4 is not large enough for the circuit")]
+    fn measure_rejects_an_instance_in_a_blinding_row() {
+        measure_too_large(Rows {
+            instance: usable_rows() + 1,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "k = 4 is not large enough for the circuit")]
+    fn measure_rejects_a_table_with_no_row_to_fill_from() {
+        measure_too_large(Rows {
+            table: usable_rows(),
+            ..Default::default()
+        });
     }
 }
