@@ -98,6 +98,9 @@ and this project adheres to Rust's notion of
   the decimal of its canonical value. It read the bytes of
   `PrimeField::to_repr` as little-endian, and so rendered every value of a
   field whose representation is big-endian as a different number.
+- `dev::CircuitCost::measure` panics, as documented, for a `k` that leaves too few
+  usable rows for the cells, equality constraints or lookup tables of the
+  circuit. It only checked the minimum number of rows of the constraint system.
 
 ## [0.4.2] - 2026-11-26
 ### Added
