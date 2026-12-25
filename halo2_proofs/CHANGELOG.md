@@ -98,6 +98,8 @@ and this project adheres to Rust's notion of
   the decimal of its canonical value. It read the bytes of
   `PrimeField::to_repr` as little-endian, and so rendered every value of a
   field whose representation is big-endian as a different number.
+- `dev::CircuitCost` overestimated the size of a proof by up to 64 bytes for a
+  circuit with no lookups.
 
 ## [0.4.2] - 2026-11-26
 ### Added

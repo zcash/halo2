@@ -306,15 +306,22 @@ where
             point_sets.insert(query_set);
         }
 
+        // Include vanishing argument polynomials in point sets.
+        point_sets.insert(vec![0]); // h_poly, random_poly
+
         // Include lookup polynomials in point sets:
-        point_sets.insert(vec![0, 1]); // product_poly
-        point_sets.insert(vec![-1, 0]); // permuted_input_poly
-        point_sets.insert(vec![0]); // permuted_table_poly
+        if !cs.lookups.is_empty() {
+            point_sets.insert(vec![0, 1]); // product_poly
+            point_sets.insert(vec![-1, 0]); // permuted_input_poly
+            point_sets.insert(vec![0]); // permuted_table_poly
+        }
 
         // Include permutation polynomials in point sets.
-        point_sets.insert(vec![0, 1]); // permutation_product_poly
         let max_deg = cs.degree();
         let permutation_cols = cs.permutation.get_columns().len();
+        if permutation_cols > 0 {
+            point_sets.insert(vec![0, 1]); // permutation_product_poly
+        }
         if permutation_cols > max_deg - 2 {
             // permutation_product_poly for chaining chunks.
             point_sets.insert(vec![-((cs.blinding_factors() + 1) as i32), 0, 1]);
