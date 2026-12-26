@@ -298,6 +298,10 @@ fn direct_circuit_proof_round_trip_and_invalid_input() {
     let proof = key.prove_circuit(&circuit, instance).unwrap();
     assert!(!other_domain_key.verify(instance, &proof));
     assert!(key.verify(instance, &proof));
+    let size = CircuitCost::measure(&key).proof_size;
+    let length = proof.to_bytes().len();
+    assert!((size.min()..=size.max()).contains(&length));
+    assert!((length - size.fixed()).is_multiple_of(32));
     let decoded = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(instance, &decoded));
 

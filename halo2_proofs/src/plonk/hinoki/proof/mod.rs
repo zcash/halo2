@@ -3,6 +3,7 @@
 //! column sums. A shared masked GKR and BEEP opening authenticates the
 //! bridge, the prime fingerprints, and the binary hash constraints.
 
+mod cost;
 mod keygen;
 mod proof_encoding;
 mod prover;
@@ -27,6 +28,8 @@ use self::reductions::{
     fp64_bit_sumcheck, masked_pallas,
     sumcheck::{arity, eq_table, sample_eq},
 };
+
+pub use self::cost::{ArithmeticCost, BinaryCost, CircuitCost, CommitmentCost, ProofSize};
 
 // This tag is part of the transcript of existing fp64 proofs.
 const TRANSCRIPT_TAG: &[u8] = b"Halo2 BitZ masked Akita bridge v1";

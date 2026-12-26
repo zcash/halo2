@@ -14,4 +14,8 @@ pub(crate) mod transcript;
 
 pub use crate::circuit::binary::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
 pub use instance::{InstanceShape, InstanceValue};
-pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
+pub use pcs::QueriedRows;
+pub use proof::{
+    ArithmeticCost, BinaryCost, CircuitCost, CommitmentCost, HinokiKey, HinokiProof,
+    OpeningProfile, ProofSize,
+};
