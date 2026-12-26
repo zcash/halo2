@@ -52,6 +52,52 @@ pub(in crate::plonk::hinoki) struct Policy {
     data_words: usize,
 }
 
+/// The rows of one codeword that an opening proof queries.
+///
+/// The proof sends a salt for each queried row, and the siblings of one Merkle
+/// multiproof for all of them. The number of siblings depends on which rows the
+/// transcript draws: rows that share a subtree share the siblings above it.
+/// Rows that are spread evenly need close to the most siblings, so a proof of
+/// random queries is near its greatest length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueriedRows {
+    /// The number of rows of the codeword, which are the leaves of its tree.
+    pub rows: usize,
+    /// The number of distinct rows that the proof queries.
+    pub queries: usize,
+    /// The fewest siblings that a multiproof of the queries holds.
+    pub min_siblings: usize,
+    /// The most siblings that a multiproof of the queries holds.
+    pub max_siblings: usize,
+}
+
+impl QueriedRows {
+    const HASH_BYTES: usize = size_of::<Hash>();
+
+    fn min_hashes(&self) -> usize {
+        self.queries + self.min_siblings
+    }
+
+    fn max_hashes(&self) -> usize {
+        self.queries + self.max_siblings
+    }
+
+    /// The length in bytes of the salts of the queried rows.
+    pub fn salt_bytes(&self) -> usize {
+        self.queries * Self::HASH_BYTES
+    }
+
+    /// The length in bytes of the fewest siblings of the multiproof.
+    pub fn min_bytes(&self) -> usize {
+        self.min_siblings * Self::HASH_BYTES
+    }
+
+    /// The length in bytes of the most siblings of the multiproof.
+    pub fn max_bytes(&self) -> usize {
+        self.max_siblings * Self::HASH_BYTES
+    }
+}
+
 struct Security {
     positions: usize,
     list: usize,
@@ -66,6 +112,9 @@ fn ceil_log2(x: usize) -> usize {
 }
 
 impl Policy {
+    /// The number of words of padding that a commitment adds to its data.
+    pub(in crate::plonk::hinoki) const PAD_WORDS: usize = compact_mask::PAD_WORDS;
+
     /// Build the compact masking policy and check that its mask
     /// budget covers the number of disclosed linear functions.
     pub(in crate::plonk::hinoki) fn new(
@@ -152,7 +201,9 @@ impl Policy {
         views
     }
 
-    pub(in crate::plonk::hinoki) fn accepts_proof_len(&self, len: usize) -> bool {
+    /// The length in bytes of what every opening proof sends, and the rows
+    /// that each level queries.
+    pub(in crate::plonk::hinoki) fn proof_len(&self) -> (usize, [QueriedRows; 2]) {
         // The binding samples are in the proof header. Each fold sends a
         // fold and a batch nonce, each level a batch and a query nonce.
         // Each transition to a new level sends its root.
@@ -162,26 +213,43 @@ impl Policy {
         let fixed = fields * size_of::<F>()
             + 2 * (folds + levels) * size_of::<u64>()
             + (levels - 1) * size_of::<Hash>();
+
+        // Each queried row carries a salt. Only the multiproof sibling
+        // count depends on the transcript and is checked exactly in verify.
+        let mut log = self.packed_log;
+        let mut level = 0;
+        let rows = self.levels.map(|geometry| {
+            let security = self.security(&self.params(level, log), level);
+            let (min_siblings, max_siblings) =
+                commitment::sibling_bounds(security.queries, security.positions);
+            log -= geometry.lanes_log;
+            level += 1;
+            QueriedRows {
+                rows: security.positions,
+                queries: security.queries,
+                min_siblings,
+                max_siblings,
+            }
+        });
+        (fixed, rows)
+    }
+
+    pub(in crate::plonk::hinoki) fn accepts_proof_len(&self, len: usize) -> bool {
+        let (fixed, rows) = self.proof_len();
         let Some(hashes) = len.checked_sub(fixed) else {
             return false;
         };
         if !hashes.is_multiple_of(size_of::<Hash>()) {
             return false;
         }
-
-        // Each queried row carries a salt. Only the multiproof sibling
-        // count depends on the transcript and is checked exactly in verify.
-        let mut min = 0;
-        let mut max = 0;
-        let mut log = self.packed_log;
-        for (level, geometry) in self.levels.iter().enumerate() {
-            let security = self.security(&self.params(level, log), level);
-            let (lo, hi) = commitment::sibling_bounds(security.queries, security.positions);
-            min += security.queries + lo;
-            max += security.queries + hi;
-            log -= geometry.lanes_log;
-        }
+        let min: usize = rows.iter().map(QueriedRows::min_hashes).sum();
+        let max: usize = rows.iter().map(QueriedRows::max_hashes).sum();
         (min..=max).contains(&(hashes / size_of::<Hash>()))
+    }
+
+    /// The number of words that the commitment holds before its padding.
+    pub(in crate::plonk::hinoki) fn data_words(&self) -> usize {
+        self.data_words
     }
 
     fn mask_layout(&self) -> compact_mask::Layout {

@@ -1,4 +1,4 @@
-use super::super::{HinokiKey, HinokiProof, OpeningProfile};
+use super::super::{CircuitCost, HinokiKey, HinokiProof, OpeningProfile};
 use crate::{
     circuit::{
         binary::{BinaryWire, SegmentInput, SegmentOutput, WordAdditions},
@@ -87,6 +87,28 @@ fn separated_binary_claim_binds_halo2_cells() {
     let circuit = And([Value::known(true); 2]);
     let public = [Fp::from(1)];
     let proof = key.prove_circuit(&circuit, &[&public]).unwrap();
+    let cost = CircuitCost::measure(&key);
+    assert_eq!(cost.arithmetic.advice_cells, 3);
+    assert_eq!(cost.arithmetic.columns, 1);
+    assert_eq!(
+        (
+            cost.binary.segments,
+            cost.binary.inputs,
+            cost.binary.products
+        ),
+        (1, 2, 1)
+    );
+    assert_eq!(cost.binary.bits, 4);
+    assert_eq!(cost.commitment.grid_bits, 1 << 20);
+    assert_eq!(cost.commitment.packed_words, key.packed_words());
+    assert_eq!(
+        cost.commitment.free_words(),
+        cost.commitment.packed_words - 2048 - cost.commitment.committed_words
+    );
+    let size = cost.proof_size;
+    let length = proof.to_bytes().len();
+    assert!((size.min()..=size.max()).contains(&length));
+    assert!((length - size.fixed()).is_multiple_of(32));
     let proof = HinokiProof::from_bytes(&key, &proof.to_bytes()).unwrap();
     assert!(key.verify(&[&public], &proof));
 

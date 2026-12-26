@@ -7,6 +7,7 @@ mod commitment;
 mod gkr;
 mod ring_switch;
 
+pub use self::beep::QueriedRows;
 pub(super) use self::beep::{Binding, Policy};
 pub(super) use self::gkr::transcript_masks::{Layout as CircuitMasks, State as MaskState};
 use self::{
