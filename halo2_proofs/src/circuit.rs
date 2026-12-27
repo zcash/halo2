@@ -30,6 +30,9 @@ pub mod layouter;
 
 pub(crate) mod footprint;
 
+#[cfg(feature = "unstable-binary-circuits")]
+pub(crate) mod segment_layouter;
+
 #[cfg(test)]
 mod tests;
 
