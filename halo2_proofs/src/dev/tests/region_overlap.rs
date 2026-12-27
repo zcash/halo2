@@ -7,7 +7,8 @@ use crate::{
     circuit::{
         floor_planner::V1,
         layouter::{RegionColumn, RegionLayouter},
-        Cell, Layouter, Region, SimpleFloorPlanner, Table, Value,
+        Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation,
+        SelectorAnnotation, SimpleFloorPlanner, Table, Value,
     },
     dev::{metadata, MockProver, VerifyFailure},
     plonk::{
@@ -542,7 +543,7 @@ impl<F: Field, CS: Assignment<F>> Layouter<F> for AtTheFirstRow<'_, CS> {
     where
         A: FnMut(Region<'_, F>) -> Result<AR, Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         self.cs.enter_region(name);
         let mut region = RegionAtTheFirstRow { cs: &mut *self.cs };
@@ -555,7 +556,7 @@ impl<F: Field, CS: Assignment<F>> Layouter<F> for AtTheFirstRow<'_, CS> {
     where
         A: FnMut(Table<'_, F>) -> Result<(), Error>,
         N: Fn() -> NR,
-        NR: Into<String>,
+        NR: RegionAnnotation,
     {
         Err(Error::Synthesis)
     }
@@ -570,7 +571,7 @@ impl<F: Field, CS: Assignment<F>> Layouter<F> for AtTheFirstRow<'_, CS> {
 
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR,
     {
         self.cs.push_namespace(name_fn)
@@ -592,18 +593,18 @@ impl<CS> std::fmt::Debug for RegionAtTheFirstRow<'_, CS> {
 }
 
 impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAtTheFirstRow<'_, CS> {
-    fn enable_selector<'v>(
+    fn enable_selector<'v, 'ann>(
         &'v mut self,
-        annotation: &'v (dyn Fn() -> String + 'v),
+        annotation: &'v (dyn Fn() -> Box<dyn SelectorAnnotation + 'ann> + 'v),
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error> {
         self.cs.enable_selector(annotation, selector, offset)
     }
 
-    fn assign_advice<'v>(
+    fn assign_advice<'v, 'ann>(
         &'v mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _: Column<Advice>,
         _: usize,
         _: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
@@ -612,9 +613,9 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAtTheFirstRow<'_, 
         Err(Error::Synthesis)
     }
 
-    fn assign_advice_from_constant<'v>(
+    fn assign_advice_from_constant<'v, 'ann>(
         &'v mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _: Column<Advice>,
         _: usize,
         _: Assigned<F>,
@@ -622,9 +623,9 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAtTheFirstRow<'_, 
         Err(Error::Synthesis)
     }
 
-    fn assign_advice_from_instance<'v>(
+    fn assign_advice_from_instance<'v, 'ann>(
         &mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _: Column<Instance>,
         _: usize,
         _: Column<Advice>,
@@ -637,9 +638,9 @@ impl<F: Field, CS: Assignment<F>> RegionLayouter<F> for RegionAtTheFirstRow<'_, 
         Err(Error::Synthesis)
     }
 
-    fn assign_fixed<'v>(
+    fn assign_fixed<'v, 'ann>(
         &'v mut self,
-        _: &'v (dyn Fn() -> String + 'v),
+        _: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _: Column<Fixed>,
         _: usize,
         _: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),

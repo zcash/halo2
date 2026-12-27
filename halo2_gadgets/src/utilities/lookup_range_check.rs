@@ -130,6 +130,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_words: usize,
         strict: bool,
     ) -> Result<RunningSum<F>, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.copy_check"));
         layouter.assign_region(
             || format!("{num_words:?} words range check"),
             |mut region| {
@@ -149,6 +151,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_words: usize,
         strict: bool,
     ) -> Result<RunningSum<F>, Error> {
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.witness_check"));
         layouter.assign_region(
             || "Witness element",
             |mut region| {
@@ -254,6 +258,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_bits: usize,
     ) -> Result<(), Error> {
         assert!(num_bits < K);
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.copy_short_check"));
         layouter.assign_region(
             || format!("Range check {num_bits:?} bits"),
             |mut region| {
@@ -277,6 +283,8 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         num_bits: usize,
     ) -> Result<AssignedCell<F, F>, Error> {
         assert!(num_bits <= K);
+        let mut layouter =
+            layouter.namespace(|| Gadget::new("utilities.lookup_range_check.witness_short_check"));
         layouter.assign_region(
             || format!("Range check {num_bits:?} bits"),
             |mut region| {

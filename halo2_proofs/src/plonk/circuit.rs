@@ -8,7 +8,10 @@ use std::{
 
 use super::{lookup, permutation, Assigned, Error};
 use crate::{
-    circuit::{Cell, Layouter, Region, Value},
+    circuit::{
+        Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation,
+        SelectorAnnotation, Value,
+    },
     poly::Rotation,
 };
 
@@ -351,7 +354,7 @@ pub trait Assignment<F: Field> {
     /// [`Layouter::assign_region`]: crate::circuit::Layouter#method.assign_region
     fn enter_region<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: RegionAnnotation,
         N: FnOnce() -> NR;
 
     /// Exits the current region.
@@ -372,7 +375,7 @@ pub trait Assignment<F: Field> {
     ) -> Result<(), Error>
     where
         A: FnOnce() -> AR,
-        AR: Into<String>;
+        AR: SelectorAnnotation;
 
     /// Queries the cell of an instance column at a particular absolute row.
     ///
@@ -399,7 +402,7 @@ pub trait Assignment<F: Field> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>;
+        AR: CellAnnotation;
 
     /// Assign a fixed value
     fn assign_fixed<V, VR, A, AR>(
@@ -413,7 +416,7 @@ pub trait Assignment<F: Field> {
         V: FnOnce() -> Value<VR>,
         VR: Into<Assigned<F>>,
         A: FnOnce() -> AR,
-        AR: Into<String>;
+        AR: CellAnnotation;
 
     /// Assign two cells to have the same value
     fn copy(
@@ -439,7 +442,7 @@ pub trait Assignment<F: Field> {
     /// [`Layouter::namespace`]: crate::circuit::Layouter#method.namespace
     fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
-        NR: Into<String>,
+        NR: NamespaceAnnotation,
         N: FnOnce() -> NR;
 
     /// Exits out of the existing namespace.
