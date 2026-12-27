@@ -69,6 +69,13 @@ and this project adheres to Rust's notion of
   for an equality constraint, or a constraint to a constant, on a cell that was
   never assigned. Exhaustive matches on `VerifyFailure` must handle the new
   variant.
+- `circuit::annotation`, whose traits `CellAnnotation`, `SelectorAnnotation`,
+  `RegionAnnotation`, and `NamespaceAnnotation` are what a circuit names a
+  cell, a selector, a region or a table, and a namespace with. Besides its
+  name, a `CellAnnotation` can give the type of the value that the cell holds,
+  and a `NamespaceAnnotation` a `circuit::annotation::ComponentId`, which
+  identifies the component that the regions under the namespace belong to. The
+  traits and `ComponentId` are re-exported from `circuit`.
 - `dev::metadata::Lookup`, which identifies a lookup by its index, and
   `dev::metadata::CellUser`, a gate or a lookup.
 - `circuit::Layouter::{declare_value, declare_instance}` declare which cells
@@ -164,6 +171,17 @@ and this project adheres to Rust's notion of
   more a `Vector`.
 
 ### Changed
+- **Breaking change:** the names that a circuit gives its cells, selectors,
+  regions, tables, and namespaces are annotations: the closures that
+  `circuit::{Layouter, Region, Table}` and `plonk::Assignment` take for them
+  return a `CellAnnotation`, a `SelectorAnnotation`, a `RegionAnnotation`, or
+  a `NamespaceAnnotation` where they returned an `Into<String>`, and those
+  that `circuit::layouter::RegionLayouter` and `circuit::TableLayouter` take
+  return a boxed annotation where they returned a `String`. `str`, `&str`,
+  `String`, and a `Box` of an annotation are annotations of each kind. A
+  caller that names something with another type that converts into a
+  `String`, such as `&String` or `Cow<str>`, must pass one of these, and an
+  implementation of one of these traits must take the new bounds.
 - **Breaking change:** `VerifyFailure::CellNotAssigned` names the gate or the
   lookup that reads the cell. Its `gate: metadata::Gate` field is now
   `user: metadata::CellUser`, and its `gate_offset` field is now
