@@ -141,6 +141,14 @@ impl BinaryCircuitBuilder {
         self.circuit.annotations.is_some()
     }
 
+    /// The number of names that the construction has given so far.
+    pub(crate) fn annotation_count(&self) -> usize {
+        self.circuit
+            .annotations
+            .as_ref()
+            .map_or(0, |annotations| annotations.events.len())
+    }
+
     /// Name a sequence of bits, each a constant and the wires whose XOR with it
     /// is the bit, as an input of the current namespace or as built in it. A builder
     /// that records no annotations does nothing, and an empty name names

@@ -401,6 +401,42 @@ impl BinaryCircuit {
         evaluation.addition = pending.end.max(evaluation.addition);
     }
 
+    /// Whether what this circuit built between the sizes `from` and `to` is
+    /// what `other` built between them: each gate with its output, its linear
+    /// form, and its factors, each derived form, and each word addition.
+    pub(crate) fn has_part_of(&self, other: &Self, from: Size, to: Size) -> bool {
+        fn form(circuit: &BinaryCircuit, affine: &Affine) -> (bool, Vec<Wire>) {
+            (affine.constant(), circuit.wires(affine).collect())
+        }
+        fn part(circuit: &BinaryCircuit, from: Size, to: Size) -> Option<impl PartialEq + '_> {
+            let gates = circuit.gates.get(from.gates..to.gates)?;
+            let derived = circuit.derived.get(from.derived..to.derived)?;
+            let additions = circuit.additions.get(from.additions..to.additions)?;
+            let gates = circuit
+                .gates_in(from.gates..to.gates)
+                .1
+                .zip(gates)
+                .map(|((gate, factors), _)| {
+                    (
+                        gate.output,
+                        form(circuit, &gate.linear),
+                        factors
+                            .map(|factors| factors.each_ref().map(|factor| form(circuit, factor))),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let derived = derived
+                .iter()
+                .map(|affine| form(circuit, affine))
+                .collect::<Vec<_>>();
+            Some((gates, derived, additions))
+        }
+        match (part(self, from, to), part(other, from, to)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
     pub(crate) fn gates_with_products(
         &self,
     ) -> impl ExactSizeIterator<Item = (&Gate, Option<&[Affine; 2]>)> {
@@ -533,6 +569,18 @@ impl std::hash::Hasher for FormHasher {
 
 type FormBuild = std::hash::BuildHasherDefault<FormHasher>;
 
+/// How much of a binary circuit a builder has built: the numbers of its slots,
+/// its gates, the gates among them that have a product, its derived forms, and
+/// its word additions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Size {
+    pub(crate) slots: usize,
+    pub(crate) gates: usize,
+    pub(crate) products: usize,
+    pub(crate) derived: usize,
+    pub(crate) additions: usize,
+}
+
 /// An evaluation of a binary circuit that proceeds a part at a time.
 ///
 /// A segment of the circuit computes the bits that a later segment takes as
@@ -653,6 +701,17 @@ impl BinaryCircuitBuilder {
     /// Number of slots allocated so far.
     pub fn bit_count(&self) -> usize {
         self.circuit.bits
+    }
+
+    /// How much of the circuit has been built so far.
+    pub(crate) fn size(&self) -> Size {
+        Size {
+            slots: self.circuit.bits,
+            gates: self.circuit.gates.len(),
+            products: self.circuit.products.len(),
+            derived: self.circuit.derived.len(),
+            additions: self.circuit.additions.len(),
+        }
     }
 
     /// Check that a wire belongs to this builder or is a shared constant.
