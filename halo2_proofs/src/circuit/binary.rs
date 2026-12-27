@@ -5,6 +5,8 @@ use std::{collections::HashMap, hash::BuildHasher, ops::Range, sync::Arc};
 use crate::plonk::Error;
 
 mod annotations;
+#[cfg(feature = "unstable-hinoki")]
+mod evaluation;
 mod segment;
 mod span;
 pub(crate) mod word_additions;
@@ -205,6 +207,9 @@ pub struct BinaryCircuit {
     // Effective constants after substituting the derived wires, in gate,
     // left-factor and right-factor order. Derived from the hashed circuit.
     projected_constants: [Vec<u64>; 3],
+    // Computed from the finished circuit. It is omitted from the key digest.
+    #[cfg(feature = "unstable-hinoki")]
+    evaluation: std::sync::OnceLock<Option<Arc<evaluation::Program>>>,
 }
 
 impl BinaryCircuit {
@@ -339,8 +344,27 @@ impl BinaryCircuit {
         self.evaluate_recording_products(values, |_| {})
     }
 
+    /// Prepare the evaluation schedule for proofs that have all inputs available.
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) fn prepare_evaluation(&self) {
+        self.evaluation
+            .get_or_init(|| evaluation::Program::new(self).ok().map(Arc::new));
+    }
+
     /// Record the operands of each product gate in construction order.
     pub(crate) fn evaluate_recording_products(
+        &self,
+        values: &[bool],
+        record: impl FnMut([bool; 2]),
+    ) -> Result<Vec<bool>, &'static str> {
+        #[cfg(feature = "unstable-hinoki")]
+        if let Some(Some(program)) = self.evaluation.get() {
+            return program.evaluate(self, values, record);
+        }
+        self.evaluate_scalar(values, record)
+    }
+
+    fn evaluate_scalar(
         &self,
         values: &[bool],
         record: impl FnMut([bool; 2]),

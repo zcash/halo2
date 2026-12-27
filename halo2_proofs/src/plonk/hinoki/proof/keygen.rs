@@ -83,7 +83,10 @@ impl HinokiKey {
         if profile.final_log != 0 && beep.final_log() != profile.final_log {
             return Err("invalid BEEP final message length".into());
         }
-        let digest = relation_digest(&relation);
+        let (digest, ()) = crate::multicore::join(
+            || relation_digest(&relation),
+            || relation.binary.prepare_evaluation(),
+        );
         Ok(Self {
             relation,
             segments: vec![],
