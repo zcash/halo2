@@ -192,15 +192,27 @@ impl NovelBasis {
     pub(super) fn scaled_at(&self, log: usize, point: F, weight: F) -> Vec<F> {
         let mut output = Vec::with_capacity(1 << log);
         output.push(weight);
-        let mut value = point;
-        for i in 0..log {
-            let normalized = value * self.inverses[i];
+        for factor in self.factors(log, point) {
             for j in 0..output.len() {
-                output.push(output[j] * normalized);
+                output.push(output[j] * factor);
             }
-            value *= value + self.normalizers[i];
         }
         output
+    }
+
+    /// The tensor factors of `at(log, point)`: S_0(point), ...,
+    /// S_(log-1)(point). Entry j of that vector is the product of the
+    /// factors at the set bits of j.
+    pub(super) fn factors(&self, log: usize, point: F) -> impl Iterator<Item = F> + '_ {
+        let mut value = point;
+        self.inverses[..log]
+            .iter()
+            .zip(&self.normalizers)
+            .map(move |(&inverse, &norm)| {
+                let factor = value * inverse;
+                value *= value + norm;
+                factor
+            })
     }
 
     fn subspace(&self, i: usize, mut point: F) -> F {
