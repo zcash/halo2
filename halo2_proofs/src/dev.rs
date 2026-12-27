@@ -751,8 +751,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
             Pass::KeyGeneration,
             instance_value,
         )?;
-        let proving =
-            footprint::collect_requests(circuit, config.clone(), Pass::Proving, instance_value)?;
+        let proving = footprint::collect_proving_requests(
+            circuit,
+            config.clone(),
+            &key_generation,
+            instance_value,
+        )?;
 
         let mut prover = MockProver {
             requested_regions: (vec![], vec![]),

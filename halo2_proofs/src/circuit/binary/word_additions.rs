@@ -8,7 +8,7 @@ use super::{BinaryCircuitBuilder, BinaryWire, Wire};
 const WORD32: usize = u32::BITS as usize;
 const WORD_WIDTH: usize = u64::BITS as usize;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bit {
     Constant(bool),
     Witness { slot: u32, inverted: bool },
@@ -23,7 +23,7 @@ impl Bit {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Addition {
     inputs: Box<[Bit]>,
     pub(crate) width: usize,
