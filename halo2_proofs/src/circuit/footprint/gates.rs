@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    iter,
+    iter, slice,
 };
 
 use ff::Field;
@@ -341,12 +341,11 @@ fn row_reads<F: Field>(
         // Pruning has already removed reads in disabled terms. Do not carry
         // this attribution into a different polynomial in the same gate.
         let constraint = Constraint::Gate(gate_index);
-        let mut anchored = false;
         for polynomial in gate.polynomials() {
-            anchored |= attribute(constraint, &mut iter::once(polynomial));
+            let anchored = attribute(constraint, &mut iter::once(polynomial));
+            // The selectors are the polynomial's, as the cells that it reads are.
+            own(constraint, slice::from_ref(polynomial), anchored);
         }
-        // The selectors are the gate's, whichever polynomial each is in.
-        own(constraint, gate.polynomials(), anchored);
     }
     // A lookup constrains its input expressions together, as one tuple in the
     // table: a guard on one of them anchors the whole tuple.
