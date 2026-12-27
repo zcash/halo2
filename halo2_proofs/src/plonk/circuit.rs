@@ -926,6 +926,10 @@ impl<F: Field> Gate<F> {
         self.constraint_names[constraint_index]
     }
 
+    pub(crate) fn constraint_names(&self) -> &[&'static str] {
+        &self.constraint_names
+    }
+
     pub(crate) fn polynomials(&self) -> &[Expression<F>] {
         &self.polys
     }

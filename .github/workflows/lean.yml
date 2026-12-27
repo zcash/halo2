@@ -1,0 +1,43 @@
+name: Lean library
+
+# The Rust tests check that the transcriptions under `lean/Halo2/CI` are what the
+# Rust code renders. This workflow checks the other half: that the modules generated
+# from those files are current, and that the library's proofs hold of them.
+
+on:
+  pull_request:
+  push:
+    branches: main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the Lean library
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Needs only the Python standard library. Fails, naming the files, if a generated
+      # module under `lean/Halo2/CI` is not what its fixture renders to.
+      - name: Verify the generated check modules are current
+        run: python3 lean/scripts/ci/regenerate.py --check
+      # Installs the toolchain pinned in `lean/lean-toolchain`, fetches Mathlib's
+      # compiled files, and runs `lake build --wfail`, which fails on any warning.
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1.7.1
+        with:
+          lake-package-directory: lean
+          use-mathlib-cache: true
+          build: true
+          build-args: --wfail
+          test: false
+          lint: false
+      - name: Verify the proofs use no placeholder
+        working-directory: lean
+        # The two modules named here describe the one permitted `native_decide`, which
+        # is in CompElliptic, and use none.
+        run: >-
+          ! grep -rnE '\bsorry\b|\badmit\b|\bnative_decide\b|^\s*(@\[[^]]*\]\s*)*((private|protected|noncomputable|unsafe|partial)\s+)*axiom\b' Halo2
+          | grep -vE '^Halo2/(Proofs/Axioms|Gadgets/Pasta/Order)\.lean:'

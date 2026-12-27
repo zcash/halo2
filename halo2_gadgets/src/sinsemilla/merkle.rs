@@ -232,7 +232,9 @@ pub mod tests {
             tests::{TestCommitDomain, TestHashDomain},
             HashDomains,
         },
-        test_circuits::test_utils::test_against_stored_circuit,
+        test_circuits::test_utils::{
+            test_against_stored_circuit, test_against_stored_transcription,
+        },
         utilities::{
             i2lebsp,
             lookup_range_check::{
@@ -472,6 +474,12 @@ pub mod tests {
     fn test_merkle_chip_against_stored_circuit() {
         let circuit: MyMerkleCircuit<PallasLookupRangeCheckConfig> = generate_circuit();
         test_against_stored_circuit(circuit, "merkle_chip", 4160);
+    }
+
+    #[test]
+    fn test_merkle_chip_against_stored_transcription() {
+        let circuit: MyMerkleCircuit<PallasLookupRangeCheckConfig> = generate_circuit();
+        test_against_stored_transcription(&circuit, "MerkleChip");
     }
 
     #[cfg(feature = "test-dev-graph")]

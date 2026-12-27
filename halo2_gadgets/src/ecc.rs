@@ -782,7 +782,9 @@ pub(crate) mod tests {
         CircuitVersion, FixedPoints,
     };
     use crate::{
-        test_circuits::test_utils::test_against_stored_circuit,
+        test_circuits::test_utils::{
+            test_against_stored_circuit, test_against_stored_transcription,
+        },
         utilities::lookup_range_check::{
             PallasLookupRangeCheck, PallasLookupRangeCheck4_5BConfig, PallasLookupRangeCheckConfig,
         },
@@ -1151,6 +1153,16 @@ pub(crate) mod tests {
     // Old proofs must still verify under the old (unanchored) verifying key, so that a node
     // can sync the chain from before the fix. These fixtures are the original (pre-fix)
     // `vk`/`proof`, reproduced here by the `InsecureUnanchoredBase` circuit.
+    #[test]
+    fn test_ecc_chip_fixed_against_stored_transcription() {
+        let circuit = MyEccCircuit::<PallasLookupRangeCheckConfig>::with_version(
+            false,
+            false,
+            CircuitVersion::AnchoredBase,
+        );
+        test_against_stored_transcription(&circuit, "EccChip");
+    }
+
     #[test]
     fn test_ecc_chip_insecure_against_stored_circuit() {
         let circuit = MyEccCircuit::<PallasLookupRangeCheckConfig>::with_version(

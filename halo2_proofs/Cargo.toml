@@ -53,7 +53,8 @@ harness = false
 
 [dependencies]
 backtrace = { workspace = true, optional = true }
-ff.workspace = true
+# `dev::lean` and `dev::circuit_fixture` read field elements with `PrimeFieldBits`.
+ff = { workspace = true, features = ["bits"] }
 group.workspace = true
 indexmap.workspace = true
 pasta_curves.workspace = true
@@ -107,7 +108,7 @@ nightly = [
 # exports it as a Lean fixture. Off by default; does not affect proof acceptance.
 unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
-unstable-circuit-fixtures = ["ff/bits"]
+unstable-circuit-fixtures = []
 # Add flags for in-development features above this line.
 
 [lib]

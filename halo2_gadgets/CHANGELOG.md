@@ -7,6 +7,12 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 ### Added
+- The Lean library in `lean/` of this repository states, as `Halo2.Gadgets`, what
+  each instruction of the ECC, Sinsemilla, Merkle, Poseidon, and utility gadgets
+  establishes between its input and output cells, and proves it of the
+  transcriptions of this crate's test circuits. Tests fail if a stored
+  transcription differs from what its test circuit renders to. See
+  `lean/README.md`.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it

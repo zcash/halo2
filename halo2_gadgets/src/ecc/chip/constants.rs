@@ -237,7 +237,33 @@ mod tests {
     use proptest::prelude::*;
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
-    use super::{compute_window_table, find_zs_and_us, test_lagrange_coeffs, H, NUM_WINDOWS};
+    use super::{
+        super::{FixedPoint, FixedScalarKind},
+        compute_lagrange_coeffs, compute_window_table, find_zs_and_us, test_lagrange_coeffs,
+        test_zs_and_us, H, NUM_WINDOWS,
+    };
+    use crate::ecc::tests::{BaseField, FullWidth, Short};
+
+    /// Checks the tables that the chip loads for a fixed base: the Lagrange
+    /// coefficients of every window interpolate the $x$-coordinates of the window's
+    /// points, and for the $y$-coordinate of each point, $z + y$ is the square of the
+    /// point's $u$ and $z - y$ is not a square.
+    fn check_fixed_base_tables<B: FixedPoint<pallas::Affine>>(base: &B) {
+        let num_windows = B::FixedScalarKind::NUM_WINDOWS;
+        let generator = base.generator();
+        let z = base.z();
+        let u = base.u();
+
+        assert_eq!(
+            base.lagrange_coeffs(),
+            compute_lagrange_coeffs(generator, num_windows)
+        );
+        assert_eq!(z.len(), num_windows);
+        assert_eq!(u.len(), num_windows);
+
+        test_lagrange_coeffs(generator, num_windows);
+        test_zs_and_us(generator, &z, &u, num_windows);
+    }
 
     prop_compose! {
         /// Generate an arbitrary Pallas point.
@@ -257,6 +283,24 @@ mod tests {
         ) {
             test_lagrange_coeffs(base.to_affine_vartime(), NUM_WINDOWS);
         }
+    }
+
+    /// The full-width fixed base of the `EccChip` test circuit.
+    #[test]
+    fn test_circuit_full_width_tables() {
+        check_fixed_base_tables(&FullWidth::from_pallas_generator());
+    }
+
+    /// The base-field fixed base of the `EccChip` test circuit.
+    #[test]
+    fn test_circuit_base_field_tables() {
+        check_fixed_base_tables(&BaseField);
+    }
+
+    /// The short fixed base of the `EccChip` test circuit.
+    #[test]
+    fn test_circuit_short_tables() {
+        check_fixed_base_tables(&Short);
     }
 
     #[test]
