@@ -154,6 +154,41 @@ pub enum VerifyFailure {
         /// (Selector index, offset) enables made only as proving.
         only_with_selectors: Vec<(usize, usize)>,
     },
+    /// A segment of the binary circuit is not the same in `Circuit::without_witnesses()`
+    /// synthesized as key generation does and in the circuit synthesized as proving
+    /// does: in the cells and the widths of its inputs, in the widths of its outputs,
+    /// in the gates that its body built, in the cells that are assigned from its bits
+    /// and the bits of each, or in whether it was requested.
+    ///
+    /// A backend may keep the segment that key generation built and not run its body
+    /// again, so the body must build the same gates whatever values are known.
+    #[cfg(feature = "unstable-binary-circuits")]
+    SegmentShapeMismatch {
+        /// Position among `assign_segment` calls.
+        segment_index: usize,
+        /// Name in the synthesis as key generation, or `None` if absent.
+        without_witnesses: Option<String>,
+        /// Name in the synthesis as proving, or `None` if absent.
+        with_witnesses: Option<String>,
+    },
+    /// A cell that a segment of the binary circuit takes as an input holds a value
+    /// that is not an integer of the width of the input, so the bits of the input
+    /// cannot equal the cell.
+    #[cfg(feature = "unstable-binary-circuits")]
+    SegmentInputOutOfRange {
+        /// Position of the segment among `assign_segment` calls.
+        segment_index: usize,
+        /// The name of the segment.
+        segment_name: String,
+        /// The name of the input.
+        input: String,
+        /// The number of bits of the input.
+        width: usize,
+        /// The column of the cell.
+        column: metadata::Column,
+        /// The location of the cell.
+        location: FailureLocation,
+    },
     /// A region assigns a cell, enables a selector, or constrains one of its cells
     /// at an offset of `2^31` or more, which no row of a circuit can have.
     ///
@@ -431,6 +466,18 @@ impl fmt::Display for VerifyFailure {
                     "The footprint of {other_region} has {column:?} at absolute row {row}, which was assigned outside any region."
                 ),
             },
+            #[cfg(feature = "unstable-binary-circuits")]
+            Self::SegmentShapeMismatch { segment_index, without_witnesses, with_witnesses } => write!(
+                f,
+                "Segment {segment_index} differs between without_witnesses() synthesized as key generation ({}) and the circuit synthesized as proving ({}).",
+                without_witnesses.as_deref().unwrap_or("<absent>"),
+                with_witnesses.as_deref().unwrap_or("<absent>"),
+            ),
+            #[cfg(feature = "unstable-binary-circuits")]
+            Self::SegmentInputOutOfRange { segment_index, segment_name, input, width, column, location } => write!(
+                f,
+                "Segment {segment_index} ('{segment_name}') takes {width} bits as its input '{input}' from the cell in {column} {location}, whose value is not an integer of {width} bits.",
+            ),
             Self::RegionAbandoned { region } => write!(
                 f,
                 "{region} was abandoned: its closure returned an error, and synthesis continued."
