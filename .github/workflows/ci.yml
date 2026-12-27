@@ -116,7 +116,8 @@ jobs:
           key: hinoki-${{ matrix.threads }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `unstable-hinoki` is not part of `nightly`, so the other test jobs
-      # never compile or run these tests.
+      # never compile or run these tests. Run the whole library suite to
+      # also exercise the packed evaluator in `circuit::binary`.
       - name: Run tests
         run: >
           cargo test
@@ -126,7 +127,6 @@ jobs:
           ${{ matrix.extra_flags }}
           --features unstable-hinoki
           --lib
-          plonk::hinoki
 
   build:
     name: Build target ${{ matrix.target }}
