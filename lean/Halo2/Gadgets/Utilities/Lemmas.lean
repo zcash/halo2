@@ -1,6 +1,5 @@
 module
 
-import Mathlib.Tactic.LinearCombination
 public import Halo2.Proofs.Prelude
 public import Halo2.Gadgets.Utilities.Range
 

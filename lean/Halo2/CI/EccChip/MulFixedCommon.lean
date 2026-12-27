@@ -1,6 +1,5 @@
 module
 
-import Mathlib.Tactic.IntervalCases
 public import Halo2.CI.EccChip.Transcription
 import Halo2.Proofs.Reading
 public import Halo2.Gadgets.Ecc.MulFixed.Table

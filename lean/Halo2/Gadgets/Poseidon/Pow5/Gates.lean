@@ -1,7 +1,6 @@
 module
 
 public import Halo2.Gadgets.Poseidon.Spec
-import Mathlib.Tactic.LinearCombination
 
 /-!
 # The round gates of the Pow5 chip
