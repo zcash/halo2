@@ -12,15 +12,19 @@
 //! Every assignment of a table is accepted and recorded, whatever the other
 //! assignments of the circuit are.
 //!
-//! There are two kinds of pass. One computes values: assignment and table closures
-//! run, preserving their values and errors, and instance cells have their values.
-//! The other computes no value: the closure of an assignment is not run, and the
-//! value of an instance cell is unknown. A floor planner may measure a region the
-//! second way before it places it, as `RegionShape` does, and then assign the region
-//! with its values in the cells that it measured. Key generation computes no advice
-//! or instance value, and proving computes no fixed value. The cells that a region
-//! assigns and the selectors that it enables must therefore be the same in both
-//! kinds of pass, whatever any floor planner does with them.
+//! There are two kinds of pass, which compute the values that the two uses of a
+//! circuit do. One is as key generation: the closure of a fixed or a table
+//! assignment is run, the closure of an advice assignment is not, and the value of
+//! an instance cell is unknown. The other is as proving: the closure of an advice
+//! assignment is run, that of a fixed or a table assignment is not, and instance
+//! cells have their values. The cells that a region assigns and the selectors that
+//! it enables must be the same in both kinds of pass, because a proof is checked
+//! against the key of the other.
+//!
+//! A pass as key generation has everything that a circuit fixes, and so everything
+//! that this module says of a region: what it assigns, the values of its fixed
+//! cells, the selectors that it enables, and what its constraints read. A pass as
+//! proving adds only whether a region assigns and enables the same.
 //!
 //! After synthesis, the extent for evaluating gates starts at every row from zero
 //! through the region's largest assignment or selector offset. Gates here include
@@ -38,19 +42,22 @@
 //! one there has laid one region over another. Advice and instance witnesses are
 //! not used.
 //!
+//! A region anchors a constraint at an offset where a selector that it enables, or
+//! a fixed cell that it assigns, keeps a term of the constraint from vanishing.
+//! Every cell that the surviving terms of that constraint read there is the
+//! region's own, and so is the value of every selector that they read. A fixed cell
+//! among them that the region does not assign is the region's cell, and is zero. A
+//! selector among them that the region does not enable is the region's too, and is
+//! disabled. A cell or a selector that vanishes with a zero factor is not read,
+//! while the cells and selectors of the factor that is zero are.
+//!
 //! Only fixed cells are zero when they are not assigned. An advice cell that a
 //! region does not assign is never taken to be zero, because the prover fills it
 //! as it likes: a gate that reads one is reported, whatever value it would hold.
 //!
-//! Production evaluation runs after placement, where the values that a region
-//! assigned are read. Placement requires one complete translated
-//! assignment/selector signature, supported by advice cell metadata or the recorded
-//! region/table order. Identical unanchored signatures, empty regions, and custom
-//! planners whose physical events do not match are deliberately left unmapped. The
-//! fixed cells that such a region assigns are known only in a column that is
-//! uniform across the entire domain, which can conservatively retain reads.
-//! The verifier uses reads attributable to this region to check advice assignments.
-//! Instance and fixed-column assignments are checked separately.
+//! The verifier uses the reads of the constraints that a region anchors to check
+//! that the region assigns the advice cells among them, and that nothing else
+//! assigns the fixed cells or enables the selectors among them.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -69,23 +76,49 @@ use crate::plonk::{
 
 mod gates;
 
-pub(crate) use gates::{Constraint, ConstraintRead};
+pub(crate) use gates::{selector_of, Constraint, RegionReads};
 
-/// Logical footprint and attributable advice reads, kept separate from shape equality.
-#[derive(Debug)]
-pub(crate) struct RegionAdviceReads {
-    pub(crate) reads: BTreeSet<ConstraintRead>,
+/// The values that a synthesis computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// As key generation: the closure of a fixed or a table assignment is run, the
+    /// closure of an advice assignment is not, and the value of an instance cell is
+    /// unknown.
+    KeyGeneration,
+    /// As proving: the closure of an advice assignment is run, that of a fixed or a
+    /// table assignment is not, and instance cells have their values.
+    Proving,
 }
 
-/// A region's assignments, selectors, and required reads, at relative offsets.
+/// A region's assignments, selectors, and references, at relative offsets.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RegionFootprint {
+pub(crate) struct RegionFootprint<F> {
     pub(crate) name: String,
+    /// The names of the namespaces that the region was requested in, outermost
+    /// first.
+    pub(crate) namespaces: Vec<String>,
     /// Cells assigned in this region, excluding references to existing cells.
     pub(crate) cells: BTreeSet<(Column<Any>, usize)>,
+    /// The value of each fixed cell assigned in this region, or `None` for a value
+    /// that the pass did not compute. A later assignment replaces an earlier one.
+    pub(crate) fixed: BTreeMap<(Column<Fixed>, usize), Option<F>>,
     pub(crate) selectors: BTreeSet<(usize, usize)>,
-    /// Gate reads and local reference endpoints; negative rotations are retained.
-    pub(crate) required: BTreeSet<(Column<Any>, i64)>,
+    /// The cells of this region that a copy, an equality constraint, or a constant
+    /// constraint of the region refers to.
+    pub(crate) references: BTreeSet<(Column<Any>, usize)>,
+}
+
+impl<F> RegionFootprint<F> {
+    fn new(name: String, namespaces: Vec<String>) -> Self {
+        RegionFootprint {
+            name,
+            namespaces,
+            cells: BTreeSet::new(),
+            fixed: BTreeMap::new(),
+            selectors: BTreeSet::new(),
+            references: BTreeSet::new(),
+        }
+    }
 }
 
 /// The cells that one `assign_table` call assigns, at the offsets of its table.
@@ -97,9 +130,8 @@ pub(crate) struct TableFootprint {
 }
 
 /// Logical requests, before gate reads have been evaluated.
-#[derive(Default)]
-pub(crate) struct RegionRequests {
-    regions: Vec<RegionFootprint>,
+pub(crate) struct RegionRequests<F> {
+    regions: Vec<RegionFootprint<F>>,
     /// One footprint for each `assign_table` call, in synthesis order.
     tables: Vec<TableFootprint>,
     /// Region and table calls in synthesis order. Tables do not receive a region index.
@@ -116,22 +148,12 @@ pub(crate) struct RegionRequests {
 /// the gates that read them, within an `i64`.
 const REGION_OFFSET_BOUND: usize = 1 << 31;
 
-/// Physical events before selector compression, including regions used for tables.
-pub(crate) struct RegionPlacement {
-    pub(crate) name: String,
-    pub(crate) cells: BTreeSet<(Column<Any>, usize)>,
-    pub(crate) selectors: BTreeSet<(usize, usize)>,
-    /// Logical region indices and origins supplied with advice assignments. An invalid
-    /// translation is retained as `None`, rather than silently dropping its evidence.
-    pub(crate) advice_origins: BTreeSet<(usize, Option<usize>)>,
-}
-
 /// Read opaque cell metadata here, without adding public accessors to `Cell`.
 pub(crate) fn advice_origin(cell: Cell, row: usize) -> (usize, Option<usize>) {
     (*cell.region_index, row.checked_sub(cell.row_offset))
 }
 
-impl RegionRequests {
+impl<F: Field> RegionRequests<F> {
     /// Returns the footprint of each `assign_table` call, in synthesis order.
     pub(crate) fn tables(&self) -> &[TableFootprint] {
         &self.tables
@@ -145,118 +167,53 @@ impl RegionRequests {
             .map(|&(region, offset)| (region, self.regions[region].name.as_str(), offset))
     }
 
-    /// Finish only after physical synthesis has finalized the fixed columns, and before
-    /// selector compression. `fixed_value` is asked only for the fixed cells that the
-    /// region assigned, and unknown placement must remain unknown to it.
-    pub(crate) fn finish<F: Field>(
-        mut self,
-        cs: &ConstraintSystem<F>,
-        placements: &[RegionPlacement],
-        mut fixed_value: impl FnMut(Option<usize>, Column<Fixed>, i64) -> Option<F>,
-    ) -> (Vec<RegionFootprint>, Vec<RegionAdviceReads>) {
-        let origins = self.origins(placements);
-        let mut advice_reads = Vec::with_capacity(self.regions.len());
-        for (region, origin) in self.regions.iter_mut().zip(origins) {
-            let height = region_height(region);
-            let cells = &region.cells;
-            let (required, reads) = gates::required_cells_with_provenance(
-                cs,
-                &region.selectors,
-                height,
-                // A region's fixed cells are its own. One that it did not assign is
-                // zero, whatever a layout puts at that row.
-                |column, row| {
-                    let assigned = usize::try_from(row)
-                        .is_ok_and(|offset| cells.contains(&(column.into(), offset)));
-                    if assigned {
-                        fixed_value(origin, column, row)
-                    } else {
-                        Some(F::ZERO)
-                    }
-                },
-                cells,
-            );
-            region.required.extend(required);
-            advice_reads.push(RegionAdviceReads { reads });
-        }
-        (self.regions, advice_reads)
+    /// Returns the footprint of each region, in synthesis order.
+    pub(crate) fn regions(&self) -> &[RegionFootprint<F>] {
+        &self.regions
     }
 
-    fn origins(&self, placements: &[RegionPlacement]) -> Vec<Option<usize>> {
-        // Order is supporting evidence, not a way to disambiguate identical signatures.
-        // In particular, tables must not shift the indices of later logical regions.
-        let same_order = self.assignments.len() == placements.len()
-            && self
-                .assignments
-                .iter()
-                .zip(placements)
-                .all(|((name, _), placed)| name == &placed.name);
+    /// Returns the footprint of each region, in synthesis order.
+    pub(crate) fn into_regions(self) -> Vec<RegionFootprint<F>> {
+        self.regions
+    }
+
+    /// Returns the name of each region and table in synthesis order, with the index
+    /// of a region. Tables do not receive a region index.
+    pub(crate) fn order(&self) -> &[(String, Option<usize>)] {
+        &self.assignments
+    }
+
+    /// Returns what the gates and the lookup inputs of `cs` read in each region, with
+    /// the fixed values that the region assigned. `cs` is the constraint system
+    /// before selector compression. A fixed value that the pass did not compute is
+    /// unknown, which can conservatively retain reads.
+    pub(crate) fn reads(&self, cs: &ConstraintSystem<F>) -> Vec<RegionReads> {
         self.regions
             .iter()
-            .enumerate()
-            .map(|(index, region)| {
-                let mut candidates = placements.iter().enumerate().filter_map(|(i, placed)| {
-                    let origin = translated_origin(region, placed)?;
-                    let anchored = !placed.advice_origins.is_empty();
-                    if anchored
-                        && (placed.advice_origins.len() != 1
-                            || !placed.advice_origins.contains(&(index, Some(origin))))
-                    {
-                        return None;
-                    }
-                    Some((i, origin, anchored))
-                });
-                let (physical, origin, anchored) = candidates.next()?;
-                if candidates.next().is_some() {
-                    return None;
-                }
-                if anchored || (same_order && self.assignments[physical].1 == Some(index)) {
-                    Some(origin)
-                } else {
-                    None
-                }
+            .map(|region| {
+                gates::required_cells_with_provenance(
+                    cs,
+                    &region.selectors,
+                    region_height(region),
+                    // A region's fixed cells are its own. One that it did not assign
+                    // is zero, whatever a layout puts at that row.
+                    |column, row| {
+                        let assigned = usize::try_from(row)
+                            .ok()
+                            .and_then(|offset| region.fixed.get(&(column, offset)));
+                        match assigned {
+                            Some(value) => *value,
+                            None => Some(F::ZERO),
+                        }
+                    },
+                    &region.cells,
+                )
             })
             .collect()
     }
 }
 
-/// Require one translation of the complete assignment and raw-selector signatures.
-/// The earliest assigned row is not the origin when a region has leading holes.
-fn translated_origin(region: &RegionFootprint, placed: &RegionPlacement) -> Option<usize> {
-    if region.name != placed.name
-        || region.cells.len() != placed.cells.len()
-        || region.selectors.len() != placed.selectors.len()
-    {
-        return None;
-    }
-    let origin = if let Some(&(column, offset)) = region.cells.iter().next() {
-        let &(physical_column, row) = placed.cells.iter().next()?;
-        if column != physical_column {
-            return None;
-        }
-        row.checked_sub(offset)?
-    } else {
-        let &(selector, offset) = region.selectors.iter().next()?;
-        let &(physical_selector, row) = placed.selectors.iter().next()?;
-        if selector != physical_selector {
-            return None;
-        }
-        row.checked_sub(offset)?
-    };
-    let cells_match = region.cells.iter().all(|&(column, offset)| {
-        origin
-            .checked_add(offset)
-            .is_some_and(|row| placed.cells.contains(&(column, row)))
-    });
-    let selectors_match = region.selectors.iter().all(|&(selector, offset)| {
-        origin
-            .checked_add(offset)
-            .is_some_and(|row| placed.selectors.contains(&(selector, row)))
-    });
-    (cells_match && selectors_match).then_some(origin)
-}
-
-fn region_height(region: &RegionFootprint) -> usize {
+fn region_height<F>(region: &RegionFootprint<F>) -> usize {
     // Include leading and interior gaps. Gate reads extend this once; local references
     // do not extend it, and fixed-value availability does not change the initial extent.
     // The offsets of a footprint are below `REGION_OFFSET_BOUND`.
@@ -269,77 +226,51 @@ fn region_height(region: &RegionFootprint) -> usize {
         .map_or(0, |offset| offset + 1)
 }
 
-/// Synthesizes directly, preserving region/table order and known or unknown witnesses.
-/// `instance_value` supplies instance witnesses and validates their bounds. This pass
-/// does not evaluate gates, place regions, or invoke the circuit's floor planner.
+/// Synthesizes directly, preserving region and table order, and computing the values
+/// that `pass` does. `instance_value` supplies the values of instance cells and
+/// validates their bounds; a pass as key generation asks it for the bounds, and
+/// leaves the value unknown. This does not evaluate gates, place regions, or invoke
+/// the circuit's floor planner.
 pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
     circuit: &C,
     config: C::Config,
+    pass: Pass,
     mut instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
-) -> Result<RegionRequests, Error> {
-    let mut requests = RegionRequests::default();
+) -> Result<RegionRequests<F>, Error> {
+    let mut requests = RegionRequests {
+        regions: vec![],
+        tables: vec![],
+        assignments: vec![],
+        unusable_offsets: BTreeSet::new(),
+    };
     let layouter = FootprintLayouter {
         regions: &mut requests.regions,
         tables: &mut requests.tables,
         assignments: &mut requests.assignments,
         unusable_offsets: &mut requests.unusable_offsets,
-        instance_value: &mut instance_value,
-        compute_values: true,
+        instance_value: &mut |column, row| {
+            let value = instance_value(column, row)?;
+            Ok(match pass {
+                Pass::KeyGeneration => Value::unknown(),
+                Pass::Proving => value,
+            })
+        },
+        pass,
+        namespaces: vec![],
     };
     circuit.synthesize(config, layouter)?;
     Ok(requests)
-}
-
-/// Synthesizes as [`collect_requests`] does, computing no value: the closure of an
-/// assignment is not run, and the value of every instance cell is unknown.
-/// `instance_bounds` validates the bounds of an instance query, and supplies no
-/// value. The requests of a circuit must be those of the pass that computes values.
-pub(crate) fn collect_requests_without_values<F: Field, C: Circuit<F>>(
-    circuit: &C,
-    config: C::Config,
-    mut instance_bounds: impl FnMut(Column<Instance>, usize) -> Result<(), Error>,
-) -> Result<RegionRequests, Error> {
-    let mut requests = RegionRequests::default();
-    let layouter = FootprintLayouter {
-        regions: &mut requests.regions,
-        tables: &mut requests.tables,
-        assignments: &mut requests.assignments,
-        unusable_offsets: &mut requests.unusable_offsets,
-        instance_value: &mut |column, row| instance_bounds(column, row).map(|()| Value::unknown()),
-        compute_values: false,
-    };
-    circuit.synthesize(config, layouter)?;
-    Ok(requests)
-}
-
-/// Conservative, placement-independent collection retained for tests. All fixed cell
-/// values are unknown; production code finishes captured requests after placement.
-#[cfg(test)]
-fn collect<F: Field, C: Circuit<F>>(
-    circuit: &C,
-    config: C::Config,
-    cs: &ConstraintSystem<F>,
-    instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
-) -> Result<Vec<RegionFootprint>, Error> {
-    let mut requests = collect_requests(circuit, config, instance_value)?;
-    for region in &mut requests.regions {
-        region.required.extend(gates::required_cells(
-            cs,
-            &region.selectors,
-            region_height(region),
-        ));
-    }
-    Ok(requests.regions)
 }
 
 struct FootprintLayouter<'a, F: Field> {
-    regions: &'a mut Vec<RegionFootprint>,
+    regions: &'a mut Vec<RegionFootprint<F>>,
     tables: &'a mut Vec<TableFootprint>,
     assignments: &'a mut Vec<(String, Option<usize>)>,
     unusable_offsets: &'a mut BTreeSet<(usize, usize)>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
-    /// Whether the closures of assignments are run.
-    compute_values: bool,
+    pass: Pass,
+    /// The names of the namespaces that are open, outermost first.
+    namespaces: Vec<String>,
 }
 
 impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
@@ -351,19 +282,14 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         N: Fn() -> NR,
         NR: Into<String>,
     {
-        let mut footprint = RegionFootprint {
-            name: name().into(),
-            cells: BTreeSet::new(),
-            selectors: BTreeSet::new(),
-            required: BTreeSet::new(),
-        };
+        let mut footprint = RegionFootprint::new(name().into(), self.namespaces.clone());
         self.assignments
             .push((footprint.name.clone(), Some(self.regions.len())));
         let mut region = FootprintRegion {
             index: self.regions.len().into(),
             footprint: &mut footprint,
             instance_value: &mut *self.instance_value,
-            compute_values: self.compute_values,
+            pass: self.pass,
             unusable_offsets: BTreeSet::new(),
         };
         let result = assignment((&mut region as &mut dyn RegionLayouter<F>).into())?;
@@ -390,12 +316,12 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         };
         // Keep tables in placement order without allocating a logical region index.
         self.assignments.push((footprint.name.clone(), None));
-        // Tables are external to region footprints, but a pass that computes values
+        // Tables are external to region footprints, but a pass as key generation
         // still runs their closures once so that synthesis observes their effects
         // and errors.
         let mut table = FootprintTable {
             footprint: &mut footprint,
-            compute_values: self.compute_values,
+            pass: self.pass,
         };
         let result = assignment((&mut table as &mut dyn TableLayouter<F>).into());
         // The cells that a table assigned before its closure returned an error are
@@ -418,22 +344,24 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         self
     }
 
-    fn push_namespace<NR, N>(&mut self, _name_fn: N)
+    fn push_namespace<NR, N>(&mut self, name_fn: N)
     where
         NR: Into<String>,
         N: FnOnce() -> NR,
     {
+        self.namespaces.push(name_fn().into());
     }
 
-    fn pop_namespace(&mut self, _gadget_name: Option<String>) {}
+    fn pop_namespace(&mut self, _gadget_name: Option<String>) {
+        self.namespaces.pop();
+    }
 }
 
 struct FootprintRegion<'a, F: Field> {
     index: RegionIndex,
-    footprint: &'a mut RegionFootprint,
+    footprint: &'a mut RegionFootprint<F>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
-    /// Whether the closures of assignments are run.
-    compute_values: bool,
+    pass: Pass,
     /// The offsets used that no row can have.
     unusable_offsets: BTreeSet<usize>,
 }
@@ -470,10 +398,9 @@ impl<F: Field> FootprintRegion<'_, F> {
 
     fn require_local(&mut self, cell: Cell) {
         if *cell.region_index == *self.index && self.usable(cell.row_offset) {
-            // A usable offset is below `REGION_OFFSET_BOUND`.
             self.footprint
-                .required
-                .insert((cell.column, cell.row_offset as i64));
+                .references
+                .insert((cell.column, cell.row_offset));
         }
     }
 }
@@ -501,7 +428,7 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
     ) -> Result<Cell, Error> {
         // Region retains the original value when this closure is evaluated, and an
         // unknown value when it is not.
-        if self.compute_values {
+        if self.pass == Pass::Proving {
             let _ = to();
         }
         if let Some(source) = copied_from {
@@ -548,8 +475,12 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<Cell, Error> {
-        if self.compute_values {
-            let _ = to();
+        let value = match self.pass {
+            Pass::KeyGeneration => to().into_option().map(Assigned::evaluate),
+            Pass::Proving => None,
+        };
+        if self.usable(offset) {
+            self.footprint.fixed.insert((column, offset), value);
         }
         Ok(self.record_assignment(column.into(), offset))
     }
@@ -570,8 +501,7 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
 #[derive(Debug)]
 struct FootprintTable<'a> {
     footprint: &'a mut TableFootprint,
-    /// Whether the closures of assignments are run.
-    compute_values: bool,
+    pass: Pass,
 }
 
 impl<F: Field> TableLayouter<F> for FootprintTable<'_> {
@@ -582,7 +512,7 @@ impl<F: Field> TableLayouter<F> for FootprintTable<'_> {
         offset: usize,
         to: &'v mut (dyn FnMut() -> Value<Assigned<F>> + 'v),
     ) -> Result<(), Error> {
-        if self.compute_values {
+        if self.pass == Pass::KeyGeneration {
             let _ = to();
         }
         *self.footprint.cells.entry((column, offset)).or_default() += 1;
@@ -612,100 +542,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn placement_matching_preserves_holes_tables_and_raw_selectors() {
-        let mut cs = ConstraintSystem::<Fp>::default();
-        let fixed = cs.fixed_column();
-        let selector = cs.selector();
-        let requests = RegionRequests {
-            regions: vec![
-                RegionFootprint {
-                    name: "fixed only".into(),
-                    cells: BTreeSet::from([(fixed.into(), 3)]),
-                    selectors: BTreeSet::new(),
-                    required: BTreeSet::new(),
-                },
-                RegionFootprint {
-                    name: "selector only".into(),
-                    cells: BTreeSet::new(),
-                    selectors: BTreeSet::from([(selector.0, 4)]),
-                    required: BTreeSet::new(),
-                },
-            ],
-            assignments: vec![
-                ("table".into(), None),
-                ("fixed only".into(), Some(0)),
-                ("selector only".into(), Some(1)),
-            ],
-            ..Default::default()
-        };
-        let mut placements = vec![
-            RegionPlacement {
-                name: "table".into(),
-                cells: BTreeSet::new(),
-                selectors: BTreeSet::new(),
-                advice_origins: BTreeSet::new(),
-            },
-            RegionPlacement {
-                name: "fixed only".into(),
-                cells: BTreeSet::from([(fixed.into(), 13)]),
-                selectors: BTreeSet::new(),
-                advice_origins: BTreeSet::new(),
-            },
-            RegionPlacement {
-                name: "selector only".into(),
-                cells: BTreeSet::new(),
-                selectors: BTreeSet::from([(selector.0, 24)]),
-                advice_origins: BTreeSet::new(),
-            },
-        ];
-        assert_eq!(requests.origins(&placements), vec![Some(10), Some(20)]);
-        // No guessed pairing after an unrecorded physical region is inserted.
-        placements.insert(
-            0,
-            RegionPlacement {
-                name: "planner region".into(),
-                cells: BTreeSet::new(),
-                selectors: BTreeSet::new(),
-                advice_origins: BTreeSet::new(),
-            },
-        );
-        assert_eq!(requests.origins(&placements), vec![None, None]);
-    }
-
-    #[test]
-    fn ambiguous_placement_is_unknown_until_advice_metadata_disambiguates_it() {
-        let mut cs = ConstraintSystem::<Fp>::default();
-        let advice = cs.advice_column();
-        let selector = cs.selector();
-        let requests = RegionRequests {
-            regions: (0..2)
-                .map(|_| RegionFootprint {
-                    name: "repeated".into(),
-                    cells: BTreeSet::from([(advice.into(), 2)]),
-                    selectors: BTreeSet::from([(selector.0, 3)]),
-                    required: BTreeSet::new(),
-                })
-                .collect(),
-            assignments: vec![("repeated".into(), Some(0)), ("repeated".into(), Some(1))],
-            ..Default::default()
-        };
-        let mut placements = [7, 12].map(|origin| RegionPlacement {
-            name: "repeated".into(),
-            cells: BTreeSet::from([(advice.into(), origin + 2)]),
-            selectors: BTreeSet::from([(selector.0, origin + 3)]),
-            advice_origins: BTreeSet::new(),
-        });
-        assert_eq!(requests.origins(&placements), vec![None, None]);
-        for (index, placed) in placements.iter_mut().enumerate() {
-            placed.advice_origins.insert((index, Some([7, 12][index])));
-        }
-        assert_eq!(requests.origins(&placements), vec![Some(7), Some(12)]);
-        // Even matching advice metadata cannot excuse a mismatched raw selector.
-        placements[0].selectors = BTreeSet::from([(selector.0, 11)]);
-        assert_eq!(requests.origins(&placements), vec![None, Some(12)]);
-    }
-
     /// Any use of the circuit's physical floor planner would fail these tests.
     struct UnusedFloorPlanner;
 
@@ -731,6 +567,7 @@ mod tests {
 
     struct TestCircuit {
         value: Value<Fp>,
+        pass: Pass,
         region_calls: Counter<usize>,
         advice_calls: Counter<usize>,
         fixed_calls: Counter<usize>,
@@ -738,9 +575,10 @@ mod tests {
     }
 
     impl TestCircuit {
-        fn new(value: Value<Fp>) -> Self {
+        fn new(value: Value<Fp>, pass: Pass) -> Self {
             Self {
                 value,
+                pass,
                 region_calls: Counter::new(0),
                 advice_calls: Counter::new(0),
                 fixed_calls: Counter::new(0),
@@ -754,7 +592,7 @@ mod tests {
         type FloorPlanner = UnusedFloorPlanner;
 
         fn without_witnesses(&self) -> Self {
-            Self::new(Value::unknown())
+            Self::new(Value::unknown(), self.pass)
         }
 
         fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
@@ -772,6 +610,14 @@ mod tests {
             config: Self::Config,
             mut layouter: impl Layouter<Fp>,
         ) -> Result<(), Error> {
+            // A cell has the value that its closure returned, if the pass ran it.
+            let computed = |pass, value| {
+                if self.pass == pass {
+                    value
+                } else {
+                    Value::unknown()
+                }
+            };
             let first = layouter.namespace(|| "namespace").assign_region(
                 || "first",
                 |mut region| {
@@ -794,8 +640,11 @@ mod tests {
                             self.value
                         },
                     )?;
-                    assert_value_eq(advice.value().copied(), self.value);
-                    assert_value_eq(fixed.value().copied(), self.value);
+                    assert_value_eq(advice.value().copied(), computed(Pass::Proving, self.value));
+                    assert_value_eq(
+                        fixed.value().copied(),
+                        computed(Pass::KeyGeneration, self.value),
+                    );
                     let constant = region.assign_advice_from_constant(
                         || "constant",
                         config.advice,
@@ -831,14 +680,10 @@ mod tests {
             layouter.assign_region(
                 || "instances",
                 |mut region| {
-                    assert_value_eq(
-                        region.instance_value(config.instance, 0)?,
-                        Value::known(Fp::from(11)),
-                    );
-                    assert_value_eq(
-                        region.instance_value(config.instance, 1)?,
-                        Value::known(Fp::ZERO),
-                    );
+                    let eleven = computed(Pass::Proving, Value::known(Fp::from(11)));
+                    let zero = computed(Pass::Proving, Value::known(Fp::ZERO));
+                    assert_value_eq(region.instance_value(config.instance, 0)?, eleven);
+                    assert_value_eq(region.instance_value(config.instance, 1)?, zero);
                     let assigned = region.assign_advice_from_instance(
                         || "instance",
                         config.instance,
@@ -846,7 +691,7 @@ mod tests {
                         config.advice,
                         8,
                     )?;
-                    assert_value_eq(assigned.value().copied(), Value::known(Fp::from(11)));
+                    assert_value_eq(assigned.value().copied(), eleven);
                     let padding = region.assign_advice_from_instance(
                         || "padding",
                         config.instance,
@@ -854,7 +699,7 @@ mod tests {
                         config.advice,
                         9,
                     )?;
-                    assert_value_eq(padding.value().copied(), Value::known(Fp::ZERO));
+                    assert_value_eq(padding.value().copied(), zero);
                     first.copy_advice(|| "cross-region copy", &mut region, config.advice, 0)?;
                     Ok(())
                 },
@@ -866,67 +711,73 @@ mod tests {
 
     #[test]
     fn collects_logical_requests_and_preserves_values() {
-        for value in [Value::known(Fp::from(7)), Value::unknown()] {
-            let mut meta = ConstraintSystem::default();
-            let config = TestCircuit::configure(&mut meta);
-            let circuit = TestCircuit::new(value);
-            let instance = [vec![Fp::from(11), Fp::ZERO]];
-            let footprints = collect(&circuit, config.clone(), &meta, |column, row| {
-                instance
-                    .get(column.index())
-                    .and_then(|column| column.get(row))
-                    .copied()
-                    .map(Value::known)
-                    .ok_or(Error::BoundsFailure)
-            })
-            .unwrap();
+        for pass in [Pass::KeyGeneration, Pass::Proving] {
+            for value in [Value::known(Fp::from(7)), Value::unknown()] {
+                let mut meta = ConstraintSystem::default();
+                let config = TestCircuit::configure(&mut meta);
+                let circuit = TestCircuit::new(value, pass);
+                let instance = [vec![Fp::from(11), Fp::ZERO]];
+                let requests = collect_requests(&circuit, config.clone(), pass, |column, row| {
+                    instance
+                        .get(column.index())
+                        .and_then(|column| column.get(row))
+                        .copied()
+                        .map(Value::known)
+                        .ok_or(Error::BoundsFailure)
+                })
+                .unwrap();
 
-            assert_eq!(circuit.region_calls.get(), 1);
-            assert_eq!(circuit.advice_calls.get(), 1);
-            assert_eq!(circuit.fixed_calls.get(), 1);
-            assert_eq!(circuit.table_calls.get(), 1);
-            assert_eq!(
-                footprints,
-                vec![
-                    RegionFootprint {
-                        name: "first".into(),
-                        cells: [
-                            (config.advice.into(), 3),
-                            (config.advice.into(), 4),
-                            (config.fixed.into(), 2),
-                        ]
-                        .into_iter()
-                        .collect(),
-                        selectors: [(config.selector.0, 5)].into_iter().collect(),
-                        required: [(config.advice.into(), 3), (config.advice.into(), 4)]
+                let key_generation = usize::from(pass == Pass::KeyGeneration);
+                assert_eq!(circuit.region_calls.get(), 1);
+                assert_eq!(circuit.advice_calls.get(), 1 - key_generation);
+                assert_eq!(circuit.fixed_calls.get(), key_generation);
+                assert_eq!(circuit.table_calls.get(), key_generation);
+                let fixed_value = match pass {
+                    Pass::KeyGeneration => value.into_option(),
+                    Pass::Proving => None,
+                };
+                assert_eq!(
+                    requests.regions(),
+                    vec![
+                        RegionFootprint {
+                            name: "first".into(),
+                            namespaces: vec!["namespace".into()],
+                            cells: [
+                                (config.advice.into(), 3),
+                                (config.advice.into(), 4),
+                                (config.fixed.into(), 2),
+                            ]
                             .into_iter()
                             .collect(),
-                    },
-                    RegionFootprint {
-                        name: "instances".into(),
-                        cells: [
-                            (config.advice.into(), 0),
-                            (config.advice.into(), 8),
-                            (config.advice.into(), 9),
-                        ]
-                        .into_iter()
-                        .collect(),
-                        selectors: BTreeSet::new(),
-                        required: [(config.advice.into(), 0)].into_iter().collect(),
-                    },
-                    RegionFootprint {
-                        name: "empty".into(),
-                        cells: BTreeSet::new(),
-                        selectors: BTreeSet::new(),
-                        required: BTreeSet::new(),
-                    },
-                ],
-            );
+                            fixed: BTreeMap::from([((config.fixed, 2), fixed_value)]),
+                            selectors: [(config.selector.0, 5)].into_iter().collect(),
+                            references: [(config.advice.into(), 3), (config.advice.into(), 4)]
+                                .into_iter()
+                                .collect(),
+                        },
+                        RegionFootprint {
+                            name: "instances".into(),
+                            namespaces: vec![],
+                            cells: [
+                                (config.advice.into(), 0),
+                                (config.advice.into(), 8),
+                                (config.advice.into(), 9),
+                            ]
+                            .into_iter()
+                            .collect(),
+                            fixed: BTreeMap::new(),
+                            selectors: BTreeSet::new(),
+                            references: [(config.advice.into(), 0)].into_iter().collect(),
+                        },
+                        RegionFootprint::new("empty".into(), vec![]),
+                    ],
+                );
+            }
         }
     }
 
     #[test]
-    fn a_pass_without_values_runs_no_assignment_closure() {
+    fn a_pass_runs_the_closures_that_its_use_of_the_circuit_runs() {
         struct CountingCircuit {
             closures: Counter<usize>,
             known: Counter<usize>,
@@ -994,48 +845,57 @@ mod tests {
             closures: Counter::new(0),
             known: Counter::new(0),
         };
+        let footprint = |fixed_value| RegionFootprint {
+            name: "values".into(),
+            namespaces: vec![],
+            cells: [
+                (config.advice.into(), 1),
+                (config.advice.into(), 3),
+                (config.fixed.into(), 2),
+            ]
+            .into_iter()
+            .collect(),
+            fixed: BTreeMap::from([((config.fixed, 2), fixed_value)]),
+            selectors: [(config.selector.0, 4)].into_iter().collect(),
+            references: BTreeSet::new(),
+        };
 
-        let without_values = circuit();
+        // As key generation: the closures of the fixed cell and of the table cell
+        // are run, and only the fixed cell has a value.
+        let key_generation = circuit();
         let mut queries = vec![];
-        let footprints =
-            collect_requests_without_values(&without_values, config.clone(), |column, row| {
+        let requests = collect_requests(
+            &key_generation,
+            config.clone(),
+            Pass::KeyGeneration,
+            |column, row| {
                 queries.push((column, row));
-                Ok(())
-            })
-            .unwrap()
-            .regions;
-        assert_eq!(without_values.closures.get(), 0);
-        assert_eq!(without_values.known.get(), 0);
+                Ok(Value::known(Fp::ONE))
+            },
+        )
+        .unwrap();
+        assert_eq!(key_generation.closures.get(), 2);
+        assert_eq!(key_generation.known.get(), 1);
         // The bounds of each instance query are still validated.
         assert_eq!(queries, vec![(config.instance, 0); 2]);
         assert!(matches!(
-            collect_requests_without_values(&circuit(), config.clone(), |_, _| {
+            collect_requests(&circuit(), config.clone(), Pass::KeyGeneration, |_, _| {
                 Err(Error::BoundsFailure)
             }),
             Err(Error::BoundsFailure)
         ));
-        assert_eq!(
-            footprints,
-            vec![RegionFootprint {
-                name: "values".into(),
-                cells: [
-                    (config.advice.into(), 1),
-                    (config.advice.into(), 3),
-                    (config.fixed.into(), 2),
-                ]
-                .into_iter()
-                .collect(),
-                selectors: [(config.selector.0, 4)].into_iter().collect(),
-                required: BTreeSet::new(),
-            }],
-        );
+        assert_eq!(requests.regions(), vec![footprint(Some(Fp::ONE))]);
 
-        let with_values = circuit();
-        let requests =
-            collect_requests(&with_values, config, |_, _| Ok(Value::known(Fp::ONE))).unwrap();
-        assert_eq!(with_values.closures.get(), 3);
-        assert_eq!(with_values.known.get(), 4);
-        assert_eq!(requests.regions, footprints);
+        // As proving: the closure of the advice cell is run, and the advice cell,
+        // the instance cell, and the advice cell assigned from it have values.
+        let proving = circuit();
+        let requests = collect_requests(&proving, config.clone(), Pass::Proving, |_, _| {
+            Ok(Value::known(Fp::ONE))
+        })
+        .unwrap();
+        assert_eq!(proving.closures.get(), 1);
+        assert_eq!(proving.known.get(), 3);
+        assert_eq!(requests.regions(), vec![footprint(None)]);
     }
 
     #[test]
@@ -1120,23 +980,27 @@ mod tests {
             },
         ];
 
-        let without_values = TablesCircuit {
+        let key_generation = TablesCircuit {
             closures: Counter::new(0),
         };
-        let requests =
-            collect_requests_without_values(&without_values, [first, second], |_, _| Ok(()))
-                .unwrap();
-        assert_eq!(without_values.closures.get(), 0);
+        let requests = collect_requests(
+            &key_generation,
+            [first, second],
+            Pass::KeyGeneration,
+            |_, _| Err(Error::BoundsFailure),
+        )
+        .unwrap();
+        assert_eq!(key_generation.closures.get(), 5);
         assert_eq!(requests.tables(), expected);
 
-        let with_values = TablesCircuit {
+        let proving = TablesCircuit {
             closures: Counter::new(0),
         };
-        let requests = collect_requests(&with_values, [first, second], |_, _| {
+        let requests = collect_requests(&proving, [first, second], Pass::Proving, |_, _| {
             Err(Error::BoundsFailure)
         })
         .unwrap();
-        assert_eq!(with_values.closures.get(), 5);
+        assert_eq!(proving.closures.get(), 0);
         assert_eq!(requests.tables(), expected);
     }
 
@@ -1145,12 +1009,7 @@ mod tests {
         let mut meta = ConstraintSystem::<Fp>::default();
         let instance = meta.instance_column();
         let other_instance = meta.instance_column();
-        let mut footprint = RegionFootprint {
-            name: "bounds".into(),
-            cells: BTreeSet::new(),
-            selectors: BTreeSet::new(),
-            required: BTreeSet::new(),
-        };
+        let mut footprint = RegionFootprint::<Fp>::new("bounds".into(), vec![]);
         for values in [vec![], vec![vec![Value::known(Fp::ZERO)]]] {
             let mut query = |column: Column<Instance>, row| {
                 values
@@ -1163,7 +1022,7 @@ mod tests {
                 index: 0.into(),
                 footprint: &mut footprint,
                 instance_value: &mut query,
-                compute_values: true,
+                pass: Pass::Proving,
                 unusable_offsets: BTreeSet::new(),
             };
             if values.is_empty() {
@@ -1185,7 +1044,7 @@ mod tests {
             }
         }
         assert!(footprint.cells.is_empty());
-        assert!(footprint.required.is_empty());
+        assert!(footprint.references.is_empty());
     }
 
     #[test]
@@ -1193,12 +1052,7 @@ mod tests {
         let mut meta = ConstraintSystem::<Fp>::default();
         let instance = meta.instance_column();
         let advice = meta.advice_column();
-        let mut footprint = RegionFootprint {
-            name: "unknown instance".into(),
-            cells: BTreeSet::new(),
-            selectors: BTreeSet::new(),
-            required: BTreeSet::new(),
-        };
+        let mut footprint = RegionFootprint::<Fp>::new("unknown instance".into(), vec![]);
         let mut calls = 0;
         let mut query = |column, row| {
             calls += 1;
@@ -1212,7 +1066,7 @@ mod tests {
             index: 0.into(),
             footprint: &mut footprint,
             instance_value: &mut query,
-            compute_values: true,
+            pass: Pass::Proving,
             unusable_offsets: BTreeSet::new(),
         };
         assert_value_eq(
@@ -1236,17 +1090,12 @@ mod tests {
         let mut meta = ConstraintSystem::<Fp>::default();
         let advice = meta.advice_column();
         let external = meta.advice_column();
-        let mut footprint = RegionFootprint {
-            name: "references".into(),
-            cells: BTreeSet::new(),
-            selectors: BTreeSet::new(),
-            required: BTreeSet::new(),
-        };
+        let mut footprint = RegionFootprint::<Fp>::new("references".into(), vec![]);
         let mut region = FootprintRegion {
             index: 1.into(),
             footprint: &mut footprint,
             instance_value: &mut |_, _| Err(Error::BoundsFailure),
-            compute_values: true,
+            pass: Pass::Proving,
             unusable_offsets: BTreeSet::new(),
         };
         let assigned = region.record_assignment(advice.into(), 0);
@@ -1290,7 +1139,7 @@ mod tests {
                 .collect()
         );
         assert_eq!(
-            footprint.required,
+            footprint.references,
             [(advice.into(), 7), (advice.into(), 8), (advice.into(), 9)]
                 .into_iter()
                 .collect()
@@ -1348,22 +1197,24 @@ mod tests {
 
         let mut meta = ConstraintSystem::default();
         let config = HeightCircuit::configure(&mut meta);
-        let footprints = collect(&HeightCircuit, config, &meta, |_, _| {
+        let requests = collect_requests(&HeightCircuit, config, Pass::KeyGeneration, |_, _| {
             Err(Error::BoundsFailure)
         })
         .unwrap();
+        let (footprints, reads) = (requests.regions(), requests.reads(&meta));
         let (written, queried, selector) = config;
-        assert!(footprints[0].required.is_empty());
+        assert!(reads[0].required.is_empty());
         assert_eq!(
             footprints[1].cells,
             [(written.into(), 3)].into_iter().collect()
         );
         assert_eq!(
-            footprints[1].required,
-            (2..6)
-                .map(|offset| (queried.into(), offset))
-                .chain([(written.into(), 20)])
-                .collect()
+            footprints[1].references,
+            BTreeSet::from([(written.into(), 20)])
+        );
+        assert_eq!(
+            reads[1].required,
+            (2..6).map(|offset| (queried.into(), offset)).collect()
         );
         assert!(footprints[2].cells.is_empty());
         assert_eq!(
@@ -1371,7 +1222,7 @@ mod tests {
             [(selector.0, 5)].into_iter().collect()
         );
         assert_eq!(
-            footprints[2].required,
+            reads[2].required,
             (2..8).map(|offset| (queried.into(), offset)).collect()
         );
     }
@@ -1430,15 +1281,15 @@ mod tests {
         let mut meta = ConstraintSystem::default();
         let config = ForwardCircuit::configure(&mut meta);
         let (anchored, off_pattern, ungated, selector) = config;
-        let footprints = collect(&ForwardCircuit, config, &meta, |_, _| {
+        let requests = collect_requests(&ForwardCircuit, config, Pass::KeyGeneration, |_, _| {
             Err(Error::BoundsFailure)
         })
         .unwrap();
-        let footprint = &footprints[0];
+        let footprint = &requests.regions()[0];
         assert_eq!(footprint.cells, BTreeSet::from([(anchored.into(), 2)]));
         assert_eq!(footprint.selectors, BTreeSet::from([(selector.0, 2)]));
         assert_eq!(
-            footprint.required,
+            requests.reads(&meta)[0].required,
             [(anchored.into(), 5)]
                 .into_iter()
                 .chain([0, 1, 3, 4, 5].map(|row| (off_pattern.into(), row)))
@@ -1476,12 +1327,9 @@ mod tests {
 
         for table in [false, true] {
             assert!(matches!(
-                collect(
-                    &FailingCircuit(table),
-                    (),
-                    &ConstraintSystem::default(),
-                    |_, _| Err(Error::BoundsFailure)
-                ),
+                collect_requests(&FailingCircuit(table), (), Pass::KeyGeneration, |_, _| {
+                    Err(Error::BoundsFailure)
+                }),
                 Err(Error::Synthesis)
             ));
         }

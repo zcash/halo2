@@ -9,6 +9,7 @@ use super::{
     MockProver, Region,
 };
 use crate::{
+    circuit::layouter::RegionColumn,
     dev::Value,
     plonk::{Any, Column, ConstraintSystem, Expression, Gate, Instance},
 };
@@ -118,39 +119,39 @@ pub enum VerifyFailure {
         /// The negative offset relative to the region origin, before floor planning.
         offset: i64,
     },
-    /// `Circuit::without_witnesses()` synthesized with no value computed, and the
-    /// circuit synthesized with its values, differ in which region-relative cells
-    /// were assigned, which selectors were enabled, or whether a region was
-    /// requested.
+    /// `Circuit::without_witnesses()` synthesized as key generation does, and the
+    /// circuit synthesized as proving does, differ in which region-relative cells
+    /// were assigned, which selectors were enabled, which of its cells a region
+    /// refers to, or whether a region was requested.
     ///
     /// Either `Circuit::without_witnesses()` changed what the circuit requests, or
     /// a region requests cells or selectors depending on whether a value has been
-    /// computed. In the synthesis without witnesses the closure of an assignment is
-    /// not run, and the value of every cell is unknown, including fixed and
-    /// instance cells. A floor planner may measure the regions that way, and then
-    /// synthesize the circuit again, with values, to assign each region in the
-    /// columns and rows that it measured. An assignment or selector that only the
-    /// second synthesis makes lies outside what the planner reserved for the
-    /// region, where it can overwrite another region, a constant, or the padding of
-    /// a lookup table.
+    /// computed. Key generation runs the closure of a fixed or a table assignment
+    /// and not that of an advice assignment, and the value of an instance cell is
+    /// unknown to it. Proving runs the closure of an advice assignment and not that
+    /// of a fixed or a table assignment, and has the value of each instance cell. A
+    /// proof is checked against a key, so a region that is not the same in both is
+    /// not the region that the key fixes.
     RegionShapeMismatch {
         /// Position among `assign_region` calls (tables are not counted).
         region_index: usize,
-        /// Name in witness-free synthesis, or `None` if absent.
+        /// Name in the synthesis as key generation, or `None` if absent.
         without_witnesses: Option<String>,
-        /// Name in witnessed synthesis, or `None` if absent.
+        /// Name in the synthesis as proving, or `None` if absent.
         with_witnesses: Option<String>,
-        /// (Column, offset) assignments made only without witnesses.
+        /// (Column, offset) assignments made only as key generation.
         only_without_cells: Vec<(metadata::Column, usize)>,
-        /// (Column, offset) assignments made only with witnesses.
+        /// (Column, offset) assignments made only as proving.
         only_with_cells: Vec<(metadata::Column, usize)>,
-        /// Required cells (column, signed region-relative offset) referenced only without witnesses.
+        /// Cells of the region (column, region-relative offset) that a copy or a
+        /// constraint refers to only as key generation.
         only_without_reads: Vec<(metadata::Column, i64)>,
-        /// Required cells (column, signed region-relative offset) referenced only with witnesses.
+        /// Cells of the region (column, region-relative offset) that a copy or a
+        /// constraint refers to only as proving.
         only_with_reads: Vec<(metadata::Column, i64)>,
-        /// (Selector index, offset) enables made only without witnesses.
+        /// (Selector index, offset) enables made only as key generation.
         only_without_selectors: Vec<(usize, usize)>,
-        /// (Selector index, offset) enables made only with witnesses.
+        /// (Selector index, offset) enables made only as proving.
         only_with_selectors: Vec<(usize, usize)>,
     },
     /// A region assigns a cell, enables a selector, or constrains one of its cells
@@ -167,26 +168,6 @@ pub enum VerifyFailure {
         /// The offset (relative to the start of the region).
         offset: usize,
     },
-    /// Two different regions wrote to the same physical advice or fixed cell, or a
-    /// region wrote to a fixed cell that was also assigned outside any region.
-    ///
-    /// A floor planner assigns fixed cells outside regions: the constants that it
-    /// places, and the padding of each lookup table from its last row through the
-    /// last usable row. Such a cell belongs to no region, so a region that assigns
-    /// it overwrites the constant or the padding, or is overwritten by it, even if
-    /// the values agree.
-    CellAssignedInMultipleRegions {
-        /// The first region to assign this cell, or
-        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for a
-        /// cell that was assigned outside any region, whenever that was.
-        first_region: metadata::CellOwner,
-        /// A subsequent region to assign this cell.
-        other_region: metadata::Region,
-        /// The column containing the cell.
-        column: Column<Any>,
-        /// The absolute row of the cell.
-        row: usize,
-    },
     /// An advice or fixed cell was assigned more than once within one region, or a
     /// fixed cell was assigned more than once outside any region, where a floor
     /// planner places constants and pads lookup tables.
@@ -202,6 +183,45 @@ pub enum VerifyFailure {
         /// The column containing the cell.
         column: Column<Any>,
         /// The absolute row of the cell.
+        row: usize,
+    },
+    /// A region that the circuit requests is not among the regions that the floor
+    /// planner placed.
+    ///
+    /// A floor planner chooses where a region goes, and never what is in it: the
+    /// cells that the region assigns and the selectors that it enables are placed
+    /// at one row per offset. No placed region has the cells and the selectors of
+    /// this one.
+    RegionNotPlaced {
+        /// The region, by its position among the regions that the circuit
+        /// requests.
+        region: metadata::Region,
+    },
+    /// The footprints of two regions overlap, or the footprint of a region has a
+    /// cell that was assigned outside any region.
+    ///
+    /// The footprint of a region is the cells that it assigns, the selectors that
+    /// it enables, and the cells and the selectors that the gates and the lookups
+    /// it uses read there, whether or not the region assigns or enables them: a
+    /// fixed cell that it does not assign is zero, and a selector that it does not
+    /// enable is disabled. A floor planner that puts a cell or a selector of two
+    /// footprints at one row has laid one region over the other, and whether the
+    /// circuit is satisfied depends on the layout, even if both assign the cell
+    /// the same value.
+    ///
+    /// A floor planner assigns fixed cells outside regions: the constants that it
+    /// places, and the padding of each lookup table from its last row through the
+    /// last usable row. Such a cell belongs to no region, so it is in no footprint.
+    RegionFootprintsOverlap {
+        /// The first region with this cell or selector in its footprint, or
+        /// [`CellOwner::OutsideRegion`](metadata::CellOwner::OutsideRegion) for a
+        /// cell that was assigned outside any region, whenever that was.
+        first_region: metadata::CellOwner,
+        /// A subsequent region with it in its footprint.
+        other_region: metadata::Region,
+        /// The column or the selector.
+        column: RegionColumn,
+        /// The absolute row.
         row: usize,
     },
     /// The closure of a region returned an error after the region was entered, and
@@ -344,6 +364,14 @@ pub enum VerifyFailure {
         ///   lookup is active on a row adjacent to an unrelated region.
         location: FailureLocation,
     },
+    /// An equality constraint, or a constraint to a constant, was placed on a cell
+    /// that was never assigned.
+    EqualityOnUnassignedCell {
+        /// The column of the cell.
+        column: metadata::Column,
+        /// The location of the cell.
+        location: FailureLocation,
+    },
     /// A permutation did not preserve the original value of a cell.
     Permutation {
         /// The column in which this permutation is not satisfied.
@@ -358,8 +386,8 @@ impl fmt::Display for VerifyFailure {
         match self {
             Self::CellBeforeRegion { region, column, offset } => write!(f, "{region} requires {column} at offset {offset}, before the start of the region."),
             Self::RegionShapeMismatch { region_index, without_witnesses, with_witnesses, only_without_cells, only_with_cells, only_without_selectors, only_with_selectors, only_with_reads, only_without_reads } => {
-                write!(f, "Region {region_index} differs between without_witnesses() with no values computed ({}) and witnessed synthesis ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
-                for (label, cells, selectors, reads) in [("without witnesses only", only_without_cells, only_without_selectors, only_without_reads), ("with witnesses only", only_with_cells, only_with_selectors, only_with_reads)] {
+                write!(f, "Region {region_index} differs between without_witnesses() synthesized as key generation ({}) and the circuit synthesized as proving ({}).", without_witnesses.as_deref().unwrap_or("<absent>"), with_witnesses.as_deref().unwrap_or("<absent>"))?;
+                for (label, cells, selectors, reads) in [("as key generation only", only_without_cells, only_without_selectors, only_without_reads), ("as proving only", only_with_cells, only_with_selectors, only_with_reads)] {
                     for (column, offset) in reads { write!(f, "\n  {label}: requires {column} at offset {offset}")?; }
                     for (column, offset) in cells { write!(f, "\n  {label}: {column} at offset {offset}")?; }
                     for (selector, offset) in selectors { write!(f, "\n  {label}: selector {selector} at offset {offset}")?; }
@@ -370,16 +398,6 @@ impl fmt::Display for VerifyFailure {
                 f,
                 "{region} uses offset {offset}, which no row can have."
             ),
-            Self::CellAssignedInMultipleRegions { first_region, other_region, column, row } => match first_region {
-                metadata::CellOwner::Region(first_region) => write!(
-                    f,
-                    "{first_region} and {other_region} both assigned column {column:?} at absolute row {row}."
-                ),
-                metadata::CellOwner::OutsideRegion => write!(
-                    f,
-                    "{other_region} assigned column {column:?} at absolute row {row}, which was also assigned outside any region."
-                ),
-            },
             Self::CellAssignedMultipleTimes {
                 region,
                 column,
@@ -392,6 +410,25 @@ impl fmt::Display for VerifyFailure {
                 metadata::CellOwner::OutsideRegion => write!(
                     f,
                     "Column {column:?} at absolute row {row} was assigned more than once outside any region."
+                ),
+            },
+            Self::RegionNotPlaced { region } => write!(
+                f,
+                "{region} of the circuit is not among the regions that the floor planner placed."
+            ),
+            Self::RegionFootprintsOverlap {
+                first_region,
+                other_region,
+                column,
+                row,
+            } => match first_region {
+                metadata::CellOwner::Region(first_region) => write!(
+                    f,
+                    "The footprints of {first_region} and {other_region} overlap: both have {column:?} at absolute row {row}."
+                ),
+                metadata::CellOwner::OutsideRegion => write!(
+                    f,
+                    "The footprint of {other_region} has {column:?} at absolute row {row}, which was assigned outside any region."
                 ),
             },
             Self::RegionAbandoned { region } => write!(
@@ -475,6 +512,12 @@ impl fmt::Display for VerifyFailure {
                 lookup_index,
                 location,
             } => write!(f, "Lookup {lookup_index} is not satisfied {location}"),
+            Self::EqualityOnUnassignedCell { column, location } => {
+                write!(
+                    f,
+                    "Equality constraint on a cell that was never assigned ({column:?}, {location})"
+                )
+            }
             Self::Permutation { column, location } => {
                 write!(
                     f,

@@ -5,7 +5,9 @@ use pasta_curves::Fp;
 use crate::{
     circuit::{floor_planner::V1, Layouter, SimpleFloorPlanner, Value},
     dev::{MockProver, VerifyFailure},
-    plonk::{Circuit, Column, ConstraintSystem, Error, Expression, Fixed, FloorPlanner, Selector},
+    plonk::{
+        Any, Circuit, Column, ConstraintSystem, Error, Expression, Fixed, FloorPlanner, Selector,
+    },
 };
 
 /// The first region assigns offset 2 of a fixed column. The second assigns the
@@ -88,10 +90,10 @@ fn an_offset_that_wraps_to_a_row_of_the_circuit_is_reported() {
         run::<SimpleFloorPlanner>(usize::MAX).unwrap().verify(),
         Err(vec![
             out_of_range(usize::MAX),
-            VerifyFailure::CellAssignedInMultipleRegions {
+            VerifyFailure::RegionFootprintsOverlap {
                 first_region: (0, "first").into(),
                 other_region: (1, "second").into(),
-                column: Column::<Fixed>::new(0, Fixed).into(),
+                column: Column::new(0, Any::Fixed).into(),
                 row: 2,
             },
         ])
