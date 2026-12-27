@@ -101,7 +101,6 @@ impl MulAssign for F128 {
 #[cfg(not(all(
     target_arch = "aarch64",
     target_feature = "aes",
-    target_feature = "sha3",
     target_endian = "little"
 )))]
 #[inline(always)]
@@ -116,7 +115,6 @@ fn product_parts(left: F128, right: F128) -> [u128; 3] {
 #[cfg(not(all(
     target_arch = "aarch64",
     target_feature = "aes",
-    target_feature = "sha3",
     target_endian = "little"
 )))]
 #[inline(always)]
@@ -130,7 +128,6 @@ fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "aes",
-    target_feature = "sha3",
     target_endian = "little"
 ))]
 #[inline(always)]
@@ -157,7 +154,6 @@ fn product_parts(left: F128, right: F128) -> [u128; 3] {
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "aes",
-    target_feature = "sha3",
     target_endian = "little"
 ))]
 #[inline(always)]
@@ -166,22 +162,37 @@ fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
     use core::arch::aarch64::*;
     use std::mem::transmute;
 
-    // SAFETY: The configured target has NEON, PMULL, and EOR3, and is
-    // little-endian. All transmuted bits are valid.
+    // SAFETY: The little-endian target guarantees NEON and PMULL.
+    // All transmuted bits are valid.
     unsafe {
         let low: uint64x2_t = transmute(low);
         let middle: uint64x2_t = transmute(middle);
         let high: uint64x2_t = transmute(high);
         let zero = vdupq_n_u64(0);
+        #[cfg(target_feature = "sha3")]
         let cross = veor3q_u64(low, middle, high);
+        #[cfg(not(target_feature = "sha3"))]
+        let cross = veorq_u64(low, veorq_u64(middle, high));
         let low = veorq_u64(low, vextq_u64::<1>(zero, cross));
         let high = veorq_u64(high, vextq_u64::<1>(cross, zero));
         let polynomial = vdupq_n_u64(0x87);
         let upper: uint64x2_t = transmute(vmull_high_p64(transmute(high), transmute(polynomial)));
         let low_limb = veorq_u64(high, vextq_u64::<1>(upper, zero));
         let lower: uint64x2_t = transmute(vmull_p64(vgetq_lane_u64::<0>(low_limb), 0x87));
-        transmute(veor3q_u64(low, lower, vextq_u64::<1>(zero, upper)))
+        let shifted = vextq_u64::<1>(zero, upper);
+        #[cfg(target_feature = "sha3")]
+        let reduced = veor3q_u64(low, lower, shifted);
+        #[cfg(not(target_feature = "sha3"))]
+        let reduced = veorq_u64(low, veorq_u64(lower, shifted));
+        transmute(reduced)
     }
+}
+
+/// Expose independent carryless products before the dependent reductions.
+#[inline(always)]
+pub(super) fn independent_products<const N: usize>(a: [F128; N], b: [F128; N]) -> [F128; N] {
+    let parts: [[u128; 3]; N] = core::array::from_fn(|i| product_parts(a[i], b[i]));
+    parts.map(|p| F128(reduce_product(p)))
 }
 
 /// Accumulate the three Karatsuba products before combining and reducing them.

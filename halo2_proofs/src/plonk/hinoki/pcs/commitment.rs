@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use maybe_rayon::prelude::*;
 
-use crate::plonk::hinoki::binary_field::{ProductSum, F128 as F};
+use crate::plonk::hinoki::binary_field::{independent_products, ProductSum, F128 as F};
 
 pub(in crate::plonk::hinoki) type Hash = [u8; 32];
 
@@ -252,7 +252,12 @@ impl NovelBasis {
                     let (left, right) = block.split_at_mut(2 * n);
                     let (a, b) = left.split_at_mut(n);
                     let (c, d) = right.split_at_mut(n);
-                    for k in 0..n {
+                    let processed = if AARCH64_FFT_BATCHES {
+                        fused_butterfly_batches(a, b, c, d, [high, low_left, low_right])
+                    } else {
+                        0
+                    };
+                    for k in processed..n {
                         let upper_a = a[k] + c[k] * high;
                         let upper_b = b[k] + d[k] * high;
                         let upper_c = upper_a + c[k];
@@ -267,7 +272,22 @@ impl NovelBasis {
                 for (block, &twiddle) in values.chunks_exact_mut(block_width).zip(&twiddles[i]) {
                     let (low, high) = block.split_at_mut(block_width / 2);
                     let twiddle = twiddle + shifts[i];
-                    for (a, b) in low.iter_mut().zip(high) {
+                    let processed = if AARCH64_FFT_BATCHES {
+                        let (low, _) = low.as_chunks_mut::<FFT_BATCH>();
+                        let (high, _) = high.as_chunks_mut::<FFT_BATCH>();
+                        let processed = low.len() * FFT_BATCH;
+                        for (low, high) in low.iter_mut().zip(high) {
+                            let scaled = independent_products(*high, [twiddle; FFT_BATCH]);
+                            for ((a, b), product) in low.iter_mut().zip(high).zip(scaled) {
+                                *a += product;
+                                *b += *a;
+                            }
+                        }
+                        processed
+                    } else {
+                        0
+                    };
+                    for (a, b) in low[processed..].iter_mut().zip(&mut high[processed..]) {
                         *a += *b * twiddle;
                         *b += *a;
                     }
@@ -275,6 +295,50 @@ impl NovelBasis {
             }
         }
     }
+}
+
+/// Enable the batched FFT when the build target guarantees PMULL and EOR3.
+const AARCH64_FFT_BATCHES: bool = cfg!(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_feature = "sha3",
+    target_endian = "little"
+));
+
+const FFT_BATCH: usize = 4;
+
+// A group shares its three twiddles. Issue the independent PMULL products for
+// each step before reducing them, then store both fused stages together.
+#[inline]
+fn fused_butterfly_batches(
+    a: &mut [F],
+    b: &mut [F],
+    c: &mut [F],
+    d: &mut [F],
+    [high, low_left, low_right]: [F; 3],
+) -> usize {
+    let (a, _) = a.as_chunks_mut::<FFT_BATCH>();
+    let (b, _) = b.as_chunks_mut::<FFT_BATCH>();
+    let (c, _) = c.as_chunks_mut::<FFT_BATCH>();
+    let (d, _) = d.as_chunks_mut::<FFT_BATCH>();
+    let processed = a.len() * FFT_BATCH;
+    for (((a, b), c), d) in a.iter_mut().zip(b).zip(c).zip(d) {
+        let high_c = independent_products(*c, [high; FFT_BATCH]);
+        let high_d = independent_products(*d, [high; FFT_BATCH]);
+        let upper_a: [F; FFT_BATCH] = core::array::from_fn(|i| a[i] + high_c[i]);
+        let upper_b: [F; FFT_BATCH] = core::array::from_fn(|i| b[i] + high_d[i]);
+        let upper_c: [F; FFT_BATCH] = core::array::from_fn(|i| upper_a[i] + c[i]);
+        let upper_d: [F; FFT_BATCH] = core::array::from_fn(|i| upper_b[i] + d[i]);
+        let left = independent_products(upper_b, [low_left; FFT_BATCH]);
+        let right = independent_products(upper_d, [low_right; FFT_BATCH]);
+        for i in 0..FFT_BATCH {
+            a[i] = upper_a[i] + left[i];
+            b[i] = a[i] + upper_b[i];
+            c[i] = upper_c[i] + right[i];
+            d[i] = c[i] + upper_d[i];
+        }
+    }
+    processed
 }
 
 const NODE_DOMAIN: &str = "Halo2 BitZ codeword Merkle node v1";
@@ -607,6 +671,38 @@ mod tests {
             }
             for (queries, observed) in bounds.into_iter().enumerate().skip(1) {
                 assert_eq!(sibling_bounds(queries, leaves), observed);
+            }
+        }
+    }
+
+    #[test]
+    fn cosets_match_direct_evaluation_for_odd_and_even_stage_counts() {
+        for log in 1..=4 {
+            let basis = NovelBasis::new(log);
+            let twiddles = basis.twiddles(log);
+            for lanes in [1, 2, 4, 8, 16] {
+                let input: Vec<_> = (0..lanes << log)
+                    .map(|i| {
+                        F::from_bits((i as u128 + 1).wrapping_mul(0x9912_ab43_dc67_8fc2_aa52_1829))
+                    })
+                    .collect();
+                for offset in [0, 3 << log].map(F::from_bits) {
+                    let mut actual = input.clone();
+                    basis.evaluate_coset(&mut actual, lanes, offset, &twiddles);
+                    for (i, row) in actual.chunks_exact(lanes).enumerate() {
+                        let weights = basis.at(log, offset + F::from_bits(i as u128));
+                        for (lane, &value) in row.iter().enumerate() {
+                            let expected = input[lane..]
+                                .iter()
+                                .step_by(lanes)
+                                .zip(&weights)
+                                .fold(F::ZERO, |sum, (&coefficient, &weight)| {
+                                    sum + coefficient * weight
+                                });
+                            assert_eq!(value, expected);
+                        }
+                    }
+                }
             }
         }
     }
