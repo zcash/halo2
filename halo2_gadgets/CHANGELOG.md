@@ -44,8 +44,10 @@ and this project adheres to Rust's notion of
   that now carries a component.
   - `ecc::chip::EccChip`: `ecc.add`, `ecc.add_incomplete`, `ecc.mul`,
     `ecc.mul_sign`, `ecc.mul_fixed.full_width`, `ecc.mul_fixed.short`, and
-    `ecc.mul_fixed.base_field_elem`. The four multiplications tag the namespace
-    they already opened, which keeps its name.
+    `ecc.mul_fixed.base_field_elem`. `ecc.mul` and the three fixed-base
+    multiplications tag the namespace that they already opened. That of
+    `ecc.mul` keeps its name, and that of a fixed-base multiplication is
+    renamed as described below.
   - `sinsemilla::chip::SinsemillaChip`: `sinsemilla.hash_to_point` and
     `sinsemilla.hash_to_point_with_private_init`.
   - `sinsemilla::CommitDomain::commit`: `sinsemilla.commit`.
