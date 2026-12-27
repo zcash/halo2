@@ -13,7 +13,9 @@
 //! A synthesis can pass over its circuit more than once: the mock prover collects what
 //! each region requests, with and without witnesses, before it assigns them. Every pass
 //! makes the same assignments in the same order, so they are counted within a pass, and
-//! a lie replaces the same one in each.
+//! a lie replaces the same one in each. A circuit wrapped in `Passes` marks where each
+//! pass starts. For any other circuit a pass starts where its first cell is assigned
+//! again, which misplaces that assignment and any value passed on before it.
 
 use halo2_proofs::{
     circuit::{AssignedCell, CellAnnotation, Region, Value},
@@ -22,7 +24,7 @@ use halo2_proofs::{
 use pasta_curves::pallas;
 
 #[cfg(feature = "test-dependencies")]
-pub use self::lies::{lie, sites, Lie};
+pub use self::lies::{lie, sites, Lie, Passes};
 
 type Cell = AssignedCell<pallas::Base, pallas::Base>;
 
@@ -95,12 +97,69 @@ mod lies {
     use ff::{Field, PrimeField};
     use group::{Curve, Group};
     use halo2_proofs::{
-        circuit::{CellAnnotation, Region, Value},
-        plonk::{Advice, Column, Error},
+        circuit::{CellAnnotation, Layouter, Region, Value},
+        plonk::{Advice, Circuit, Column, ConstraintSystem, Error},
     };
     use pasta_curves::pallas;
 
     use super::Cell;
+
+    /// A circuit that marks where each pass of its synthesis starts, so that [`sites`]
+    /// and [`lie`] count the assignments of every pass from its start.
+    #[derive(Debug)]
+    pub struct Passes<'a, C>(Pass<'a, C>);
+
+    #[derive(Debug)]
+    enum Pass<'a, C> {
+        Witnessed(&'a C),
+        Blank(C),
+    }
+
+    impl<'a, C> Passes<'a, C> {
+        /// Mark the passes of a synthesis of `circuit`.
+        pub fn new(circuit: &'a C) -> Self {
+            Self(Pass::Witnessed(circuit))
+        }
+
+        fn circuit(&self) -> &C {
+            match &self.0 {
+                Pass::Witnessed(circuit) => circuit,
+                Pass::Blank(circuit) => circuit,
+            }
+        }
+    }
+
+    impl<C: Circuit<pallas::Base>> Circuit<pallas::Base> for Passes<'_, C> {
+        type Config = C::Config;
+        type FloorPlanner = C::FloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self(Pass::Blank(self.circuit().without_witnesses()))
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            C::configure(meta)
+        }
+
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            SYNTHESIS.with_borrow_mut(|state| {
+                if state.runs() {
+                    state.marked = true;
+                    state.count = 0;
+                    state.lie = None;
+                    state.measuring = false;
+                    if let Some(sites) = &mut state.sites {
+                        sites.clear();
+                    }
+                }
+            });
+            self.circuit().synthesize(config, layouter)
+        }
+    }
 
     /// What a test replaced.
     #[derive(Clone, Copy, Debug)]
@@ -130,6 +189,8 @@ mod lies {
         first: Option<(String, usize)>,
         /// The number of assignments in a pass, once a second pass has begun.
         pass: Option<usize>,
+        /// Whether the circuit marks where each pass starts.
+        marked: bool,
         /// Whether a layouter is measuring a region, and asks for no values.
         measuring: bool,
         /// The annotation of each one in a pass, when a test asks for them.
@@ -190,12 +251,12 @@ mod lies {
             if !state.runs() {
                 return None;
             }
-            if state.pass == Some(state.count) {
+            if !state.marked && state.pass == Some(state.count) {
                 // The next pass starts over, and tells the lie again.
                 state.count = 0;
                 state.lie = None;
             }
-            if state.pass.is_none() {
+            if state.marked || state.pass.is_none() {
                 if let Some(sites) = &mut state.sites {
                     sites.push(site());
                 }
@@ -230,6 +291,9 @@ mod lies {
                 return;
             }
             state.measuring = position.is_none();
+            if state.marked {
+                return;
+            }
             let Some(position) = position else {
                 return;
             };
@@ -379,6 +443,7 @@ pub(crate) fn sweep<C: halo2_proofs::plonk::Circuit<pallas::Base> + Sync>(
         vec::Vec,
     };
 
+    let circuit = &Passes::new(circuit);
     let run = || MockProver::run(row_log, circuit, instances.to_vec());
     let (honest, sites) = sites(run);
     honest.unwrap().assert_satisfied();
