@@ -434,9 +434,10 @@ with these declarations.
   hash that is `⊥`. Where `Contract` determines the outputs, `complete` takes
   `Contract` as its hypothesis, and `constraints_iff` states the two directions as
   one. Cells that are internal to the instruction are either bound by `∃`, or
-  defined as the Rust assigns them (`assignment`, or definitions named after the
-  cells, such as `Add.lambda`), with `assignment_gates` or `assignment_constraints`
-  stating that they satisfy the gates, and `complete` following from it.
+  defined by hand after what the Rust assigns (`assignment`, or definitions named
+  after the cells, such as `Add.lambda`), with `assignment_gates` or
+  `assignment_constraints` stating that they satisfy the gates, and `complete`
+  following from it. Nothing checks these definitions against the Rust.
 
 A proof about a circuit uses the contracts. For example, complete addition
 (`Halo2/Gadgets/Ecc/Add.lean`):
