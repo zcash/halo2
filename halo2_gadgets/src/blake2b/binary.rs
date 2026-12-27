@@ -441,3 +441,52 @@ mod gadget_tests {
         ));
     }
 }
+
+/// Proofs of lanes in binary mode.
+#[cfg(all(test, feature = "unstable-hinoki"))]
+mod proof_tests {
+    use ff::Field;
+    use halo2_proofs::plonk::hinoki::{HinokiKey, OpeningProfile};
+    use pasta_curves::pallas;
+
+    use super::gadget_tests::{several, Hashed};
+
+    const DOMAIN: &[u8] = b"halo2_gadgets binary BLAKE2b test";
+    const PROFILE: OpeningProfile<'static> = OpeningProfile {
+        ladder: "beep-mask-pallas-compact:6-8",
+        row_log: Some(16),
+        recursive_k: 3,
+        query_grinding: 0,
+        final_log: 0,
+    };
+
+    #[test]
+    fn hinoki_proves_the_digests_of_a_lane_in_binary_mode() {
+        let circuit = several::<true>();
+        let instance = circuit.instance();
+        let key = HinokiKey::from_circuit(&circuit, DOMAIN, None, PROFILE).unwrap();
+        let proof = key.prove_circuit(&circuit, &[&instance]).unwrap();
+        assert!(key.verify(&[&instance], &proof));
+        // The proof is of these digests, and of no other for any hash.
+        for word in (0..instance.len()).step_by(9) {
+            let mut other = instance.clone();
+            other[word] += pallas::Base::ONE;
+            assert!(!key.verify(&[&other], &proof), "word {word}");
+            assert!(key.prove_circuit(&circuit, &[&other]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_key_is_of_the_messages_that_its_circuit_hashes() {
+        let key =
+            HinokiKey::from_circuit(&Hashed::<true>::one(b"abc"), DOMAIN, None, PROFILE).unwrap();
+        // The same shape with another message is the same circuit.
+        let other = Hashed::<true>::one(b"abd");
+        let instance = other.instance();
+        let proof = key.prove_circuit(&other, &[&instance]).unwrap();
+        assert!(key.verify(&[&instance], &proof));
+        // A message of another length is another circuit.
+        let longer = Hashed::<true>::one(b"abcd");
+        assert!(key.prove_circuit(&longer, &[&longer.instance()]).is_err());
+    }
+}

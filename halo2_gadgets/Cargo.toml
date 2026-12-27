@@ -78,6 +78,7 @@ nightly = [
     "halo2_proofs/nightly",
 ]
 unstable-binary-circuits = ["halo2_proofs/unstable-binary-circuits"]
+unstable-hinoki = ["unstable-binary-circuits", "halo2_proofs/unstable-hinoki"]
 # Add flags for in-development features above this line.
 
 [[bench]]

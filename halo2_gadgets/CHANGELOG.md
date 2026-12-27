@@ -116,6 +116,8 @@ and this project adheres to Rust's notion of
   in binary mode builds the hash as a segment of that name, and gives the name
   to the digest cells that it assigns, so that one annotation names the hash
   in both circuits.
+- An `unstable-hinoki` feature, which enables `unstable-binary-circuits` and
+  the Hinoki backend of `halo2_proofs`.
 - Dependencies on `num-bigint`, for the witnesses of the reduction, and on
   `blake3`.
 
