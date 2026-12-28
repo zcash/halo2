@@ -8,16 +8,25 @@
 //! and reads none: each gate defines its bit from bits that already exist, so
 //! the backend computes every bit.
 //!
+//! A segment reads no bit of another segment. The wires of a segment are
+//! usable only until the next segment opens, and an operation that is given one
+//! afterwards returns an error. Bits pass from one segment to a later one
+//! through a cell: [`Region::assign_advice_from_bits`] assigns a run of bits
+//! to a cell, and the later segment declares the cell as an input.
+//!
 //! An input and an output of a segment are named in the call. Inside a
 //! segment, the function that builds an operation nests it with
-//! [`Segment::nest`], which names the operation, its inputs, and its outputs,
-//! and a caller groups what it builds under a namespace, as the namespaces of
-//! a layouter group regions. A backend that keeps no names evaluates none.
+//! [`Segment::nest`], which names the operation, its inputs, and its outputs.
+//! A nested segment is held to what it declares as a segment is: it reads its
+//! inputs and what it builds, and the segment around it reads its outputs. A
+//! caller groups what it builds under a namespace, as the namespaces of a
+//! layouter group regions. A backend that keeps no names evaluates none.
 //!
 //! A backend receives the gates and the names through [`SegmentAssignment`],
 //! which [`BinaryCircuitBuilder`] implements.
 //!
 //! [`Layouter::assign_segment`]: crate::circuit::Layouter::assign_segment
+//! [`Region::assign_advice_from_bits`]: crate::circuit::Region::assign_advice_from_bits
 
 use std::{
     array, fmt,
@@ -37,6 +46,13 @@ use crate::{
 ///
 /// Only a run crosses between a binary circuit and a cell, because a binding
 /// names a run of slots.
+///
+/// The bits of an input are wires of the segment that takes it. The bits of an
+/// output are wires of the segment that returned it, which is closed: they name
+/// the slots for [`Region::assign_advice_from_bits`], and no operation of a
+/// later segment accepts them.
+///
+/// [`Region::assign_advice_from_bits`]: crate::circuit::Region::assign_advice_from_bits
 #[derive(Clone, Debug)]
 pub struct AssignedBits {
     wires: Vec<BinaryWire>,
@@ -292,6 +308,22 @@ pub trait SegmentAssignment {
     /// Leaves the namespace that was entered last.
     fn pop_namespace(&mut self);
 
+    /// Enters a nested segment, which reads only the wires that
+    /// [`Self::admit`] passes in and the wires that are made in it. See
+    /// [`Segment::nest`].
+    fn enter_nested(&mut self);
+
+    /// Leaves the nested segment that was entered last.
+    fn exit_nested(&mut self);
+
+    /// Passes a wire of the enclosing scope into the nested segment that is
+    /// open, as a bit of an input of it.
+    fn admit(&mut self, wire: &BinaryWire) -> Result<BinaryWire, Error>;
+
+    /// Passes a wire of the nested segment that is open out to the enclosing
+    /// scope, as a bit of an output of it.
+    fn release(&mut self, wire: &BinaryWire) -> Result<BinaryWire, Error>;
+
     /// Names the wires that `wires` returns in the current namespace: as an
     /// input of it, with `input`, or as built in it. With `word`, the wires
     /// are an array of words of that many wires each. See [`Segment::nest`]
@@ -352,6 +384,22 @@ impl SegmentAssignment for BinaryCircuitBuilder {
         BinaryCircuitBuilder::pop_namespace(self);
     }
 
+    fn enter_nested(&mut self) {
+        BinaryCircuitBuilder::enter_nested(self);
+    }
+
+    fn exit_nested(&mut self) {
+        BinaryCircuitBuilder::exit_nested(self);
+    }
+
+    fn admit(&mut self, wire: &BinaryWire) -> Result<BinaryWire, Error> {
+        BinaryCircuitBuilder::admit(self, wire.clone()).map_err(Error::BinaryCircuit)
+    }
+
+    fn release(&mut self, wire: &BinaryWire) -> Result<BinaryWire, Error> {
+        BinaryCircuitBuilder::release(self, wire.clone()).map_err(Error::BinaryCircuit)
+    }
+
     fn annotate(
         &mut self,
         name: &mut dyn FnMut() -> String,
@@ -369,8 +417,12 @@ impl BinaryCircuitBuilder {
     /// Opens a segment, as a backend does in `Layouter::assign_segment`: the
     /// runs of bits allocated from here are those of segment `index`, and at
     /// most `word_additions` of the additions that follow are word additions.
+    ///
+    /// The wires that the builder made before this call belong to the segments
+    /// before this one, and no operation accepts them from here on.
     pub fn open_segment(&mut self, index: usize, word_additions: WordAdditions) {
         self.segment = index;
+        self.open_segment_scope();
         self.word_addition_budgets = [word_additions.two_operand, word_additions.three_operand];
     }
 
@@ -423,6 +475,9 @@ pub struct Segment<'a> {
     assignment: &'a mut dyn SegmentAssignment,
     /// Whether this value entered a namespace, which it leaves when dropped.
     namespaced: bool,
+    /// Whether this value entered a nested segment, which it leaves when
+    /// dropped.
+    nested: bool,
 }
 
 /// Bits that a part of a segment names: a bit, a sequence of bits, or an array
@@ -491,6 +546,82 @@ impl<T: NamedBits + ?Sized> NamedBits for &T {
     }
 }
 
+/// Bits that pass into or out of a nested segment. Each bit passes as a wire
+/// of the scope that it passes to, so the bits arrive as values of their own.
+pub trait NestedBits: NamedBits {
+    /// The bits as the scope that they pass to holds them.
+    type Passed;
+
+    /// These bits with `pass` applied to each, in the order of
+    /// [`NamedBits::bits`].
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<Self::Passed, Error>;
+}
+
+/// What passes a wire into or out of a nested segment.
+pub type PassWire<'a> = dyn FnMut(&BinaryWire) -> Result<BinaryWire, Error> + 'a;
+
+/// The items of `items`, or the first error among them.
+fn try_array<T, const N: usize>(items: [Result<T, Error>; N]) -> Result<[T; N], Error> {
+    let items = items.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(<[T; N]>::try_from(items).unwrap_or_else(|_| unreachable!("an array of N has N items")))
+}
+
+impl NestedBits for BinaryWire {
+    type Passed = BinaryWire;
+
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<BinaryWire, Error> {
+        pass(self)
+    }
+}
+
+impl NestedBits for [BinaryWire] {
+    type Passed = Vec<BinaryWire>;
+
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<Vec<BinaryWire>, Error> {
+        self.iter().map(pass).collect()
+    }
+}
+
+impl<const N: usize> NestedBits for [BinaryWire; N] {
+    type Passed = [BinaryWire; N];
+
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<[BinaryWire; N], Error> {
+        try_array(self.each_ref().map(pass))
+    }
+}
+
+impl NestedBits for Vec<BinaryWire> {
+    type Passed = Vec<BinaryWire>;
+
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<Vec<BinaryWire>, Error> {
+        self.as_slice().try_map(pass)
+    }
+}
+
+impl<const N: usize> NestedBits for [[BinaryWire; N]] {
+    type Passed = Vec<[BinaryWire; N]>;
+
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<Vec<[BinaryWire; N]>, Error> {
+        self.iter().map(|word| word.try_map(pass)).collect()
+    }
+}
+
+impl<const N: usize, const M: usize> NestedBits for [[BinaryWire; N]; M] {
+    type Passed = [[BinaryWire; N]; M];
+
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<[[BinaryWire; N]; M], Error> {
+        try_array(self.each_ref().map(|word| word.try_map(pass)))
+    }
+}
+
+impl<T: NestedBits + ?Sized> NestedBits for &T {
+    type Passed = T::Passed;
+
+    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<T::Passed, Error> {
+        T::try_map(self, pass)
+    }
+}
+
 /// Bits that a nested segment takes, with the name that it has for them. See
 /// [`Segment::nest`].
 #[derive(Clone, Debug)]
@@ -529,15 +660,51 @@ where
     NestedOutput { annotation, bits }
 }
 
+/// The way into or out of a nested segment, which names the bits that pass
+/// and passes each to the scope beyond.
+pub struct Crossing<'a> {
+    assignment: &'a mut dyn SegmentAssignment,
+    /// Whether the bits pass into the nested segment, as its inputs.
+    inward: bool,
+}
+
+impl fmt::Debug for Crossing<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Crossing")
+            .field("inward", &self.inward)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Crossing<'_> {
+    fn pass<T: NestedBits>(
+        &mut self,
+        name: &dyn Fn() -> String,
+        bits: &T,
+    ) -> Result<T::Passed, Error> {
+        self.assignment.annotate(
+            &mut || name(),
+            &mut || bits.bits(),
+            bits.word_width(),
+            self.inward,
+        );
+        if self.inward {
+            bits.try_map(&mut |wire| self.assignment.admit(wire))
+        } else {
+            bits.try_map(&mut |wire| self.assignment.release(wire))
+        }
+    }
+}
+
 /// The inputs or the outputs of a nested segment: a [`NestedInput`] or a
 /// [`NestedOutput`], or an array or a tuple of them.
 pub trait Named {
-    /// The bits without their names.
+    /// The bits without their names, as the scope that they pass to holds
+    /// them.
     type Bits;
 
-    /// Passes each name and its bits to `name`, in order, and returns the
-    /// bits.
-    fn named(self, name: &mut dyn FnMut(&dyn Fn() -> String, &dyn NamedBits)) -> Self::Bits;
+    /// Names each of the bits and passes it over `crossing`, in order.
+    fn named(self, crossing: &mut Crossing<'_>) -> Result<Self::Bits, Error>;
 }
 
 /// The inputs of a nested segment.
@@ -546,33 +713,31 @@ pub trait NestedInputs: Named {}
 /// The outputs of a nested segment.
 pub trait NestedOutputs: Named {}
 
-impl<A: Fn() -> AR, AR: CellAnnotation, T: NamedBits> Named for NestedInput<A, T> {
-    type Bits = T;
+impl<A: Fn() -> AR, AR: CellAnnotation, T: NestedBits> Named for NestedInput<A, T> {
+    type Bits = T::Passed;
 
-    fn named(self, name: &mut dyn FnMut(&dyn Fn() -> String, &dyn NamedBits)) -> T {
-        name(&|| (self.annotation)().as_str().into(), &self.bits);
-        self.bits
+    fn named(self, crossing: &mut Crossing<'_>) -> Result<T::Passed, Error> {
+        crossing.pass(&|| (self.annotation)().as_str().into(), &self.bits)
     }
 }
 
-impl<A: Fn() -> AR, AR: CellAnnotation, T: NamedBits> NestedInputs for NestedInput<A, T> {}
+impl<A: Fn() -> AR, AR: CellAnnotation, T: NestedBits> NestedInputs for NestedInput<A, T> {}
 
-impl<A: Fn() -> AR, AR: CellAnnotation, T: NamedBits> Named for NestedOutput<A, T> {
-    type Bits = T;
+impl<A: Fn() -> AR, AR: CellAnnotation, T: NestedBits> Named for NestedOutput<A, T> {
+    type Bits = T::Passed;
 
-    fn named(self, name: &mut dyn FnMut(&dyn Fn() -> String, &dyn NamedBits)) -> T {
-        name(&|| (self.annotation)().as_str().into(), &self.bits);
-        self.bits
+    fn named(self, crossing: &mut Crossing<'_>) -> Result<T::Passed, Error> {
+        crossing.pass(&|| (self.annotation)().as_str().into(), &self.bits)
     }
 }
 
-impl<A: Fn() -> AR, AR: CellAnnotation, T: NamedBits> NestedOutputs for NestedOutput<A, T> {}
+impl<A: Fn() -> AR, AR: CellAnnotation, T: NestedBits> NestedOutputs for NestedOutput<A, T> {}
 
 impl<T: Named, const N: usize> Named for [T; N] {
     type Bits = [T::Bits; N];
 
-    fn named(self, name: &mut dyn FnMut(&dyn Fn() -> String, &dyn NamedBits)) -> Self::Bits {
-        self.map(|each| each.named(name))
+    fn named(self, crossing: &mut Crossing<'_>) -> Result<Self::Bits, Error> {
+        try_array(self.map(|each| each.named(crossing)))
     }
 }
 
@@ -586,12 +751,9 @@ macro_rules! named_tuple {
             type Bits = ($($each::Bits,)+);
 
             #[expect(non_snake_case, reason = "the fields take the names of their types")]
-            fn named(
-                self,
-                name: &mut dyn FnMut(&dyn Fn() -> String, &dyn NamedBits),
-            ) -> Self::Bits {
+            fn named(self, crossing: &mut Crossing<'_>) -> Result<Self::Bits, Error> {
                 let ($($each,)+) = self;
-                ($($each.named(name),)+)
+                Ok(($($each.named(crossing)?,)+))
             }
         }
 
@@ -611,6 +773,9 @@ named_tuple!(A, B, C, D, E, F, G, H);
 
 impl Drop for Segment<'_> {
     fn drop(&mut self) {
+        if self.nested {
+            self.assignment.exit_nested();
+        }
         if self.namespaced {
             self.assignment.pop_namespace();
         }
@@ -629,6 +794,7 @@ impl<'a> Segment<'a> {
         Self {
             assignment,
             namespaced: false,
+            nested: false,
         }
     }
 
@@ -637,7 +803,8 @@ impl<'a> Segment<'a> {
     ///
     /// A caller enters one to tell apart what it builds. The function that
     /// builds an operation names it with [`Self::nest`]. A namespace only
-    /// names: it allocates nothing and changes no gate.
+    /// names: it allocates nothing, changes no gate, and reads whatever the
+    /// segment around it reads.
     pub fn namespace<NR, N>(&mut self, name: N) -> Segment<'_>
     where
         NR: NamespaceAnnotation,
@@ -651,6 +818,7 @@ impl<'a> Segment<'a> {
         Segment {
             assignment: self.assignment,
             namespaced: true,
+            nested: false,
         }
     }
 
@@ -658,13 +826,19 @@ impl<'a> Segment<'a> {
     /// that `body` returns, grouped under `name`. `body` receives the bits of
     /// the inputs, in the order and the grouping of `inputs`.
     ///
+    /// `body` computes from those bits, from constants, and from what it
+    /// builds. A wire of the segment around it that is not among `inputs` is
+    /// not a bit that it can read, and an operation that is given one returns
+    /// [`Error::BinaryCircuit`]. Likewise the segment around it reads only the
+    /// outputs: a wire that `body` built and did not return is refused there.
+    ///
     /// The function that builds an operation calls this, so that every use of
     /// the operation has the same name, the same inputs, and the same
     /// outputs. A caller that tells its uses of the operation apart enters a
     /// [`Self::namespace`] around the call.
     ///
-    /// Nesting only names: it allocates nothing and changes no gate, and a
-    /// backend that keeps no names evaluates none.
+    /// Nesting allocates nothing and changes no gate, and a backend that
+    /// keeps no names evaluates none.
     pub fn nest<I: NestedInputs, O: NestedOutputs>(
         &mut self,
         name: &'static str,
@@ -672,9 +846,17 @@ impl<'a> Segment<'a> {
         body: impl FnOnce(&mut Segment<'_>, I::Bits) -> Result<O, Error>,
     ) -> Result<O::Bits, Error> {
         let mut nested = self.namespace(|| name);
-        let inputs = inputs.named(&mut |name, bits| nested.annotate_named(name, bits, true));
+        nested.assignment.enter_nested();
+        nested.nested = true;
+        let inputs = inputs.named(&mut Crossing {
+            assignment: &mut *nested.assignment,
+            inward: true,
+        })?;
         let outputs = body(&mut nested, inputs)?;
-        Ok(outputs.named(&mut |name, bits| nested.annotate_named(name, bits, false)))
+        outputs.named(&mut Crossing {
+            assignment: &mut *nested.assignment,
+            inward: false,
+        })
     }
 
     /// Names bits that this segment builds on the way to its outputs, whether
@@ -888,6 +1070,110 @@ mod tests {
     }
 
     #[test]
+    fn bits_of_an_earlier_segment_do_not_enter_a_later_one() {
+        let mut builder = BinaryCircuitBuilder::new();
+        builder.open_segment(0, WordAdditions::default());
+        let earlier = witness(&mut builder, "earlier", 2);
+        let kept = Segment::new(&mut builder)
+            .and(&earlier[0], &earlier[1])
+            .unwrap();
+        builder.open_segment(1, WordAdditions::default());
+        let own = witness(&mut builder, "own", 1);
+        let another_segment = |result: Result<_, Error>| {
+            assert!(matches!(
+                result,
+                Err(Error::BinaryCircuit(
+                    "binary wire belongs to another segment"
+                ))
+            ));
+        };
+        // Without the builder, the XOR knows only that the scopes differ.
+        assert!(matches!(
+            own[0].clone().xor(&earlier[0]),
+            Err(Error::BinaryCircuit(
+                "binary wires belong to different segments or nested segments"
+            ))
+        ));
+        let mut segment = Segment::new(&mut builder);
+        another_segment(segment.and(&own[0], &earlier[0]).map(|_| ()));
+        another_segment(segment.and(&kept, &kept).map(|_| ()));
+        another_segment(segment.derive(&earlier[0]).map(|_| ()));
+        let word: Word = array::from_fn(|_| own[0].clone());
+        let earlier_word: Word = array::from_fn(|_| earlier[0].clone());
+        another_segment(segment.add_words(&[&word, &earlier_word]).map(|_| ()));
+        // A constant belongs to every segment.
+        segment.and(&own[0], &BinaryWire::constant(true)).unwrap();
+        drop(segment);
+        another_segment(
+            builder
+                .output_bits(&SegmentOutput::new(|| "earlier".into(), &earlier))
+                .map(|_| ()),
+        );
+        // The segment gave no bit a slot beyond its input.
+        assert_eq!(builder.bit_count(), 4);
+    }
+
+    #[test]
+    fn a_nested_segment_reads_its_inputs_and_what_it_builds() {
+        let mut builder = BinaryCircuitBuilder::new();
+        builder.open_segment(0, WordAdditions::default());
+        let bits = witness(&mut builder, "bits", 3);
+        let [a, b, c] = [0, 1, 2].map(|bit| bits[bit].clone());
+        let another_nested = |result: Result<(), Error>| {
+            assert!(matches!(
+                result,
+                Err(Error::BinaryCircuit(
+                    "binary wire is not an input of the nested segment that reads it"
+                ))
+            ));
+        };
+        let mut segment = Segment::new(&mut builder);
+        // A wire of the enclosing segment that is not an input.
+        another_nested(
+            segment
+                .nest("and", input(|| "a", &a), |nested, a| {
+                    Ok(output(|| "and", nested.and(&a, &b)?))
+                })
+                .map(|_| ()),
+        );
+        // A wire that is built in a nested segment and is not an output.
+        let mut kept = None;
+        let and = segment
+            .nest(
+                "and",
+                (input(|| "a", &a), input(|| "b", &b)),
+                |nested, (a, b)| {
+                    let and = nested.and(&a, &b)?;
+                    kept = Some(nested.and(&and, &BinaryWire::constant(true))?);
+                    // An affine form of the inputs, and a nested segment inside.
+                    let either = a.clone().xor(&b)?.xor(&and)?;
+                    let inner =
+                        nested.nest("inner", input(|| "either", &either), |inner, either| {
+                            Ok(output(|| "both", inner.and(&either, &either)?))
+                        })?;
+                    Ok(output(|| "and", nested.and(&inner, &and)?))
+                },
+            )
+            .unwrap();
+        let kept = kept.expect("the nested segment ran");
+        another_nested(segment.and(&kept, &c).map(|_| ()));
+        // An output is a wire of the enclosing segment, and an input still is.
+        segment.and(&and, &c).unwrap();
+        segment.and(&a, &b).unwrap();
+        // A segment that fails is left.
+        another_nested(
+            segment
+                .nest("fails", input(|| "a", &a), |nested, _| {
+                    nested.and(&b, &c).map(|bit| output(|| "bit", bit))
+                })
+                .map(|_| ()),
+        );
+        segment.and(&a, &c).unwrap();
+        // A namespace only names, and reads what encloses it.
+        segment.namespace(|| "named").and(&b, &c).unwrap();
+    }
+
+    #[test]
     fn a_segment_names_its_parts() {
         let mut builder = BinaryCircuitBuilder::new().with_annotations();
         let [a, b] = ["a", "b"].map(|name| witness(&mut builder, name, 32));
@@ -963,9 +1249,9 @@ mod tests {
             "masked sum",
             (input(|| "a", a), input(|| "b", b), input(|| "mask", mask)),
             |nested, (a, b, mask)| {
-                let sum = nested.add_words(&[a, b])?;
+                let sum = nested.add_words(&[&a, &b])?;
                 let mut masked = sum.clone();
-                for (bit, mask) in masked.iter_mut().zip(mask) {
+                for (bit, mask) in masked.iter_mut().zip(&mask) {
                     *bit = nested.and(bit, mask)?;
                 }
                 Ok((output(|| "sum", sum), output(|| "masked", masked)))

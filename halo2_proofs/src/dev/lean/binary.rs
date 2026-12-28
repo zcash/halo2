@@ -4167,7 +4167,7 @@ mod tests {
                                 let mixed = a
                                     .iter()
                                     .zip(w)
-                                    .map(|(a, w)| a.clone().xor(w))
+                                    .map(|(a, w)| a.clone().xor(&w))
                                     .collect::<Result<Vec<_>, _>>()?;
                                 Ok(output(|| "mixed", mixed))
                             },
