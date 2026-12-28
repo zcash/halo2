@@ -201,13 +201,22 @@ impl Poly {
         self
     }
 
+    /// Put the linear terms in the order of their variables, with one term
+    /// for each variable and none that is zero, and drop the zero products.
     fn normalize(&mut self) {
-        let mut linear = BTreeMap::new();
-        for (var, c) in self.linear.drain(..) {
-            *linear.entry(var).or_insert(Fp::ZERO) += c;
+        // Most forms are short and already in order, so sort and merge in
+        // place: a map with a node for each term spends its time allocating.
+        if !self.linear.is_sorted_by(|a, b| a.0 < b.0) {
+            self.linear.sort_by_key(|&(var, _)| var);
+            self.linear.dedup_by(|term, kept| {
+                let same = term.0 == kept.0;
+                if same {
+                    kept.1 += term.1;
+                }
+                same
+            });
         }
-        self.linear
-            .extend(linear.into_iter().filter(|(_, c)| *c != Fp::ZERO));
+        self.linear.retain(|&(_, c)| c != Fp::ZERO);
         self.products.retain(|term| term.coefficient != Fp::ZERO);
     }
 
@@ -924,17 +933,51 @@ impl Compiler {
     }
 
     fn expression(&mut self, expression: Expr) -> Result<Poly, &'static str> {
-        Ok(match expression {
-            Expr::Atom(atom) => Poly::value(self.read(atom)?),
-            Expr::Neg(value) => self.expression(*value)?.scale(-Fp::ONE),
-            Expr::Scale(c, value) => self.expression(*value)?.scale(c),
-            Expr::Add(a, b) => self.expression(*a)?.add(self.expression(*b)?),
+        let mut poly = Poly::default();
+        self.accumulate(expression, Fp::ONE, &mut poly)?;
+        Ok(poly)
+    }
+
+    /// Add `scale` times `expression` to `poly`.
+    ///
+    /// A gate is mostly sums, negations and scalings of cells. Making a
+    /// polynomial for each of those nodes, to scale it and append it to
+    /// another, is an allocation and a pass for each node. This carries the
+    /// scale down and appends each term once. The terms come in the same
+    /// order with the same coefficients, and the cells are read in the same
+    /// order.
+    fn accumulate(
+        &mut self,
+        expression: Expr,
+        scale: Fp,
+        poly: &mut Poly,
+    ) -> Result<(), &'static str> {
+        match expression {
+            Expr::Atom(atom) => match self.read(atom)? {
+                Value::Constant(constant) => poly.constant += constant * scale,
+                Value::Var(var) => poly.linear.push((var, scale)),
+            },
+            Expr::Neg(value) => self.accumulate(*value, -scale, poly)?,
+            Expr::Scale(c, value) => self.accumulate(*value, scale * c, poly)?,
+            Expr::Add(a, b) => {
+                self.accumulate(*a, scale, poly)?;
+                self.accumulate(*b, scale, poly)?;
+            }
             Expr::Mul(a, b) => {
                 let a = self.expression(*a)?;
                 let b = self.expression(*b)?;
-                self.multiply(a, b)?
+                let product = self.multiply(a, b)?;
+                poly.constant += product.constant * scale;
+                let linear = product.linear.into_iter();
+                poly.linear.extend(linear.map(|(var, c)| (var, c * scale)));
+                poly.products
+                    .extend(product.products.into_iter().map(|mut term| {
+                        term.coefficient *= scale;
+                        term
+                    }));
             }
-        })
+        }
+        Ok(())
     }
 
     fn multiply(&mut self, mut a: Poly, mut b: Poly) -> Result<Poly, &'static str> {
@@ -963,17 +1006,33 @@ impl Compiler {
                 }
             }
         }
-        let linear = a
-            .linear
-            .iter()
-            .map(|&(var, c)| (var, c * b.constant))
-            .chain(b.linear.iter().map(|&(var, c)| (var, c * a.constant)))
+        // Each linear form times the constant of the other. Most forms have
+        // no constant, and a term with a zero coefficient is one that
+        // `normalize` drops whatever it is merged with, so leave those out.
+        fn scaled(form: &LinearForm, constant: Fp) -> impl Iterator<Item = (Var, Fp)> + '_ {
+            let keep = constant != Fp::ZERO;
+            let one = constant == Fp::ONE;
+            (form.iter().filter(move |_| keep))
+                .map(move |&(var, c)| (var, if one { c } else { c * constant }))
+        }
+        let linear = scaled(&a.linear, b.constant)
+            .chain(scaled(&b.linear, a.constant))
             .collect();
         let mut products = Vec::new();
         if !a.linear.is_empty() && !b.linear.is_empty() {
+            // Two affine forms, the usual case, are done with their linear
+            // forms after this.
+            let last_use = a.products.is_empty() && b.products.is_empty();
+            let take = |form: &mut LinearForm| {
+                if last_use {
+                    core::mem::take(form)
+                } else {
+                    form.clone()
+                }
+            };
             products.push(FactoredProduct {
-                left: a.linear.clone(),
-                right: b.linear.clone(),
+                left: take(&mut a.linear),
+                right: take(&mut b.linear),
                 extra: Vec::new(),
                 coefficient: Fp::ONE,
             });

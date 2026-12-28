@@ -397,6 +397,7 @@ impl<'a> Forest<'a> {
             high: equality_table(rows),
             send_one,
             constant: self.lanes.unit_weight(lanes),
+            scaled: 0,
         };
 
         let stride = weights.high.len();
@@ -965,6 +966,10 @@ fn reduce_forest(
                 .map(|forest| forest.internal.pop().expect("retained product layer"))
         };
         let mut layer = FoldedLayer::new(children.as_deref_mut());
+        // One row round would spend as much on the lane weights as it saves.
+        if rounds - column_and_fold >= 2 {
+            layer.scale_lanes(&point[..column_and_fold], lanes);
+        }
         for i in (column_and_fold..rounds).rev() {
             let coefficients = layer.coefficients(&point[..i], point[i] == F::ZERO, packed_lanes);
             layer.pending = Some(row_round(&mut point, i, coefficients)?);
@@ -1012,6 +1017,10 @@ fn finish_layer(
 struct FoldedLayer<'a> {
     children: Option<(&'a mut [F], &'a mut [F])>,
     pending: Option<F>,
+    /// The inverses of the lane weights that the left children carry.
+    scaled: Option<Vec<F>>,
+    /// The lane weights, until the first row round has applied them.
+    unscaled: Option<Vec<F>>,
 }
 
 impl<'a> FoldedLayer<'a> {
@@ -1019,6 +1028,26 @@ impl<'a> FoldedLayer<'a> {
         Self {
             children: children.map(|values| values.split_at_mut(values.len() / 2)),
             pending: None,
+            scaled: None,
+            unscaled: None,
+        }
+    }
+
+    /// Have the left children carry the weights of their lanes at
+    /// `lane_point`, which stays fixed while the row coordinates are reduced.
+    /// The first row round multiplies them in as it reads the children. Each
+    /// row round then leaves the lane weights out of its sums, and
+    /// [`Self::pad`] divides them out again. A zero weight has no inverse, so
+    /// the layer then stays as it is.
+    fn scale_lanes(&mut self, lane_point: &[F], lanes: ActiveLanes) {
+        if self.children.is_none() {
+            return;
+        }
+        let mut weights = equality_table(lane_point);
+        lanes.compact(&mut weights);
+        if let Some(inverses) = batch_inverse(&weights) {
+            self.scaled = Some(inverses);
+            self.unscaled = Some(weights);
         }
     }
 
@@ -1047,11 +1076,16 @@ impl<'a> FoldedLayer<'a> {
         packed_lanes: Option<ActiveLanes>,
     ) -> Option<[F; 2]> {
         let (left, right) = self.children.take()?;
-        let weights = RoundWeights::new(tail, send_one, packed_lanes);
-        let (round, left, right) = if let Some(at) = self.pending {
-            weights.fold_round(left, right, at)
-        } else {
-            (weights.evaluate(left, right), left, right)
+        let weights = match packed_lanes {
+            Some(lanes) if self.scaled.is_some() => RoundWeights::rows(tail, send_one, lanes),
+            _ => RoundWeights::new(tail, send_one, packed_lanes),
+        };
+        let lane_weights = self.unscaled.take();
+        let (round, left, right) = match (self.pending, lane_weights) {
+            (None, Some(lanes)) => (weights.scale_and_evaluate(left, right, &lanes), left, right),
+            (None, None) => (weights.evaluate(left, right), left, right),
+            (Some(at), None) => weights.fold_round(left, right, at),
+            (Some(_), Some(_)) => unreachable!("the first row round of a layer has no challenge"),
         };
         self.children = Some((left, right));
         Some(round)
@@ -1076,6 +1110,12 @@ impl<'a> FoldedLayer<'a> {
                 for (i, &value) in child.iter().enumerate() {
                     row[lanes.index(i)] = value;
                 }
+            }
+        }
+        // Weights that no row round applied are not there to divide out.
+        if let (Some(inverses), None) = (&self.scaled, &self.unscaled) {
+            for (i, &inverse) in inverses.iter().enumerate() {
+                padded[lanes.index(i)] *= inverse;
             }
         }
         Some(padded)
@@ -1131,6 +1171,31 @@ struct RoundWeights {
     high: Vec<F>,
     send_one: bool,
     constant: F,
+    /// The entries of a block whose left values already carry their low
+    /// weights, in which case `low` is empty.
+    scaled: usize,
+}
+
+/// The inverse of each value, or `None` if one of them is zero.
+fn batch_inverse(values: &[F]) -> Option<Vec<F>> {
+    let mut product = F::ONE;
+    let mut inverses: Vec<F> = values
+        .iter()
+        .map(|&value| {
+            let prefix = product;
+            product *= value;
+            prefix
+        })
+        .collect();
+    if product == F::ZERO {
+        return None;
+    }
+    let mut inverse = product.inverse();
+    for (prefix, &value) in inverses.iter_mut().zip(values).rev() {
+        *prefix *= inverse;
+        inverse *= value;
+    }
+    Some(inverses)
 }
 
 impl RoundWeights {
@@ -1163,12 +1228,41 @@ impl RoundWeights {
             high,
             send_one,
             constant,
+            scaled: 0,
+        }
+    }
+
+    /// The weights of a row round over left values that carry the weights
+    /// of their lanes. A block is one row of the active lanes.
+    fn rows(tail: &[F], send_one: bool, lanes: ActiveLanes) -> Self {
+        let row_log = lanes.full_columns.ilog2() as usize + FOLD_LOG;
+        Self {
+            low: Vec::new(),
+            high: equality_table(&tail[row_log..]),
+            send_one,
+            constant: lanes.unit_weight(&tail[..row_log]),
+            scaled: lanes.count(),
+        }
+    }
+
+    /// Entries of a block.
+    fn size(&self) -> usize {
+        if self.scaled != 0 {
+            self.scaled
+        } else {
+            self.low.len()
         }
     }
 
     fn block(&self, high: F, mut load: impl FnMut(usize) -> [F; 4]) -> [F; 2] {
         let mut endpoint = ProductSum::default();
         let mut quadratic = ProductSum::default();
+        for i in 0..self.scaled {
+            let [a0, a1, b0, b1] = load(i);
+            let (a, b) = if self.send_one { (a1, b1) } else { (a0, b0) };
+            endpoint.add(a, b);
+            quadratic.add(a0 + a1, b0 + b1);
+        }
         for (i, &w) in self.low.iter().enumerate() {
             let [a0, a1, b0, b1] = load(i);
             let (a, b) = if self.send_one { (a1, b1) } else { (a0, b0) };
@@ -1184,10 +1278,45 @@ impl RoundWeights {
             .into_par_iter()
             .enumerate()
             .map(|(block, &high)| {
-                let start = block * self.low.len();
+                let start = block * self.size();
                 self.block(high, |j| {
                     let i = start + j;
                     [a[i], a[i + half], b[i], b[i + half]]
+                })
+            })
+            .the_best_reduce(|| [F::ZERO; 2], add_round)
+            .unwrap();
+        coefficients[0] += self.constant;
+        coefficients
+    }
+
+    /// [`Self::evaluate`] for the first round of [`Self::rows`], which also
+    /// multiplies each value of `a` by the weight of its lane.
+    fn scale_and_evaluate(&self, a: &mut [F], b: &[F], lanes: &[F]) -> [F; 2] {
+        let size = self.size();
+        assert_eq!(size, lanes.len());
+        let half = a.len() / 2;
+        let (a0, a1) = a.split_at_mut(half);
+        let (b0, b1) = b.split_at(half);
+        #[cfg(feature = "multicore")]
+        let blocks = a0
+            .par_chunks_exact_mut(size)
+            .zip(a1.par_chunks_exact_mut(size))
+            .zip(b0.par_chunks_exact(size))
+            .zip(b1.par_chunks_exact(size));
+        #[cfg(not(feature = "multicore"))]
+        let blocks = a0
+            .chunks_exact_mut(size)
+            .zip(a1.chunks_exact_mut(size))
+            .zip(b0.chunks_exact(size))
+            .zip(b1.chunks_exact(size));
+        let mut coefficients = blocks
+            .enumerate()
+            .map(|(block, (((a0, a1), b0), b1))| {
+                self.block(self.high[block], |i| {
+                    a0[i] *= lanes[i];
+                    a1[i] *= lanes[i];
+                    [a0[i], a1[i], b0[i], b1[i]]
                 })
             })
             .the_best_reduce(|| [F::ZERO; 2], add_round)
@@ -1211,7 +1340,7 @@ impl RoundWeights {
         let (a2, a3) = left_hi.split_at(half / 2);
         let (b0, b1) = right.split_at_mut(half / 2);
         let (b2, b3) = right_hi.split_at(half / 2);
-        let size = self.low.len();
+        let size = self.size();
         #[cfg(feature = "multicore")]
         let blocks = a0
             .par_chunks_exact_mut(size)
@@ -1333,6 +1462,75 @@ mod tests {
         // The announced value and the weighted pads give the clear claim.
         let (announced, weights) = masks.finish(&mut exchange, reduced).unwrap();
         assert_eq!(announced + super::super::dot(&pads, &weights), expected);
+    }
+
+    // Scaling the left children by their lane weights must leave every row
+    // round and the padded children as they are without it.
+    #[test]
+    fn scaled_lanes_give_the_same_rounds_and_children() {
+        let mut seed = 0x1319_8a2e_0370_7344_u128;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(0x2545_f491_4f6c_dd1d_0000_0001)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            F::from_bits(seed ^ (seed >> 57))
+        };
+        for (columns_log, active_columns, row_log) in [(2, 4, 3), (3, 5, 4), (0, 1, 2)] {
+            let lanes = ActiveLanes {
+                columns: active_columns,
+                ..ActiveLanes::full(columns_log, ARITHMETIC_FOLDS)
+            };
+            let lane_log = columns_log + FOLD_LOG;
+            let children: Vec<F> = (0..lanes.count() << (row_log + 1))
+                .map(|_| next())
+                .collect();
+            let point: Vec<F> = (0..lane_log + row_log).map(|_| next()).collect();
+            let challenges: Vec<F> = (0..row_log).map(|_| next()).collect();
+            let run = |scale: bool, point: &[F]| {
+                let mut children = children.clone();
+                let mut layer = FoldedLayer::new(Some(&mut children));
+                if scale {
+                    layer.scale_lanes(&point[..lane_log], lanes);
+                }
+                let scaled = layer.scaled.is_some();
+                let mut rounds = Vec::new();
+                for (i, &challenge) in (lane_log..point.len()).rev().zip(&challenges) {
+                    let send_one = (i - lane_log).is_multiple_of(2);
+                    rounds.push(layer.coefficients(&point[..i], send_one, Some(lanes)));
+                    layer.pending = Some(challenge);
+                }
+                (rounds, layer.pad(lanes), scaled)
+            };
+            let (expected, padded, _) = run(false, &point);
+            let (rounds, scaled_padded, scaled) = run(true, &point);
+            assert!(scaled);
+            assert_eq!(rounds, expected);
+            assert_eq!(scaled_padded, padded);
+
+            // A zero lane weight has no inverse. The layer stays unscaled.
+            let mut boolean = point.clone();
+            boolean[0] = F::ZERO;
+            let (expected, padded, _) = run(false, &boolean);
+            let (rounds, unscaled_padded, scaled) = run(true, &boolean);
+            assert!(!scaled);
+            assert_eq!(rounds, expected);
+            assert_eq!(unscaled_padded, padded);
+        }
+    }
+
+    #[test]
+    fn batch_inverse_inverts_each_value_and_refuses_zero() {
+        let values: Vec<F> = (1..40u128)
+            .map(|i| F::from_bits(i * 0x7f4a_7c15_9e37_79b9))
+            .collect();
+        let inverses = batch_inverse(&values).unwrap();
+        for (&value, &inverse) in values.iter().zip(&inverses) {
+            assert_eq!(value * inverse, F::ONE);
+        }
+        assert_eq!(batch_inverse(&[]), Some(Vec::new()));
+        let mut values = values;
+        values[17] = F::ZERO;
+        assert_eq!(batch_inverse(&values), None);
     }
 
     #[test]
