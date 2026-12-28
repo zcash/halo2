@@ -14,6 +14,41 @@ and this project adheres to Rust's notion of
   fields of a transcription, and whose module `Halo2.Proofs.Assigning` holds
   what a proof that a transcription is satisfiable builds a region with. See
   `lean/README.md`.
+- A feature flag `unstable-binary-circuits`, off by default, under which a
+  circuit can have a binary circuit whose bits are bound to its advice cells.
+  What it enables can change in any release.
+  - `circuit::binary` holds what a gadget builds a part of a binary circuit
+    with: `Segment`, `SegmentInput`, `SegmentOutput`, `AssignedBits`,
+    `WordAdditions`, and `BinaryWire`. It also holds what a backend receives
+    the part through: `SegmentAssignment`, which `BinaryCircuitBuilder`
+    implements, and the `BinaryCircuit` that the builder builds.
+  - `Layouter::assign_segment` builds a segment: a computation from the inputs
+    that the call declares to the outputs that its body returns. An input is
+    the low bits of a cell (`SegmentInput::from_cell`) or bits that no cell
+    holds (`SegmentInput::from_witness`). A segment reads no bit of another
+    segment: an operation that is given one returns an error.
+  - `Segment::nest` builds a nested segment, which names an operation, its
+    inputs, and its outputs. Its body reads its inputs and what it builds, and
+    the segment around it reads its outputs: an operation that is given any
+    other wire returns an error.
+  - `Region::assign_advice_from_bits` assigns to an advice cell the integer of
+    a run of bits of a segment, of at most `F::CAPACITY` bits. The cell is
+    constrained to equal the bits.
+  - `plonk::Error::BinaryCircuitUnsupported`, which a layouter that does not
+    support binary circuits returns from `assign_segment` and from
+    `assign_advice_from_bits`, as the layouters of the floor planners of this
+    crate do; and `plonk::Error::BinaryCircuit`, for an operation of a binary
+    circuit that is given operands that it cannot take.
+  - `MockProver` checks a circuit that has segments under a layout of its own,
+    which does not consult the floor planner of the circuit and gives each
+    region rows of its own. It computes every bit that a gate defines and
+    every cell that is assigned from bits, and `MockProver::verify` reports
+    `VerifyFailure::SegmentShapeMismatch` when a segment differs between
+    `without_witnesses()` synthesized as key generation does and the circuit
+    synthesized as proving does, and `VerifyFailure::SegmentInputOutOfRange`
+    when a cell that a segment takes as an input holds a value that is not
+    an integer of the width of the input. Exhaustive matches on
+    `VerifyFailure` must handle the new variants when the feature is enabled.
 - Under `unstable-binary-circuits`, `dev::lean::transcribe` also builds the
   binary circuit of the segments that a circuit assigns with
   `Layouter::assign_segment`, in the same pass. `dev::lean::Transcription::binary`
