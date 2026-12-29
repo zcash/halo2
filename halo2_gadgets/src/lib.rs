@@ -21,6 +21,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+pub mod blake2b;
 pub mod ecc;
 pub mod poseidon;
 pub mod sinsemilla;

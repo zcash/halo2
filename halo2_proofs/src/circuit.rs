@@ -647,6 +647,11 @@ pub trait Layouter<F: Field> {
     /// turns into cells. At most `word_additions` of the additions that
     /// `assignment` builds are word additions.
     ///
+    /// `assignment` computes from the bits of `inputs` and from constants only.
+    /// A bit of an earlier segment is not among them, and an operation that is
+    /// given one returns [`Error::BinaryCircuit`]: assign the bits to a cell
+    /// with [`Region::assign_advice_from_bits`], and give the cell as an input.
+    ///
     /// A backend may keep what `assignment` built and not call it again, so
     /// `assignment` must build the same gates whenever it is called.
     ///

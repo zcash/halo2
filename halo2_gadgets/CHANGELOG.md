@@ -60,6 +60,15 @@ and this project adheres to Rust's notion of
   - `utilities::lookup_range_check::LookupRangeCheck`:
     `utilities.lookup_range_check.copy_check`, `.witness_check`,
     `.copy_short_check`, and `.witness_short_check`.
+  - `ecc::chip::CompleteAddChip::add`: `ecc.add`, and
+    `ecc::chip::CompleteCurveConfig::multiply_variable_base_field`: `ecc.mul`.
+    Each lays out what the instruction of `EccChip` with the same component
+    does.
+  - `ecc::chip::CompleteCurveConfig`: `ecc.complete_curve.sinsemilla_hash`,
+    `.blind`, `.sinsemilla_commit`, `.multiply`, and `.multiply_variable`.
+  - `utilities::reduction::ReductionConfig`: `utilities.reduction.reduce`,
+    `.base_from_words`, `.base_words`, `.require_base_words`,
+    `.require_nonzero`, `.limb_bits`, and `.witness_words`.
 - `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap` is now a
   provided method, implemented with the new required method
   `swap_with_witnesses`. Implementors of the trait must implement the latter.
@@ -69,6 +78,46 @@ and this project adheres to Rust's notion of
   `short fixed-base mul of <hex>`, or `base-field elem fixed-base mul of <hex>`.
   It was named with the `Debug` output of the fixed base, which could include
   the base's tables.
+
+### Added
+- `halo2_gadgets::ecc::chip::{CompleteAddChip, CompleteAddConfig}` for
+  witnessing and adding Pallas points with a degree-6 complete addition gate,
+  which represents the identity as `(0, 0)`.
+- `halo2_gadgets::ecc::chip::CompleteCurveConfig`, for Sinsemilla hashes and
+  commitments and for fixed- and variable-base scalar multiplication, with
+  soundness that does not assume discrete logarithms are hard. Additions that
+  could meet an exceptional case use complete addition. The remaining
+  incomplete additions, in Sinsemilla, in the lower fixed-base windows and in
+  `multiply_variable_base_field`, are constrained or shown to be
+  non-exceptional without that assumption.
+- `halo2_gadgets::blake2b`, a BLAKE2b-512 chip over the Pallas base field
+  that takes its personalization as a parameter.
+- `halo2_gadgets::utilities::blake3`, a single-chunk BLAKE3 derive-key gadget
+  over the same lanes.
+- `halo2_gadgets::utilities::reduction`, which reduces 512-bit integers modulo
+  the Pallas base or scalar field and encodes field elements as limbs and bits.
+  Its `CheckedWord` and `CanonicalWords` types carry the range and canonicity
+  of the limbs that its methods take.
+- `halo2_gadgets::utilities::rigidity`, through which these chips assign the
+  values they compute. With the `test-dependencies` feature, a test can replace
+  one assigned value to check that the constraints reject it.
+- `halo2_gadgets::blake2b::Blake2bConfig::hash`, which hashes in a call on a
+  layouter.
+- An `unstable-binary-circuits` feature, which adds a binary mode of the BLAKE2b
+  chip (`Blake2bConfig::with_binary_hash`), in which `Blake2bConfig::hash` has
+  the binary circuit of the backend compute the hash in a segment, and the
+  gates of BLAKE2b-512 and of the one-block BLAKE3 derive-key function over the
+  bits of a segment (`halo2_gadgets::blake2b::binary` and
+  `halo2_gadgets::utilities::blake3::binary`).
+- The binary BLAKE2b-512 and BLAKE3 circuits name their parts for developer
+  tooling: each hash, compression, round, mix, and addition is a nested
+  segment of the binary circuit, and names its inputs and its outputs.
+- `blake2b::Blake2bConfig::hash` takes an annotation that names the call. A lane
+  in binary mode builds the hash as a segment of that name, and gives the name
+  to the digest cells that it assigns, so that one annotation names the hash
+  in both circuits.
+- Dependencies on `num-bigint`, for the witnesses of the reduction, and on
+  `blake3`.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

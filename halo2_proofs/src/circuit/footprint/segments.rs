@@ -578,6 +578,65 @@ mod tests {
         Chain::configure(&mut ConstraintSystem::default())
     }
 
+    /// Two segments, the second of which reads a bit of the first that it does
+    /// not take as an input.
+    #[derive(Clone, Default)]
+    struct Captured;
+
+    impl Circuit<Fp> for Captured {
+        type Config = Column<Advice>;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+            Chain::configure(meta)
+        }
+
+        fn synthesize(
+            &self,
+            _: Self::Config,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            let witness = |_| Value::known(true);
+            let inputs = [SegmentInput::from_witness(&|| "w".into(), 2, &witness)];
+            let first = layouter.assign_segment(
+                || "first",
+                WordAdditions::default(),
+                &inputs,
+                |mut segment, inputs| {
+                    let and = segment.and(&inputs[0][0], &inputs[0][1])?;
+                    Ok(vec![SegmentOutput::new(|| "and".into(), &[and])])
+                },
+            )?;
+            layouter.assign_segment(
+                || "second",
+                WordAdditions::default(),
+                &inputs,
+                |mut segment, inputs| {
+                    let and = segment.and(&inputs[0][0], &first[0][0])?;
+                    Ok(vec![SegmentOutput::new(|| "and".into(), &[and])])
+                },
+            )?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_segment_does_not_read_a_bit_of_an_earlier_segment() {
+        let result = collect_requests(&Captured, config(), Pass::KeyGeneration, |_, _| {
+            Err(Error::BoundsFailure)
+        });
+        assert!(matches!(
+            result,
+            Err(Error::BinaryCircuit(
+                "binary wire belongs to another segment"
+            ))
+        ));
+    }
+
     fn key_generation() -> RegionRequests<Fp> {
         collect_requests(&Chain::default(), config(), Pass::KeyGeneration, |_, _| {
             Err(Error::BoundsFailure)
