@@ -2792,6 +2792,14 @@ const RESERVED: [&str; 13] = [
     "mk",
 ];
 
+/// Whether the layout of a segment declares a field of this name beside the
+/// fields of the segments inside it: where the segment ends, or where it
+/// builds something itself.
+fn layout_declares(name: &str) -> bool {
+    let run = |run: &str| !run.is_empty() && run.bytes().all(|digit| digit.is_ascii_digit());
+    name == "size" || name.strip_prefix("own").is_some_and(run)
+}
+
 fn count(n: usize, unit: &str) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
@@ -2874,6 +2882,11 @@ impl BinaryTranscription {
                 if unusable || !declarations.insert(&name[..]) {
                     return Err(name_error(name));
                 }
+            }
+            // A segment inside is also a field of the layout.
+            let inside = local.children.values();
+            if let Some(name) = inside.filter(|name| layout_declares(name)).min() {
+                return Err(name_error(name));
             }
             let t = &templates[index];
             let described = doc_text(&template.name);
@@ -4009,6 +4022,42 @@ mod tests {
             let mut transcription = read(&nested("outer", "inner", "wire")).unwrap();
             transcription.templates.last_mut().unwrap().name = name.to_owned();
             rejects(&transcription, name);
+        }
+    }
+
+    #[test]
+    fn a_segment_inside_named_as_a_field_of_the_layout_is_rejected() {
+        let inside = |name: &str| {
+            let mut circuit = Circuit::annotated();
+            let x = [(); 2].map(|()| circuit.input().unwrap());
+            circuit.annotate_wires(|| "x", &x);
+            {
+                let mut outer = circuit.segment(|| "outer");
+                outer.annotate_input_wires(|| "x", &x);
+                let out = {
+                    let mut inner = outer.segment(|| name);
+                    inner.annotate_input_wires(|| "x", &x);
+                    let out = [inner.and(&x[0], &x[1]).unwrap()];
+                    inner.annotate_wires(|| "out", &out);
+                    out
+                };
+                outer.bind(0, &out);
+            }
+            read(&circuit.build())
+                .unwrap()
+                .to_lean("", "Example.Binary", "17", None)
+        };
+        for name in ["size", "own0", "own12"] {
+            assert_eq!(
+                inside(name).unwrap_err(),
+                BinaryError::Name {
+                    segment: "outer".into(),
+                    name: name.into(),
+                },
+            );
+        }
+        for name in ["Size #0", "own", "owner", "own0 "] {
+            inside(name).unwrap();
         }
     }
 
