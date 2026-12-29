@@ -21,6 +21,16 @@ impl Bit {
             Self::Witness { slot, inverted } => witness[slot as usize] ^ inverted,
         }
     }
+
+    #[cfg(feature = "unstable-hinoki")]
+    fn absorb(self, hash: &mut blake3::Hasher) {
+        match self {
+            Self::Constant(value) => hash.update(&[u8::from(value)]),
+            Self::Witness { slot, inverted } => hash
+                .update(&[2 + u8::from(inverted)])
+                .update(&slot.to_le_bytes()),
+        };
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +64,22 @@ impl Addition {
             .enumerate()
         {
             *bit = (total >> i) & 1 != 0;
+        }
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    pub(super) fn absorb(&self, hash: &mut blake3::Hasher) {
+        for x in [
+            self.width,
+            self.output as usize,
+            self.carry_width,
+            self.before_gate,
+            self.inputs.len(),
+        ] {
+            hash.update(&(x as u64).to_le_bytes());
+        }
+        for &bit in &self.inputs {
+            bit.absorb(hash);
         }
     }
 }

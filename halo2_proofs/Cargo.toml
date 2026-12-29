@@ -62,6 +62,7 @@ rand = { workspace = true, optional = true }
 rand_core.workspace = true
 tracing.workspace = true
 blake2b_simd.workspace = true
+blake3 = { workspace = true, optional = true }
 maybe-rayon.workspace = true
 
 # Developer tooling dependencies
@@ -82,7 +83,7 @@ rand.workspace = true
 
 [features]
 default = ["batch", "glv", "multicore"]
-multicore = ["maybe-rayon/threads", "pasta_curves/multicore"]
+multicore = ["maybe-rayon/threads", "pasta_curves/multicore", "blake3?/rayon"]
 dev-graph = ["plotters", "tabbycat"]
 test-dev-graph = [
     "dev-graph",
@@ -109,6 +110,8 @@ nightly = [
 unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
+# Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
+unstable-hinoki = ["unstable-binary-circuits", "dep:blake3", "dep:rand"]
 # Binary circuits bound to the advice cells of a Halo 2 circuit.
 unstable-binary-circuits = []
 # Add flags for in-development features above this line.

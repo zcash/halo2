@@ -1,4 +1,9 @@
 //! Developer tools for investigating the cost of a circuit.
+//!
+//! [`CircuitCost`] measures a circuit for the Halo 2 proof system. For a circuit
+//! of the Hinoki backend, with or without a binary circuit, `HinokiCircuitCost`
+//! measures the key that is compiled from it. It needs the `unstable-hinoki`
+//! feature.
 
 use std::{
     cmp,
@@ -21,6 +26,14 @@ use crate::{
         FloorPlanner, Instance, Selector,
     },
     poly::Rotation,
+};
+
+#[cfg(feature = "unstable-hinoki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-hinoki")))]
+pub use crate::plonk::hinoki::{
+    ArithmeticCost as HinokiArithmeticCost, BinaryCost as HinokiBinaryCost,
+    CircuitCost as HinokiCircuitCost, CommitmentCost as HinokiCommitmentCost,
+    ProofSize as HinokiProofSize, QueriedRows as HinokiQueriedRows,
 };
 
 /// Measures a circuit to determine its costs, and explain what contributes to them.

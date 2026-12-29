@@ -118,6 +118,24 @@ pub struct Cell {
 }
 
 impl Cell {
+    /// The cell of `column` at `row_offset` in region `region_index`, for a
+    /// layouter outside this module.
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) fn in_region(region_index: usize, column: Column<Any>, row_offset: usize) -> Self {
+        Self {
+            region_index: region_index.into(),
+            row_offset,
+            column,
+        }
+    }
+
+    /// The index of the region of this cell, its column, and its offset in the
+    /// region, for a layouter outside this module.
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) fn in_region_parts(&self) -> (usize, Column<Any>, usize) {
+        (*self.region_index, self.column, self.row_offset)
+    }
+
     /// A cell of region 0, for tests that call a backend directly.
     #[cfg(test)]
     pub(crate) fn for_test(column: Column<Advice>, row_offset: usize) -> Self {

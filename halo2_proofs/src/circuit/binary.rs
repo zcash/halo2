@@ -89,6 +89,24 @@ impl AffineBuilder {
     }
 }
 
+/// Encode consecutive blocks of `items`, on the pool when there is one.
+#[cfg(feature = "unstable-hinoki")]
+fn encode_blocks<T: Sync>(
+    items: &[T],
+    block: usize,
+    encode: impl Fn(&[T]) -> Vec<u8> + Sync + Send,
+) -> Vec<Vec<u8>> {
+    #[cfg(feature = "multicore")]
+    {
+        use maybe_rayon::prelude::*;
+        items.par_chunks(block).map(encode).collect()
+    }
+    #[cfg(not(feature = "multicore"))]
+    {
+        items.chunks(block).map(encode).collect()
+    }
+}
+
 /// An affine form over committed bits and earlier derived forms.
 #[derive(Clone, Debug)]
 pub(crate) struct Affine {
@@ -502,6 +520,84 @@ impl BinaryCircuit {
                 }
                 (gate, factors, through)
             })
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
+        let hash = &mut crate::plonk::hinoki::transcript::BufferedHasher::new(hash);
+        let has_derived = !self.derived.is_empty();
+        let affine = |out: &mut Vec<u8>, value: &Affine| {
+            out.push(u8::from(value.constant()));
+            let wires = self.wires(value);
+            out.extend_from_slice(&(wires.len() as u64).to_le_bytes());
+            for wire in wires {
+                let (tag, index) = match wire {
+                    Wire::Witness(slot) => (0, slot),
+                    Wire::Derived(index) => (1, index),
+                };
+                if has_derived {
+                    out.push(tag);
+                }
+                out.extend_from_slice(&index.to_le_bytes());
+            }
+        };
+        // Blocks are encoded on the pool and hashed in their order, so the
+        // digest is that of one pass over the same bytes.
+        const BLOCK: usize = 4096;
+        let window = BLOCK * 4 * crate::multicore::current_num_threads().max(1);
+        if has_derived {
+            hash.update(b"bitz-binary-circuit-v2");
+            hash.update(&(self.derived.len() as u64).to_le_bytes());
+            for values in self.derived.chunks(window) {
+                let blocks = encode_blocks(values, BLOCK, |values| {
+                    let mut out = Vec::new();
+                    for value in values {
+                        affine(&mut out, value);
+                    }
+                    out
+                });
+                for block in blocks {
+                    hash.update_block(&block);
+                }
+            }
+        } else {
+            hash.update(b"bitz-binary-circuit-v1");
+        }
+        hash.update(&(self.bits as u64).to_le_bytes());
+        hash.update(&(self.inputs.len() as u64).to_le_bytes());
+        for slot in &self.inputs {
+            hash.update(&slot.to_le_bytes());
+        }
+        hash.update(&(self.gates.len() as u64).to_le_bytes());
+        let scheduled: Vec<_> = self.scheduled_gates().collect();
+        for gates in scheduled.chunks(window) {
+            let blocks = encode_blocks(gates, BLOCK, |gates| {
+                let mut out = Vec::new();
+                for &(gate, factors, through) in gates {
+                    out.extend_from_slice(&gate.output.to_le_bytes());
+                    if has_derived {
+                        out.extend_from_slice(&(through as u64).to_le_bytes());
+                    }
+                    affine(&mut out, &gate.linear);
+                    out.push(u8::from(factors.is_some()));
+                    if let Some([left, right]) = factors {
+                        affine(&mut out, left);
+                        affine(&mut out, right);
+                    }
+                }
+                out
+            });
+            for block in blocks {
+                hash.update_block(&block);
+            }
+        }
+        if !self.additions.is_empty() {
+            hash.update(b"bitz-word-additions-v1");
+            hash.update(&(self.additions.len() as u64).to_le_bytes());
+            for addition in &self.additions {
+                addition.absorb(hash.hasher());
+            }
+        }
     }
 }
 
@@ -1014,6 +1110,23 @@ mod tests {
         assert!(builder.assign(invalid, None).is_err());
         assert_eq!(builder.bit_count(), 1);
         assert_eq!(builder.build().evaluate(&[true]).unwrap(), [true]);
+    }
+
+    #[cfg(feature = "unstable-hinoki")]
+    #[test]
+    fn absorption_includes_input_order() {
+        let digest = |circuit: &BinaryCircuit| {
+            let mut hash = blake3::Hasher::new();
+            circuit.absorb(&mut hash);
+            hash.finalize()
+        };
+        let mut builder = BinaryCircuit::builder();
+        builder.input().unwrap();
+        builder.input().unwrap();
+        let ordered = builder.build();
+        let mut reversed = ordered.clone();
+        reversed.inputs.reverse();
+        assert_ne!(digest(&ordered), digest(&reversed));
     }
 
     #[test]
