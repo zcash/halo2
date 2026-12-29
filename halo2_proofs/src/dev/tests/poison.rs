@@ -5,9 +5,10 @@ use pasta_curves::Fp;
 
 use crate::{
     circuit::{floor_planner::V1, Layouter, SimpleFloorPlanner, Value},
-    dev::{MockProver, VerifyFailure},
+    dev::{FailureLocation, MockProver, VerifyFailure},
     plonk::{
-        Advice, Circuit, Column, ConstraintSystem, Error, Expression, Fixed, FloorPlanner, Selector,
+        Advice, Circuit, Column, ConstraintSystem, Error, Expression, Fixed, FloorPlanner,
+        Selector, TableColumn,
     },
     poly::Rotation,
 };
@@ -333,4 +334,67 @@ fn independent_failure_is_preserved<P: FloorPlanner>() {
 fn poison_masks_do_not_hide_independent_constraint_failures() {
     independent_failure_is_preserved::<SimpleFloorPlanner>();
     independent_failure_is_preserved::<V1>();
+}
+
+/// A lookup with no selector, which reads the row after each usable row.
+struct UnselectedLookup<P>(PhantomData<P>);
+
+impl<P: FloorPlanner> Circuit<Fp> for UnselectedLookup<P> {
+    type Config = (Column<Advice>, TableColumn);
+    type FloorPlanner = P;
+
+    fn without_witnesses(&self) -> Self {
+        Self(PhantomData)
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let advice = meta.advice_column();
+        let table = meta.lookup_table_column();
+        meta.lookup(|cells| vec![(cells.query_advice(advice, Rotation::next()), table)]);
+        (advice, table)
+    }
+
+    fn synthesize(
+        &self,
+        (advice, table): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        let zero = || Value::known(Fp::ZERO);
+        layouter.assign_table(
+            || "table",
+            |mut cells| cells.assign_cell(|| "zero", table, 0, zero),
+        )?;
+        layouter.assign_region(
+            || "region",
+            |mut region| region.assign_advice(|| "zero", advice, 0, zero).map(|_| ()),
+        )
+    }
+}
+
+fn unselected_lookup<P: FloorPlanner>() -> MockProver<Fp> {
+    MockProver::run(K, &UnselectedLookup::<P>(PhantomData), vec![]).unwrap()
+}
+
+#[test]
+fn lookup_of_a_blinded_row_is_reported() {
+    for prover in [
+        unselected_lookup::<SimpleFloorPlanner>(),
+        unselected_lookup::<V1>(),
+    ] {
+        assert_eq!(
+            prover.verify(),
+            Err(vec![VerifyFailure::Lookup {
+                lookup_index: 0,
+                location: FailureLocation::OutsideRegion {
+                    row: prover.usable_rows.end - 1,
+                },
+            }])
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "circuit was not satisfied")]
+fn lookup_of_a_blinded_row_is_rendered() {
+    unselected_lookup::<SimpleFloorPlanner>().assert_satisfied();
 }
