@@ -1,0 +1,129 @@
+module
+
+public import Halo2.Gadgets.Utilities.Assignment
+public import Halo2.Proofs.Binary.Bits
+
+/-!
+# Words, runs of slots, and bound cells of a binary transcription
+
+What the proofs about the calls of a binary circuit use of the words of a transcription,
+with no hash function:
+
+- `words` and `unwords` are inverse (`words_unwords`, `unwords_words`), and a word of
+  `words` is a run of the bits (`getElem_words`);
+- a run of the slots of a longer run is a run of slots (`Witness.extractLsb'_slots`);
+- `bitList` is the bit sequence of a word, as a specification takes a message, and a
+  word that a specification reads from it is a run of the bits
+  (`ofNat_lebs2ip_bitList`); and
+- what `Binding` and `BindSlices` say of the cells (`Binding.eq`,
+  `BindSlices.getElem_eq`).
+-/
+
+@[expose] public section
+
+namespace Halo2.Binary
+open Halo2.Gadgets
+
+/-- A bit of the bits of each word in turn. -/
+theorem getLsbD_unwords {n w : Nat} (v : Vector (BitVec w) n) (i : Nat) :
+    (unwords v).getLsbD i = if h : i / w < n then v[i / w].getLsbD (i % w) else false := by
+  rw [unwords, getLsbD_bits]
+  by_cases hi : i < n * w
+  · simp [hi]
+  · rcases Nat.eq_zero_or_pos w with rfl | hw
+    · simp
+    · have h : ¬ i / w < n := by
+        rw [Nat.div_lt_iff_lt_mul hw]
+        exact hi
+      simp [hi, h]
+
+/-- A word of the words of a run of bits. -/
+theorem getElem_words {n w : Nat} (x : BitVec (n * w)) (i : Nat) (hi : i < n) :
+    (words x)[i] = x.extractLsb' (w * i) w := by
+  simp [words]
+
+/-- The words of the bits of each word in turn are the words. -/
+theorem words_unwords {n w : Nat} (v : Vector (BitVec w) n) : words (unwords v) = v := by
+  ext i hi : 1
+  rw [getElem_words _ _ hi]
+  apply BitVec.eq_of_getLsbD_eq
+  intro j hj
+  have hw : 0 < w := by omega
+  have e1 : (w * i + j) / w = i := by
+    rw [Nat.mul_add_div hw, Nat.div_eq_of_lt hj, Nat.add_zero]
+  have e2 : (w * i + j) % w = j := by rw [Nat.mul_add_mod, Nat.mod_eq_of_lt hj]
+  simp [getLsbD_unwords, hj, e1, e2, hi]
+
+/-- The bits of each word in turn of the words of a run of bits are the run. -/
+theorem unwords_words {n w : Nat} (x : BitVec (n * w)) : unwords (words x) = x := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rcases Nat.eq_zero_or_pos w with rfl | hw
+  · simp at hi
+  · have h : i / w < n := by
+      rw [Nat.div_lt_iff_lt_mul hw]
+      exact hi
+    simp [getLsbD_unwords, h, getElem_words, Nat.mod_lt _ hw, Nat.div_add_mod]
+
+/-- A run of the slots of a run of slots. -/
+theorem Witness.extractLsb'_slots (w : Witness) (k n start len : Nat) (h : start + len ≤ n) :
+    (w.slots k : BitVec n).extractLsb' start len = w.slots (k + start) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h' : start + i < n := by omega
+  rw [BitVec.getLsbD_extractLsb', Witness.getLsbD_slots, Witness.getLsbD_slots]
+  simp [hi, h', Nat.add_assoc]
+
+/-- The bit sequence of a word, the least significant bit first. -/
+def bitList {n : Nat} (x : BitVec n) : List Bool := (List.range n).map x.getLsbD
+
+/-- The bit sequence of a word has its width. -/
+theorem length_bitList {n : Nat} (x : BitVec n) : (bitList x).length = n := by
+  simp [bitList]
+
+/-- A bit of the bit sequence of a word. -/
+theorem getD_bitList {n : Nat} (x : BitVec n) (i : Nat) :
+    (bitList x).getD i false = x.getLsbD i := by
+  by_cases hi : i < n
+  · simp [bitList, List.getD_eq_getElem?_getD, hi]
+  · simp [bitList, List.getD_eq_getElem?_getD, hi, BitVec.getLsbD_of_ge x i (by omega)]
+
+/-- `I2LEBSP` is the bit sequence of the word of an integer. -/
+theorem i2lebsp_eq_bitList (n x : Nat) : i2lebsp n x = bitList (BitVec.ofNat n x) := by
+  refine List.map_congr_left fun i hi => ?_
+  rw [BitVec.getLsbD_ofNat]
+  simp [List.mem_range.1 hi]
+
+/-- A bit of the word that a specification reads from a bit sequence. -/
+theorem getLsbD_ofNat_lebs2ip (L : List Bool) (k w i : Nat) :
+    (BitVec.ofNat w (lebs2ip ((L.drop k).take w))).getLsbD i =
+      (decide (i < w) && L.getD (k + i) false) := by
+  rw [BitVec.getLsbD_ofNat, testBit_lebs2ip]
+  by_cases hi : i < w
+  · simp [hi, List.getD_eq_getElem?_getD, List.getElem?_drop]
+  · simp [hi]
+
+/-- The word that a specification reads from the bit sequence of a word is a run of its
+bits, with zeros past its end. -/
+theorem ofNat_lebs2ip_bitList {n : Nat} (x : BitVec n) (k w : Nat) :
+    BitVec.ofNat w (lebs2ip (((bitList x).drop k).take w)) = x.extractLsb' k w := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [getLsbD_ofNat_lebs2ip, getD_bitList, BitVec.getLsbD_extractLsb']
+
+/-- The integer that a run of the bit sequence of a word encodes. -/
+theorem lebs2ip_bitList {n : Nat} (x : BitVec n) (k w : Nat) :
+    lebs2ip (((bitList x).drop k).take w) = (x.extractLsb' k w).toNat := by
+  rw [← ofNat_lebs2ip_bitList, BitVec.toNat_ofNat, Nat.mod_eq_of_lt]
+  exact lebs2ip_lt _ _ (List.length_take_le _ _)
+
+/-- The integer of the bits that are bound to a cell is the one that the cell holds. -/
+theorem Binding.eq {F : Type} [NatCast F] {n modulus : Nat} {x : F} {b : BitVec n}
+    (h : Binding modulus x b) : x = (b.toNat : F) := h.2
+
+/-- A cell of a vector of cells that runs of bits are bound to holds its run. -/
+theorem BindSlices.getElem_eq {F : Type} [NatCast F] {m modulus : Nat} {cells : Vector F m}
+    {n : Nat} {b : BitVec (m * n)} (h : BindSlices modulus cells n b) (i : Nat) (hi : i < m) :
+    cells[i] = ((b.extractLsb' (n * i) n).toNat : F) := (h ⟨i, hi⟩).2
+
+end Halo2.Binary

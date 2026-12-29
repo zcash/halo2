@@ -6,9 +6,11 @@
 | Path | What it is |
 | --- | --- |
 | `Halo2/Proofs/Prelude.lean` | The definitions every transcription is stated with, such as `Region`, `All`, and `IsBool`. It is the one module a transcription imports, and it imports nothing. |
+| `Halo2/Proofs/BinaryPrelude.lean` | The definitions every transcription of a binary circuit is stated with, such as `Witness`, `Binding`, and `+++`. It is the one module such a transcription imports, and it imports nothing. |
 | `Halo2/Proofs/Axioms.lean` | The command `assert_axioms`, which fails unless each theorem it names depends on no axiom but Lean's three and the one behind the order of the group. |
 | `Halo2/Proofs/Reading.lean` | The tactic `each_field`, which reads a run of fields of a transcription whose names differ in one number. |
 | `Halo2/Proofs/Assigning.lean` | What a proof that a transcription is satisfiable builds a region with: `Region.ofColumns`, `Column.rows`, `Column.cells`, `piecesColumn`, and the tactic `for_fields`, which proves a run of fields of a shape whose names differ in one number. |
+| `Halo2/Proofs/Binary/` | What a proof about a transcription of a binary circuit builds on. `Bits.lean`, `Words.lean`, and `Arx.lean`: the bits of each word that a transcription is stated with, `words` and `unwords`, and additions and rotations with folded constants. `Tactic.lean`: `bool_atoms`, `binary_bits`, and `binary_word`, which prove equations between bits and between words. `Honest.lean`, for a proof that a transcription is satisfiable: `Witness.fill` and `Witness.fillSlots`, and what a gate states from what its slot holds. |
 | `Halo2/Gadgets/<Gadget>/` | For each gadget of `halo2_gadgets`, what each of its instructions establishes, and that its honest cells satisfy its gates. |
 | `Halo2/Gadgets/Pasta/` | The Pallas fields and curve, which are those of [CompElliptic](https://github.com/daira/CompElliptic). |
 | `Halo2/CI/<Fixture>/` | The integration tests of the library, one directory per test circuit of `halo2_gadgets`. `Transcription.lean` is the transcription of the circuit (the fixture), the other modules prove that the fixture satisfies the gadgets' contracts, and `Complete.lean`, where there is one, that the fixture is satisfiable. Nothing outside `Halo2/CI` imports them. |
@@ -196,6 +198,297 @@ collects them into `Circuit.Witness F`, `Circuit.Intermediate F`, and
 which read each value from its cells. A value of one cell is an `F`, of up to four
 cells a tuple, and of more a `Vector`. To refer to a cell by a declared name from a
 proof, declare it in the Rust circuit.
+
+A circuit that assigns segments shares cells with the binary circuit of those segments,
+which binds bits to them. Its transcription declares a structure
+`Circuit.BinaryBound.«T» F` for each part `T` of the binary circuit that binds cells,
+and defines `Circuit.binaryBound c`, which reads the cells that the whole binary
+circuit binds (see "Transcribing a binary circuit").
+
+## Transcribing a binary circuit
+
+A circuit states part of what it constrains over bits, in the segments that it assigns
+with `Layouter::assign_segment`. Under the feature `unstable-binary-circuits`,
+`transcribe` builds the binary circuit of those segments in the same pass, in synthesis
+order, and `halo2_proofs::dev::lean::binary` renders it as a Lean module of its own:
+
+```rust
+let transcription = halo2_proofs::dev::lean::transcribe(&circuit)?;
+let arithmetic = transcription.to_lean("MyProject.MyCircuit.Arithmetic", "Circuit")?;
+let binary = transcription
+    .binary()
+    .expect("the names of the segments nest")
+    .expect("the circuit has a binary component")
+    .to_lean(
+        "-- Generated.\n\n",
+        "MyProject.MyCircuit.Binary",
+        "0x4000...0001",
+        Some(BoundCells {
+            module: "MyProject.MyCircuit.Arithmetic",
+            structures: "MyProject.MyCircuit.Arithmetic.Circuit.BinaryBound",
+        }),
+    )
+    .expect("the names render as Lean");
+```
+
+`Transcription::binary` returns `None` for a circuit that is only arithmetic. The
+arguments of `BinaryTranscription::to_lean` are the text to put before `module`, the
+Lean namespace of the module, the modulus of the field of the arithmetic circuit, as
+Lean writes a natural number, and where the structures of the cells that the binary
+circuit binds are declared. The module imports `Halo2.Proofs.BinaryPrelude`.
+
+### Annotating a binary circuit
+
+A binary circuit is flat: every gate reads slots by their index in the whole circuit.
+What makes a transcription legible is what the circuit names. A segment has a name, and
+so has each `SegmentInput` and each `SegmentOutput` of it. In the body of a segment,
+these methods of `Segment` say more:
+
+- `nest("name", inputs, |segment, inputs| ...)` builds an operation in a namespace of
+  its name, which holds whatever the closure builds. Call it in the function that
+  builds the operation, so that every use of the operation has the same name.
+  - `inputs` is `input(|| "name", bits)` for each argument of the operation, as one
+    value or as a tuple of them. A transcription states the namespace over them, and
+    each use of it supplies them. The closure receives the same bits, in the same
+    grouping.
+  - The closure returns `output(|| "name", bits)` for each result of the operation,
+    as one value or as a tuple of them, and `nest` returns their bits. A transcription
+    defines each name in the namespace, over its inputs and its slots.
+- `annotate(|| "name", &bits)` names bits that the current namespace builds on the way
+  to its outputs, whether or not that needs a gate. A transcription defines the name
+  in the namespace likewise.
+- `namespace(|| "name")` returns the segment inside a namespace, which holds whatever
+  is built until the returned value is dropped. Enter one around a call to tell one
+  use of an operation from another.
+
+The type of the bits says how they are named: a bit or a sequence of bits as a
+sequence, and an array or a slice of words of one width as an array of words, such as
+the state of a hash. Name words as an array where they would otherwise each need a
+name with an index in it: a transcription reads word `i` of the array as
+`s.«name».get i`.
+
+A transcription treats a segment of the circuit and a namespace inside one alike, and
+calls each a segment: each holds what is built in it.
+
+A transcription renders what the circuit holds. The circuit folds constants into what
+it builds, so a name whose bits are all constants is not rendered, and a segment that
+is given other constants is another template. A segment in which nothing is built,
+because all that it is given is constants, is not rendered either.
+
+```rust
+fn and_words(segment: &mut Segment<'_>, a: &Word, b: &Word) -> Result<Word, Error> {
+    segment.nest(
+        "and",
+        (input(|| "a", a), input(|| "b", b)),
+        |segment, (a, b)| {
+            let out = [0, 1].map(|i| segment.and(&a[i], &b[i]));
+            let out = out.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let out: Word = out.try_into().expect("a word has two bits");
+            Ok(output(|| "out", out))
+        },
+    )
+}
+```
+
+A cell is bound at the end of the segment of the circuit whose bits it holds: first
+each cell that a `SegmentInput::from_cell` reads, and then each cell that a region
+assigns with `Region::assign_advice_from_bits`. Name each segment and each input and
+output of it, since those names become the names of the cells that the two components
+share. Cells that hold consecutive runs of one sequence are one field of that name:
+name the sequence in the body, as a hash names the `preimage` that its inputs are the
+nibbles of, or assign each cell from a run of one output with `AssignedBits::get`.
+An input or an output with an empty name is not named, so a hash gives no name to each
+nibble.
+
+The names change nothing about the circuit: the same slots, gates, derived forms, and
+word additions are built whether or not a backend keeps them. A transcription gives
+each segment the word additions that the circuit gives it, so it is of the circuit
+that a proof is made with.
+
+### What a binary transcription states
+
+Segments of one name that state the same are one template, which is declared once,
+however often the circuit uses it. Every quoted name is an annotation of the circuit,
+and a transcription adds to one only a number, where names repeat. For a segment
+that the circuit names `T`:
+
+| Declaration | What it is |
+| --- | --- |
+| `Segment.«T» F` | One use of the segment, as a structure. It extends `Witness`, which is the bits that the segment reads, numbered from its own first: `s.slot 0` is the first slot of the segment `s`. It has a field for each sequence of wires that the segment takes from outside it: the wires that it names before it builds anything. If the segment binds cells, it has a field `cells` that holds them. |
+| `Segment.«T».«x» s` | The sequence of bits that the segment names `x`, as a `BitVec` of their number: bit `i` of the sequence is `s.«x».getLsbD i`, so the first is the least significant. An array of `n` words of `w` bits is a `Vector (BitVec w) n`, whose word `i` is `s.«x».get i`. With `r : Segment.«T» F`, a sequence that the segment takes and one that it defines are both `s.«x»`. |
+| `Segment.«T».«U» s` | The segment `U` inside `T`, as a `Segment.«U» F`: `s.shift layout.«U»`, the witness from its first slot and derived form on, with what it takes and the cells that it binds. A sequence that it names `out` is `s.«U».«out»`, and one that a segment `V` inside it names is `s.«U».«V».«out»`, to any depth. |
+| `Segment.«T».Layout` | Where each part of the segment starts, as a structure with a field for each part in the order of construction, and `Segment.«T».layout` its value. A segment is the segments inside it and what it builds itself, in any order, and each part starts where the one before it ends, counting slots and derived forms independently, as the prelude's `Size` does. The field `«U»` is where `U` starts. The field `own<i>` is where what the segment builds itself after a segment inside it starts, which is the end of that segment, `«U» + Segment.«V».layout.size` for its template `Segment.«V»`; what is built there is read from it, as `(s.shift layout.own0).slot 0`. The next part starts that many slots and derived forms later, as a literal: `own0 + ⟨1, 0⟩`. What the segment builds before its first segment inside starts at its start. The last field, `size`, is where the segment ends. |
+| `Segment.«T».Constraints s` | What the segment states: a `Prop`-valued structure with a field `«U» : s.«U».Constraints` for each segment inside it, and a field for each gate, derived form, word addition, and binding of its own. |
+
+A segment holds a run of the slots and of the derived forms of the circuit, so a
+template says nothing of where its segments are.
+
+The cells of the arithmetic circuit that a segment binds are a structure with named
+fields, in the order in which the segment binds them:
+
+- The cells of consecutive bindings of consecutive bits of one name are a field of
+  that name: an `F` for one cell, and otherwise a `Vector`. A hash that names its
+  `preimage` and binds each nibble of it has a field `«preimage»`. If the bindings are
+  each of as many bits, the segment states them once, in the field of
+  the first of them, as `BindSlices modulus s.cells.«preimage» 4 s.«preimage»`: cell
+  `i` holds bits `4 * i` to `4 * i + 3` of the preimage. Otherwise its binding `k`
+  states of `s.cells.«preimage».get k`.
+- The cells of any other consecutive bindings are a field `«cell»`.
+- The cells of a segment inside it are a field of the name of that segment, which is
+  given to that segment as its `cells`.
+
+`Circuit slot derived cells` states the whole circuit, of the bit in each slot, the bit
+of each derived form, and the cells that the whole circuit binds. The structures are
+declared in one of two places:
+
+- **In the module of the arithmetic circuit**, with `BoundCells`. The transcription of
+  the arithmetic circuit declares `Circuit.BinaryBound.«T» F` for each template `T`
+  that binds cells, and `Circuit.binaryBound c`, which reads each cell by its path, as
+  `Circuit.witness` reads a declared value. Give `to_lean` the module and the name
+  `<namespace>.Circuit.BinaryBound` as `BoundCells`, and the binary module imports the
+  arithmetic one and takes the `cells` of `Segment.«T» F` to be a
+  `Circuit.BinaryBound.«T» F`.
+- **In the binary module itself**, without `BoundCells`, as `Segment.«T».Cells F`. The
+  module then says nothing of which cells of the arithmetic circuit they are. The
+  example below is of this kind.
+
+Neither module holds a column, a row, or the index of a region.
+
+The arithmetic circuit and the binary circuit are the components of one circuit.
+`JoinedCircuit` renders the module that states the whole circuit, given the module and
+the `Prop` of the arithmetic circuit and the module of the binary circuit, rendered with
+the cells that it binds in the module of the arithmetic circuit. Each module declares
+its definitions in the namespace of its own name, so the two transcriptions are
+submodules of the joined one, `<namespace>.Arithmetic` and `<namespace>.Binary`, and it
+states, for the `Prop` `P` that it is given:
+
+```lean
+def P {F : Type} [Add F] [Sub F] [Mul F] [Neg F] [NatCast F]
+    (c : Arithmetic.Circuit.Cells F) (instances : Nat → Nat → F) (slot derived : Nat → Bool) :
+    Prop :=
+  Arithmetic.Circuit c instances ∧ Binary.Circuit slot derived (Arithmetic.Circuit.binaryBound c)
+```
+
+where the arithmetic circuit's `Prop` is `Circuit`. The arithmetic circuit holds of the
+cells, and the binary circuit holds of the bits and of the cells of the arithmetic circuit
+that it binds.
+
+The `and_words` above, used twice by a circuit that binds the second result, renders
+as:
+
+```lean
+structure Segment.«and» (F : Type) extends Witness where
+  «a» : BitVec 2
+  «b» : BitVec 2
+
+namespace Segment.«and»
+
+structure Layout where
+  size : Size := ⟨2, 0⟩
+
+def layout : Layout := {}
+
+def «out» (s : Segment.«and» F) : BitVec 2 :=
+  s.slots 0
+
+structure Constraints (s : Segment.«and» F) : Prop where
+  slots0 :
+    (s.slots 0 : BitVec 2) = (s.«a» &&& s.«b»)
+
+end Segment.«and»
+
+structure Segment.«circuit».Cells (F : Type) where
+  «result» : F
+
+structure Segment.«circuit» (F : Type) extends Witness where
+  cells : Segment.«circuit».Cells F
+
+namespace Segment.«circuit»
+
+structure Layout where
+  «and #0» : Size := ⟨4, 0⟩
+  «and #1» : Size := «and #0» + Segment.«and».layout.size
+  size : Size := «and #1» + Segment.«and».layout.size
+
+def layout : Layout := {}
+
+def «and #1» (s : Segment.«circuit» F) : Segment.«and» F :=
+  { s.shift layout.«and #1» with
+    «a» := s.«x» ^^^ s.«and #0».«out»
+    «b» := s.«y».rotateRight 1 }
+
+def «result» (s : Segment.«circuit» F) : BitVec 2 :=
+  s.«and #1».«out»
+
+structure Constraints (s : Segment.«circuit» F) : Prop where
+  «and #0» : s.«and #0».Constraints
+  «and #1» : s.«and #1».Constraints
+  binding0 :
+    Binding modulus s.cells.«result» s.«result»
+
+end Segment.«circuit»
+
+def Circuit (slot derived : Nat → Bool)
+    (cells : Segment.«circuit».Cells F) : Prop :=
+  Segment.«circuit».Constraints { slot, derived, cells }
+```
+
+The rules for names:
+
+- **Numbers.** Templates of one name that differ are numbered: the first has the name
+  as written, and each later one gains a suffix ` #k`, counted from one, in the order
+  in which the circuit first uses them. Sequences of one name in a segment are
+  numbered in the same way. Where several segments inside one segment have the
+  same name, every one of them gains ` #k`, counted from zero.
+- **Types are not told by field names.** A segment inside another is named after the
+  segment that the circuit entered, and its type after the template, each numbered
+  separately: read the type of `Segment.«T».«U #1»` from its definition.
+- **What the circuit does not name.** A gate, a derived form, a word addition, and a
+  binding have no annotation. Their fields in `Constraints` are plain identifiers that
+  say what each constrains: `slot<i>` is the gate whose output is slot `i` of the
+  segment, `derived<i>` is derived form `i`, `addition<i>` is the word addition
+  whose sum starts at slot `i`, and `binding<i>` is binding `i` of the segment.
+  Consecutive gates that read the same names, each at the next bit, are one field
+  `slots<i>` that states all of them of a word, `s.slots i = linear ^^^ (left &&& right)`,
+  and consecutive derived forms are likewise one field `deriveds<i>`. In these, a bit
+  that every gate reads is the word `BitVec.fill n bit`, and gates that each read the
+  output of the gate before, as the carries of an addition do, state of
+  `s.slots (i + 1)` over `s.slots i`. A gate that holds `l ^^ ((l ^^ x) && (l ^^ y))`,
+  as a carry of an addition does, is stated as `Bool.majority l x y`, the bit that at least
+  two of the three are, and gates of a word as `BitVec.majority l x y`; both are
+  `Halo2.Binary` definitions. A
+  binding states `Binding modulus x bits`, of a cell `x` of `s.cells`: the cell is
+  `bits` as an integer, which is below the modulus. `BindSlices modulus cells n bits`
+  states that of each cell of `cells` and the next `n` of `bits`, which are `n` bits
+  for each cell.
+- **Sequences of bits.** A sequence of `n` bits is a `BitVec n`, written with what
+  Lean declares for one: `x ^^^ y`, `x.rotateRight k`, `x >>> k`, `x <<< k`,
+  `x.extractLsb' k n` for the `n` bits from bit `k` on, and a constant as `0x1f#8`. A
+  sequence that is the XOR of whole names, each rotated or shifted by its own amount,
+  and of a constant is written as that, so name a word before a gadget rotates it. `s.slots k` is the slots from slot
+  `k` on, and `s.deriveds k` the derived forms, as many as the type that Lean expects
+  there has bits. `low +++ high` is the bits of `low` and then the bits of `high`,
+  which is `high ++ low`. `words x` cuts a sequence into the words of an array, and
+  `unwords v` is the bits of each word of an array in turn; an array that is neither
+  another array nor one run of bits is written word by word, as `#v[…]`, with a line
+  for each word if it does not fit on one line.
+- **Comments.** A comment in `Constraints` gives the slots that are inputs, which
+  nothing constrains.
+
+A wire that a segment reads from outside it through no name is a field of its
+structure named `outer wire`, and wires that pass through a segment unnamed, to a
+segment inside it, are a field named after the field that takes them. A comment
+on such a field says that the circuit does not name it there.
+
+`transcribe` expands the templates and compares every gate, derived form, word
+addition, binding, and input with the circuit, and `Transcription::binary` fails if
+any differs.
+The annotations therefore change how a transcription reads and how much of it is
+shared, and never what it states.
+
+To state the whole circuit of one witness, give the binary circuit the cells of the
+arithmetic one: `Binary.Circuit slot derived (Circuit.binaryBound c)`, for the cells `c` of
+which the arithmetic circuit is stated.
 
 ## Proving something about a transcription
 

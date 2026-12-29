@@ -3,6 +3,8 @@ use std::{fmt, marker::PhantomData};
 use ff::Field;
 use tracing::{debug, debug_span, span::EnteredSpan};
 
+#[cfg(feature = "unstable-binary-circuits")]
+use crate::circuit::binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
 use crate::{
     circuit::{
         layouter::RegionLayouter, AssignedCell, Cell, CellAnnotation, Layouter,
@@ -190,6 +192,24 @@ impl<F: Field, L: Layouter<F>> Layouter<F> for TracingLayouter<F, L> {
         self.layouter.assign_table(name, assignment)
     }
 
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn assign_segment<A, N, NR>(
+        &mut self,
+        name: N,
+        word_additions: WordAdditions,
+        inputs: &[SegmentInput<'_, F>],
+        assignment: A,
+    ) -> Result<Vec<AssignedBits>, Error>
+    where
+        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        N: Fn() -> NR,
+        NR: RegionAnnotation,
+    {
+        let _span = debug_span!("segment", name = name().as_str()).entered();
+        self.layouter
+            .assign_segment(name, word_additions, inputs, assignment)
+    }
+
     fn constrain_instance(
         &mut self,
         cell: Cell,
@@ -323,6 +343,27 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         self.0
             .assign_advice_from_constant(annotation, column, offset, constant)
             .map(debug_value_and_return_cell)
+    }
+
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn assign_advice_from_bits<'v, 'ann>(
+        &mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        advice: Column<Advice>,
+        offset: usize,
+        bits: &AssignedBits,
+    ) -> Result<(Cell, Value<F>), Error> {
+        let _guard = debug_span!("assign_advice_from_bits",
+            name = annotation().as_str(),
+            advice = ?advice,
+            offset = offset,
+            width = bits.len(),
+        )
+        .entered();
+        debug!(target: "layouter", "Entered");
+        self.0
+            .assign_advice_from_checked_bits(annotation, advice, offset, bits)
+            .map(|cell| (cell.cell(), cell.value().copied()))
     }
 
     fn assign_advice_from_instance<'v, 'ann>(

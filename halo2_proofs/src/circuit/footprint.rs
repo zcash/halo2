@@ -72,6 +72,8 @@ use std::{
 
 use ff::Field;
 
+#[cfg(feature = "unstable-binary-circuits")]
+use super::binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
 use super::{
     layouter::RegionLayouter, Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region,
     RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value,
@@ -82,6 +84,13 @@ use crate::plonk::{
 };
 
 mod gates;
+#[cfg(feature = "unstable-binary-circuits")]
+mod segments;
+
+#[cfg(feature = "unstable-binary-circuits")]
+pub(crate) use segments::{integer, SegmentFootprint, SegmentRequests};
+#[cfg(feature = "unstable-binary-circuits")]
+use segments::{KeyEvaluation, Segments};
 pub(crate) mod record;
 
 pub(crate) use gates::{selector_of, unguarded, Constraint, RegionReads, Unguarded};
@@ -154,6 +163,9 @@ pub(crate) struct RegionRequests<F> {
     /// cell whose offset no row can have. The footprints of the regions leave these
     /// out.
     unusable_offsets: BTreeSet<(usize, usize)>,
+    /// The segments of the binary circuit.
+    #[cfg(feature = "unstable-binary-circuits")]
+    segments: SegmentRequests,
 }
 
 /// The offsets of a region below this bound can be rows of a circuit, whose rows
@@ -179,6 +191,12 @@ impl<F: Field> RegionRequests<F> {
         self.unusable_offsets
             .iter()
             .map(|&(region, offset)| (region, self.regions[region].name.as_str(), offset))
+    }
+
+    /// Returns the segments of the binary circuit.
+    #[cfg(feature = "unstable-binary-circuits")]
+    pub(crate) fn segments(&self) -> &SegmentRequests {
+        &self.segments
     }
 
     /// Returns the footprint of each region, in synthesis order.
@@ -251,7 +269,29 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
     pass: Pass,
     instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<RegionRequests<F>, Error> {
-    collect(circuit, config, pass, None, instance_value)
+    collect(circuit, config, pass, None, None, instance_value)
+}
+
+/// Synthesizes as [`collect_requests`] does in a pass as proving, for a circuit
+/// whose requests in a pass as key generation are `key_generation`.
+///
+/// A prover has the binary circuit that key generation built. So this pass
+/// evaluates the binary circuit of `key_generation` as it reaches each segment,
+/// which gives the value of each cell that the circuit assigns from bits.
+pub(crate) fn collect_proving_requests<F: Field, C: Circuit<F>>(
+    circuit: &C,
+    config: C::Config,
+    key_generation: &RegionRequests<F>,
+    instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
+) -> Result<RegionRequests<F>, Error> {
+    collect(
+        circuit,
+        config,
+        Pass::Proving,
+        None,
+        Some(key_generation),
+        instance_value,
+    )
 }
 
 /// Synthesizes as [`collect_requests`] does in a pass as key generation, and also
@@ -268,6 +308,7 @@ pub(crate) fn collect_annotated<F: Field, C: Circuit<F>>(
         config,
         Pass::KeyGeneration,
         Some(&mut record),
+        None,
         |_, _| Ok(Value::unknown()),
     )?;
     Ok((requests, record))
@@ -278,6 +319,11 @@ fn collect<F: Field, C: Circuit<F>>(
     config: C::Config,
     pass: Pass,
     record: Option<&mut LayoutRecord<F>>,
+    #[cfg_attr(
+        not(feature = "unstable-binary-circuits"),
+        expect(unused_variables, reason = "only a binary circuit is evaluated")
+    )]
+    key_generation: Option<&RegionRequests<F>>,
     mut instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<RegionRequests<F>, Error> {
     let mut requests = RegionRequests {
@@ -285,12 +331,20 @@ fn collect<F: Field, C: Circuit<F>>(
         tables: vec![],
         assignments: vec![],
         unusable_offsets: BTreeSet::new(),
+        #[cfg(feature = "unstable-binary-circuits")]
+        segments: SegmentRequests::default(),
     };
+    #[cfg(feature = "unstable-binary-circuits")]
+    let mut segments = Segments::new(record.is_some());
     let layouter = FootprintLayouter {
         regions: &mut requests.regions,
         tables: &mut requests.tables,
         assignments: &mut requests.assignments,
         unusable_offsets: &mut requests.unusable_offsets,
+        #[cfg(feature = "unstable-binary-circuits")]
+        segments: &mut segments,
+        #[cfg(feature = "unstable-binary-circuits")]
+        key_evaluation: key_generation.map(|requests| KeyEvaluation::new(&requests.segments)),
         instance_value: &mut |column, row| {
             let value = instance_value(column, row)?;
             Ok(match pass {
@@ -304,6 +358,10 @@ fn collect<F: Field, C: Circuit<F>>(
         namespaces_entered: 0,
     };
     circuit.synthesize(config, layouter)?;
+    #[cfg(feature = "unstable-binary-circuits")]
+    {
+        requests.segments = segments.finish();
+    }
     Ok(requests)
 }
 
@@ -312,6 +370,12 @@ struct FootprintLayouter<'a, F: Field> {
     tables: &'a mut Vec<TableFootprint>,
     assignments: &'a mut Vec<(String, Option<usize>)>,
     unusable_offsets: &'a mut BTreeSet<(usize, usize)>,
+    #[cfg(feature = "unstable-binary-circuits")]
+    segments: &'a mut Segments,
+    /// The evaluation of the binary circuit that the pass as key generation
+    /// built, in a pass as proving that was given it.
+    #[cfg(feature = "unstable-binary-circuits")]
+    key_evaluation: Option<KeyEvaluation<'a>>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     pass: Pass,
     /// The annotated record of the layout, when the caller asked for it.
@@ -355,6 +419,8 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
             instance_value: &mut *self.instance_value,
             pass: self.pass,
             unusable_offsets: BTreeSet::new(),
+            #[cfg(feature = "unstable-binary-circuits")]
+            segments: &mut *self.segments,
             record: recorded.as_mut(),
         };
         let result = assignment((&mut region as &mut dyn RegionLayouter<F>).into())?;
@@ -406,6 +472,30 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
             record.tables.push(recorded);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn assign_segment<A, N, NR>(
+        &mut self,
+        name: N,
+        word_additions: WordAdditions,
+        inputs: &[SegmentInput<'_, F>],
+        assignment: A,
+    ) -> Result<Vec<AssignedBits>, Error>
+    where
+        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        N: Fn() -> NR,
+        NR: RegionAnnotation,
+    {
+        // The body of a segment is run in both kinds of pass, as the closure of a
+        // region is.
+        self.segments.assign(
+            self.key_evaluation.as_mut(),
+            name().as_str().to_string(),
+            word_additions,
+            inputs,
+            assignment,
+        )
     }
 
     fn constrain_instance(
@@ -515,6 +605,8 @@ struct FootprintRegion<'a, F: Field> {
     pass: Pass,
     /// The offsets used that no row can have.
     unusable_offsets: BTreeSet<usize>,
+    #[cfg(feature = "unstable-binary-circuits")]
+    segments: &'a mut Segments,
     /// The region's annotated record, when the caller asked for it.
     record: Option<&'a mut RecordedRegion<F>>,
 }
@@ -649,6 +741,20 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         row: usize,
     ) -> Result<Value<F>, Error> {
         (self.instance_value)(instance, row)
+    }
+
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn assign_advice_from_bits<'v, 'ann>(
+        &mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        advice: Column<Advice>,
+        offset: usize,
+        bits: &AssignedBits,
+    ) -> Result<(Cell, Value<F>), Error> {
+        let cell =
+            self.record_assignment(|| AssignmentKind::Advice, advice.into(), offset, annotation);
+        let value = self.segments.assign_cell(cell, bits)?;
+        Ok((cell, value))
     }
 
     fn assign_fixed<'v, 'ann>(
@@ -1243,6 +1349,8 @@ mod tests {
                 instance_value: &mut query,
                 pass: Pass::Proving,
                 unusable_offsets: BTreeSet::new(),
+                #[cfg(feature = "unstable-binary-circuits")]
+                segments: &mut Segments::new(false),
                 record: None,
             };
             if values.is_empty() {
@@ -1288,6 +1396,8 @@ mod tests {
             instance_value: &mut query,
             pass: Pass::Proving,
             unusable_offsets: BTreeSet::new(),
+            #[cfg(feature = "unstable-binary-circuits")]
+            segments: &mut Segments::new(false),
             record: None,
         };
         assert_value_eq(
@@ -1330,6 +1440,8 @@ mod tests {
             instance_value: &mut |_, _| Err(Error::BoundsFailure),
             pass: Pass::Proving,
             unusable_offsets: BTreeSet::new(),
+            #[cfg(feature = "unstable-binary-circuits")]
+            segments: &mut Segments::new(false),
             record: None,
         };
         let assigned =

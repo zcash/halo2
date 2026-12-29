@@ -42,6 +42,12 @@ mod gates;
 pub use gates::CircuitGates;
 
 mod placement;
+#[cfg(feature = "unstable-binary-circuits")]
+use crate::circuit::{
+    footprint::integer,
+    footprint::SegmentFootprint,
+    segment_layouter::{region_gap, SegmentLayouter},
+};
 use placement::{Placed, Placement, RegionPlacement};
 
 mod tfp;
@@ -181,6 +187,22 @@ impl<F: Field> Mul<F> for Value<F> {
             _ => Value::Poison,
         }
     }
+}
+
+/// The bits that a segment was given for an input that a cell holds.
+#[cfg(feature = "unstable-binary-circuits")]
+#[derive(Debug)]
+struct SegmentInputBits<F> {
+    /// The index of the segment among `assign_segment` calls, and its name.
+    segment: (usize, String),
+    /// The name of the input.
+    input: String,
+    /// The number of bits of the input.
+    width: usize,
+    column: Column<Any>,
+    row: usize,
+    /// The integer of the bits, which the cell must hold.
+    value: F,
 }
 
 /// A value used only for full-domain gate evaluation.
@@ -424,6 +446,18 @@ pub struct MockProver<F: Field> {
     instance: Vec<Vec<InstanceValue<F>>>,
 
     selectors: Vec<Vec<bool>>,
+
+    /// Whether the circuit opens a segment of a binary circuit.
+    #[cfg(feature = "unstable-binary-circuits")]
+    has_segments: bool,
+    /// Each segment of the binary circuit that the two syntheses request
+    /// differently: its index, and its name in the synthesis as key generation
+    /// and in the synthesis as proving.
+    #[cfg(feature = "unstable-binary-circuits")]
+    segment_mismatches: Vec<(usize, Option<String>, Option<String>)>,
+    /// The bits that each segment was given for an input that a cell holds.
+    #[cfg(feature = "unstable-binary-circuits")]
+    segment_inputs: Vec<SegmentInputBits<F>>,
 
     permutation: permutation::keygen::Assembly,
 
@@ -751,8 +785,12 @@ impl<F: VartimeField + Ord> MockProver<F> {
             Pass::KeyGeneration,
             instance_value,
         )?;
-        let proving =
-            footprint::collect_requests(circuit, config.clone(), Pass::Proving, instance_value)?;
+        let proving = footprint::collect_proving_requests(
+            circuit,
+            config.clone(),
+            &key_generation,
+            instance_value,
+        )?;
 
         let mut prover = MockProver {
             requested_regions: (vec![], vec![]),
@@ -773,11 +811,65 @@ impl<F: VartimeField + Ord> MockProver<F> {
             advice,
             instance,
             selectors,
+            #[cfg(feature = "unstable-binary-circuits")]
+            has_segments: !(key_generation.segments().footprints().is_empty()
+                && proving.segments().footprints().is_empty()),
+            #[cfg(feature = "unstable-binary-circuits")]
+            segment_mismatches: key_generation
+                .segments()
+                .mismatches(proving.segments())
+                .map(|(index, a, b)| {
+                    let name = |segment: Option<&SegmentFootprint>| {
+                        segment.map(|segment| segment.name.clone())
+                    };
+                    (index, name(a), name(b))
+                })
+                .collect(),
+            #[cfg(feature = "unstable-binary-circuits")]
+            segment_inputs: vec![],
             permutation,
             usable_rows: 0..usable_rows,
         };
 
-        ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
+        // A circuit with segments of a binary circuit runs only on a backend that
+        // uses no floor planner, so it is not checked as its floor planner lays it
+        // out: each region gets rows of its own.
+        #[cfg(feature = "unstable-binary-circuits")]
+        let has_segments = prover.has_segments;
+        #[cfg(not(feature = "unstable-binary-circuits"))]
+        let has_segments = false;
+        if has_segments {
+            #[cfg(feature = "unstable-binary-circuits")]
+            {
+                let mut regions = vec![];
+                let gap = region_gap(&prover.cs);
+                let layouter = SegmentLayouter::new(
+                    &mut prover,
+                    constants,
+                    gap,
+                    proving.segments(),
+                    &mut regions,
+                );
+                circuit.synthesize(config, layouter)?;
+                prover.segment_inputs = proving
+                    .segments()
+                    .cell_inputs()
+                    .map(|input| {
+                        let (region, column, offset) = input.cell;
+                        SegmentInputBits {
+                            segment: (input.segment.0, input.segment.1.to_owned()),
+                            input: input.name.to_owned(),
+                            width: input.bits.len(),
+                            column,
+                            row: regions[region] + offset,
+                            value: integer(input.bits),
+                        }
+                    })
+                    .collect();
+            }
+        } else {
+            ConcreteCircuit::FloorPlanner::synthesize(&mut prover, circuit, config, constants)?;
+        }
         prover.abandon_open_region();
 
         // Preserve the raw selectors until the gate and lookup input reads of the
@@ -835,6 +927,51 @@ impl<F: VartimeField + Ord> MockProver<F> {
         Ok(prover)
     }
 
+    /// The failures of the segments of the binary circuit.
+    ///
+    /// The gates of a segment are satisfied by construction, because this prover
+    /// computes every bit that a gate defines, and so is a cell that is assigned
+    /// from bits. What can fail is the part that the circuit supplies: a segment
+    /// that is not the one that a key fixes, and a cell that a segment takes as an
+    /// input and that does not hold the bits of the input.
+    #[cfg(feature = "unstable-binary-circuits")]
+    fn segment_failures(&self) -> Vec<VerifyFailure> {
+        let mismatches =
+            self.segment_mismatches
+                .iter()
+                .map(|(index, without_witnesses, with_witnesses)| {
+                    VerifyFailure::SegmentShapeMismatch {
+                        segment_index: *index,
+                        without_witnesses: without_witnesses.clone(),
+                        with_witnesses: with_witnesses.clone(),
+                    }
+                });
+        let inputs = self.segment_inputs.iter().filter_map(|input| {
+            let held = match input.column.column_type() {
+                Any::Advice => &self.advice,
+                Any::Fixed => &self.fixed,
+                Any::Instance => return None,
+            }
+            .get(input.column.index())
+            .and_then(|column| column.get(input.row));
+            (held != Some(&CellValue::Assigned(input.value))).then(|| {
+                VerifyFailure::SegmentInputOutOfRange {
+                    segment_index: input.segment.0,
+                    segment_name: input.segment.1.clone(),
+                    input: input.input.clone(),
+                    width: input.width,
+                    column: input.column.into(),
+                    location: FailureLocation::find(
+                        &self.regions,
+                        input.row,
+                        HashSet::from([input.column]),
+                    ),
+                }
+            })
+        });
+        mismatches.chain(inputs).collect()
+    }
+
     /// Returns `Ok(())` if this `MockProver` is satisfied, or a list of errors indicating
     /// the reasons that the circuit is not satisfied.
     ///
@@ -846,6 +983,8 @@ impl<F: VartimeField + Ord> MockProver<F> {
         let n = self.n;
 
         let mut errors = Vec::new();
+        #[cfg(feature = "unstable-binary-circuits")]
+        errors.extend(self.segment_failures());
         let (key_generation, proving) = &self.requested_regions;
         // A region's origin is always offset zero. A read before it is an error,
         // even if placement happens to put an assigned cell at the corresponding

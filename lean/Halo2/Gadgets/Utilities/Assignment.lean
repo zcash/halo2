@@ -1,5 +1,6 @@
 module
 
+public import Halo2.Gadgets.Utilities.Bits
 public import Halo2.Gadgets.Utilities.Lemmas
 
 /-!
@@ -9,8 +10,9 @@ The lemmas of `Halo2/Gadgets/Utilities/Lemmas.lean` that only the proofs of
 `complete` use: a bit satisfies the Boolean check, a value below the bound
 satisfies the range check, and a row of a table satisfies a lookup into it. The
 file ends with a square root of a square of the base field and a fact about
-divisibility, which several gadgets use to name the cells they assign. The
-converses, for the proofs of `sound`, are in `Halo2/Gadgets/Utilities/Sound.lean`.
+divisibility, which several gadgets use to name the cells they assign, and with the
+bound and the bits of `lebs2ip` of a bit sequence. The converses, for the proofs of
+`sound`, are in `Halo2/Gadgets/Utilities/Sound.lean`.
 -/
 
 @[expose] public section
@@ -80,5 +82,31 @@ theorem not_dvd_of_between {Q s : ℤ}
   · exact absurd (Int.le_of_dvd h0 hd) (not_le.mpr h1)
   · exact absurd (Int.le_of_dvd (by omega) (dvd_neg.mpr hd)) (by omega)
   · exact absurd (Int.le_of_dvd (by omega) (dvd_sub hd (dvd_refl Q))) (by omega)
+
+/-! ## Bit sequences -/
+
+/-- The integer of at most `n` bits is below `2^n`. -/
+theorem lebs2ip_lt : ∀ (L : List Bool) (n : ℕ), L.length ≤ n → lebs2ip L < 2 ^ n
+  | [], n, _ => by simp [lebs2ip]
+  | b :: bs, 0, h => by simp at h
+  | b :: bs, n + 1, h => by
+    have ih := lebs2ip_lt bs n (by simpa using h)
+    have e : lebs2ip (b :: bs) = b.toNat + 2 * lebs2ip bs := rfl
+    rw [e, pow_succ]
+    cases b <;> simp <;> omega
+
+/-- Bit `t` of the integer of a bit sequence is bit `t` of the sequence. -/
+theorem testBit_lebs2ip : ∀ (L : List Bool) (t : ℕ), (lebs2ip L).testBit t = L.getD t false
+  | [], t => by simp [lebs2ip]
+  | b :: bs, 0 => by
+    have e : lebs2ip (b :: bs) = b.toNat + 2 * lebs2ip bs := rfl
+    rw [e, Nat.testBit_zero]
+    cases b <;> simp
+  | b :: bs, t + 1 => by
+    have e : lebs2ip (b :: bs) = b.toNat + 2 * lebs2ip bs := rfl
+    rw [e, Nat.testBit_succ, List.getD_cons_succ, ← testBit_lebs2ip bs t]
+    congr 1
+    cases b <;> simp
+    omega
 
 end Halo2.Gadgets

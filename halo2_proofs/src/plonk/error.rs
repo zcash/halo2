@@ -42,6 +42,12 @@ pub enum Error {
     TableError(TableError),
     /// Try to hash from a private point when allow_init_from_private_point is not set.
     IllegalHashFromPrivatePoint,
+    /// The circuit uses a binary circuit, which this backend does not support.
+    #[cfg(feature = "unstable-binary-circuits")]
+    BinaryCircuitUnsupported,
+    /// An operation of a binary circuit was given operands that it cannot take.
+    #[cfg(feature = "unstable-binary-circuits")]
+    BinaryCircuit(&'static str),
 }
 
 impl From<io::Error> for Error {
@@ -86,7 +92,14 @@ impl fmt::Display for Error {
             Error::IllegalHashFromPrivatePoint =>  write!(
                 f,
                 "Hashing from private point is disabled"
-            )
+            ),
+            #[cfg(feature = "unstable-binary-circuits")]
+            Error::BinaryCircuitUnsupported => write!(
+                f,
+                "The circuit uses a binary circuit, which this backend does not support"
+            ),
+            #[cfg(feature = "unstable-binary-circuits")]
+            Error::BinaryCircuit(error) => write!(f, "Invalid binary circuit operation: {error}"),
         }
     }
 }
