@@ -70,6 +70,9 @@ and this project adheres to Rust's notion of
   - `utilities::reduction::ReductionConfig`: `utilities.reduction.reduce`,
     `.base_from_words`, `.base_words`, `.require_base_words`,
     `.require_nonzero`, `.limb_bits`, and `.witness_words`.
+  - `utilities::edwards::Edwards`: `utilities.edwards.coordinate`,
+    `.canonical_coordinate`, `.canonical`, `.nonzero`, `.congruent`, `.point`,
+    `.double`, `.operand`, `.add`, `.mul`, and `.fixed_sum`.
 - `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap` is now a
   provided method, implemented with the new required method
   `swap_with_witnesses`. Implementors of the trait must implement the latter.
@@ -136,6 +139,12 @@ and this project adheres to Rust's notion of
     Pasta group hash reduces to field elements.
   - `utilities::reduction::CheckedWord::from_words`, which assigns the 64-bit
     words of a segment as words that the reduction takes.
+  - `utilities::blake2s::hash`, BLAKE2s-256 without a salt, as Sapling's
+    `CRH^ivk`, `DiversifyHash` and `PRF^nf` use it.
+  - `utilities::edwards`, arithmetic on a twisted Edwards curve over a field
+    other than the Pallas base field, such as Jubjub, with complete addition,
+    variable-base multiplication and fixed-base sums. Its coordinates are
+    `utilities::foreign_field::ForeignValue`s, whose limbs a segment bounds.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

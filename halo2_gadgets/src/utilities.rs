@@ -25,6 +25,12 @@ pub mod cond_swap;
 pub mod decompose_running_sum;
 #[cfg(feature = "unstable-binary-circuits")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+pub mod edwards;
+#[cfg(feature = "unstable-binary-circuits")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
+pub mod foreign_field;
+#[cfg(feature = "unstable-binary-circuits")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
 pub mod hash_to_field;
 pub mod lookup_range_check;
 pub mod reduction;

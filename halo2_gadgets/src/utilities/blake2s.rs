@@ -106,6 +106,21 @@ pub fn salted_hash(
     )
 }
 
+/// Hash a message with unkeyed BLAKE2s-256 under `personalization` and no salt, as
+/// Sapling's `CRH^ivk`, `DiversifyHash` and `PRF^nf` do. Otherwise as [`salted_hash`].
+///
+/// # Errors
+///
+/// Returns an error for bits of a different binary circuit.
+pub fn hash(
+    segment: &mut Segment<'_>,
+    personalization: &[Blake2sWord; PERSONALIZATION_WORDS],
+    message: &ByteString,
+) -> Result<[Blake2sWord; DIGEST_WORDS], Error> {
+    let salt = constant_words([0; SALT_WORDS])?;
+    salted_hash(segment, &salt, personalization, message)
+}
+
 /// Hash a message of one block with unkeyed BLAKE2s-256 under `salt` and
 /// `personalization`, where the byte length of the message is the word `length`.
 ///
@@ -276,6 +291,22 @@ mod tests {
                 );
                 assert_eq!(actual, native(&message), "{length}");
             }
+        }
+    }
+
+    #[test]
+    fn an_unsalted_hash_takes_its_personalization_from_wires() {
+        let message: Vec<u8> = (0..BLOCK_BYTES).map(|i| (i * 31 + 5) as u8).collect();
+        for personal in [b"Zcashivk", b"Zcash_nf"] {
+            let inputs = [&personal[..], &message].concat();
+            let actual = digest(&inputs, WordAdditions::default(), |segment, bytes| {
+                let (personal, message) = split_words(bytes);
+                hash(segment, &personal, &message).unwrap()
+            });
+            let expected = blake2s_simd::Params::new()
+                .personal(personal)
+                .hash(&message);
+            assert_eq!(actual, bits(expected.as_bytes()));
         }
     }
 
