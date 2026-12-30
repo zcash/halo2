@@ -27,6 +27,15 @@ and this project adheres to Rust's notion of
     the low bits of a cell (`SegmentInput::from_cell`) or bits that no cell
     holds (`SegmentInput::from_witness`). A segment reads no bit of another
     segment: an operation that is given one returns an error.
+  - `binary::Word` is an integer of a fixed number of bits, and
+    `binary::ByteString` a sequence of bytes. Bits are no integer, and an
+    integer has no bit order: `from_bits` names the `binary::BitOrder` in
+    which it reads bits, and `to_bits` the order in which it writes them, as
+    a `binary::BitString`. A byte string becomes words, and words a byte
+    string, by the values of the bytes, in a `binary::ByteOrder`, with no
+    bit order. The operations
+    on integers take words: `Segment::add_words`, `Word::xor`, and
+    `Word::rotate_right`.
   - `Segment::nest` builds a nested segment, which names an operation, its
     inputs, and its outputs. Its body reads its inputs and what it builds, and
     the segment around it reads its outputs: an operation that is given any

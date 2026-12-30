@@ -22,20 +22,30 @@
 //! caller groups what it builds under a namespace, as the namespaces of a
 //! layouter group regions. A backend that keeps no names evaluates none.
 //!
+//! Bits are no integer. Where a gadget reads bits as an integer, it makes a
+//! [`Word`] or a [`ByteString`] of them with the [`BitOrder`] in which they
+//! are one, and it names the order again where it writes one as bits. The
+//! operations on integers, such as [`Segment::add_words`], take words. See
+//! [`BitString`].
+//!
 //! A backend receives the gates and the names through [`SegmentAssignment`],
 //! which [`BinaryCircuitBuilder`] implements.
+//!
+//! [`BitOrder`]: super::BitOrder
+//! [`BitString`]: super::BitString
+//! [`ByteString`]: super::ByteString
 //!
 //! [`Layouter::assign_segment`]: crate::circuit::Layouter::assign_segment
 //! [`Region::assign_advice_from_bits`]: crate::circuit::Region::assign_advice_from_bits
 
 use std::{
-    array, fmt,
+    fmt,
     ops::{Deref, Range},
 };
 
 use ff::{Field, PrimeField};
 
-use super::{BinaryCircuitBuilder, BinaryWire};
+use super::{BinaryCircuitBuilder, BinaryWire, Word};
 use crate::{
     circuit::{AssignedCell, Cell, CellAnnotation, NamespaceAnnotation, Value},
     plonk::Error,
@@ -294,7 +304,8 @@ pub trait SegmentAssignment {
     /// Names an affine form as one wire. See [`Segment::derive`].
     fn derive(&mut self, wire: BinaryWire) -> Result<BinaryWire, Error>;
 
-    /// The wrapping sum of two or three words of `width` bits. See
+    /// The wrapping sum of two or three words of `width` bits, each with its
+    /// bits least significant first, as the sum is. See
     /// [`Segment::add_words`].
     fn add_words(
         &mut self,
@@ -482,10 +493,14 @@ pub struct Segment<'a> {
     nested: bool,
 }
 
-/// Bits that a part of a segment names: a bit, a sequence of bits, or an array
-/// of words of one width.
+/// Bits that a part of a segment names: a bit, a sequence of bits, a word, an
+/// array of words of one width, or a byte string.
 pub trait NamedBits {
-    /// The bits, in order.
+    /// The bits, in the order in which a name states them.
+    ///
+    /// The bits of a sequence are in its order. The bits of an integer, which
+    /// a word and each byte of a byte string are, are by weight, the least
+    /// significant first.
     fn bits(&self) -> Vec<BinaryWire>;
 
     /// The width of each word, if these bits are an array of words.
@@ -518,26 +533,6 @@ impl NamedBits for Vec<BinaryWire> {
     }
 }
 
-impl<const N: usize> NamedBits for [[BinaryWire; N]] {
-    fn bits(&self) -> Vec<BinaryWire> {
-        self.as_flattened().to_vec()
-    }
-
-    fn word_width(&self) -> Option<usize> {
-        Some(N)
-    }
-}
-
-impl<const N: usize, const M: usize> NamedBits for [[BinaryWire; N]; M] {
-    fn bits(&self) -> Vec<BinaryWire> {
-        self.as_flattened().to_vec()
-    }
-
-    fn word_width(&self) -> Option<usize> {
-        Some(N)
-    }
-}
-
 impl<T: NamedBits + ?Sized> NamedBits for &T {
     fn bits(&self) -> Vec<BinaryWire> {
         T::bits(self)
@@ -563,7 +558,7 @@ pub trait NestedBits: NamedBits {
 pub type PassWire<'a> = dyn FnMut(&BinaryWire) -> Result<BinaryWire, Error> + 'a;
 
 /// The items of `items`, or the first error among them.
-fn try_array<T, const N: usize>(items: [Result<T, Error>; N]) -> Result<[T; N], Error> {
+pub(crate) fn try_array<T, const N: usize>(items: [Result<T, Error>; N]) -> Result<[T; N], Error> {
     let items = items.into_iter().collect::<Result<Vec<_>, _>>()?;
     Ok(<[T; N]>::try_from(items).unwrap_or_else(|_| unreachable!("an array of N has N items")))
 }
@@ -597,22 +592,6 @@ impl NestedBits for Vec<BinaryWire> {
 
     fn try_map(&self, pass: &mut PassWire<'_>) -> Result<Vec<BinaryWire>, Error> {
         self.as_slice().try_map(pass)
-    }
-}
-
-impl<const N: usize> NestedBits for [[BinaryWire; N]] {
-    type Passed = Vec<[BinaryWire; N]>;
-
-    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<Vec<[BinaryWire; N]>, Error> {
-        self.iter().map(|word| word.try_map(pass)).collect()
-    }
-}
-
-impl<const N: usize, const M: usize> NestedBits for [[BinaryWire; N]; M] {
-    type Passed = [[BinaryWire; N]; M];
-
-    fn try_map(&self, pass: &mut PassWire<'_>) -> Result<[[BinaryWire; N]; M], Error> {
-        try_array(self.each_ref().map(|word| word.try_map(pass)))
     }
 }
 
@@ -908,24 +887,13 @@ impl<'a> Segment<'a> {
         self.assignment.derive(bit.clone())
     }
 
-    /// The wrapping sum of two or three words of `N` bits, where `N` is 32 or
-    /// 64. A bit of an operand may be a constant or any affine form.
+    /// Returns the wrapping sum of two or three words of `N` bits, where `N`
+    /// is 32 or 64.
     ///
-    /// The backend decides how the sum is built.
-    pub fn add_words<const N: usize>(
-        &mut self,
-        operands: &[&[BinaryWire; N]],
-    ) -> Result<[BinaryWire; N], Error> {
-        let words: Vec<Vec<BinaryWire>> = operands
-            .iter()
-            .map(|word| word.iter().map(|bit| bit.clone()).collect())
-            .collect();
-        let words: Vec<&[BinaryWire]> = words.iter().map(Vec::as_slice).collect();
-        let mut sum = self.assignment.add_words(N, &words)?.into_iter();
-        if sum.len() != N {
-            return Err(Error::BinaryCircuit("word addition has the wrong width"));
-        }
-        Ok(array::from_fn(|_| sum.next().expect("the sum has N bits")))
+    /// A bit of an operand may be a constant or any affine form. The backend
+    /// decides how the sum is built.
+    pub fn add_words<const N: usize>(&mut self, operands: &[&Word<N>]) -> Result<Word<N>, Error> {
+        Word::sum(operands, |words| self.assignment.add_words(N, words))
     }
 }
 
@@ -936,17 +904,21 @@ mod tests {
     use super::*;
     use crate::{
         circuit::{
-            binary::annotations::{names, Event},
+            binary::{
+                annotations::{names, Event},
+                BitOrder,
+            },
             Layouter, SimpleFloorPlanner,
         },
         plonk::{keygen_vk, Advice, Circuit, Column, ConstraintSystem},
         poly::commitment::Params,
     };
 
-    type Word = [BinaryWire; 32];
+    type Word32 = Word<32>;
 
-    fn word(bits: &[BinaryWire]) -> Word {
-        array::from_fn(|i| bits[i].clone())
+    /// The word that the first 32 of `bits` are, least significant first.
+    fn word(bits: &[BinaryWire]) -> Word32 {
+        Word::from_bits(&bits[..32], BitOrder::LeastSignificantFirst).unwrap()
     }
 
     /// Allocates an input of `width` witness bits.
@@ -964,12 +936,14 @@ mod tests {
 
     /// The body of a segment that computes `((a + b) ^ (a >>> 7)) & !b` and
     /// `a + 0`.
-    fn body(mut segment: Segment<'_>, a: &Word, b: &Word) -> Result<Vec<SegmentOutput>, Error> {
+    fn body(mut segment: Segment<'_>, a: &Word32, b: &Word32) -> Result<Vec<SegmentOutput>, Error> {
         let sum = segment.add_words(&[a, b])?;
         let mixed = segment.nest(
             "mix",
             (input(|| "a", a), input(|| "b", b), input(|| "sum", &sum)),
             |mix, (a, b, sum)| {
+                let [a, b, sum] =
+                    [&a, &b, &sum].map(|word| word.to_bits(BitOrder::LeastSignificantFirst));
                 let mut mixed = Vec::new();
                 for i in 0..32 {
                     let rotated = sum[i].clone().xor(&a[(i + 7) % 32])?;
@@ -978,11 +952,14 @@ mod tests {
                 Ok(output(|| "mixed", mixed))
             },
         )?;
-        let zero: Word = array::from_fn(|_| BinaryWire::constant(false));
+        let zero = Word::constant(0)?;
         let unchanged = segment.add_words(&[a, &zero])?;
         Ok(vec![
             SegmentOutput::new(|| "mixed".into(), &mixed),
-            SegmentOutput::new(|| "unchanged".into(), &unchanged),
+            SegmentOutput::new(
+                || "unchanged".into(),
+                &unchanged.to_bits(BitOrder::LeastSignificantFirst),
+            ),
         ])
     }
 
@@ -1100,9 +1077,9 @@ mod tests {
         another_segment(segment.and(&own[0], &earlier[0]).map(|_| ()));
         another_segment(segment.and(&kept, &kept).map(|_| ()));
         another_segment(segment.derive(&earlier[0]).map(|_| ()));
-        let word: Word = array::from_fn(|_| own[0].clone());
-        let earlier_word: Word = array::from_fn(|_| earlier[0].clone());
-        another_segment(segment.add_words(&[&word, &earlier_word]).map(|_| ()));
+        let [own_word, earlier_word] =
+            [&own, &earlier].map(|bits| word(&vec![bits[0].clone(); 32]));
+        another_segment(segment.add_words(&[&own_word, &earlier_word]).map(|_| ()));
         // A constant belongs to every segment.
         segment.and(&own[0], &BinaryWire::constant(true)).unwrap();
         drop(segment);
@@ -1211,11 +1188,14 @@ mod tests {
         let mut builder = BinaryCircuitBuilder::new().with_annotations();
         let bits = witness(&mut builder, "bits", 6).to_vec();
         let mut segment = Segment::new(&mut builder);
-        let words = bits.as_chunks::<2>().0;
-        segment.annotate(|| "words", words);
+        let words: Vec<Word<2>> = bits
+            .chunks(2)
+            .map(|word| Word::from_bits(word, BitOrder::LeastSignificantFirst).unwrap())
+            .collect();
+        segment.annotate(|| "words", &words);
         segment.annotate(|| "bits of the words", &bits[..]);
         segment.annotate(|| "bit", &bits[0]);
-        let none: &[[BinaryWire; 2]] = &[];
+        let none: &[Word<2>] = &[];
         segment.annotate(|| "none", none);
         drop(segment);
         let events = builder.build().annotations.unwrap().events;
@@ -1243,19 +1223,23 @@ mod tests {
     /// with every bit that `mask` clears removed.
     fn masked_sum(
         segment: &mut Segment<'_>,
-        a: &Word,
-        b: &Word,
-        mask: &Word,
-    ) -> Result<(Word, Word), Error> {
+        a: &Word32,
+        b: &Word32,
+        mask: &Word32,
+    ) -> Result<(Word32, Word32), Error> {
         segment.nest(
             "masked sum",
             (input(|| "a", a), input(|| "b", b), input(|| "mask", mask)),
             |nested, (a, b, mask)| {
                 let sum = nested.add_words(&[&a, &b])?;
-                let mut masked = sum.clone();
-                for (bit, mask) in masked.iter_mut().zip(&mask) {
-                    *bit = nested.and(bit, mask)?;
-                }
+                let order = BitOrder::LeastSignificantFirst;
+                let masked = sum
+                    .to_bits(order)
+                    .iter()
+                    .zip(mask.to_bits(order).iter())
+                    .map(|(bit, mask)| nested.and(bit, mask))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let masked = Word::from_bits(&masked, order)?;
                 Ok((output(|| "sum", sum), output(|| "masked", masked)))
             },
         )

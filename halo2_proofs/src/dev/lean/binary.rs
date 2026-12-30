@@ -3216,8 +3216,8 @@ mod tests {
     use crate::{
         circuit::{
             binary::{
-                input, output, BinaryCircuitBuilder, BinaryWire, Segment, SegmentInput,
-                SegmentOutput, WordAdditions,
+                input, output, BinaryCircuitBuilder, BinaryWire, BitOrder, Segment, SegmentInput,
+                SegmentOutput, Word, WordAdditions,
             },
             floor_planner, Layouter, Value,
         },
@@ -3264,7 +3264,11 @@ mod tests {
 
         /// Names an array of words that the current namespace builds.
         fn annotate_words<const N: usize>(&mut self, name: &str, words: &[[BinaryWire; N]]) {
-            Segment::new(&mut self.builder).annotate(|| name, words);
+            let words: Vec<Word<N>> = words
+                .iter()
+                .map(|word| Word::from_bits(word, BitOrder::LeastSignificantFirst).unwrap())
+                .collect();
+            Segment::new(&mut self.builder).annotate(|| name, &words);
         }
 
         /// Binds the cell at `offset` to `wires`, which have consecutive slots.
@@ -4221,9 +4225,12 @@ mod tests {
                                 Ok(output(|| "mixed", mixed))
                             },
                         )?;
-                        let mixed =
-                            <[BinaryWire; 32]>::try_from(mixed_bits).expect("32 bits were mixed");
-                        let sum = segment.add_words(&[&mixed, &b])?;
+                        let [mixed, b] = [&mixed_bits[..], &b[..]].map(|bits| {
+                            Word::<32>::from_bits(bits, BitOrder::LeastSignificantFirst)
+                        });
+                        let sum = segment
+                            .add_words(&[&mixed?, &b?])?
+                            .to_bits(BitOrder::LeastSignificantFirst);
                         Ok(vec![
                             SegmentOutput::new(|| "low".into(), &sum[..16]),
                             SegmentOutput::new(|| "high".into(), &sum[16..]),

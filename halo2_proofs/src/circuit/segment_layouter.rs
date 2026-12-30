@@ -380,7 +380,10 @@ mod tests {
 
     use crate::{
         circuit::{
-            binary::{AssignedBits, BinaryWire, SegmentInput, SegmentOutput, WordAdditions},
+            binary::{
+                AssignedBits, BinaryWire, BitOrder, SegmentInput, SegmentOutput, Word,
+                WordAdditions,
+            },
             floor_planner, AssignedCell, Layouter, Value,
         },
         dev::{FailureLocation, MockProver, VerifyFailure},
@@ -515,7 +518,11 @@ mod tests {
                     // A gate that no output reads, which is a gate of the
                     // circuit all the same.
                     segment.and(&a[usize::from(defect == Some(Defect::OtherGate))], &w[1])?;
-                    let sum = segment.add_words(&[&a, &b, &w])?;
+                    let [a, b, w] = [&a, &b, &w]
+                        .map(|bits| Word::<32>::from_bits(bits, BitOrder::LeastSignificantFirst));
+                    let sum = segment
+                        .add_words(&[&a?, &b?, &w?])?
+                        .to_bits(BitOrder::LeastSignificantFirst);
                     let sum = if defect == Some(Defect::WideCell) {
                         (0..8).flat_map(|_| sum.to_vec()).collect()
                     } else {
@@ -579,10 +586,13 @@ mod tests {
                     WordAdditions::default(),
                     &[SegmentInput::from_cell(&|| "operand".into(), cell, 32)],
                     |mut segment, inputs| {
-                        let operand = <[BinaryWire; 32]>::try_from(inputs[0].to_vec())
-                            .expect("the input has 32 bits");
+                        let operand =
+                            Word::<32>::from_bits(&inputs[0], BitOrder::LeastSignificantFirst)?;
                         let sum = segment.add_words(&[&operand, &operand])?;
-                        Ok(vec![SegmentOutput::new(|| "double".into(), &sum)])
+                        Ok(vec![SegmentOutput::new(
+                            || "double".into(),
+                            &sum.to_bits(BitOrder::LeastSignificantFirst),
+                        )])
                     },
                 )
             }

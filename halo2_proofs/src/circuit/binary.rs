@@ -7,6 +7,7 @@ use crate::plonk::Error;
 pub(crate) mod annotations;
 mod segment;
 mod span;
+mod word;
 pub(crate) mod word_additions;
 use annotations::Annotations;
 pub use segment::{
@@ -15,6 +16,7 @@ pub use segment::{
     WordAdditions,
 };
 use span::Span;
+pub use word::{BitOrder, BitString, ByteOrder, ByteString, Word};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Wire {
