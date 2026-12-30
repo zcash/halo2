@@ -1,9 +1,11 @@
-//! Personalized BLAKE2b-512 over the bits of a segment.
+//! Personalized BLAKE2b-512 and BLAKE2b-256 over the bits of a segment.
 //!
 //! [`Blake2bConfig::hash`] opens the segment of a hash and makes cells of its
 //! digest. This module holds the gates.
 //!
 //! [`Blake2bConfig::hash`]: super::Blake2bConfig::hash
+
+use core::array;
 
 use halo2_proofs::{
     circuit::binary::{input, output, ByteOrder, ByteString, Segment, Word},
@@ -13,11 +15,13 @@ use halo2_proofs::{
 use crate::utilities::binary_arx::{constant_words, mix, try_words};
 
 use super::{
-    compression_iv, initial_state, BLAKE2B_ROTATIONS, BLOCK_BYTES, BLOCK_WORDS, DIGEST_WORDS,
-    MIX_COLUMNS, PERSONALIZATION_BYTES, ROUNDS, SIGMA,
+    compression_iv, initial_state, BLAKE2B_ROTATIONS, BLOCK_BYTES, BLOCK_WORDS, DIGEST_BYTES,
+    DIGEST_WORDS, MIX_COLUMNS, PERSONALIZATION_BYTES, ROUNDS, SIGMA,
 };
 
 const WORD_BITS: usize = u64::BITS as usize;
+/// The number of 64-bit words in a BLAKE2b-256 digest.
+pub const HALF_DIGEST_WORDS: usize = DIGEST_WORDS / 2;
 
 /// The number of additions of three words that [`hash`] builds for a message of
 /// `message_bytes` bytes: one in each round for each word that holds a byte of the
@@ -43,25 +47,62 @@ pub fn hash(
         "BLAKE2b-512",
         input(|| "message", message),
         |hash, message| {
-            let mut h = constant_words::<WORD_BITS, DIGEST_WORDS>(initial_state(personalization))?;
-            // BLAKE2b compresses one final block even when the message is empty.
-            let blocks = message.len().div_ceil(BLOCK_BYTES).max(1);
-            for index in 0..blocks {
-                let end = ((index + 1) * BLOCK_BYTES).min(message.len());
-                let bytes = message
-                    .get(index * BLOCK_BYTES..end)
-                    .expect("the block is within the message");
-                let padding = ByteString::constant(&vec![0; BLOCK_BYTES - bytes.len()]);
-                let block: [Word<WORD_BITS>; BLOCK_WORDS] = ByteString::concat(&[&bytes, &padding])
-                    .to_words(ByteOrder::LittleEndian)?
-                    .try_into()
-                    .expect("a block is sixteen words");
-                let iv = compression_iv(end, index + 1 == blocks);
-                h = compress(hash, &h, &block, iv)?;
-            }
-            Ok(output(|| "digest", h))
+            let digest = chaining_value(hash, DIGEST_BYTES, personalization, &message)?;
+            Ok(output(|| "digest", digest))
         },
     )
+}
+
+/// Hash a message with unkeyed, personalized BLAKE2b-256, as the note encryption KDFs
+/// of Sapling and Orchard do.
+///
+/// The four digest words are the first half of the final chaining value, in the order
+/// that [`hash`] gives them.
+///
+/// # Errors
+///
+/// Returns an error for bits of a different binary circuit.
+pub fn hash_256(
+    segment: &mut Segment<'_>,
+    personalization: &[u8; PERSONALIZATION_BYTES],
+    message: &ByteString,
+) -> Result<[Word<WORD_BITS>; HALF_DIGEST_WORDS], Error> {
+    segment.nest(
+        "BLAKE2b-256",
+        input(|| "message", message),
+        |hash, message| {
+            let h = chaining_value(hash, DIGEST_BYTES / 2, personalization, &message)?;
+            let digest: [Word<WORD_BITS>; HALF_DIGEST_WORDS] = array::from_fn(|i| h[i].clone());
+            Ok(output(|| "digest", digest))
+        },
+    )
+}
+
+/// The final chaining value of a hash of `message` with a digest of
+/// `digest_bytes`.
+fn chaining_value(
+    hash: &mut Segment<'_>,
+    digest_bytes: usize,
+    personalization: &[u8; PERSONALIZATION_BYTES],
+    message: &ByteString,
+) -> Result<[Word<WORD_BITS>; DIGEST_WORDS], Error> {
+    let mut h = constant_words(initial_state(digest_bytes, personalization))?;
+    // BLAKE2b compresses one final block even when the message is empty.
+    let blocks = message.len().div_ceil(BLOCK_BYTES).max(1);
+    for index in 0..blocks {
+        let end = ((index + 1) * BLOCK_BYTES).min(message.len());
+        let bytes = message
+            .get(index * BLOCK_BYTES..end)
+            .expect("the block is within the message");
+        let padding = ByteString::constant(&vec![0; BLOCK_BYTES - bytes.len()]);
+        let block: [Word<WORD_BITS>; BLOCK_WORDS] = ByteString::concat(&[&bytes, &padding])
+            .to_words(ByteOrder::LittleEndian)?
+            .try_into()
+            .expect("a block is sixteen words");
+        let iv = compression_iv(end, index + 1 == blocks);
+        h = compress(hash, &h, &block, iv)?;
+    }
+    Ok(h)
 }
 
 /// The chaining value after `block`, from the chaining value `h` before it.
@@ -169,6 +210,41 @@ mod tests {
             let unbounded = hash_bits(bytes, usize::MAX);
             assert_eq!(hash_bits(bytes, additions), unbounded, "{bytes} bytes");
             assert_ne!(hash_bits(bytes, additions - 1), unbounded, "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn a_256_bit_hash_matches_native() {
+        const PERSONALIZATION: &[u8; PERSONALIZATION_BYTES] = b"Zcash_OrchardKDF";
+        for length in [0, 64, BLOCK_BYTES, BLOCK_BYTES + 1] {
+            let bytes: Vec<u8> = (0..length).map(|i| (i * 31 + 5) as u8).collect();
+            let inputs: Vec<_> = bytes.iter().copied().flat_map(byte_bits).collect();
+            let mut builder = BinaryCircuitBuilder::new();
+            builder.open_segment(0, WordAdditions::default());
+            let message: Vec<_> = inputs.iter().map(|_| builder.input().unwrap()).collect();
+            let digest = hash_256(
+                &mut Segment::new(&mut builder),
+                PERSONALIZATION,
+                &message_bytes(&message),
+            )
+            .unwrap();
+            let start = builder.bit_count();
+            for bit in digest_bits(&digest) {
+                builder.assign(bit, None).unwrap();
+            }
+            let slots = start..builder.bit_count();
+            let bits = builder.build().evaluate(&inputs).unwrap();
+            let expected = blake2b_simd::Params::new()
+                .hash_length(32)
+                .personal(PERSONALIZATION)
+                .hash(&bytes);
+            let expected: Vec<_> = expected
+                .as_bytes()
+                .iter()
+                .copied()
+                .flat_map(byte_bits)
+                .collect();
+            assert_eq!(&bits[slots], &expected[..], "{length} bytes");
         }
     }
 

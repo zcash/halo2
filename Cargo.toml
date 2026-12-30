@@ -22,6 +22,7 @@ halo2_gadgets = { version = "0.6", path = "halo2_gadgets", default-features = fa
 # Cryptography
 bitvec = { version = "1", default-features = false }
 blake2b_simd = "1"
+blake2s_simd = "1"
 blake3 = "1.8"
 ff = { version = "0.14", default-features = false, features = ["alloc"] }
 group = "0.14"
