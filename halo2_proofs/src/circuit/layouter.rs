@@ -102,18 +102,18 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
         -> Result<Value<F>, Error>;
 
     /// Assign to the column `advice` at `offset` within this region the integer
-    /// whose little-endian bits are `bits`, a run of bits of a binary circuit.
+    /// that `word` is, a word of an output of a segment.
     ///
-    /// Returns the advice cell, which is constrained to equal the bits, and its
+    /// Returns the advice cell, which is constrained to equal the word, and its
     /// value if known. A region of a backend that does not support binary
     /// circuits returns [`Error::BinaryCircuitUnsupported`].
     #[cfg(feature = "unstable-binary-circuits")]
-    fn assign_advice_from_bits<'v, 'ann>(
+    fn assign_advice_from_word<'v, 'ann>(
         &mut self,
         _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _advice: Column<Advice>,
         _offset: usize,
-        _bits: &SegmentBits,
+        _word: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
         Err(Error::BinaryCircuitUnsupported)
     }

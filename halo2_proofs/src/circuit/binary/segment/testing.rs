@@ -18,8 +18,10 @@ pub(super) fn word(bits: &[BinaryWire]) -> Word32 {
 /// Allocates an input of `width` witness bits.
 pub(super) fn witness(builder: &mut BinaryCircuitBuilder, name: &str, width: usize) -> SegmentBits {
     builder
-        .input_bits::<Fp>(&SegmentInput::from_witness(&|| name.into(), width, &|_| {
-            Value::unknown()
-        }))
+        .input_bits::<Fp>(&SegmentInput::from_witness_bits(
+            &|| name.into(),
+            width,
+            &|_| Value::unknown(),
+        ))
         .unwrap()
 }

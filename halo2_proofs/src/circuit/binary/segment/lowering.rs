@@ -1,18 +1,264 @@
-//! The inputs and the outputs of a segment as a layouter takes them, and the
-//! bits that it holds of each.
+//! The inputs and the outputs of a segment without their grouping and their
+//! arrangement, as the layouters of this crate read them.
+//!
+//! A layouter reads what a gadget gave it through [`LowerInputs`] and
+//! [`LowerOutputs`], which give each input as a [`SegmentInput`] and each
+//! output as a [`SegmentOutput`], and which make the handles of the outputs
+//! from the [`SegmentBits`] of each.
 
-use std::{
-    fmt,
-    ops::{Deref, Range},
-};
+use std::{array, fmt, marker::PhantomData, ops::Range};
 
 use ff::{Field, PrimeField};
 
-use crate::circuit::{binary::BinaryWire, AssignedCell, Cell, Value};
+use super::io::{
+    try_array, AssignedBits, BitShape, CellInput, NestedBits, NestedInput, PlacedOutput,
+    SegmentInputs, SegmentOutputs, WitnessInput,
+};
+use crate::{
+    circuit::{
+        binary::{BinaryWire, Word},
+        AssignedCell, Cell, CellAnnotation, Value,
+    },
+    plonk::Error,
+};
 
-/// An input of a segment: the low bits of a cell, or bits that no cell holds.
+/// How a layouter of this crate reads the inputs of a segment, which a
+/// [`SegmentInputs`] is, without their grouping.
+///
+/// No gadget names this trait: it is public only as a supertrait.
+pub trait LowerInputs<F: Field, Bits> {
+    /// Each input, in order.
+    fn sources(&self) -> Vec<SegmentInput<'_, F>>;
+
+    /// The bits of these inputs from `given`, which has the bits of each input
+    /// of the segment in order.
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<Bits, Error>;
+}
+
+/// The bits of the next input of a segment.
+fn next_input<'a>(
+    given: &mut dyn Iterator<Item = &'a SegmentBits>,
+) -> Result<&'a SegmentBits, Error> {
+    given
+        .next()
+        .ok_or(Error::BinaryCircuit("a segment was given too few inputs"))
+}
+
+impl<F: PrimeField, const N: usize> LowerInputs<F, Word<N>> for CellInput<'_, F, N> {
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        vec![SegmentInput::from_cell_bits(self.annotation, self.cell, N)]
+    }
+
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<Word<N>, Error> {
+        Word::from_wires(next_input(given)?.wires()).ok_or(Error::BinaryCircuit(
+            "an input of a segment has another width than its cell is given as",
+        ))
+    }
+}
+
+impl<F: Field, const N: usize> LowerInputs<F, Word<N>> for WitnessInput<'_, N> {
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        vec![SegmentInput::from_witness_bits(
+            self.annotation,
+            N,
+            self.bit,
+        )]
+    }
+
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<Word<N>, Error> {
+        Word::from_wires(next_input(given)?.wires()).ok_or(Error::BinaryCircuit(
+            "an input of a segment has another width than its word",
+        ))
+    }
+}
+
+impl<F: Field, A: Fn() -> AR, AR: CellAnnotation, S: BitShape> LowerInputs<F, S>
+    for NestedInput<A, &AssignedBits<S>>
+{
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        vec![SegmentInput::from_bits(
+            || (self.annotation)().as_str().into(),
+            &self.bits.bits,
+        )]
+    }
+
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<S, Error> {
+        S::from_wires(next_input(given)?.wires()).ok_or(Error::BinaryCircuit(
+            "an input of a segment has another arrangement than its bits",
+        ))
+    }
+}
+
+impl<F: Field> LowerInputs<F, ()> for () {
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        vec![]
+    }
+
+    fn bits(&self, _: &mut dyn Iterator<Item = &SegmentBits>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl<F: Field, T: SegmentInputs<F>> LowerInputs<F, Vec<T::Bits>> for [T] {
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        self.iter().flat_map(T::sources).collect()
+    }
+
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<Vec<T::Bits>, Error> {
+        self.iter().map(|each| each.bits(given)).collect()
+    }
+}
+
+impl<F: Field, T: SegmentInputs<F>> LowerInputs<F, Vec<T::Bits>> for Vec<T> {
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        self.as_slice().sources()
+    }
+
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<Vec<T::Bits>, Error> {
+        self.as_slice().bits(given)
+    }
+}
+
+impl<F: Field, T: SegmentInputs<F>, const N: usize> LowerInputs<F, [T::Bits; N]> for [T; N] {
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        self.as_slice().sources()
+    }
+
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<[T::Bits; N], Error> {
+        try_array(self.each_ref().map(|each| each.bits(given)))
+    }
+}
+
+impl<F: Field, T: SegmentInputs<F> + ?Sized> LowerInputs<F, T::Bits> for &T {
+    fn sources(&self) -> Vec<SegmentInput<'_, F>> {
+        T::sources(self)
+    }
+
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<T::Bits, Error> {
+        T::bits(self, given)
+    }
+}
+
+/// How a layouter of this crate reads the outputs of a segment, which a
+/// [`SegmentOutputs`] is, without their grouping.
+///
+/// No gadget names this trait: it is public only as a supertrait.
+pub trait LowerOutputs<Handles>: Sized {
+    /// Each output, in order.
+    fn flat(self) -> Vec<SegmentOutput>;
+
+    /// These outputs from `returned`, which has the bits of each output of
+    /// the segment in order.
+    fn handles(returned: &mut dyn Iterator<Item = SegmentBits>) -> Result<Handles, Error>;
+}
+
+/// The bits of the next output of a segment.
+fn next_output(returned: &mut dyn Iterator<Item = SegmentBits>) -> Result<SegmentBits, Error> {
+    returned
+        .next()
+        .ok_or(Error::BinaryCircuit("a segment returned too few outputs"))
+}
+
+impl<A, AR, T> LowerOutputs<AssignedBits<T::Passed>> for PlacedOutput<A, T>
+where
+    A: Fn() -> AR + 'static,
+    AR: CellAnnotation,
+    T: NestedBits,
+    T::Passed: BitShape,
+{
+    fn flat(self) -> Vec<SegmentOutput> {
+        let annotation = self.annotation;
+        vec![SegmentOutput::new(
+            move || annotation().as_str().into(),
+            &self.bits.bits(),
+        )]
+    }
+
+    fn handles(
+        returned: &mut dyn Iterator<Item = SegmentBits>,
+    ) -> Result<AssignedBits<T::Passed>, Error> {
+        Ok(AssignedBits {
+            bits: next_output(returned)?,
+            _shape: PhantomData,
+        })
+    }
+}
+
+impl LowerOutputs<()> for () {
+    fn flat(self) -> Vec<SegmentOutput> {
+        vec![]
+    }
+
+    fn handles(_: &mut dyn Iterator<Item = SegmentBits>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl<T: SegmentOutputs, const N: usize> LowerOutputs<[T::Handles; N]> for [T; N] {
+    fn flat(self) -> Vec<SegmentOutput> {
+        self.into_iter().flat_map(T::flat).collect()
+    }
+
+    fn handles(returned: &mut dyn Iterator<Item = SegmentBits>) -> Result<[T::Handles; N], Error> {
+        try_array(array::from_fn(|_| T::handles(returned)))
+    }
+}
+
+macro_rules! lower_tuple {
+    ($($each:ident),+) => {
+        impl<Field_: Field, $($each: SegmentInputs<Field_>),+> LowerInputs<Field_, ($($each::Bits,)+)>
+            for ($($each,)+)
+        {
+            #[expect(non_snake_case, reason = "the fields take the names of their types")]
+            fn sources(&self) -> Vec<SegmentInput<'_, Field_>> {
+                let ($($each,)+) = self;
+                let mut sources = vec![];
+                $(sources.extend($each.sources());)+
+                sources
+            }
+
+            #[expect(non_snake_case, reason = "the fields take the names of their types")]
+            fn bits(
+                &self,
+                given: &mut dyn Iterator<Item = &SegmentBits>,
+            ) -> Result<($($each::Bits,)+), Error> {
+                let ($($each,)+) = self;
+                Ok(($($each.bits(given)?,)+))
+            }
+        }
+
+        impl<$($each: SegmentOutputs),+> LowerOutputs<($($each::Handles,)+)> for ($($each,)+) {
+            #[expect(non_snake_case, reason = "the fields take the names of their types")]
+            fn flat(self) -> Vec<SegmentOutput> {
+                let ($($each,)+) = self;
+                let mut outputs = vec![];
+                $(outputs.extend($each.flat());)+
+                outputs
+            }
+
+            fn handles(
+                returned: &mut dyn Iterator<Item = SegmentBits>,
+            ) -> Result<($($each::Handles,)+), Error> {
+                Ok(($($each::handles(returned)?,)+))
+            }
+        }
+    };
+}
+
+lower_tuple!(A, B);
+lower_tuple!(A, B, C);
+lower_tuple!(A, B, C, D);
+lower_tuple!(A, B, C, D, E);
+lower_tuple!(A, B, C, D, E, G);
+lower_tuple!(A, B, C, D, E, G, H);
+lower_tuple!(A, B, C, D, E, G, H, I);
+
+/// An input of a segment without its arrangement: a cell, bits that no cell
+/// holds, or bits of an earlier segment.
+///
+/// No gadget names this type: it is public only for [`LowerInputs`].
 pub struct SegmentInput<'a, F: Field> {
-    annotation: &'a dyn Fn() -> String,
+    annotation: Box<dyn Fn() -> String + 'a>,
     width: usize,
     source: InputSource<'a, F>,
 }
@@ -25,14 +271,13 @@ enum InputSource<'a, F: Field> {
         max_width: usize,
     },
     Witness(&'a dyn Fn(usize) -> Value<bool>),
+    Bits(&'a SegmentBits),
 }
 
 impl<'a, F: Field> SegmentInput<'a, F> {
-    /// The low `width` bits of `cell`, which the cell is constrained to equal:
-    /// a cell whose value has a higher bit satisfies no circuit.
-    ///
-    /// `width` is from one through the bit length of the field.
-    pub fn from_cell(
+    /// The integer that `cell` holds, as `width` bits with the least
+    /// significant first, which the cell is constrained to equal.
+    pub(crate) fn from_cell_bits(
         annotation: &'a dyn Fn() -> String,
         cell: &'a AssignedCell<F, F>,
         width: usize,
@@ -41,7 +286,7 @@ impl<'a, F: Field> SegmentInput<'a, F> {
         F: PrimeField,
     {
         Self {
-            annotation,
+            annotation: Box::new(annotation),
             width,
             source: InputSource::Cell {
                 cell,
@@ -58,7 +303,7 @@ impl<'a, F: Field> SegmentInput<'a, F> {
                         })
                         .collect()
                 },
-                max_width: F::NUM_BITS as usize,
+                max_width: F::CAPACITY as usize,
             },
         }
     }
@@ -66,39 +311,63 @@ impl<'a, F: Field> SegmentInput<'a, F> {
     /// `width` bits that no cell holds. `bit` gives the value of the bit at an
     /// index below `width`, and a backend calls it only when it computes a
     /// witness.
-    pub fn from_witness(
+    pub(crate) fn from_witness_bits(
         annotation: &'a dyn Fn() -> String,
         width: usize,
         bit: &'a dyn Fn(usize) -> Value<bool>,
     ) -> Self {
         Self {
-            annotation,
+            annotation: Box::new(annotation),
             width,
             source: InputSource::Witness(bit),
         }
     }
 
+    /// The bits `bits` of an earlier segment: the segment that takes this
+    /// input reads those bits themselves. It allocates
+    /// no bit and builds no gate.
+    ///
+    /// A backend rejects bits of a segment that is not earlier, and bits of
+    /// another binary circuit.
+    pub(crate) fn from_bits(annotation: impl Fn() -> String + 'a, bits: &'a SegmentBits) -> Self {
+        Self {
+            annotation: Box::new(annotation),
+            width: bits.len(),
+            source: InputSource::Bits(bits),
+        }
+    }
+
     /// The name of this input.
-    pub fn annotation(&self) -> String {
+    pub(crate) fn annotation(&self) -> String {
         (self.annotation)()
     }
 
     /// The number of bits of this input.
-    pub fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.width
     }
 
     /// The cell that holds the bits of this input, if one does.
-    pub fn cell(&self) -> Option<Cell> {
+    pub(crate) fn cell(&self) -> Option<Cell> {
         match &self.source {
             InputSource::Cell { cell, .. } => Some(cell.cell()),
-            InputSource::Witness(_) => None,
+            InputSource::Witness(_) | InputSource::Bits(_) => None,
+        }
+    }
+
+    /// The bits of an earlier segment that this input is, if it is of one.
+    pub(crate) fn passed(&self) -> Option<&SegmentBits> {
+        match self.source {
+            InputSource::Bits(bits) => Some(bits),
+            InputSource::Cell { .. } | InputSource::Witness(_) => None,
         }
     }
 
     /// The values of the bits of this input, least significant first, if all
-    /// are known. A backend calls this only when it computes a witness.
-    pub fn bits(&self) -> Value<Vec<bool>> {
+    /// are known. A backend calls this only when it computes a witness, and
+    /// not for bits of an earlier segment, whose values the input does not
+    /// supply.
+    pub(crate) fn bits(&self) -> Value<Vec<bool>> {
         match &self.source {
             InputSource::Cell { cell, low_bits, .. } => {
                 cell.value().map(|value| low_bits(value, self.width))
@@ -113,18 +382,19 @@ impl<'a, F: Field> SegmentInput<'a, F> {
                         })
                     })
             }
+            InputSource::Bits(_) => Value::unknown(),
         }
     }
 
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         let max_width = match self.source {
             InputSource::Cell { max_width, .. } => max_width,
-            InputSource::Witness(_) => usize::MAX,
+            InputSource::Witness(_) | InputSource::Bits(_) => usize::MAX,
         };
         if (1..=max_width).contains(&self.width) {
             Ok(())
         } else {
-            Err("segment input width is zero or exceeds the bit length of the field")
+            Err("segment input width is zero or exceeds the capacity of the field")
         }
     }
 }
@@ -138,15 +408,19 @@ impl<F: Field> fmt::Debug for SegmentInput<'_, F> {
     }
 }
 
-/// An output of a segment: bits that the call gives consecutive slots to.
+/// An output of a segment without its arrangement: bits that the call gives
+/// consecutive slots to.
+///
+/// No gadget names this type: it is public only for [`LowerOutputs`].
 pub struct SegmentOutput {
     annotation: Box<dyn Fn() -> String>,
     bits: Vec<BinaryWire>,
 }
 
 impl SegmentOutput {
-    /// Names `bits` as an output.
-    pub fn new(annotation: impl Fn() -> String + 'static, bits: &[BinaryWire]) -> Self {
+    /// Names `bits` as an output, which is given consecutive slots: a cell can
+    /// be assigned from it, and a later segment can be given it.
+    pub(crate) fn new(annotation: impl Fn() -> String + 'static, bits: &[BinaryWire]) -> Self {
         Self {
             annotation: Box::new(annotation),
             bits: bits.to_vec(),
@@ -154,12 +428,12 @@ impl SegmentOutput {
     }
 
     /// The name of the output.
-    pub fn annotation(&self) -> String {
+    pub(crate) fn annotation(&self) -> String {
         (self.annotation)()
     }
 
     /// The bits of the output, which need not have slots.
-    pub fn bits(&self) -> &[BinaryWire] {
+    pub(crate) fn bits(&self) -> &[BinaryWire] {
         &self.bits
     }
 }
@@ -172,18 +446,11 @@ impl fmt::Debug for SegmentOutput {
     }
 }
 
-/// A run of bits that occupy consecutive allocated slots, least significant
-/// first: an input or an output of a segment.
+/// A run of bits of a segment, in consecutive slots: an input or an output of
+/// it, or a word of an output.
 ///
-/// Only a run crosses between a binary circuit and a cell, because a binding
-/// names a run of slots.
-///
-/// The bits of an input are wires of the segment that takes it. The bits of an
-/// output are wires of the segment that returned it, which is closed: they name
-/// the slots for [`Region::assign_advice_from_bits`], and no operation of a
-/// later segment accepts them.
-///
-/// [`Region::assign_advice_from_bits`]: crate::circuit::Region::assign_advice_from_bits
+/// A region is given the word that it assigns a cell from as one. A gadget
+/// holds an output as an [`AssignedBits`].
 #[derive(Clone, Debug)]
 pub struct SegmentBits {
     pub(super) wires: Vec<BinaryWire>,
@@ -205,21 +472,21 @@ impl SegmentBits {
         }
     }
 
-    /// The index of the segment that these bits are an input or an output of,
-    /// as the backend numbered it when it opened the segment.
-    pub fn segment(&self) -> usize {
+    /// The index of the segment that built these bits, as the backend numbered
+    /// it when it opened the segment. Bits of an earlier segment that a
+    /// segment is given as an input are of the segment that built them.
+    pub(crate) fn segment(&self) -> usize {
         self.segment
     }
 
     /// The slots that these bits occupy in the binary circuit of the builder
     /// that allocated them.
-    pub fn slots(&self) -> Range<usize> {
+    pub(crate) fn slots(&self) -> Range<usize> {
         self.start..self.start + self.wires.len()
     }
 
-    /// The run of the bits of this run at `range`, or `None` if this run has
-    /// fewer bits: a cell can hold some of the bits of an input or an output.
-    pub fn get(&self, range: Range<usize>) -> Option<Self> {
+    /// The bits of these at `range`, or `None` if there are fewer.
+    pub(crate) fn get(&self, range: Range<usize>) -> Option<Self> {
         Some(Self {
             wires: self.wires.get(range.clone())?.to_vec(),
             segment: self.segment,
@@ -228,10 +495,16 @@ impl SegmentBits {
     }
 }
 
-impl Deref for SegmentBits {
-    type Target = [BinaryWire];
+impl SegmentBits {
+    /// The number of bits.
+    pub(crate) fn len(&self) -> usize {
+        self.wires.len()
+    }
 
-    fn deref(&self) -> &[BinaryWire] {
+    /// The bits as wires. Those of an input are wires of the segment that
+    /// takes it. Those of an output are wires of the segment that returned it,
+    /// which is closed, so no operation of a later segment accepts them.
+    pub(crate) fn wires(&self) -> &[BinaryWire] {
         &self.wires
     }
 }

@@ -11,10 +11,12 @@ mod word;
 pub(crate) mod word_additions;
 use annotations::Annotations;
 pub use segment::{
-    input, output, Crossing, Named, NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput,
-    NestedOutputs, Segment, SegmentAssignment, SegmentBits, SegmentInput, SegmentOutput,
-    WordAdditions,
+    cell, input, output, placed, witness, AssignedBits, BitShape, CellInput, Crossing, Named,
+    NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput, NestedOutputs, PlacedOutput,
+    Segment, SegmentAssignment, SegmentBits, SegmentInputs, SegmentOutputs, WitnessInput,
+    WordAdditions, WordShape,
 };
+pub(crate) use segment::{SegmentInput, SegmentOutput};
 use span::Span;
 pub use word::{BitOrder, BitString, ByteOrder, ByteString, Word};
 
@@ -808,6 +810,34 @@ impl BinaryCircuitBuilder {
             wire.scope = enclosing;
         }
         Ok(wire)
+    }
+
+    /// Passes the bits of the earlier segment `segment` whose wires are `wires`
+    /// into the segment that is open: the same bits, as wires of this segment.
+    pub(crate) fn pass_from_segment(
+        &self,
+        segment: usize,
+        wires: &[BinaryWire],
+    ) -> Result<Vec<BinaryWire>, &'static str> {
+        if segment >= self.segment || !self.enclosing.is_empty() {
+            return Err("bits pass into a later segment, where it opens");
+        }
+        wires
+            .iter()
+            .map(|wire| {
+                let mut wire = wire.clone();
+                if let Some(owner) = &wire.owner {
+                    if !Arc::ptr_eq(owner, &self.owner) {
+                        return Err(ANOTHER_BUILDER);
+                    }
+                    if wire.scope >= self.segment_scope {
+                        return Err("bits pass into a later segment, where it opens");
+                    }
+                    wire.scope = self.scope;
+                }
+                Ok(wire)
+            })
+            .collect()
     }
 
     fn slot(&mut self) -> Result<u32, &'static str> {

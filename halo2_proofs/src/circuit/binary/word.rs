@@ -15,7 +15,7 @@
 use std::{array, ops::Deref, ops::Range};
 
 use super::{
-    segment::{try_array, NamedBits, NestedBits, PassWire},
+    segment::{try_array, BitShape, NamedBits, NestedBits, PassWire, WordShape},
     BinaryWire,
 };
 use crate::plonk::Error;
@@ -419,6 +419,56 @@ impl NestedBits for ByteString {
                 .iter()
                 .map(|byte| try_array(byte.each_ref().map(&mut *pass)))
                 .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl BitShape for BitString {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        Some(Self(wires.to_vec()))
+    }
+}
+
+impl<const N: usize> BitShape for Word<N> {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        Some(Self {
+            bits: wires.to_vec().try_into().ok()?,
+        })
+    }
+}
+
+impl<const N: usize> WordShape for Word<N> {
+    const BITS: usize = N;
+}
+
+impl<const N: usize> BitShape for Vec<Word<N>> {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        if N == 0 || !wires.len().is_multiple_of(N) {
+            return None;
+        }
+        wires.chunks(N).map(Word::from_wires).collect()
+    }
+}
+
+impl<const N: usize> WordShape for Vec<Word<N>> {
+    const BITS: usize = N;
+}
+
+impl<const N: usize, const M: usize> BitShape for [Word<N>; M] {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        Vec::<Word<N>>::from_wires(wires)?.try_into().ok()
+    }
+}
+
+impl<const N: usize, const M: usize> WordShape for [Word<N>; M] {
+    const BITS: usize = N;
+}
+
+impl BitShape for ByteString {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        let (bytes, rest) = wires.as_chunks::<BYTE_BITS>();
+        rest.is_empty().then(|| Self {
+            bytes: bytes.to_vec(),
         })
     }
 }

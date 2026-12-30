@@ -4,7 +4,7 @@ use ff::Field;
 use tracing::{debug, debug_span, span::EnteredSpan};
 
 #[cfg(feature = "unstable-binary-circuits")]
-use crate::circuit::binary::{Segment, SegmentBits, SegmentInput, SegmentOutput, WordAdditions};
+use crate::circuit::binary::{Segment, SegmentBits, SegmentInputs, SegmentOutputs, WordAdditions};
 use crate::{
     circuit::{
         layouter::RegionLayouter, AssignedCell, Cell, CellAnnotation, Layouter,
@@ -193,15 +193,17 @@ impl<F: Field, L: Layouter<F>> Layouter<F> for TracingLayouter<F, L> {
     }
 
     #[cfg(feature = "unstable-binary-circuits")]
-    fn assign_segment<A, N, NR>(
+    fn assign_segment<I, O, A, N, NR>(
         &mut self,
         name: N,
         word_additions: WordAdditions,
-        inputs: &[SegmentInput<'_, F>],
+        inputs: I,
         assignment: A,
-    ) -> Result<Vec<SegmentBits>, Error>
+    ) -> Result<O::Handles, Error>
     where
-        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
+        I: SegmentInputs<F>,
+        O: SegmentOutputs,
+        A: FnMut(Segment<'_>, I::Bits) -> Result<O, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
@@ -346,14 +348,14 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
     }
 
     #[cfg(feature = "unstable-binary-circuits")]
-    fn assign_advice_from_bits<'v, 'ann>(
+    fn assign_advice_from_word<'v, 'ann>(
         &mut self,
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         advice: Column<Advice>,
         offset: usize,
         bits: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
-        let _guard = debug_span!("assign_advice_from_bits",
+        let _guard = debug_span!("assign_advice_from_word",
             name = annotation().as_str(),
             advice = ?advice,
             offset = offset,
@@ -362,7 +364,7 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         .entered();
         debug!(target: "layouter", "Entered");
         self.0
-            .assign_advice_from_checked_bits(annotation, advice, offset, bits)
+            .assign_advice_from_word(annotation, advice, offset, bits)
             .map(|cell| (cell.cell(), cell.value().copied()))
     }
 

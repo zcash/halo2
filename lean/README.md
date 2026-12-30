@@ -241,7 +241,7 @@ circuit binds are declared. The module imports `Halo2.Proofs.BinaryPrelude`.
 
 A binary circuit is flat: every gate reads slots by their index in the whole circuit.
 What makes a transcription legible is what the circuit names. A segment has a name, and
-so has each `SegmentInput` and each `SegmentOutput` of it. In the body of a segment,
+so has each input and each output of it. In the body of a segment,
 these methods of `Segment` say more:
 
 - `nest("name", inputs, |segment, inputs| ...)` builds an operation in a namespace of
@@ -297,14 +297,22 @@ fn and_words(segment: &mut Segment<'_>, a: &Word<2>, b: &Word<2>) -> Result<Word
 ```
 
 A cell is bound at the end of the segment of the circuit whose bits it holds: first
-each cell that a `SegmentInput::from_cell` reads, and then each cell that a region
-assigns with `Region::assign_advice_from_bits`. Name each segment and each input and
+each cell that a `binary::cell` reads, and then each cell that a region
+assigns with `Region::assign_advice_from_words`. Name each segment and each input and
 output of it, since those names become the names of the cells that the two components
 share. Cells that hold consecutive runs of one sequence are one field of that name:
 name the sequence in the body, as a hash names the `preimage` that its inputs are the
-nibbles of, or assign each cell from a run of one output with `SegmentBits::get`.
+nibbles of, or return the sequence as words and assign them to a cell each with
+`Region::assign_advice_from_words`.
 An input or an output with an empty name is not named, so a hash gives no name to each
 nibble.
+
+A segment that is given an output of an earlier segment with `binary::input` has
+it as a sequence of wires that it takes from outside it, under the name of the
+input, as a segment inside another has what that one passes it. The template of the
+circuit gives the sequence as the output of the earlier segment: for a segment
+`double again` that is given the output `double` of a segment `double` as its
+`operand`, `s.«double again».«operand»` is `s.«double».«double»`. No cell is bound.
 
 The names change nothing about the circuit: the same slots, gates, derived forms, and
 word additions are built whether or not a backend keeps them. A transcription gives

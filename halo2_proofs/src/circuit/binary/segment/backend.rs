@@ -161,12 +161,24 @@ impl BinaryCircuitBuilder {
     }
 
     /// Allocates the bits of an input of a segment, in consecutive slots, and
-    /// names them as the input does.
-    pub fn input_bits<F: Field>(
+    /// names them as the input does. An input that is bits of an earlier
+    /// segment allocates none: its bits are those, as wires of this segment.
+    pub(crate) fn input_bits<F: Field>(
         &mut self,
         input: &SegmentInput<'_, F>,
     ) -> Result<SegmentBits, Error> {
         input.validate().map_err(Error::BinaryCircuit)?;
+        if let Some(passed) = input.passed() {
+            let wires = self
+                .pass_from_segment(passed.segment(), passed.wires())
+                .map_err(Error::BinaryCircuit)?;
+            self.annotate_input_wires(|| input.annotation(), &wires);
+            return Ok(SegmentBits {
+                wires,
+                segment: passed.segment(),
+                start: passed.start,
+            });
+        }
         let start = self.bit_count();
         let wires = (0..input.width())
             .map(|_| self.input())
@@ -182,7 +194,7 @@ impl BinaryCircuitBuilder {
 
     /// Gives each bit of an output of a segment a slot of its own, in
     /// consecutive slots, and names them as the output does.
-    pub fn output_bits(&mut self, output: &SegmentOutput) -> Result<SegmentBits, Error> {
+    pub(crate) fn output_bits(&mut self, output: &SegmentOutput) -> Result<SegmentBits, Error> {
         let start = self.bit_count();
         let wires = output
             .bits()
@@ -201,6 +213,8 @@ impl BinaryCircuitBuilder {
 
 #[cfg(test)]
 mod tests {
+    use pasta_curves::Fp;
+
     use super::*;
     use crate::circuit::binary::segment::{
         testing::{witness, word},
@@ -213,16 +227,18 @@ mod tests {
         let own = witness(&mut builder, "bit", 1);
         let foreign = witness(&mut BinaryCircuitBuilder::new(), "bit", 1);
         assert!(matches!(
-            own[0].clone().xor(&foreign[0]),
+            own.wires()[0].clone().xor(&foreign.wires()[0]),
             Err(Error::BinaryCircuit(_))
         ));
         let mut segment = Segment::new(&mut builder);
         assert!(matches!(
-            segment.and(&own[0], &foreign[0]),
+            segment.and(&own.wires()[0], &foreign.wires()[0]),
             Err(Error::BinaryCircuit(_))
         ));
         // A constant belongs to every circuit.
-        let folded = segment.and(&own[0], &BinaryWire::constant(true)).unwrap();
+        let folded = segment
+            .and(&own.wires()[0], &BinaryWire::constant(true))
+            .unwrap();
         assert_eq!(folded.constant_value(), None);
         drop(segment);
         assert_eq!(builder.bit_count(), 1);
@@ -234,7 +250,7 @@ mod tests {
         builder.open_segment(0, WordAdditions::default());
         let earlier = witness(&mut builder, "earlier", 2);
         let kept = Segment::new(&mut builder)
-            .and(&earlier[0], &earlier[1])
+            .and(&earlier.wires()[0], &earlier.wires()[1])
             .unwrap();
         builder.open_segment(1, WordAdditions::default());
         let own = witness(&mut builder, "own", 1);
@@ -248,27 +264,91 @@ mod tests {
         };
         // Without the builder, the XOR knows only that the scopes differ.
         assert!(matches!(
-            own[0].clone().xor(&earlier[0]),
+            own.wires()[0].clone().xor(&earlier.wires()[0]),
             Err(Error::BinaryCircuit(
                 "binary wires belong to different segments or nested segments"
             ))
         ));
         let mut segment = Segment::new(&mut builder);
-        another_segment(segment.and(&own[0], &earlier[0]).map(|_| ()));
+        another_segment(
+            segment
+                .and(&own.wires()[0], &earlier.wires()[0])
+                .map(|_| ()),
+        );
         another_segment(segment.and(&kept, &kept).map(|_| ()));
-        another_segment(segment.derive(&earlier[0]).map(|_| ()));
+        another_segment(segment.derive(&earlier.wires()[0]).map(|_| ()));
         let [own_word, earlier_word] =
-            [&own, &earlier].map(|bits| word(&vec![bits[0].clone(); 32]));
+            [&own, &earlier].map(|bits| word(&vec![bits.wires()[0].clone(); 32]));
         another_segment(segment.add_words(&[&own_word, &earlier_word]).map(|_| ()));
         // A constant belongs to every segment.
-        segment.and(&own[0], &BinaryWire::constant(true)).unwrap();
+        segment
+            .and(&own.wires()[0], &BinaryWire::constant(true))
+            .unwrap();
         drop(segment);
         another_segment(
             builder
-                .output_bits(&SegmentOutput::new(|| "earlier".into(), &earlier))
+                .output_bits(&SegmentOutput::new(|| "earlier".into(), earlier.wires()))
                 .map(|_| ()),
         );
         // The segment gave no bit a slot beyond its input.
         assert_eq!(builder.bit_count(), 4);
+    }
+
+    #[test]
+    fn bits_that_a_later_segment_is_given_are_wires_of_it() {
+        let passed = |builder: &mut BinaryCircuitBuilder, bits: &SegmentBits| {
+            builder.input_bits::<Fp>(&SegmentInput::from_bits(|| "passed".into(), bits))
+        };
+        let mut builder = BinaryCircuitBuilder::new();
+        builder.open_segment(0, WordAdditions::default());
+        let earlier = witness(&mut builder, "earlier", 2);
+        let product = Segment::new(&mut builder)
+            .and(&earlier.wires()[0], &earlier.wires()[1])
+            .unwrap();
+        let output = builder
+            .output_bits(&SegmentOutput::new(|| "product".into(), &[product]))
+            .unwrap();
+        // A segment is not given its own bits.
+        assert!(matches!(
+            passed(&mut builder, &output),
+            Err(Error::BinaryCircuit(_))
+        ));
+
+        builder.open_segment(1, WordAdditions::default());
+        let own = witness(&mut builder, "own", 1);
+        let bits = builder.bit_count();
+        let given = passed(&mut builder, &output).unwrap();
+        // The bits are those of the earlier segment, and no bit is allocated.
+        assert_eq!((given.segment(), given.slots()), (0, output.slots()));
+        assert_eq!(builder.bit_count(), bits);
+        let both = Segment::new(&mut builder)
+            .and(&given.wires()[0], &own.wires()[0])
+            .unwrap();
+        let both = builder
+            .output_bits(&SegmentOutput::new(|| "both".into(), &[both]))
+            .unwrap();
+        // The wires of the earlier segment are still no wires of this one.
+        assert!(matches!(
+            Segment::new(&mut builder).and(&output.wires()[0], &own.wires()[0]),
+            Err(Error::BinaryCircuit(
+                "binary wire belongs to another segment"
+            ))
+        ));
+
+        // Bits of another circuit are not given.
+        let mut other = BinaryCircuitBuilder::new();
+        other.open_segment(0, WordAdditions::default());
+        let foreign = witness(&mut other, "foreign", 1);
+        builder.open_segment(2, WordAdditions::default());
+        assert!(matches!(
+            passed(&mut builder, &foreign),
+            Err(Error::BinaryCircuit(_))
+        ));
+
+        let circuit = builder.build();
+        for inputs in [[true, true, true], [true, false, true], [true, true, false]] {
+            let values = circuit.evaluate(&inputs).unwrap();
+            assert_eq!(values[both.slots().start], inputs.iter().all(|&bit| bit));
+        }
     }
 }

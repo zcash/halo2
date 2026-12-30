@@ -1,18 +1,63 @@
-//! The inputs and the outputs of a nested segment, as a gadget names them.
+//! The inputs and the outputs of a segment, as a gadget names them and as it
+//! holds them.
 //!
-//! [`input`] and [`output`] name the inputs and the outputs of a nested
-//! segment, and [`Segment::nest`] takes arrays and tuples of them, which are a
-//! [`NestedInputs`] and a [`NestedOutputs`].
+//! A gadget names each input and each output of a segment in the call that
+//! builds it. [`cell`], [`witness`], and [`input`] name the inputs of a
+//! segment, and [`placed`] names its outputs. [`Layouter::assign_segment`]
+//! takes and returns arrays and tuples of these, which are a
+//! [`SegmentInputs`] and a [`SegmentOutputs`]. [`input`] and [`output`] name
+//! the inputs and the outputs of a nested segment, and [`Segment::nest`]
+//! takes arrays and tuples of them, which are a [`NestedInputs`] and a
+//! [`NestedOutputs`].
+//!
+//! Outside its segment, an output is an [`AssignedBits`] in the arrangement
+//! that the segment returned it in, which is a [`BitShape`].
+//!
+//! [`Layouter::assign_segment`]: crate::circuit::Layouter::assign_segment
 
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 
-use super::backend::SegmentAssignment;
+use ff::{Field, PrimeField};
+
 #[cfg(doc)]
 use super::Segment;
+use super::{
+    backend::SegmentAssignment,
+    lowering::{LowerInputs, LowerOutputs, SegmentBits},
+};
 use crate::{
-    circuit::{binary::BinaryWire, CellAnnotation},
+    circuit::{
+        binary::{BinaryWire, Word},
+        AssignedCell, CellAnnotation, Value,
+    },
     plonk::Error,
 };
+
+/// Names `cell` as an input of a segment that is a word of `N` bits.
+///
+/// The cell is constrained to equal the word: a cell whose value is `2^N` or
+/// more satisfies no circuit.
+///
+/// `N` is from one through the capacity of the field, so that each word is
+/// the value of one cell. A segment that is given another width returns an
+/// error.
+pub fn cell<'a, const N: usize, F: PrimeField>(
+    annotation: &'a dyn Fn() -> String,
+    cell: &'a AssignedCell<F, F>,
+) -> CellInput<'a, F, N> {
+    CellInput { annotation, cell }
+}
+
+/// Names a word of `N` bits that no cell holds as an input of a segment.
+///
+/// `bit` gives the value of the bit of weight `2^i` of the word, for `i`
+/// below `N`. A backend calls it only when it computes a witness.
+pub fn witness<'a, const N: usize>(
+    annotation: &'a dyn Fn() -> String,
+    bit: &'a dyn Fn(usize) -> Value<bool>,
+) -> WitnessInput<'a, N> {
+    WitnessInput { annotation, bit }
+}
 
 /// Names bits that a nested segment takes. `annotation` is evaluated only by
 /// a backend that keeps names.
@@ -20,9 +65,20 @@ pub fn input<A, AR, T>(annotation: A, bits: T) -> NestedInput<A, T>
 where
     A: Fn() -> AR,
     AR: CellAnnotation,
-    T: NamedBits,
 {
     NestedInput { annotation, bits }
+}
+
+/// Names bits that a segment returns, and gives each a slot of its own, in
+/// consecutive slots, so that cells can be assigned from them. `annotation` is
+/// evaluated only by a backend that keeps names.
+pub fn placed<A, AR, T>(annotation: A, bits: T) -> PlacedOutput<A, T>
+where
+    A: Fn() -> AR,
+    AR: CellAnnotation,
+    T: NestedBits,
+{
+    PlacedOutput { annotation, bits }
 }
 
 /// Names bits that a nested segment returns. `annotation` is evaluated only
@@ -36,10 +92,46 @@ where
     NestedOutput { annotation, bits }
 }
 
+/// A cell as an input of a segment that is a word of `N` bits. See [`cell`].
+pub struct CellInput<'a, F: Field, const N: usize> {
+    pub(super) annotation: &'a dyn Fn() -> String,
+    pub(super) cell: &'a AssignedCell<F, F>,
+}
+
+impl<F: Field, const N: usize> fmt::Debug for CellInput<'_, F, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CellInput")
+            .field("cell", &self.cell.cell())
+            .field("width", &N)
+            .finish()
+    }
+}
+
+/// A word of `N` bits that no cell holds, as an input of a segment. See
+/// [`witness`].
+pub struct WitnessInput<'a, const N: usize> {
+    pub(super) annotation: &'a dyn Fn() -> String,
+    pub(super) bit: &'a dyn Fn(usize) -> Value<bool>,
+}
+
+impl<const N: usize> fmt::Debug for WitnessInput<'_, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WitnessInput").field("width", &N).finish()
+    }
+}
+
 /// Bits that a nested segment takes, with the name that it has for them. See
 /// [`Segment::nest`].
 #[derive(Clone, Debug)]
 pub struct NestedInput<A, T> {
+    pub(super) annotation: A,
+    pub(super) bits: T,
+}
+
+/// Bits that a segment returns, with the name that it has for them. See
+/// [`placed`].
+#[derive(Clone, Debug)]
+pub struct PlacedOutput<A, T> {
     pub(super) annotation: A,
     pub(super) bits: T,
 }
@@ -51,6 +143,94 @@ pub struct NestedOutput<A, T> {
     pub(super) annotation: A,
     pub(super) bits: T,
 }
+
+/// The inputs of a segment: a cell that [`cell`] names, a word that no cell
+/// holds and that [`witness`] names, an
+/// output of an earlier segment that [`input`] names, or an array, a vector,
+/// or a tuple of them.
+pub trait SegmentInputs<F: Field>: LowerInputs<F, <Self as SegmentInputs<F>>::Bits> {
+    /// The bits without their names, as the body of the segment holds them.
+    type Bits;
+}
+
+impl<F: PrimeField, const N: usize> SegmentInputs<F> for CellInput<'_, F, N> {
+    type Bits = Word<N>;
+}
+
+impl<F: Field, const N: usize> SegmentInputs<F> for WitnessInput<'_, N> {
+    type Bits = Word<N>;
+}
+
+impl<F: Field, A: Fn() -> AR, AR: CellAnnotation, S: BitShape> SegmentInputs<F>
+    for NestedInput<A, &AssignedBits<S>>
+{
+    type Bits = S;
+}
+
+impl<F: Field> SegmentInputs<F> for () {
+    type Bits = ();
+}
+
+impl<F: Field, T: SegmentInputs<F>> SegmentInputs<F> for [T] {
+    type Bits = Vec<T::Bits>;
+}
+
+impl<F: Field, T: SegmentInputs<F>> SegmentInputs<F> for Vec<T> {
+    type Bits = Vec<T::Bits>;
+}
+
+impl<F: Field, T: SegmentInputs<F>, const N: usize> SegmentInputs<F> for [T; N] {
+    type Bits = [T::Bits; N];
+}
+
+impl<F: Field, T: SegmentInputs<F> + ?Sized> SegmentInputs<F> for &T {
+    type Bits = T::Bits;
+}
+
+/// The outputs of a segment: bits that [`placed`] names, or an array or a
+/// tuple of them.
+pub trait SegmentOutputs: LowerOutputs<<Self as SegmentOutputs>::Handles> {
+    /// The outputs outside the segment, without their names.
+    type Handles;
+}
+
+impl<A, AR, T> SegmentOutputs for PlacedOutput<A, T>
+where
+    A: Fn() -> AR + 'static,
+    AR: CellAnnotation,
+    T: NestedBits,
+    T::Passed: BitShape,
+{
+    type Handles = AssignedBits<T::Passed>;
+}
+
+impl SegmentOutputs for () {
+    type Handles = ();
+}
+
+impl<T: SegmentOutputs, const N: usize> SegmentOutputs for [T; N] {
+    type Handles = [T::Handles; N];
+}
+
+macro_rules! segment_tuple {
+    ($($each:ident),+) => {
+        impl<Field_: Field, $($each: SegmentInputs<Field_>),+> SegmentInputs<Field_> for ($($each,)+) {
+            type Bits = ($($each::Bits,)+);
+        }
+
+        impl<$($each: SegmentOutputs),+> SegmentOutputs for ($($each,)+) {
+            type Handles = ($($each::Handles,)+);
+        }
+    };
+}
+
+segment_tuple!(A, B);
+segment_tuple!(A, B, C);
+segment_tuple!(A, B, C, D);
+segment_tuple!(A, B, C, D, E);
+segment_tuple!(A, B, C, D, E, G);
+segment_tuple!(A, B, C, D, E, G, H);
+segment_tuple!(A, B, C, D, E, G, H, I);
 
 /// The inputs of a nested segment.
 pub trait NestedInputs: Named {}
@@ -126,6 +306,95 @@ named_tuple!(A, B, C, D, E);
 named_tuple!(A, B, C, D, E, F);
 named_tuple!(A, B, C, D, E, F, G);
 named_tuple!(A, B, C, D, E, F, G, H);
+
+/// An output of a segment, outside the segment: a handle to those bits in the
+/// arrangement `S` that the segment returned them in, as an assigned cell is a
+/// handle to a cell of a region.
+///
+/// [`Region::assign_advice_from_words`] assigns one that is words to cells.
+/// [`input`] gives the output to a later segment, whose body reads those bits
+/// themselves. A segment returns one with [`placed`].
+///
+/// [`Region::assign_advice_from_words`]: crate::circuit::Region::assign_advice_from_words
+pub struct AssignedBits<S> {
+    pub(super) bits: SegmentBits,
+    pub(super) _shape: PhantomData<fn() -> S>,
+}
+
+impl<S> AssignedBits<S> {
+    /// The bits of each word, in order.
+    pub(crate) fn words(&self) -> impl Iterator<Item = SegmentBits> + '_
+    where
+        S: WordShape,
+    {
+        (0..self.bits.len()).step_by(S::BITS.max(1)).map(|start| {
+            self.bits
+                .get(start..start + S::BITS)
+                .expect("the output is whole words")
+        })
+    }
+}
+
+impl<S> Clone for AssignedBits<S> {
+    fn clone(&self) -> Self {
+        Self {
+            bits: self.bits.clone(),
+            _shape: PhantomData,
+        }
+    }
+}
+
+impl<S> fmt::Debug for AssignedBits<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssignedBits")
+            .field("segment", &self.bits.segment())
+            .field("slots", &self.bits.slots())
+            .finish()
+    }
+}
+
+/// An arrangement of bits that a segment takes or returns.
+///
+/// It is a bit, a sequence of bits, a word, words of one width, or a byte
+/// string: what [`NestedBits::Passed`] is.
+pub trait BitShape: Sized {
+    /// Returns `wires` in this arrangement, or `None` if the arrangement does
+    /// not hold that many.
+    ///
+    /// The wires are as [`NamedBits::bits`] gives them.
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self>;
+}
+
+/// An arrangement of words of [`WordShape::BITS`] bits.
+///
+/// [`Region::assign_advice_from_words`] assigns each word of one to a cell.
+///
+/// [`Region::assign_advice_from_words`]: crate::circuit::Region::assign_advice_from_words
+pub trait WordShape: BitShape {
+    /// The number of bits of a word.
+    const BITS: usize;
+}
+
+impl BitShape for BinaryWire {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        match wires {
+            [wire] => Some(wire.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl BitShape for Vec<BinaryWire> {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        Some(wires.to_vec())
+    }
+}
+
+impl<const N: usize> BitShape for [BinaryWire; N] {
+    fn from_wires(wires: &[BinaryWire]) -> Option<Self> {
+        wires.to_vec().try_into().ok()
+    }
+}
 
 /// Bits that a part of a segment names: a bit, a sequence of bits, a word, an
 /// array of words of one width, or a byte string.

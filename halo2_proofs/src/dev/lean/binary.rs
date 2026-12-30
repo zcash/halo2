@@ -3216,8 +3216,8 @@ mod tests {
     use crate::{
         circuit::{
             binary::{
-                input, output, BinaryCircuitBuilder, BinaryWire, BitOrder, Segment, SegmentInput,
-                SegmentOutput, Word, WordAdditions,
+                self, input, output, placed, BinaryCircuitBuilder, BinaryWire, BitOrder, Segment,
+                Word, WordAdditions,
             },
             floor_planner, Layouter, Value,
         },
@@ -4198,20 +4198,18 @@ mod tests {
             // binary circuit.
             let mut layouter = layouter.namespace(|| "both sums");
             for name in ["first sum", "second sum"] {
-                let outputs = layouter.assign_segment(
+                let (low, high) = layouter.assign_segment(
                     || name,
                     WordAdditions::default(),
-                    &[
-                        SegmentInput::from_cell(&|| "a".into(), &a, 32),
-                        SegmentInput::from_cell(&|| "b".into(), &b, 32),
-                        SegmentInput::from_witness(&|| "w".into(), 32, &|bit| {
-                            w.map(|w| w >> bit & 1 == 1)
-                        }),
-                    ],
-                    |mut segment, inputs| {
-                        let [a, b, w] = [0, 1, 2].map(|input| {
-                            <[BinaryWire; 32]>::try_from(inputs[input].to_vec())
-                                .expect("each input has 32 bits")
+                    (
+                        binary::cell::<32, _>(&|| "a".into(), &a),
+                        binary::cell::<32, _>(&|| "b".into(), &b),
+                        binary::witness::<32>(&|| "w".into(), &|bit| w.map(|w| w >> bit & 1 == 1)),
+                    ),
+                    |mut segment, (a, b, w)| {
+                        let [a, b, w] = [a, b, w].map(|word| {
+                            let input = word.to_bits(BitOrder::LeastSignificantFirst).to_vec();
+                            <[BinaryWire; 32]>::try_from(input).expect("each input has 32 bits")
                         });
                         let mixed_bits = segment.nest(
                             "mix",
@@ -4231,18 +4229,18 @@ mod tests {
                         let sum = segment
                             .add_words(&[&mixed?, &b?])?
                             .to_bits(BitOrder::LeastSignificantFirst);
-                        Ok(vec![
-                            SegmentOutput::new(|| "low".into(), &sum[..16]),
-                            SegmentOutput::new(|| "high".into(), &sum[16..]),
-                        ])
+                        let [low, high] = [&sum[..16], &sum[16..]].map(|half| {
+                            Word::<16>::from_bits(half, BitOrder::LeastSignificantFirst)
+                        });
+                        Ok((placed(|| "low", low?), placed(|| "high", high?)))
                     },
                 )?;
                 layouter.assign_region(
                     || name,
                     |mut region| {
                         config.check.enable(&mut region, 0)?;
-                        region.assign_advice_from_bits(|| "low", config.sum, 0, &outputs[0])?;
-                        region.assign_advice_from_bits(|| "high", config.sum, 1, &outputs[1])?;
+                        region.assign_advice_from_words(|| "low", config.sum, 0, &low)?;
+                        region.assign_advice_from_words(|| "high", config.sum, 1, &high)?;
                         Ok(())
                     },
                 )?;
@@ -4303,6 +4301,101 @@ mod tests {
              end Segment.«second sum»\n",
             "  «second sum» : s.«second sum».Constraints\n",
             "  «second sum» : Size := «first sum» + Segment.«first sum».layout.size\n",
+        ] {
+            assert!(lean.contains(expected), "{expected}\n{lean}");
+        }
+    }
+
+    /// Doubles a cell in one segment and doubles the bits of that segment in
+    /// another, which is given them as an input.
+    #[derive(Clone, Default)]
+    struct Chained {
+        a: Value<u64>,
+    }
+
+    impl PlonkCircuit<Fp> for Chained {
+        type Config = Config;
+        type FloorPlanner = floor_planner::V1;
+
+        fn without_witnesses(&self) -> Self {
+            Self::default()
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
+            Sums::configure(meta)
+        }
+
+        fn synthesize(&self, config: Config, mut layouter: impl Layouter<Fp>) -> Result<(), Error> {
+            fn double(segment: &mut Segment<'_>, operand: &Word<32>) -> Result<Word<32>, Error> {
+                segment.add_words(&[operand, operand])
+            }
+            let a = layouter.assign_region(
+                || "operand",
+                |mut region| {
+                    region.assign_advice(|| "a", config.operands, 0, || self.a.map(Fp::from))
+                },
+            )?;
+            let doubled = layouter.assign_segment(
+                || "double",
+                WordAdditions::default(),
+                binary::cell::<32, _>(&|| "operand".into(), &a),
+                |mut segment, operand| Ok(placed(|| "double", double(&mut segment, &operand)?)),
+            )?;
+            let quadrupled = layouter.assign_segment(
+                || "double again",
+                WordAdditions::default(),
+                input(|| "operand", &doubled),
+                |mut segment, operand| {
+                    let sum =
+                        double(&mut segment, &operand)?.to_bits(BitOrder::LeastSignificantFirst);
+                    let [low, high] = [&sum[..16], &sum[16..]]
+                        .map(|half| Word::<16>::from_bits(half, BitOrder::LeastSignificantFirst));
+                    Ok(placed(|| "double", [low?, high?]))
+                },
+            )?;
+            layouter.assign_region(
+                || "result",
+                |mut region| region.assign_advice_from_words(|| "4a", config.sum, 0, &quadrupled),
+            )?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_segment_that_is_given_bits_of_another_names_them() {
+        let transcription = transcribe(&Chained::default()).expect("synthesis succeeds");
+        let binary = transcription
+            .binary()
+            .expect("the binary circuit is read")
+            .expect("the circuit has a binary component");
+        let lean = binary
+            .to_lean(
+                "",
+                "Example.Binary",
+                "17",
+                Some(BoundCells {
+                    module: "Example.Arithmetic",
+                    structures: "Example.Arithmetic.chained.BinaryBound",
+                }),
+            )
+            .expect("the binary circuit renders");
+        for expected in [
+            // The bits are a field of the segment that is given them, which
+            // allocates no slot for them and binds no cell to them.
+            "/-- `double again`: 32 slots and 0 derived forms, at 1 place in the circuit. -/\n\
+             structure Segment.«double again» (F : Type) extends Witness where\n  \
+             /-- The cells of the arithmetic circuit that the segment binds. -/\n  \
+             cells : Example.Arithmetic.chained.BinaryBound.«double again» F\n  \
+             «operand» : BitVec 32\n",
+            // The circuit gives them as the output of the segment that built them.
+            "def «double again» (s : Segment.«circuit» F) : Segment.«double again» F :=\n  \
+             { s.shift layout.«double again» with\n    \
+             cells := s.cells.«double again»\n    \
+             «operand» := s.«double».«double» }\n",
+            // The cells that the words of the output are assigned to are bound
+            // to the words.
+            "  binding0 :\n    BindSlices modulus s.cells.«double» 16 s.«double»\n\n\
+             end Segment.«double again»\n",
         ] {
             assert!(lean.contains(expected), "{expected}\n{lean}");
         }

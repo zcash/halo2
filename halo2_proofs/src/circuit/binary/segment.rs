@@ -8,15 +8,22 @@
 //! and reads none: each gate defines its bit from bits that already exist, so
 //! the backend computes every bit.
 //!
-//! A segment reads no bit of another segment. The wires of a segment are
-//! usable only until the next segment opens, and an operation that is given one
-//! afterwards returns an error. Bits pass from one segment to a later one
-//! through a cell: [`Region::assign_advice_from_bits`] assigns a run of bits
-//! to a cell, and the later segment declares the cell as an input.
+//! A segment reads no bit of another segment but its inputs. The wires of a
+//! segment are usable only until the next segment opens, and an operation that
+//! is given one afterwards returns an error. Outside the segment that built
+//! it, an output is a handle to those bits, as an assigned cell is a handle to
+//! a cell of a region. The handle has the arrangement of the bits that the
+//! segment returned, and gives no bit of them: only the body of a segment
+//! builds on bits, and nothing outside a segment reorders the bits of an
+//! output or takes some of them. [`input`] names a handle as an input of a
+//! later segment, which copies no bit and builds no gate. An output that
+//! [`placed`] names is an [`AssignedBits`], which has slots, and which
+//! [`Region::assign_advice_from_words`] assigns to cells if it is words.
 //!
-//! An input and an output of a segment are named in the call. Inside a
-//! segment, the function that builds an operation nests it with
-//! [`Segment::nest`], which names the operation, its inputs, and its outputs.
+//! An input and an output of a segment are named in the call, as those of a
+//! nested segment are. Inside a segment, the function that builds an operation
+//! nests it with [`Segment::nest`], which names the operation, its inputs, and
+//! its outputs.
 //! A nested segment is held to what it declares as a segment is: it reads its
 //! inputs and what it builds, and the segment around it reads its outputs. A
 //! caller groups what it builds under a namespace, as the namespaces of a
@@ -37,7 +44,7 @@
 //! [`ByteString`]: super::ByteString
 //!
 //! [`Layouter::assign_segment`]: crate::circuit::Layouter::assign_segment
-//! [`Region::assign_advice_from_bits`]: crate::circuit::Region::assign_advice_from_bits
+//! [`Region::assign_advice_from_words`]: crate::circuit::Region::assign_advice_from_words
 
 use std::fmt;
 
@@ -56,8 +63,9 @@ mod testing;
 pub use backend::SegmentAssignment;
 pub(crate) use io::try_array;
 pub use io::{
-    input, output, Crossing, Named, NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput,
-    NestedOutputs, PassWire,
+    cell, input, output, placed, witness, AssignedBits, BitShape, CellInput, Crossing, Named,
+    NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput, NestedOutputs, PassWire,
+    PlacedOutput, SegmentInputs, SegmentOutputs, WitnessInput, WordShape,
 };
 pub use lowering::{SegmentBits, SegmentInput, SegmentOutput};
 
@@ -235,6 +243,8 @@ pub struct WordAdditions {
 
 #[cfg(test)]
 mod tests {
+    use std::marker::PhantomData;
+
     use pasta_curves::{EqAffine, Fp};
 
     use super::{
@@ -298,7 +308,12 @@ mod tests {
             let mut builder = BinaryCircuitBuilder::new();
             builder.open_segment(0, budget);
             let [a, b] = ["a", "b"].map(|name| witness(&mut builder, name, 32));
-            let outputs = body(Segment::new(&mut builder), &word(&a), &word(&b)).unwrap();
+            let outputs = body(
+                Segment::new(&mut builder),
+                &word(a.wires()),
+                &word(b.wires()),
+            )
+            .unwrap();
             assert_eq!(outputs[0].annotation(), "mixed");
             let before = builder.bit_count();
             let runs: Vec<_> = outputs
@@ -310,7 +325,8 @@ mod tests {
             let indices: Vec<Vec<usize>> = runs
                 .iter()
                 .map(|run| {
-                    run.iter()
+                    run.wires()
+                        .iter()
                         .map(|bit| builder.wire_index(bit).unwrap())
                         .collect()
                 })
@@ -344,7 +360,7 @@ mod tests {
         let mut builder = BinaryCircuitBuilder::new();
         builder.open_segment(0, WordAdditions::default());
         let bits = witness(&mut builder, "bits", 3);
-        let [a, b, c] = [0, 1, 2].map(|bit| bits[bit].clone());
+        let [a, b, c] = [0, 1, 2].map(|bit| bits.wires()[bit].clone());
         let another_nested = |result: Result<(), Error>| {
             assert!(matches!(
                 result,
@@ -403,7 +419,12 @@ mod tests {
     fn a_segment_names_its_parts() {
         let mut builder = BinaryCircuitBuilder::new().with_annotations();
         let [a, b] = ["a", "b"].map(|name| witness(&mut builder, name, 32));
-        let outputs = body(Segment::new(&mut builder), &word(&a), &word(&b)).unwrap();
+        let outputs = body(
+            Segment::new(&mut builder),
+            &word(a.wires()),
+            &word(b.wires()),
+        )
+        .unwrap();
         for output in &outputs {
             builder.output_bits(output).unwrap();
         }
@@ -433,7 +454,7 @@ mod tests {
     #[test]
     fn words_are_named_as_an_array_of_their_width() {
         let mut builder = BinaryCircuitBuilder::new().with_annotations();
-        let bits = witness(&mut builder, "bits", 6).to_vec();
+        let bits = witness(&mut builder, "bits", 6).wires().to_vec();
         let mut segment = Segment::new(&mut builder);
         let words: Vec<Word<2>> = bits
             .chunks(2)
@@ -495,7 +516,7 @@ mod tests {
     #[test]
     fn a_nested_segment_names_its_inputs_and_its_outputs() {
         let mut builder = BinaryCircuitBuilder::new().with_annotations();
-        let [a, b] = ["a", "b"].map(|name| word(&witness(&mut builder, name, 32)));
+        let [a, b] = ["a", "b"].map(|name| word(witness(&mut builder, name, 32).wires()));
         let mut segment = Segment::new(&mut builder);
         let (sum, masked) = masked_sum(&mut segment, &a, &b, &a).unwrap();
         segment.annotate(|| "both", &[sum, masked]);
@@ -575,24 +596,25 @@ mod tests {
         ) -> Result<(), Error> {
             if self.from_bits {
                 let bits = witness(&mut BinaryCircuitBuilder::new(), "byte", 8);
+                let bits = AssignedBits::<Word<8>> {
+                    bits,
+                    _shape: PhantomData,
+                };
                 layouter.assign_region(
                     || "bits to a cell",
                     |mut region| {
                         region
-                            .assign_advice_from_bits(|| "byte", config.advice, 0, &bits)
+                            .assign_advice_from_words(|| "byte", config.advice, 0, &bits)
                             .map(|_| ())
                     },
                 )
             } else {
-                layouter
-                    .namespace(|| "gadget")
-                    .assign_segment(
-                        || "segment",
-                        WordAdditions::default(),
-                        &[],
-                        |_, _| Ok(vec![]),
-                    )
-                    .map(|_| ())
+                layouter.namespace(|| "gadget").assign_segment(
+                    || "segment",
+                    WordAdditions::default(),
+                    (),
+                    |_, ()| Ok(()),
+                )
             }
         }
     }
