@@ -18,7 +18,7 @@ and this project adheres to Rust's notion of
   circuit can have a binary circuit whose bits are bound to its advice cells.
   What it enables can change in any release.
   - `circuit::binary` holds what a gadget builds a part of a binary circuit
-    with: `Segment`, `SegmentInput`, `SegmentOutput`, `AssignedBits`,
+    with: `Segment`, `SegmentInput`, `SegmentOutput`, `SegmentBits`,
     `WordAdditions`, and `BinaryWire`. It also holds what a backend receives
     the part through: `SegmentAssignment`, which `BinaryCircuitBuilder`
     implements, and the `BinaryCircuit` that the builder builds.

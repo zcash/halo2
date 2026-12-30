@@ -64,13 +64,13 @@ use crate::{
 ///
 /// [`Region::assign_advice_from_bits`]: crate::circuit::Region::assign_advice_from_bits
 #[derive(Clone, Debug)]
-pub struct AssignedBits {
+pub struct SegmentBits {
     wires: Vec<BinaryWire>,
     segment: usize,
     start: usize,
 }
 
-impl AssignedBits {
+impl SegmentBits {
     /// The run of `width` bits at `start` in segment `segment` of a binary
     /// circuit that a backend has kept, for a backend that does not build the
     /// circuit again. Its wires are placeholders, constants that stand for no
@@ -107,7 +107,7 @@ impl AssignedBits {
     }
 }
 
-impl Deref for AssignedBits {
+impl Deref for SegmentBits {
     type Target = [BinaryWire];
 
     fn deref(&self) -> &[BinaryWire] {
@@ -444,7 +444,7 @@ impl BinaryCircuitBuilder {
     pub fn input_bits<F: Field>(
         &mut self,
         input: &SegmentInput<'_, F>,
-    ) -> Result<AssignedBits, Error> {
+    ) -> Result<SegmentBits, Error> {
         input.validate().map_err(Error::BinaryCircuit)?;
         let start = self.bit_count();
         let wires = (0..input.width())
@@ -452,7 +452,7 @@ impl BinaryCircuitBuilder {
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::BinaryCircuit)?;
         self.annotate_wires(|| input.annotation(), &wires);
-        Ok(AssignedBits {
+        Ok(SegmentBits {
             wires,
             segment: self.segment,
             start,
@@ -461,7 +461,7 @@ impl BinaryCircuitBuilder {
 
     /// Gives each bit of an output of a segment a slot of its own, in
     /// consecutive slots, and names them as the output does.
-    pub fn output_bits(&mut self, output: &SegmentOutput) -> Result<AssignedBits, Error> {
+    pub fn output_bits(&mut self, output: &SegmentOutput) -> Result<SegmentBits, Error> {
         let start = self.bit_count();
         let wires = output
             .bits()
@@ -470,7 +470,7 @@ impl BinaryCircuitBuilder {
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::BinaryCircuit)?;
         self.annotate_wires(|| output.annotation(), &wires);
-        Ok(AssignedBits {
+        Ok(SegmentBits {
             wires,
             segment: self.segment,
             start,
@@ -922,7 +922,7 @@ mod tests {
     }
 
     /// Allocates an input of `width` witness bits.
-    fn witness(builder: &mut BinaryCircuitBuilder, name: &str, width: usize) -> AssignedBits {
+    fn witness(builder: &mut BinaryCircuitBuilder, name: &str, width: usize) -> SegmentBits {
         builder
             .input_bits::<Fp>(&SegmentInput::from_witness(&|| name.into(), width, &|_| {
                 Value::unknown()

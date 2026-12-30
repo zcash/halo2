@@ -18,7 +18,7 @@ pub use annotation::{
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
 pub mod binary;
 #[cfg(feature = "unstable-binary-circuits")]
-use binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
+use binary::{Segment, SegmentBits, SegmentInput, SegmentOutput, WordAdditions};
 
 mod value;
 pub use value::Value;
@@ -396,7 +396,7 @@ impl<'r, F: Field> Region<'r, F> {
         annotation: A,
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<AssignedCell<F, F>, Error>
     where
         F: PrimeField,
@@ -419,7 +419,7 @@ impl<'r, F: Field> Region<'r, F> {
         annotation: A,
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<AssignedCell<F, F>, Error>
     where
         A: Fn() -> AR,
@@ -623,8 +623,8 @@ pub trait Layouter<F: Field> {
     /// Builds a part of the binary circuit that computes its outputs from
     /// `inputs`.
     ///
-    /// `assignment` receives one [`AssignedBits`] for each input, in order, and
-    /// returns the bits of each output. The call returns one [`AssignedBits`]
+    /// `assignment` receives one [`SegmentBits`] for each input, in order, and
+    /// returns the bits of each output. The call returns one [`SegmentBits`]
     /// for each output, in order, which [`Region::assign_advice_from_bits`]
     /// turns into cells. At most `word_additions` of the additions that
     /// `assignment` builds are word additions.
@@ -647,9 +647,9 @@ pub trait Layouter<F: Field> {
         _word_additions: WordAdditions,
         _inputs: &[SegmentInput<'_, F>],
         _assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<Vec<SegmentBits>, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
@@ -784,9 +784,9 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
         word_additions: WordAdditions,
         inputs: &[SegmentInput<'_, F>],
         assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<Vec<SegmentBits>, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {

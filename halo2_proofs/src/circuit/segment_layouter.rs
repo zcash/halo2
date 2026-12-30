@@ -17,7 +17,7 @@ use std::{fmt, marker::PhantomData};
 use ff::Field;
 
 use super::{
-    binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions},
+    binary::{Segment, SegmentBits, SegmentInput, SegmentOutput, WordAdditions},
     footprint::SegmentRequests,
     layouter::RegionLayouter,
     table_layouter::{compute_table_lengths, SimpleTableLayouter},
@@ -170,9 +170,9 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SegmentLayouter<'a, F
         _word_additions: WordAdditions,
         _inputs: &[SegmentInput<'_, F>],
         _assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<Vec<SegmentBits>, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
@@ -188,7 +188,7 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SegmentLayouter<'a, F
         Ok(segment
             .outputs
             .iter()
-            .map(|slots| AssignedBits::kept(index, slots.clone()))
+            .map(|slots| SegmentBits::kept(index, slots.clone()))
             .collect())
     }
 
@@ -330,7 +330,7 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F>
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
         let value = self.layouter.segments.value(bits)?;
         // A segment that is not the segment that the key has in its place has
@@ -381,8 +381,7 @@ mod tests {
     use crate::{
         circuit::{
             binary::{
-                AssignedBits, BinaryWire, BitOrder, SegmentInput, SegmentOutput, Word,
-                WordAdditions,
+                BinaryWire, BitOrder, SegmentBits, SegmentInput, SegmentOutput, Word, WordAdditions,
             },
             floor_planner, AssignedCell, Layouter, Value,
         },
@@ -580,7 +579,7 @@ mod tests {
                 layouter: &mut impl Layouter<Fp>,
                 name: &'static str,
                 cell: &AssignedCell<Fp, Fp>,
-            ) -> Result<Vec<AssignedBits>, Error> {
+            ) -> Result<Vec<SegmentBits>, Error> {
                 layouter.assign_segment(
                     || name,
                     WordAdditions::default(),

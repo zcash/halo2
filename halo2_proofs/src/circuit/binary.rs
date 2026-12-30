@@ -11,8 +11,8 @@ mod word;
 pub(crate) mod word_additions;
 use annotations::Annotations;
 pub use segment::{
-    input, output, AssignedBits, Crossing, Named, NamedBits, NestedBits, NestedInput, NestedInputs,
-    NestedOutput, NestedOutputs, Segment, SegmentAssignment, SegmentInput, SegmentOutput,
+    input, output, Crossing, Named, NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput,
+    NestedOutputs, Segment, SegmentAssignment, SegmentBits, SegmentInput, SegmentOutput,
     WordAdditions,
 };
 use span::Span;

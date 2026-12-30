@@ -10,7 +10,7 @@ use ff::Field;
 pub use super::table_layouter::TableLayouter;
 
 #[cfg(feature = "unstable-binary-circuits")]
-use super::binary::AssignedBits;
+use super::binary::SegmentBits;
 use super::{Cell, CellAnnotation, RegionIndex, SelectorAnnotation, Value};
 use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Selector};
 
@@ -113,7 +113,7 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
         _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         _advice: Column<Advice>,
         _offset: usize,
-        _bits: &AssignedBits,
+        _bits: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
         Err(Error::BinaryCircuitUnsupported)
     }

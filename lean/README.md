@@ -302,7 +302,7 @@ assigns with `Region::assign_advice_from_bits`. Name each segment and each input
 output of it, since those names become the names of the cells that the two components
 share. Cells that hold consecutive runs of one sequence are one field of that name:
 name the sequence in the body, as a hash names the `preimage` that its inputs are the
-nibbles of, or assign each cell from a run of one output with `AssignedBits::get`.
+nibbles of, or assign each cell from a run of one output with `SegmentBits::get`.
 An input or an output with an empty name is not named, so a hash gives no name to each
 nibble.
 

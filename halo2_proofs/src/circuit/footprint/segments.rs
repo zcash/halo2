@@ -24,7 +24,7 @@ use ff::Field;
 use crate::{
     circuit::{
         binary::{
-            AssignedBits, BinaryCircuit, BinaryCircuitBuilder, Evaluation, Segment, SegmentInput,
+            BinaryCircuit, BinaryCircuitBuilder, Evaluation, Segment, SegmentBits, SegmentInput,
             SegmentOutput, Size, WordAdditions,
         },
         Cell, Value,
@@ -168,7 +168,7 @@ impl Default for RunValues {
 fn value<F: Field>(
     segments: &[SegmentFootprint],
     values: &[RunValues],
-    bits: &AssignedBits,
+    bits: &SegmentBits,
 ) -> Result<Value<F>, Error> {
     let (segment, values) = segments
         .get(bits.segment())
@@ -269,7 +269,7 @@ impl SegmentRequests {
 
     /// The integer whose little-endian bits are `bits`, if the pass has the
     /// values of the bits.
-    pub(crate) fn value<F: Field>(&self, bits: &AssignedBits) -> Result<Value<F>, Error> {
+    pub(crate) fn value<F: Field>(&self, bits: &SegmentBits) -> Result<Value<F>, Error> {
         value(&self.segments, &self.values, bits)
     }
 
@@ -394,9 +394,9 @@ impl Segments {
         word_additions: WordAdditions,
         inputs: &[SegmentInput<'_, F>],
         mut assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<Vec<SegmentBits>, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
     {
         let builder = &mut self.builder;
         let start = builder.size();
@@ -425,7 +425,7 @@ impl Segments {
                     slots: bits.slots(),
                 })
                 .collect(),
-            outputs: output_bits.iter().map(AssignedBits::slots).collect(),
+            outputs: output_bits.iter().map(SegmentBits::slots).collect(),
             cells: vec![],
             start,
             end: builder.size(),
@@ -452,7 +452,7 @@ impl Segments {
     pub(crate) fn assign_cell<F: Field>(
         &mut self,
         cell: Cell,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<Value<F>, Error> {
         let value = value(&self.segments, &self.values, bits)?;
         self.segments[bits.segment()]
@@ -655,7 +655,7 @@ mod tests {
     fn held(requests: &RegionRequests<Fp>, segment: usize, slots: Range<usize>) -> Option<Fp> {
         requests
             .segments()
-            .value(&AssignedBits::kept(segment, slots))
+            .value(&SegmentBits::kept(segment, slots))
             .unwrap()
             .into_option()
     }
@@ -774,7 +774,7 @@ mod tests {
         let value = |segment, slots| {
             requests
                 .segments()
-                .value::<Fp>(&AssignedBits::kept(segment, slots))
+                .value::<Fp>(&SegmentBits::kept(segment, slots))
         };
         assert!(matches!(value(2, 0..8), Err(Error::BinaryCircuit(_))));
         assert!(matches!(value(0, 28..36), Err(Error::BinaryCircuit(_))));

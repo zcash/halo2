@@ -4,7 +4,7 @@ use ff::Field;
 use tracing::{debug, debug_span, span::EnteredSpan};
 
 #[cfg(feature = "unstable-binary-circuits")]
-use crate::circuit::binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
+use crate::circuit::binary::{Segment, SegmentBits, SegmentInput, SegmentOutput, WordAdditions};
 use crate::{
     circuit::{
         layouter::RegionLayouter, AssignedCell, Cell, CellAnnotation, Layouter,
@@ -199,9 +199,9 @@ impl<F: Field, L: Layouter<F>> Layouter<F> for TracingLayouter<F, L> {
         word_additions: WordAdditions,
         inputs: &[SegmentInput<'_, F>],
         assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<Vec<SegmentBits>, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
@@ -351,7 +351,7 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
         let _guard = debug_span!("assign_advice_from_bits",
             name = annotation().as_str(),

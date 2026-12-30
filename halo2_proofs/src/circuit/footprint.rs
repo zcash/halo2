@@ -73,7 +73,7 @@ use std::{
 use ff::Field;
 
 #[cfg(feature = "unstable-binary-circuits")]
-use super::binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
+use super::binary::{Segment, SegmentBits, SegmentInput, SegmentOutput, WordAdditions};
 use super::{
     layouter::RegionLayouter, Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region,
     RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value,
@@ -481,9 +481,9 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
         word_additions: WordAdditions,
         inputs: &[SegmentInput<'_, F>],
         assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<Vec<SegmentBits>, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
@@ -749,7 +749,7 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
         let cell =
             self.record_assignment(|| AssignmentKind::Advice, advice.into(), offset, annotation);
