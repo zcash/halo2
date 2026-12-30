@@ -17,7 +17,7 @@ use std::{fmt, marker::PhantomData};
 use ff::Field;
 
 use super::{
-    binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions},
+    binary::{Segment, SegmentBits, SegmentInputs, SegmentOutputs, WordAdditions},
     footprint::SegmentRequests,
     layouter::RegionLayouter,
     table_layouter::{compute_table_lengths, SimpleTableLayouter},
@@ -164,15 +164,17 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SegmentLayouter<'a, F
         Ok(())
     }
 
-    fn assign_segment<A, N, NR>(
+    fn assign_segment<I, O, A, N, NR>(
         &mut self,
         _name: N,
         _word_additions: WordAdditions,
-        _inputs: &[SegmentInput<'_, F>],
+        _inputs: I,
         _assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<O::Handles, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        I: SegmentInputs<F>,
+        O: SegmentOutputs,
+        A: FnMut(Segment<'_>, I::Bits) -> Result<O, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
@@ -185,11 +187,16 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SegmentLayouter<'a, F
             .get(index)
             .ok_or(Error::Synthesis)?;
         self.opened += 1;
-        Ok(segment
-            .outputs
-            .iter()
-            .map(|slots| AssignedBits::kept(index, slots.clone()))
-            .collect())
+        let mut slots = segment.outputs.iter();
+        let mut kept = segment.returned.iter().map(|&(width, placed)| {
+            if placed {
+                let slots = slots.next().expect("each placed output has its slots");
+                SegmentBits::kept(index, slots.clone())
+            } else {
+                SegmentBits::kept_passed(index, width)
+            }
+        });
+        O::handles(&mut kept)
     }
 
     fn constrain_instance(
@@ -325,12 +332,12 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F>
         self.layouter.cs.query_instance(instance, row)
     }
 
-    fn assign_advice_from_bits<'v, 'ann>(
+    fn assign_advice_from_word<'v, 'ann>(
         &mut self,
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
         let value = self.layouter.segments.value(bits)?;
         // A segment that is not the segment that the key has in its place has
@@ -380,7 +387,10 @@ mod tests {
 
     use crate::{
         circuit::{
-            binary::{AssignedBits, BinaryWire, SegmentInput, SegmentOutput, WordAdditions},
+            binary::{
+                self, input, output, placed, AssignedBits, BinaryWire, BitOrder, Segment, Word,
+                WordAdditions,
+            },
             floor_planner, AssignedCell, Layouter, Value,
         },
         dev::{FailureLocation, MockProver, VerifyFailure},
@@ -415,11 +425,13 @@ mod tests {
         OtherGate,
         /// Takes fewer bits of `a` when the value of `a` is known.
         NarrowerInput,
-        /// Assigns the cell of the sum from other bits of the sum when the
-        /// value of `a` is known.
-        OtherBits,
-        /// Assigns one cell from more bits than the field holds.
+        /// Assigns the cell of the sum from another output when the value of
+        /// `a` is known.
+        OtherOutput,
+        /// Assigns a cell from a word of more bits than the field holds.
         WideCell,
+        /// Takes a cell as a word of more bits than the capacity of the field.
+        WideInput,
     }
 
     impl Sum {
@@ -431,6 +443,46 @@ mod tests {
                 defect: None,
             }
         }
+    }
+
+    /// Builds the segment of [`Sum`], which takes `a` as a word of `A` bits, and
+    /// returns the sum and its high half.
+    fn sum_segment<const A: usize>(
+        layouter: &mut impl Layouter<Fp>,
+        [a, b]: [&AssignedCell<Fp, Fp>; 2],
+        w: Value<u32>,
+        defect: Option<Defect>,
+    ) -> Result<(AssignedBits<Word<32>>, AssignedBits<Word<16>>), Error> {
+        layouter.assign_segment(
+            || "sum",
+            WordAdditions::default(),
+            (
+                binary::cell::<A, _>(&|| "a".into(), a),
+                binary::cell::<32, _>(&|| "b".into(), b),
+                binary::witness::<32>(&|| "w".into(), &|bit| w.map(|w| w >> bit & 1 == 1)),
+            ),
+            |mut segment, (a, b, w)| {
+                let mut a = a.to_bits(BitOrder::LeastSignificantFirst).to_vec();
+                a.resize(32, BinaryWire::constant(false));
+                let w_bits = w.to_bits(BitOrder::LeastSignificantFirst);
+                if defect == Some(Defect::MoreGates) {
+                    segment.and(&a[0], &w_bits[0])?;
+                }
+                // A gate that no output reads, which is a gate of the circuit
+                // all the same.
+                segment.and(
+                    &a[usize::from(defect == Some(Defect::OtherGate))],
+                    &w_bits[1],
+                )?;
+                let a = Word::<32>::from_bits(&a, BitOrder::LeastSignificantFirst)?;
+                let sum = segment.add_words(&[&a, &b, &w])?;
+                let high = Word::<16>::from_bits(
+                    &sum.to_bits(BitOrder::LeastSignificantFirst)[16..],
+                    BitOrder::LeastSignificantFirst,
+                )?;
+                Ok((placed(|| "sum", sum), placed(|| "high", high)))
+            },
+        )
     }
 
     impl Circuit<Fp> for Sum {
@@ -487,54 +539,42 @@ mod tests {
             let known = self.a.into_option().is_some();
             let defect = self
                 .defect
-                .filter(|&defect| known || defect == Defect::WideCell);
-            let a_width = if defect == Some(Defect::NarrowerInput) {
-                16
+                .filter(|&defect| known || matches!(defect, Defect::WideCell | Defect::WideInput));
+            let (sum, high) = if defect == Some(Defect::NarrowerInput) {
+                sum_segment::<16>(&mut layouter, [&a, &b], w, defect)
             } else {
-                32
-            };
-            let outputs = layouter.assign_segment(
-                || "sum",
-                WordAdditions::default(),
-                &[
-                    SegmentInput::from_cell(&|| "a".into(), &a, a_width),
-                    SegmentInput::from_cell(&|| "b".into(), &b, 32),
-                    SegmentInput::from_witness(&|| "w".into(), 32, &|bit| {
-                        w.map(|w| w >> bit & 1 == 1)
-                    }),
-                ],
-                |mut segment, inputs| {
-                    let [a, b, w] = [0, 1, 2].map(|input| {
-                        let mut bits = inputs[input].to_vec();
-                        bits.resize(32, BinaryWire::constant(false));
-                        <[BinaryWire; 32]>::try_from(bits).expect("each input has 32 bits")
-                    });
-                    if defect == Some(Defect::MoreGates) {
-                        segment.and(&a[0], &w[0])?;
-                    }
-                    // A gate that no output reads, which is a gate of the
-                    // circuit all the same.
-                    segment.and(&a[usize::from(defect == Some(Defect::OtherGate))], &w[1])?;
-                    let sum = segment.add_words(&[&a, &b, &w])?;
-                    let sum = if defect == Some(Defect::WideCell) {
-                        (0..8).flat_map(|_| sum.to_vec()).collect()
-                    } else {
-                        sum.to_vec()
-                    };
-                    Ok(vec![SegmentOutput::new(|| "sum".into(), &sum)])
-                },
-            )?;
+                sum_segment::<32>(&mut layouter, [&a, &b], w, defect)
+            }?;
+            if defect == Some(Defect::WideInput) {
+                layouter.assign_segment(
+                    || "wide",
+                    WordAdditions::default(),
+                    binary::cell::<255, _>(&|| "a".into(), &a),
+                    |_, a| Ok(placed(|| "a", a)),
+                )?;
+            }
+            if defect == Some(Defect::WideCell) {
+                let wide = layouter.assign_segment(
+                    || "wide",
+                    WordAdditions::default(),
+                    (),
+                    |_, ()| Ok(placed(|| "wide", Word::<256>::constant(0)?)),
+                )?;
+                layouter.assign_region(
+                    || "wide",
+                    |mut region| region.assign_advice_from_words(|| "wide", config.sum, 0, &wide),
+                )?;
+            }
             layouter.assign_region(
                 || "check",
                 |mut region| {
                     config.check.enable(&mut region, 0)?;
-                    let sum = if defect == Some(Defect::OtherBits) {
-                        outputs[0].get(16..32)
+                    let sum = if defect == Some(Defect::OtherOutput) {
+                        region.assign_advice_from_words(|| "sum", config.sum, 0, &high)
                     } else {
-                        outputs[0].get(0..outputs[0].len())
-                    }
-                    .expect("the sum has 32 bits");
-                    region.assign_advice_from_bits(|| "sum", config.sum, 0, &sum)?;
+                        region.assign_advice_from_words(|| "sum", config.sum, 0, &sum)
+                    }?;
+                    debug_assert_eq!(sum.len(), 1);
                     region.assign_advice(
                         || "expected",
                         config.expected,
@@ -548,12 +588,14 @@ mod tests {
     }
 
     /// Checks `4 * a` modulo `2^32` against `expected`: one segment doubles a
-    /// witness cell, and another doubles the cell that is assigned from the
-    /// bits of the first.
+    /// witness cell, and another doubles what the first computed, which it is
+    /// given as the cell that is assigned from the bits of the first or, if
+    /// `passed` is set, as those bits. The segments compute with words.
     #[derive(Clone, Default)]
     struct Quadruple {
         a: Value<u64>,
         expected: Value<u64>,
+        passed: bool,
     }
 
     impl Circuit<Fp> for Quadruple {
@@ -561,7 +603,10 @@ mod tests {
         type FloorPlanner = floor_planner::V1;
 
         fn without_witnesses(&self) -> Self {
-            Self::default()
+            Self {
+                passed: self.passed,
+                ..Self::default()
+            }
         }
 
         fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
@@ -569,22 +614,16 @@ mod tests {
         }
 
         fn synthesize(&self, config: Config, mut layouter: impl Layouter<Fp>) -> Result<(), Error> {
+            /// The double of the XOR of `operands`, and that XOR.
             fn double(
-                layouter: &mut impl Layouter<Fp>,
-                name: &'static str,
-                cell: &AssignedCell<Fp, Fp>,
-            ) -> Result<Vec<AssignedBits>, Error> {
-                layouter.assign_segment(
-                    || name,
-                    WordAdditions::default(),
-                    &[SegmentInput::from_cell(&|| "operand".into(), cell, 32)],
-                    |mut segment, inputs| {
-                        let operand = <[BinaryWire; 32]>::try_from(inputs[0].to_vec())
-                            .expect("the input has 32 bits");
-                        let sum = segment.add_words(&[&operand, &operand])?;
-                        Ok(vec![SegmentOutput::new(|| "double".into(), &sum)])
-                    },
-                )
+                segment: &mut Segment<'_>,
+                operands: &[&Word<32>],
+            ) -> Result<[Word<32>; 2], Error> {
+                let mut operand = operands[0].clone();
+                for input in &operands[1..] {
+                    operand = operand.xor(input)?;
+                }
+                Ok([segment.add_words(&[&operand, &operand])?, operand])
             }
             let a = layouter.assign_region(
                 || "operand",
@@ -592,19 +631,58 @@ mod tests {
                     region.assign_advice(|| "a", config.operands, 0, || self.a.map(Fp::from))
                 },
             )?;
-            let doubled = double(&mut layouter, "double", &a)?;
-            let middle = layouter.assign_region(
-                || "middle",
-                |mut region| {
-                    region.assign_advice_from_bits(|| "2a", config.operands, 0, &doubled[0])
-                },
-            )?;
-            let quadrupled = double(&mut layouter, "double again", &middle)?;
+            let operand = || "operand".into();
+            let from_cell = binary::cell::<32, _>(&operand, &a);
+            let quadrupled = if self.passed {
+                // The first segment returns the double as two outputs without
+                // slots whose XOR it is.
+                let (masked, mask) = layouter.assign_segment(
+                    || "double",
+                    WordAdditions::default(),
+                    &from_cell,
+                    |mut segment, operand| {
+                        let [sum, operand] = double(&mut segment, &[&operand])?;
+                        let masked = sum.xor(&operand)?;
+                        Ok((output(|| "masked", masked), output(|| "mask", operand)))
+                    },
+                )?;
+                layouter.assign_segment(
+                    || "double again",
+                    WordAdditions::default(),
+                    (input(|| "masked", &masked), input(|| "mask", &mask)),
+                    |mut segment, (masked, mask)| {
+                        let [sum, _] = double(&mut segment, &[&masked, &mask])?;
+                        Ok(placed(|| "double", sum))
+                    },
+                )?
+            } else {
+                let doubled = |layouter: &mut _, name: &'static str, from_cell| {
+                    Layouter::assign_segment(
+                        layouter,
+                        || name,
+                        WordAdditions::default(),
+                        from_cell,
+                        |mut segment, operand: Word<32>| {
+                            let [sum, _] = double(&mut segment, &[&operand])?;
+                            Ok(placed(|| "double", sum))
+                        },
+                    )
+                };
+                let once = doubled(&mut layouter, "double", &from_cell)?;
+                let middle = layouter.assign_region(
+                    || "middle",
+                    |mut region| {
+                        region.assign_advice_from_words(|| "2a", config.operands, 0, &once)
+                    },
+                )?;
+                let from_cell = binary::cell::<32, _>(&operand, &middle[0]);
+                doubled(&mut layouter, "double again", &from_cell)?
+            };
             layouter.assign_region(
                 || "check",
                 |mut region| {
                     config.check.enable(&mut region, 0)?;
-                    region.assign_advice_from_bits(|| "4a", config.sum, 0, &quadrupled[0])?;
+                    region.assign_advice_from_words(|| "4a", config.sum, 0, &quadrupled)?;
                     region.assign_advice(
                         || "expected",
                         config.expected,
@@ -646,6 +724,7 @@ mod tests {
             let circuit = Quadruple {
                 a: Value::known(a),
                 expected: Value::known(expected),
+                passed: false,
             };
             assert_eq!(failures(&circuit), vec![]);
 
@@ -658,6 +737,70 @@ mod tests {
                 [VerifyFailure::ConstraintNotSatisfied { .. }]
             ));
         }
+    }
+
+    #[test]
+    fn a_segment_reads_the_bits_of_another_that_it_is_given() {
+        for (a, expected) in [(5, 20), (0xc000_0001, 4)] {
+            let circuit = Quadruple {
+                a: Value::known(a),
+                expected: Value::known(expected),
+                passed: true,
+            };
+            assert_eq!(failures(&circuit), vec![]);
+
+            let wrong = Quadruple {
+                expected: Value::known(expected + 1),
+                ..circuit
+            };
+            assert!(matches!(
+                &failures(&wrong)[..],
+                [VerifyFailure::ConstraintNotSatisfied { .. }]
+            ));
+        }
+    }
+
+    /// A circuit whose second segment is given a cell as key generation
+    /// synthesizes it, and bits of the first as proving does.
+    #[derive(Clone)]
+    struct PassedOnlyAsProving(Quadruple);
+
+    impl Circuit<Fp> for PassedOnlyAsProving {
+        type Config = Config;
+        type FloorPlanner = floor_planner::V1;
+
+        fn without_witnesses(&self) -> Self {
+            Self(Quadruple::default())
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
+            Sum::configure(meta)
+        }
+
+        fn synthesize(&self, config: Config, layouter: impl Layouter<Fp>) -> Result<(), Error> {
+            self.0.synthesize(config, layouter)
+        }
+    }
+
+    #[test]
+    fn a_segment_that_is_given_other_bits_than_the_key_fixes_is_reported() {
+        let circuit = PassedOnlyAsProving(Quadruple {
+            a: Value::known(5),
+            expected: Value::known(20),
+            passed: true,
+        });
+        let failures = failures(&circuit);
+        assert!(
+            failures.iter().any(|failure| matches!(
+                failure,
+                VerifyFailure::SegmentShapeMismatch {
+                    segment_index: 1,
+                    without_witnesses: Some(_),
+                    with_witnesses: Some(_),
+                }
+            )),
+            "{failures:?}"
+        );
     }
 
     #[test]
@@ -686,12 +829,12 @@ mod tests {
             Defect::MoreGates,
             Defect::OtherGate,
             Defect::NarrowerInput,
-            Defect::OtherBits,
+            Defect::OtherOutput,
         ] {
             let circuit = Sum {
                 defect: Some(defect),
-                // The bits that the cell of the sum is assigned from as proving.
-                expected: Value::known(if defect == Defect::OtherBits { 0 } else { 21 }),
+                // What the cell of the sum is assigned as proving.
+                expected: Value::known(if defect == Defect::OtherOutput { 0 } else { 21 }),
                 ..Sum::of(5, 9)
             };
             let failures = failures(&circuit);
@@ -721,13 +864,15 @@ mod tests {
 
     #[test]
     fn a_cell_takes_no_more_bits_than_the_field_holds() {
-        let circuit = Sum {
-            defect: Some(Defect::WideCell),
-            ..Sum::of(5, 9)
-        };
-        assert!(matches!(
-            MockProver::run(5, &circuit, vec![]),
-            Err(Error::BinaryCircuit(_))
-        ));
+        for defect in [Defect::WideCell, Defect::WideInput] {
+            let circuit = Sum {
+                defect: Some(defect),
+                ..Sum::of(5, 9)
+            };
+            assert!(matches!(
+                MockProver::run(5, &circuit, vec![]),
+                Err(Error::BinaryCircuit(_))
+            ));
+        }
     }
 }

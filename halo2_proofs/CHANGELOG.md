@@ -14,6 +14,62 @@ and this project adheres to Rust's notion of
   fields of a transcription, and whose module `Halo2.Proofs.Assigning` holds
   what a proof that a transcription is satisfiable builds a region with. See
   `lean/README.md`.
+- A feature flag `unstable-binary-circuits`, off by default, under which a
+  circuit can have a binary circuit whose bits are bound to its advice cells.
+  What it enables can change in any release.
+  - `circuit::binary` holds what a gadget builds a part of a binary circuit
+    with: `Segment`, `AssignedBits`, `PassedBits`,
+    `WordAdditions`, and `BinaryWire`. It also holds what a backend receives
+    the part through: `SegmentAssignment`, which `BinaryCircuitBuilder`
+    implements, and the `BinaryCircuit` that the builder builds.
+  - `Layouter::assign_segment` builds a segment: a computation from the inputs
+    that the call declares to the outputs that its body returns. An input is
+    a cell as a `binary::Word` (`binary::cell`), a word that no
+    cell holds (`binary::witness`), or an output of an earlier segment
+    that `binary::input` names. The inputs and the outputs are arrays or
+    tuples of these, and each keeps its arrangement, as bits, a
+    `binary::Word`, words, or a `binary::ByteString`, as those of a nested
+    segment do. A segment reads no bit of another
+    segment but its inputs: an operation that is given one returns an error.
+    An output of an earlier segment that is an input is those bits
+    themselves, so it passes between segments as a cell is copied between
+    regions, and at no cost. Outside a segment an output is a handle, which
+    gives no bit of it: an `AssignedBits` for an output that `binary::placed`
+    names, which has slots, or a `PassedBits` for one that `binary::output`
+    names, which has none, costs nothing, and is only an input of later
+    segments.
+  - `binary::Word` is an integer of a fixed number of bits, and
+    `binary::ByteString` a sequence of bytes. Bits are no integer, and an
+    integer has no bit order: `from_bits` names the `binary::BitOrder` in
+    which it reads bits, and `to_bits` the order in which it writes them, as
+    a `binary::BitString`. A byte string becomes words, and words a byte
+    string, by the values of the bytes, in a `binary::ByteOrder`, with no
+    bit order. The operations
+    on integers take words: `Segment::add_words`, `Word::xor`, and
+    `Word::rotate_right`.
+  - `Segment::nest` builds a nested segment, which names an operation, its
+    inputs, and its outputs. Its body reads its inputs and what it builds, and
+    the segment around it reads its outputs: an operation that is given any
+    other wire returns an error.
+  - `Region::assign_advice_from_words` assigns an `AssignedBits` that is
+    words to advice cells, a word each, for words of at most `F::CAPACITY`
+    bits. Each cell is constrained to equal its word. A byte string or bits
+    reach cells as the words that the body of the segment makes of them.
+  - `plonk::Error::BinaryCircuitUnsupported`, which a layouter that does not
+    support binary circuits returns from `assign_segment` and from
+    `assign_advice_from_words`, as the layouters of the floor planners of this
+    crate do; and `plonk::Error::BinaryCircuit`, for an operation of a binary
+    circuit that is given operands that it cannot take.
+  - `MockProver` checks a circuit that has segments under a layout of its own,
+    which does not consult the floor planner of the circuit and gives each
+    region rows of its own. It computes every bit that a gate defines and
+    every cell that is assigned from bits, and `MockProver::verify` reports
+    `VerifyFailure::SegmentShapeMismatch` when a segment differs between
+    `without_witnesses()` synthesized as key generation does and the circuit
+    synthesized as proving does, and `VerifyFailure::SegmentInputOutOfRange`
+    when a cell that a segment takes as an input holds a value that is not
+    an integer of the width of the input. Exhaustive matches on
+    `VerifyFailure` must handle the new variants when the feature is enabled.
 - Under `unstable-binary-circuits`, `dev::lean::transcribe` also builds the
   binary circuit of the segments that a circuit assigns with
   `Layouter::assign_segment`, in the same pass. `dev::lean::Transcription::binary`

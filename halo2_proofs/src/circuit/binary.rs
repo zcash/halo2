@@ -7,13 +7,18 @@ use crate::plonk::Error;
 pub(crate) mod annotations;
 mod segment;
 mod span;
+mod word;
 pub(crate) mod word_additions;
 use annotations::Annotations;
 pub use segment::{
-    input, output, AssignedBits, Named, NamedBits, NestedInput, NestedInputs, NestedOutput,
-    NestedOutputs, Segment, SegmentAssignment, SegmentInput, SegmentOutput, WordAdditions,
+    cell, input, output, placed, witness, AssignedBits, BitShape, CellInput, Crossing, Named,
+    NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput, NestedOutputs, OutputBits,
+    PassedBits, PlacedOutput, Segment, SegmentAssignment, SegmentBits, SegmentInputs,
+    SegmentOutputs, WitnessInput, WordAdditions, WordShape,
 };
+pub(crate) use segment::{SegmentInput, SegmentOutput};
 use span::Span;
+pub use word::{BitOrder, BitString, ByteOrder, ByteString, Word};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Wire {
@@ -102,14 +107,26 @@ impl Affine {
     }
 }
 
+const ANOTHER_BUILDER: &str = "binary wire belongs to another builder";
+const ANOTHER_SEGMENT: &str = "binary wire belongs to another segment";
+const ANOTHER_SCOPE: &str = "binary wires belong to different segments or nested segments";
+const ANOTHER_NESTED: &str = "binary wire is not an input of the nested segment that reads it";
+
 /// A bit or an affine XOR expression belonging to one circuit builder.
 ///
 /// Wires cannot be constructed from unchecked indices. Constants can be used with
-/// any builder; all other wires can only be used with their original builder.
+/// any builder; all other wires can only be used with their original builder,
+/// and only where they are declared. A segment computes from the inputs that
+/// it declares, so a wire of an earlier segment is not a bit that a later one
+/// can read. A nested segment likewise reads its inputs and what it builds,
+/// and the segment around it reads its outputs.
 #[derive(Clone, Debug, Default)]
 pub struct BinaryWire {
     value: AffineBuilder,
     owner: Option<Arc<()>>,
+    /// The scope that the builder was in when it made this wire or passed it
+    /// into or out of a nested segment, for a wire that has an owner.
+    scope: u32,
 }
 
 impl BinaryWire {
@@ -121,6 +138,7 @@ impl BinaryWire {
                 wires: Vec::new(),
             },
             owner: None,
+            scope: 0,
         }
     }
 
@@ -131,7 +149,8 @@ impl BinaryWire {
 
     /// The XOR of two bits, which allocates nothing.
     ///
-    /// Returns an error if the bits belong to different builders.
+    /// Returns an error if the bits belong to different builders, to different
+    /// segments, or to different nested segments.
     pub fn xor(self, rhs: &Self) -> Result<Self, Error> {
         self.checked_xor(rhs).map_err(Error::BinaryCircuit)
     }
@@ -145,11 +164,19 @@ impl BinaryWire {
     pub(crate) fn checked_xor(self, rhs: &Self) -> Result<Self, &'static str> {
         if let (Some(left), Some(right)) = (&self.owner, &rhs.owner) {
             if !Arc::ptr_eq(left, right) {
-                return Err("binary wire belongs to another builder");
+                return Err(ANOTHER_BUILDER);
+            }
+            if self.scope != rhs.scope {
+                return Err(ANOTHER_SCOPE);
             }
         }
         Ok(Self {
             value: self.value.xor(&rhs.value),
+            scope: if self.owner.is_some() {
+                self.scope
+            } else {
+                rhs.scope
+            },
             owner: self.owner.or_else(|| rhs.owner.clone()),
         })
     }
@@ -621,6 +648,15 @@ pub struct BinaryCircuitBuilder {
     word_addition_budgets: [usize; 2],
     /// The index of the segment that is open.
     segment: usize,
+    /// The scope that is open: a segment, or a nested segment of one. Each
+    /// has a number of its own.
+    scope: u32,
+    /// The scope of the segment that is open.
+    segment_scope: u32,
+    /// The scopes that enclose the one that is open, outermost first.
+    enclosing: Vec<u32>,
+    /// The number of scopes that the builder has entered.
+    scopes: u32,
     word_operands: HashMap<AffineBuilder, u32, FormBuild>,
 }
 
@@ -694,11 +730,15 @@ impl BinaryCircuitBuilder {
         }
     }
 
-    /// Check that a wire belongs to this builder or is a shared constant.
+    /// Check that a wire belongs to this builder and to the segment or the
+    /// nested segment that is open, or is a shared constant.
     pub fn validate(&self, wire: &BinaryWire) -> Result<(), &'static str> {
         if let Some(owner) = &wire.owner {
             if !Arc::ptr_eq(owner, &self.owner) {
-                return Err("binary wire belongs to another builder");
+                return Err(ANOTHER_BUILDER);
+            }
+            if wire.scope != self.scope {
+                return Err(self.another(wire));
             }
         }
         if wire.value.wires.iter().any(|&wire| match wire {
@@ -708,6 +748,96 @@ impl BinaryCircuitBuilder {
             return Err("binary wire index out of range");
         }
         Ok(())
+    }
+
+    fn another(&self, wire: &BinaryWire) -> &'static str {
+        if wire.scope < self.segment_scope {
+            ANOTHER_SEGMENT
+        } else {
+            ANOTHER_NESTED
+        }
+    }
+
+    fn open_scope(&mut self) -> u32 {
+        self.scopes += 1;
+        self.scope = self.scopes;
+        self.scope
+    }
+
+    /// Opens the scope of a segment, which no scope encloses.
+    pub(crate) fn open_segment_scope(&mut self) {
+        self.enclosing.clear();
+        self.segment_scope = self.open_scope();
+    }
+
+    /// Enters a nested segment: from here the builder accepts only the wires
+    /// that [`Self::admit`] passes in and the wires that it makes.
+    pub fn enter_nested(&mut self) {
+        self.enclosing.push(self.scope);
+        self.open_scope();
+    }
+
+    /// Leaves the nested segment that was entered last.
+    pub fn exit_nested(&mut self) {
+        self.scope = self
+            .enclosing
+            .pop()
+            .expect("a nested segment that is left was entered");
+    }
+
+    /// Passes a wire of the enclosing scope into the nested segment that is
+    /// open, as an input of it.
+    pub fn admit(&self, mut wire: BinaryWire) -> Result<BinaryWire, &'static str> {
+        let enclosing = *self.enclosing.last().ok_or("no nested segment is open")?;
+        if let Some(owner) = &wire.owner {
+            if !Arc::ptr_eq(owner, &self.owner) {
+                return Err(ANOTHER_BUILDER);
+            }
+            if wire.scope != enclosing {
+                return Err(self.another(&wire));
+            }
+            wire.scope = self.scope;
+        }
+        Ok(wire)
+    }
+
+    /// Passes a wire of the nested segment that is open out to the enclosing
+    /// scope, as an output of it.
+    pub fn release(&self, mut wire: BinaryWire) -> Result<BinaryWire, &'static str> {
+        let enclosing = *self.enclosing.last().ok_or("no nested segment is open")?;
+        self.validate(&wire)?;
+        if wire.owner.is_some() {
+            wire.scope = enclosing;
+        }
+        Ok(wire)
+    }
+
+    /// Passes the bits of the earlier segment `segment` whose wires are `wires`
+    /// into the segment that is open: the same bits, as wires of this segment.
+    pub(crate) fn pass_from_segment(
+        &self,
+        segment: usize,
+        wires: &[BinaryWire],
+    ) -> Result<Vec<BinaryWire>, &'static str> {
+        if segment >= self.segment || !self.enclosing.is_empty() {
+            return Err("bits pass into a later segment, where it opens");
+        }
+        wires
+            .iter()
+            .map(|wire| {
+                let mut wire = wire.clone();
+                if let Some(owner) = &wire.owner {
+                    if !Arc::ptr_eq(owner, &self.owner) {
+                        return Err(ANOTHER_BUILDER);
+                    }
+                    if wire.scope >= self.segment_scope {
+                        return Err("bits pass into a later segment, where it opens");
+                    }
+                    wire.scope = self.scope;
+                }
+                Ok(wire)
+            })
+            .collect()
     }
 
     fn slot(&mut self) -> Result<u32, &'static str> {
@@ -728,6 +858,7 @@ impl BinaryCircuitBuilder {
         BinaryWire {
             value: AffineBuilder::bit(Wire::Witness(slot)),
             owner: Some(self.owner.clone()),
+            scope: self.scope,
         }
     }
 
@@ -765,6 +896,7 @@ impl BinaryCircuitBuilder {
         Ok(BinaryWire {
             value: AffineBuilder::bit(Wire::Derived(index)),
             owner: Some(self.owner.clone()),
+            scope: self.scope,
         })
     }
 
@@ -812,6 +944,7 @@ impl BinaryCircuitBuilder {
                 }
                 return Ok(BinaryWire {
                     owner: (!linear.wires.is_empty()).then(|| self.owner.clone()),
+                    scope: self.scope,
                     value: linear,
                 });
             }

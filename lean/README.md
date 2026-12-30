@@ -241,7 +241,7 @@ circuit binds are declared. The module imports `Halo2.Proofs.BinaryPrelude`.
 
 A binary circuit is flat: every gate reads slots by their index in the whole circuit.
 What makes a transcription legible is what the circuit names. A segment has a name, and
-so has each `SegmentInput` and each `SegmentOutput` of it. In the body of a segment,
+so has each input and each output of it. In the body of a segment,
 these methods of `Segment` say more:
 
 - `nest("name", inputs, |segment, inputs| ...)` builds an operation in a namespace of
@@ -261,11 +261,13 @@ these methods of `Segment` say more:
   is built until the returned value is dropped. Enter one around a call to tell one
   use of an operation from another.
 
-The type of the bits says how they are named: a bit or a sequence of bits as a
-sequence, and an array or a slice of words of one width as an array of words, such as
-the state of a hash. Name words as an array where they would otherwise each need a
-name with an index in it: a transcription reads word `i` of the array as
-`s.«name».get i`.
+The type of the bits says how they are named: a bit, a sequence of bits, a `Word`, or
+a `ByteString` as a sequence, and an array or a slice of `Word`s of one width as an
+array of words, such as the state of a hash. Name words as an array where they would
+otherwise each need a name with an index in it: a transcription reads word `i` of the
+array as `s.«name».get i`. A word is named by its bits with the least significant
+first, and so is each byte of a byte string:
+the integer of the `BitVec` that a transcription gives a word is the word.
 
 A transcription treats a segment of the circuit and a namespace inside one alike, and
 calls each a segment: each holds what is built in it.
@@ -276,29 +278,43 @@ is given other constants is another template. A segment in which nothing is buil
 because all that it is given is constants, is not rendered either.
 
 ```rust
-fn and_words(segment: &mut Segment<'_>, a: &Word, b: &Word) -> Result<Word, Error> {
+fn and_words(segment: &mut Segment<'_>, a: &Word<2>, b: &Word<2>) -> Result<Word<2>, Error> {
     segment.nest(
         "and",
         (input(|| "a", a), input(|| "b", b)),
         |segment, (a, b)| {
-            let out = [0, 1].map(|i| segment.and(&a[i], &b[i]));
-            let out = out.into_iter().collect::<Result<Vec<_>, _>>()?;
-            let out: Word = out.try_into().expect("a word has two bits");
-            Ok(output(|| "out", out))
+            let order = BitOrder::LeastSignificantFirst;
+            let out = a
+                .to_bits(order)
+                .iter()
+                .zip(b.to_bits(order).iter())
+                .map(|(a, b)| segment.and(a, b))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(output(|| "out", Word::from_bits(&out, order)?))
         },
     )
 }
 ```
 
 A cell is bound at the end of the segment of the circuit whose bits it holds: first
-each cell that a `SegmentInput::from_cell` reads, and then each cell that a region
-assigns with `Region::assign_advice_from_bits`. Name each segment and each input and
+each cell that a `binary::cell` reads, and then each cell that a region
+assigns with `Region::assign_advice_from_words`. Name each segment and each input and
 output of it, since those names become the names of the cells that the two components
 share. Cells that hold consecutive runs of one sequence are one field of that name:
 name the sequence in the body, as a hash names the `preimage` that its inputs are the
-nibbles of, or assign each cell from a run of one output with `AssignedBits::get`.
+nibbles of, or return the sequence as words and assign them to a cell each with
+`Region::assign_advice_from_words`.
 An input or an output with an empty name is not named, so a hash gives no name to each
 nibble.
+
+A segment that is given an output of an earlier segment with `binary::input` has
+it as a sequence of wires that it takes from outside it, under the name of the
+input, as a segment inside another has what that one passes it. The template of the
+circuit gives the sequence as the output of the earlier segment: for a segment
+`double again` that is given the output `double` of a segment `double` as its
+`operand`, `s.«double again».«operand»` is `s.«double».«double»`. No cell is bound.
+An output that a segment returns with `binary::output` has no slots of its own:
+it is a name of what the segment built, as a nested segment names its outputs.
 
 The names change nothing about the circuit: the same slots, gates, derived forms, and
 word additions are built whether or not a backend keeps them. A transcription gives

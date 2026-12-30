@@ -24,7 +24,7 @@ use ff::Field;
 use crate::{
     circuit::{
         binary::{
-            AssignedBits, BinaryCircuit, BinaryCircuitBuilder, Evaluation, Segment, SegmentInput,
+            BinaryCircuit, BinaryCircuitBuilder, Evaluation, Segment, SegmentBits, SegmentInput,
             SegmentOutput, Size, WordAdditions,
         },
         Cell, Value,
@@ -38,8 +38,14 @@ pub(crate) struct InputFootprint {
     pub(crate) name: String,
     /// The cell that holds the input, if one does.
     pub(crate) cell: Option<Cell>,
-    /// The slots of the input.
+    /// The index of the earlier segment that the bits of the input are bits
+    /// of, if they are.
+    pub(crate) passed: Option<usize>,
+    /// The slots of the input. An input that is bits of an earlier segment has
+    /// the slots of those bits, and none if they have none.
     pub(crate) slots: Range<usize>,
+    /// The number of bits of the input.
+    pub(crate) width: usize,
 }
 
 /// An input of a segment that a cell holds, with the bits that a pass as
@@ -61,8 +67,11 @@ pub(crate) struct CellInput<'a> {
 pub(crate) struct SegmentFootprint {
     pub(crate) name: String,
     pub(crate) inputs: Vec<InputFootprint>,
-    /// The slots of each output.
+    /// The slots of each output that has slots.
     pub(crate) outputs: Vec<Range<usize>>,
+    /// For each output, in order, its width and whether it has slots: an
+    /// output that only later segments read has none.
+    pub(crate) returned: Vec<(usize, bool)>,
     /// Each cell that a region assigned from bits of the segment, with the
     /// slots of the bits, in synthesis order.
     pub(crate) cells: Vec<(Cell, Range<usize>)>,
@@ -78,17 +87,24 @@ pub(crate) struct SegmentFootprint {
 }
 
 impl SegmentFootprint {
-    /// The slots of each input and then of each output.
+    /// The inputs that the segment is given bits for: those that are not bits
+    /// of an earlier segment.
+    fn given_inputs(&self) -> impl Iterator<Item = &InputFootprint> {
+        self.inputs.iter().filter(|input| input.passed.is_none())
+    }
+
+    /// The slots of each input that the segment is given bits for, and then of
+    /// each output.
     fn runs(&self) -> impl Iterator<Item = &Range<usize>> {
-        self.inputs
-            .iter()
+        self.given_inputs()
             .map(|input| &input.slots)
             .chain(&self.outputs)
     }
 
     /// Whether `other` is this segment wherever the binary circuit has the
     /// two: in the name, in the cells and the widths of the inputs, in the
-    /// widths of the outputs, in the numbers of slots, gates, products,
+    /// bits of earlier segments that are inputs, in the widths of the outputs
+    /// and whether each has slots, in the numbers of slots, gates, products,
     /// derived forms, and word additions that the body built, and in the
     /// cells that are assigned from its bits and the bits of each.
     fn has_shape_of(&self, other: &Self) -> bool {
@@ -96,10 +112,14 @@ impl SegmentFootprint {
             segment
                 .inputs
                 .iter()
-                .map(|input| (input.cell.map(coordinates), input.slots.len()))
+                .map(|input| {
+                    // Which bits of the earlier segment the input is shows
+                    // in the gates that read it, which are compared too.
+                    (input.cell.map(coordinates), input.passed, input.width)
+                })
                 .collect::<Vec<_>>()
         };
-        let outputs = |segment: &Self| segment.outputs.iter().map(Range::len).collect::<Vec<_>>();
+        let outputs = |segment: &Self| segment.returned.clone();
         let built = |segment: &Self| {
             let (start, end) = (segment.start, segment.end);
             [
@@ -148,7 +168,8 @@ enum Unevaluated {
 /// The values that a pass has for a segment.
 #[derive(Debug)]
 struct RunValues {
-    /// The bits of each input, if the pass was given all of them.
+    /// The bits of each input that the segment is given bits for, if the pass
+    /// was given all of them.
     inputs: Option<Vec<Vec<bool>>>,
     /// The bits of each output, if the segment was evaluated.
     outputs: Result<Vec<Vec<bool>>, Unevaluated>,
@@ -168,20 +189,22 @@ impl Default for RunValues {
 fn value<F: Field>(
     segments: &[SegmentFootprint],
     values: &[RunValues],
-    bits: &AssignedBits,
+    bits: &SegmentBits,
 ) -> Result<Value<F>, Error> {
     let (segment, values) = segments
         .get(bits.segment())
         .zip(values.get(bits.segment()))
         .ok_or(Error::BinaryCircuit("bits of a segment that is not open"))?;
-    let slots = bits.slots();
+    let slots = bits.slots().ok_or(Error::BinaryCircuit(
+        "bits without slots are assigned to no cell",
+    ))?;
     let (run, start) = segment
         .runs()
         .enumerate()
         .find(|(_, run)| run.start <= slots.start && slots.end <= run.end)
         .map(|(index, run)| (index, slots.start - run.start))
         .ok_or(Error::BinaryCircuit("bits outside their segment"))?;
-    let values = match run.checked_sub(segment.inputs.len()) {
+    let values = match run.checked_sub(segment.given_inputs().count()) {
         None => values.inputs.as_ref().map(|inputs| &inputs[run]),
         Some(output) => values.outputs.as_ref().ok().map(|outputs| &outputs[output]),
     };
@@ -253,8 +276,7 @@ impl SegmentRequests {
             .flat_map(|(index, (segment, values))| {
                 let given = values.inputs.iter().flatten();
                 segment
-                    .inputs
-                    .iter()
+                    .given_inputs()
                     .zip(given)
                     .filter_map(move |(input, bits)| {
                         Some(CellInput {
@@ -269,7 +291,7 @@ impl SegmentRequests {
 
     /// The integer whose little-endian bits are `bits`, if the pass has the
     /// values of the bits.
-    pub(crate) fn value<F: Field>(&self, bits: &AssignedBits) -> Result<Value<F>, Error> {
+    pub(crate) fn value<F: Field>(&self, bits: &SegmentBits) -> Result<Value<F>, Error> {
         value(&self.segments, &self.values, bits)
     }
 
@@ -305,7 +327,8 @@ impl<'a> KeyEvaluation<'a> {
 impl KeyEvaluation<'_> {
     /// Evaluates the segment at `index` of the key, which a pass has `segment`
     /// in the place of, from the bits `given` for its inputs, and returns the
-    /// values of its outputs.
+    /// values of its outputs. `given` has the bits of each input that is not
+    /// bits of an earlier segment, which the evaluation already has.
     ///
     /// A prover that is not given the inputs that the key fixes, in number and
     /// in width, has no witness. So the evaluation ends at a segment whose
@@ -324,12 +347,11 @@ impl KeyEvaluation<'_> {
         }
         let evaluation = self.evaluation.as_mut().map_err(|ended| *ended)?;
         let fixed = &self.key.segments[index];
-        for (input, bits) in fixed.inputs.iter().zip(given.into_iter().flatten()) {
+        for (input, bits) in fixed.given_inputs().zip(given.into_iter().flatten()) {
             evaluation.set_inputs(input.slots.start, bits);
         }
         evaluation.advance(fixed.end.gates, fixed.end.additions);
-        let widths = |outputs: &[Range<usize>]| outputs.iter().map(Range::len).collect::<Vec<_>>();
-        if widths(&fixed.outputs) != widths(&segment.outputs) {
+        if fixed.returned != segment.returned {
             return Err(Unevaluated::NotOfKey);
         }
         fixed
@@ -348,10 +370,9 @@ impl KeyEvaluation<'_> {
         }
         let fixed = self.key.segments.get(index).ok_or(Unevaluated::NotOfKey)?;
         let given = given.ok_or(Unevaluated::Unknown)?;
-        let same_inputs = fixed.inputs.len() == given.len()
+        let same_inputs = fixed.given_inputs().count() == given.len()
             && fixed
-                .inputs
-                .iter()
+                .given_inputs()
                 .zip(given)
                 .all(|(input, bits)| input.slots.len() == bits.len());
         if same_inputs {
@@ -394,9 +415,9 @@ impl Segments {
         word_additions: WordAdditions,
         inputs: &[SegmentInput<'_, F>],
         mut assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<Vec<SegmentBits>, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        A: FnMut(Segment<'_>, &[SegmentBits]) -> Result<Vec<SegmentOutput>, Error>,
     {
         let builder = &mut self.builder;
         let start = builder.size();
@@ -422,10 +443,16 @@ impl Segments {
                 .map(|(input, bits)| InputFootprint {
                     name: input.annotation(),
                     cell: input.cell(),
-                    slots: bits.slots(),
+                    passed: input.passed().map(SegmentBits::segment),
+                    slots: bits.slots().unwrap_or_default(),
+                    width: bits.len(),
                 })
                 .collect(),
-            outputs: output_bits.iter().map(AssignedBits::slots).collect(),
+            outputs: output_bits.iter().filter_map(SegmentBits::slots).collect(),
+            returned: output_bits
+                .iter()
+                .map(|bits| (bits.len(), bits.slots().is_some()))
+                .collect(),
             cells: vec![],
             start,
             end: builder.size(),
@@ -435,6 +462,7 @@ impl Segments {
             // Only a pass that computes a witness asks for the bits of an input.
             let given = inputs
                 .iter()
+                .filter(|input| input.passed().is_none())
                 .map(|input| input.bits().into_option())
                 .collect::<Option<Vec<_>>>();
             RunValues {
@@ -452,12 +480,13 @@ impl Segments {
     pub(crate) fn assign_cell<F: Field>(
         &mut self,
         cell: Cell,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<Value<F>, Error> {
         let value = value(&self.segments, &self.values, bits)?;
-        self.segments[bits.segment()]
-            .cells
-            .push((cell, bits.slots()));
+        let slots = bits.slots().ok_or(Error::BinaryCircuit(
+            "bits without slots are assigned to no cell",
+        ))?;
+        self.segments[bits.segment()].cells.push((cell, slots));
         Ok(value)
     }
 
@@ -485,6 +514,7 @@ mod tests {
     use super::*;
     use crate::{
         circuit::{
+            binary::{self, placed, BitOrder, Word},
             footprint::{
                 collect_annotated, collect_proving_requests, collect_requests, Pass, RegionRequests,
             },
@@ -529,45 +559,44 @@ mod tests {
             let first = layouter.assign_segment(
                 || "first",
                 WordAdditions::default(),
-                &[
-                    SegmentInput::from_cell(&|| "a".into(), &a, 8),
-                    SegmentInput::from_witness(&|| "w".into(), 8, &|bit| {
-                        w.map(|w| w >> bit & 1 == 1)
-                    }),
-                ],
-                |mut segment, inputs| {
+                (
+                    binary::cell::<8, _>(&|| "a".into(), &a),
+                    binary::witness::<8>(&|| "w".into(), &|bit| w.map(|w| w >> bit & 1 == 1)),
+                ),
+                |mut segment, (a, w)| {
+                    let [a, w] = [a, w].map(|word| word.to_bits(BitOrder::LeastSignificantFirst));
                     let and = (0..8)
-                        .map(|bit| segment.and(&inputs[0][bit], &inputs[1][bit]))
+                        .map(|bit| segment.and(&a[bit], &w[bit]))
                         .collect::<Result<Vec<_>, _>>()?;
-                    Ok(vec![SegmentOutput::new(|| "and".into(), &and)])
+                    Ok(placed(
+                        || "and",
+                        Word::<8>::from_bits(&and, BitOrder::LeastSignificantFirst)?,
+                    ))
                 },
             )?;
             let c = layouter.assign_region(
                 || "c",
-                |mut region| region.assign_advice_from_bits(|| "c", cells, 0, &first[0]),
+                |mut region| region.assign_advice_from_words(|| "c", cells, 0, &first),
             )?;
-            let second = layouter.assign_segment(
+            let (not, _) = layouter.assign_segment(
                 || "second",
                 WordAdditions::default(),
-                &[SegmentInput::from_cell(&|| "c".into(), &c, 8)],
-                |mut segment, inputs| {
-                    let not = inputs[0]
-                        .iter()
-                        .map(|bit| bit.clone().not())
-                        .collect::<Vec<_>>();
-                    let both = segment.and(&inputs[0][0], &inputs[0][1])?;
-                    Ok(vec![
-                        SegmentOutput::new(|| "not".into(), &not),
-                        SegmentOutput::new(|| "both".into(), &[both.clone()]),
-                    ])
+                binary::cell::<8, _>(&|| "c".into(), &c[0]),
+                |mut segment, c| {
+                    let c = c.to_bits(BitOrder::LeastSignificantFirst);
+                    let not = c.iter().map(|bit| bit.clone().not()).collect::<Vec<_>>();
+                    let [low, high] = [&not[..4], &not[4..]].map(|nibble| {
+                        Word::<4>::from_bits(nibble, BitOrder::LeastSignificantFirst)
+                    });
+                    let not = [low?, high?];
+                    let both = segment.and(&c[0], &c[1])?;
+                    Ok((placed(|| "not", not), placed(|| "both", both)))
                 },
             )?;
             layouter.assign_region(
                 || "d",
                 |mut region| {
-                    region.assign_advice_from_bits(|| "d", cells, 0, &second[0])?;
-                    let low = second[0].get(0..4).expect("the output has eight bits");
-                    region.assign_advice_from_bits(|| "low", cells, 1, &low)?;
+                    region.assign_advice_from_words(|| "d", cells, 0, &not)?;
                     Ok(())
                 },
             )
@@ -576,6 +605,49 @@ mod tests {
 
     fn config() -> Column<Advice> {
         Chain::configure(&mut ConstraintSystem::default())
+    }
+
+    #[test]
+    fn a_segment_does_not_read_a_bit_of_an_earlier_segment() {
+        let witness = |_| Value::known(true);
+        let inputs = [SegmentInput::<Fp>::from_witness_bits(
+            &|| "w".into(),
+            2,
+            &witness,
+        )];
+        let mut segments = Segments::new(false);
+        let first = segments
+            .assign(
+                None,
+                "first".into(),
+                WordAdditions::default(),
+                &inputs,
+                |mut segment, inputs| {
+                    let [left, right] = [0, 1].map(|bit| &inputs[0].wires()[bit]);
+                    let and = segment.and(left, right)?;
+                    Ok(vec![SegmentOutput::new(|| "and".into(), &[and])])
+                },
+            )
+            .unwrap();
+        // The second segment reads a bit of the first that it does not take
+        // as an input, which no body can: an output of
+        // `Layouter::assign_segment` has no wires to read.
+        let result = segments.assign(
+            None,
+            "second".into(),
+            WordAdditions::default(),
+            &inputs,
+            |mut segment, inputs| {
+                let and = segment.and(&inputs[0].wires()[0], &first[0].wires()[0])?;
+                Ok(vec![SegmentOutput::new(|| "and".into(), &[and])])
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::BinaryCircuit(
+                "binary wire belongs to another segment"
+            ))
+        ));
     }
 
     fn key_generation() -> RegionRequests<Fp> {
@@ -596,7 +668,7 @@ mod tests {
     fn held(requests: &RegionRequests<Fp>, segment: usize, slots: Range<usize>) -> Option<Fp> {
         requests
             .segments()
-            .value(&AssignedBits::kept(segment, slots))
+            .value(&SegmentBits::kept(segment, slots))
             .unwrap()
             .into_option()
     }
@@ -630,7 +702,7 @@ mod tests {
             slots(second),
             (
                 vec![32..40, 41..49, 49..50],
-                vec![(2, 0, 41..49), (2, 1, 41..45)]
+                vec![(2, 0, 41..45), (2, 1, 45..49)]
             )
         );
         assert_eq!(segments.circuit().bit_count(), second.end.slots);
@@ -661,6 +733,7 @@ mod tests {
         assert_eq!(held(&requests, 1, 32..40), Some(Fp::from(0b1000_0010)));
         assert_eq!(held(&requests, 1, 41..49), Some(Fp::from(0b0111_1101)));
         assert_eq!(held(&requests, 1, 41..45), Some(Fp::from(0b1101)));
+        assert_eq!(held(&requests, 1, 45..49), Some(Fp::from(0b0111)));
         assert_eq!(held(&requests, 1, 49..50), Some(Fp::ZERO));
         // Each pass builds the segments that the other does.
         for (a, b) in key_generation
@@ -715,12 +788,19 @@ mod tests {
         let value = |segment, slots| {
             requests
                 .segments()
-                .value::<Fp>(&AssignedBits::kept(segment, slots))
+                .value::<Fp>(&SegmentBits::kept(segment, slots))
         };
         assert!(matches!(value(2, 0..8), Err(Error::BinaryCircuit(_))));
         assert!(matches!(value(0, 28..36), Err(Error::BinaryCircuit(_))));
         assert!(matches!(value(0, 16..24), Err(Error::BinaryCircuit(_))));
         assert!(matches!(value(1, 24..32), Err(Error::BinaryCircuit(_))));
+        // Bits without slots are assigned to no cell.
+        assert!(matches!(
+            requests
+                .segments()
+                .value::<Fp>(&SegmentBits::kept_passed(0, 8)),
+            Err(Error::BinaryCircuit(_))
+        ));
     }
 
     #[test]

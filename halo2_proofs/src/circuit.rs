@@ -18,7 +18,9 @@ pub use annotation::{
 #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
 pub mod binary;
 #[cfg(feature = "unstable-binary-circuits")]
-use binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
+use binary::{
+    AssignedBits, Segment, SegmentBits, SegmentInputs, SegmentOutputs, WordAdditions, WordShape,
+};
 
 mod value;
 pub use value::Value;
@@ -379,57 +381,69 @@ impl<'r, F: Field> Region<'r, F> {
         })
     }
 
-    /// Assign to the column `advice` at `offset` within this region the integer
-    /// whose little-endian bits are `bits`, a run of bits of a binary circuit.
+    /// Assign each word of `words`, an output of a segment of the binary
+    /// circuit, to a cell of the column `advice`.
     ///
-    /// Returns the advice cell, which is constrained to equal the bits, and its
-    /// value if known. The backend computes the value from the binary circuit.
+    /// The cell at `offset` within this region holds the first word, and each
+    /// cell below it the next.
+    ///
+    /// Returns the advice cells, each constrained to equal its word, with its
+    /// value if known. The backend computes the values from the binary
+    /// circuit.
     ///
     /// # Errors
     ///
-    /// Returns an error if there are more bits than the capacity of the field,
-    /// because a cell cannot then hold every integer that the bits can.
+    /// Returns an error if a word has no bits or more bits than the capacity
+    /// of the field, because a cell cannot then hold every word.
     #[cfg(feature = "unstable-binary-circuits")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
-    pub fn assign_advice_from_bits<A, AR>(
+    pub fn assign_advice_from_words<A, AR, S>(
         &mut self,
         annotation: A,
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
-    ) -> Result<AssignedCell<F, F>, Error>
+        words: &AssignedBits<S>,
+    ) -> Result<Vec<AssignedCell<F, F>>, Error>
     where
         F: PrimeField,
         A: Fn() -> AR,
         AR: CellAnnotation,
+        S: WordShape,
     {
-        if bits.len() > F::CAPACITY as usize {
+        if !(1..=F::CAPACITY as usize).contains(&S::BITS) {
             return Err(Error::BinaryCircuit(
-                "a cell is assigned from more bits than the capacity of the field",
+                "a cell is assigned from a word of no bits, or of more bits than the capacity of the field",
             ));
         }
-        self.assign_advice_from_checked_bits(annotation, advice, offset, bits)
+        words
+            .words()
+            .enumerate()
+            .map(|(word, bits)| {
+                self.assign_advice_from_word(&annotation, advice, offset + word, &bits)
+            })
+            .collect()
     }
 
-    /// As [`Self::assign_advice_from_bits`], for a region that wraps this one
-    /// and that was asked through that method, which checked the bits.
+    /// Assigns the integer that `word` is to a cell: for
+    /// [`Self::assign_advice_from_words`], and for a region that wraps this
+    /// one and that was asked through that method.
     #[cfg(feature = "unstable-binary-circuits")]
-    pub(crate) fn assign_advice_from_checked_bits<A, AR>(
+    pub(crate) fn assign_advice_from_word<A, AR>(
         &mut self,
         annotation: A,
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        word: &SegmentBits,
     ) -> Result<AssignedCell<F, F>, Error>
     where
         A: Fn() -> AR,
         AR: CellAnnotation,
     {
-        let (cell, value) = self.region.assign_advice_from_bits(
+        let (cell, value) = self.region.assign_advice_from_word(
             &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
             advice,
             offset,
-            bits,
+            word,
         )?;
 
         Ok(AssignedCell {
@@ -620,14 +634,29 @@ pub trait Layouter<F: Field> {
         N: Fn() -> NR,
         NR: RegionAnnotation;
 
-    /// Builds a part of the binary circuit that computes its outputs from
-    /// `inputs`.
+    /// Builds a segment: a part of the binary circuit that computes its
+    /// outputs from `inputs`.
     ///
-    /// `assignment` receives one [`AssignedBits`] for each input, in order, and
-    /// returns the bits of each output. The call returns one [`AssignedBits`]
-    /// for each output, in order, which [`Region::assign_advice_from_bits`]
-    /// turns into cells. At most `word_additions` of the additions that
-    /// `assignment` builds are word additions.
+    /// `inputs` is a cell that [`binary::cell`] names, a word that no cell
+    /// holds and that [`binary::witness`] names, an output of an earlier
+    /// segment that [`binary::input`] names, or an array, a vector, or a
+    /// tuple of them. `assignment` receives
+    /// the bits of the inputs, in the order and the grouping of `inputs`, and
+    /// returns the outputs: bits that [`binary::output`] or [`binary::placed`]
+    /// names, or an array or a tuple of them. The call returns the outputs in
+    /// that grouping, each in the arrangement that `assignment` returned it
+    /// in. At most `word_additions` of the additions that `assignment` builds
+    /// are word additions.
+    ///
+    /// A segment is to the binary circuit what a nested segment is to the
+    /// segment around it. `assignment` computes from the bits of `inputs` and
+    /// from constants only, and an operation that is given any other bit
+    /// returns [`Error::BinaryCircuit`]. An output that [`binary::output`]
+    /// names is a [`binary::PassedBits`]: it costs nothing, and only a later
+    /// segment takes it, as an input that reads those bits themselves. An
+    /// output that [`binary::placed`] names is a [`binary::AssignedBits`],
+    /// which has slots: [`Region::assign_advice_from_words`] assigns one that
+    /// is words to cells, and a later segment takes it as well.
     ///
     /// A backend may keep what `assignment` built and not call it again, so
     /// `assignment` must build the same gates whenever it is called.
@@ -636,15 +665,17 @@ pub trait Layouter<F: Field> {
     /// [`Error::BinaryCircuitUnsupported`].
     #[cfg(feature = "unstable-binary-circuits")]
     #[cfg_attr(docsrs, doc(cfg(feature = "unstable-binary-circuits")))]
-    fn assign_segment<A, N, NR>(
+    fn assign_segment<I, O, A, N, NR>(
         &mut self,
         _name: N,
         _word_additions: WordAdditions,
-        _inputs: &[SegmentInput<'_, F>],
+        _inputs: I,
         _assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<O::Handles, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        I: SegmentInputs<F>,
+        O: SegmentOutputs,
+        A: FnMut(Segment<'_>, I::Bits) -> Result<O, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
@@ -773,15 +804,17 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Layouter<F> for NamespacedLayouter<'a, F
     }
 
     #[cfg(feature = "unstable-binary-circuits")]
-    fn assign_segment<A, N, NR>(
+    fn assign_segment<I, O, A, N, NR>(
         &mut self,
         name: N,
         word_additions: WordAdditions,
-        inputs: &[SegmentInput<'_, F>],
+        inputs: I,
         assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+    ) -> Result<O::Handles, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        I: SegmentInputs<F>,
+        O: SegmentOutputs,
+        A: FnMut(Segment<'_>, I::Bits) -> Result<O, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {

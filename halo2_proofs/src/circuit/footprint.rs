@@ -73,7 +73,7 @@ use std::{
 use ff::Field;
 
 #[cfg(feature = "unstable-binary-circuits")]
-use super::binary::{AssignedBits, Segment, SegmentInput, SegmentOutput, WordAdditions};
+use super::binary::{Segment, SegmentBits, SegmentInputs, SegmentOutputs, WordAdditions};
 use super::{
     layouter::RegionLayouter, Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region,
     RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value,
@@ -475,27 +475,33 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
     }
 
     #[cfg(feature = "unstable-binary-circuits")]
-    fn assign_segment<A, N, NR>(
+    fn assign_segment<I, O, A, N, NR>(
         &mut self,
         name: N,
         word_additions: WordAdditions,
-        inputs: &[SegmentInput<'_, F>],
-        assignment: A,
-    ) -> Result<Vec<AssignedBits>, Error>
+        inputs: I,
+        mut assignment: A,
+    ) -> Result<O::Handles, Error>
     where
-        A: FnMut(Segment<'_>, &[AssignedBits]) -> Result<Vec<SegmentOutput>, Error>,
+        I: SegmentInputs<F>,
+        O: SegmentOutputs,
+        A: FnMut(Segment<'_>, I::Bits) -> Result<O, Error>,
         N: Fn() -> NR,
         NR: RegionAnnotation,
     {
         // The body of a segment is run in both kinds of pass, as the closure of a
         // region is.
-        self.segments.assign(
+        let returned = self.segments.assign(
             self.key_evaluation.as_mut(),
             name().as_str().to_string(),
             word_additions,
-            inputs,
-            assignment,
-        )
+            &inputs.sources(),
+            |segment, given| {
+                let bits = inputs.bits(&mut given.iter())?;
+                Ok(assignment(segment, bits)?.flat())
+            },
+        )?;
+        O::handles(&mut returned.into_iter())
     }
 
     fn constrain_instance(
@@ -744,12 +750,12 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
     }
 
     #[cfg(feature = "unstable-binary-circuits")]
-    fn assign_advice_from_bits<'v, 'ann>(
+    fn assign_advice_from_word<'v, 'ann>(
         &mut self,
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
         advice: Column<Advice>,
         offset: usize,
-        bits: &AssignedBits,
+        bits: &SegmentBits,
     ) -> Result<(Cell, Value<F>), Error> {
         let cell =
             self.record_assignment(|| AssignmentKind::Advice, advice.into(), offset, annotation);
