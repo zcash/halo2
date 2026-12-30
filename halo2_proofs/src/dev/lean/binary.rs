@@ -4307,7 +4307,8 @@ mod tests {
     }
 
     /// Doubles a cell in one segment and doubles the bits of that segment in
-    /// another, which is given them as an input.
+    /// another, which is given them as an input. The first segment gives its
+    /// double no slots as an output, and the second gives its own slots.
     #[derive(Clone, Default)]
     struct Chained {
         a: Value<u64>,
@@ -4339,7 +4340,7 @@ mod tests {
                 || "double",
                 WordAdditions::default(),
                 binary::cell::<32, _>(&|| "operand".into(), &a),
-                |mut segment, operand| Ok(placed(|| "double", double(&mut segment, &operand)?)),
+                |mut segment, operand| Ok(output(|| "double", double(&mut segment, &operand)?)),
             )?;
             let quadrupled = layouter.assign_segment(
                 || "double again",
@@ -4380,6 +4381,8 @@ mod tests {
             )
             .expect("the binary circuit renders");
         for expected in [
+            // An output without slots is a name of what the segment built.
+            "def «double» (s : Segment.«double» F) : BitVec 32 :=\n  s.«add».«sum»\n",
             // The bits are a field of the segment that is given them, which
             // allocates no slot for them and binds no cell to them.
             "/-- `double again`: 32 slots and 0 derived forms, at 1 place in the circuit. -/\n\

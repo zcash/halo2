@@ -313,6 +313,8 @@ input, as a segment inside another has what that one passes it. The template of 
 circuit gives the sequence as the output of the earlier segment: for a segment
 `double again` that is given the output `double` of a segment `double` as its
 `operand`, `s.«double again».«operand»` is `s.«double».«double»`. No cell is bound.
+An output that a segment returns with `binary::output` has no slots of its own:
+it is a name of what the segment built, as a nested segment names its outputs.
 
 The names change nothing about the circuit: the same slots, gates, derived forms, and
 word additions are built whether or not a backend keeps them. A transcription gives

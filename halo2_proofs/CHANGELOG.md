@@ -18,8 +18,8 @@ and this project adheres to Rust's notion of
   circuit can have a binary circuit whose bits are bound to its advice cells.
   What it enables can change in any release.
   - `circuit::binary` holds what a gadget builds a part of a binary circuit
-    with: `Segment`, `AssignedBits`, `WordAdditions`, and
-    `BinaryWire`. It also holds what a backend receives
+    with: `Segment`, `AssignedBits`, `PassedBits`,
+    `WordAdditions`, and `BinaryWire`. It also holds what a backend receives
     the part through: `SegmentAssignment`, which `BinaryCircuitBuilder`
     implements, and the `BinaryCircuit` that the builder builds.
   - `Layouter::assign_segment` builds a segment: a computation from the inputs
@@ -34,8 +34,10 @@ and this project adheres to Rust's notion of
     An output of an earlier segment that is an input is those bits
     themselves, so it passes between segments as a cell is copied between
     regions, and at no cost. Outside a segment an output is a handle, which
-    gives no bit of it: an `AssignedBits`, for an output that `binary::placed`
-    names, which gives each bit of it a slot.
+    gives no bit of it: an `AssignedBits` for an output that `binary::placed`
+    names, which has slots, or a `PassedBits` for one that `binary::output`
+    names, which has none, costs nothing, and is only an input of later
+    segments.
   - `binary::Word` is an integer of a fixed number of bits, and
     `binary::ByteString` a sequence of bytes. Bits are no integer, and an
     integer has no bit order: `from_bits` names the `binary::BitOrder` in

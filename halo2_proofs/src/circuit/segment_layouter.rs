@@ -187,10 +187,15 @@ impl<'a, F: Field, CS: Assignment<F> + 'a> Layouter<F> for SegmentLayouter<'a, F
             .get(index)
             .ok_or(Error::Synthesis)?;
         self.opened += 1;
-        let mut kept = segment
-            .outputs
-            .iter()
-            .map(|slots| SegmentBits::kept(index, slots.clone()));
+        let mut slots = segment.outputs.iter();
+        let mut kept = segment.returned.iter().map(|&(width, placed)| {
+            if placed {
+                let slots = slots.next().expect("each placed output has its slots");
+                SegmentBits::kept(index, slots.clone())
+            } else {
+                SegmentBits::kept_passed(index, width)
+            }
+        });
         O::handles(&mut kept)
     }
 
@@ -383,7 +388,7 @@ mod tests {
     use crate::{
         circuit::{
             binary::{
-                self, input, placed, AssignedBits, BinaryWire, BitOrder, Segment, Word,
+                self, input, output, placed, AssignedBits, BinaryWire, BitOrder, Segment, Word,
                 WordAdditions,
             },
             floor_planner, AssignedCell, Layouter, Value,
@@ -629,8 +634,8 @@ mod tests {
             let operand = || "operand".into();
             let from_cell = binary::cell::<32, _>(&operand, &a);
             let quadrupled = if self.passed {
-                // The first segment returns the double as two outputs whose XOR
-                // it is.
+                // The first segment returns the double as two outputs without
+                // slots whose XOR it is.
                 let (masked, mask) = layouter.assign_segment(
                     || "double",
                     WordAdditions::default(),
@@ -638,7 +643,7 @@ mod tests {
                     |mut segment, operand| {
                         let [sum, operand] = double(&mut segment, &[&operand])?;
                         let masked = sum.xor(&operand)?;
-                        Ok((placed(|| "masked", masked), placed(|| "mask", operand)))
+                        Ok((output(|| "masked", masked), output(|| "mask", operand)))
                     },
                 )?;
                 layouter.assign_segment(

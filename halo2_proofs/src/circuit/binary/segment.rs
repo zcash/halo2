@@ -18,7 +18,9 @@
 //! output or takes some of them. [`input`] names a handle as an input of a
 //! later segment, which copies no bit and builds no gate. An output that
 //! [`placed`] names is an [`AssignedBits`], which has slots, and which
-//! [`Region::assign_advice_from_words`] assigns to cells if it is words.
+//! [`Region::assign_advice_from_words`] assigns to cells if it is words. An
+//! output that [`output`] names is a [`PassedBits`], which has none: it is
+//! for bits that only later segments read.
 //!
 //! An input and an output of a segment are named in the call, as those of a
 //! nested segment are. Inside a segment, the function that builds an operation
@@ -64,8 +66,8 @@ pub use backend::SegmentAssignment;
 pub(crate) use io::try_array;
 pub use io::{
     cell, input, output, placed, witness, AssignedBits, BitShape, CellInput, Crossing, Named,
-    NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput, NestedOutputs, PassWire,
-    PlacedOutput, SegmentInputs, SegmentOutputs, WitnessInput, WordShape,
+    NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput, NestedOutputs, OutputBits,
+    PassWire, PassedBits, PlacedOutput, SegmentInputs, SegmentOutputs, WitnessInput, WordShape,
 };
 pub use lowering::{SegmentBits, SegmentInput, SegmentOutput};
 

@@ -642,8 +642,8 @@ pub trait Layouter<F: Field> {
     /// segment that [`binary::input`] names, or an array, a vector, or a
     /// tuple of them. `assignment` receives
     /// the bits of the inputs, in the order and the grouping of `inputs`, and
-    /// returns the outputs: bits that [`binary::placed`] names, or an array or
-    /// a tuple of them. The call returns the outputs in
+    /// returns the outputs: bits that [`binary::output`] or [`binary::placed`]
+    /// names, or an array or a tuple of them. The call returns the outputs in
     /// that grouping, each in the arrangement that `assignment` returned it
     /// in. At most `word_additions` of the additions that `assignment` builds
     /// are word additions.
@@ -651,11 +651,12 @@ pub trait Layouter<F: Field> {
     /// A segment is to the binary circuit what a nested segment is to the
     /// segment around it. `assignment` computes from the bits of `inputs` and
     /// from constants only, and an operation that is given any other bit
-    /// returns [`Error::BinaryCircuit`]. An output is a
-    /// [`binary::AssignedBits`], which has slots:
-    /// [`Region::assign_advice_from_words`] assigns one that is words to
-    /// cells, and a later segment takes one as an input that reads those bits
-    /// themselves.
+    /// returns [`Error::BinaryCircuit`]. An output that [`binary::output`]
+    /// names is a [`binary::PassedBits`]: it costs nothing, and only a later
+    /// segment takes it, as an input that reads those bits themselves. An
+    /// output that [`binary::placed`] names is a [`binary::AssignedBits`],
+    /// which has slots: [`Region::assign_advice_from_words`] assigns one that
+    /// is words to cells, and a later segment takes it as well.
     ///
     /// A backend may keep what `assignment` built and not call it again, so
     /// `assignment` must build the same gates whenever it is called.

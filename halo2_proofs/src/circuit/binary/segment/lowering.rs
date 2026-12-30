@@ -1,18 +1,18 @@
 //! The inputs and the outputs of a segment without their grouping and their
 //! arrangement, as the layouters of this crate read them.
 //!
-//! A layouter reads what a gadget gave it through [`LowerInputs`] and
-//! [`LowerOutputs`], which give each input as a [`SegmentInput`] and each
-//! output as a [`SegmentOutput`], and which make the handles of the outputs
-//! from the [`SegmentBits`] of each.
+//! A layouter reads what a gadget gave it through [`LowerInputs`],
+//! [`LowerOutputs`], and [`LowerBits`], which give each input as a
+//! [`SegmentInput`] and each output as a [`SegmentOutput`], and which make the
+//! handles of the outputs from the [`SegmentBits`] of each.
 
 use std::{array, fmt, marker::PhantomData, ops::Range};
 
 use ff::{Field, PrimeField};
 
 use super::io::{
-    try_array, AssignedBits, BitShape, CellInput, NestedBits, NestedInput, PlacedOutput,
-    SegmentInputs, SegmentOutputs, WitnessInput,
+    try_array, AssignedBits, BitShape, CellInput, NestedBits, NestedInput, NestedOutput,
+    OutputBits, PassedBits, PlacedOutput, SegmentInputs, SegmentOutputs, WitnessInput,
 };
 use crate::{
     circuit::{
@@ -72,18 +72,18 @@ impl<F: Field, const N: usize> LowerInputs<F, Word<N>> for WitnessInput<'_, N> {
     }
 }
 
-impl<F: Field, A: Fn() -> AR, AR: CellAnnotation, S: BitShape> LowerInputs<F, S>
-    for NestedInput<A, &AssignedBits<S>>
+impl<F: Field, A: Fn() -> AR, AR: CellAnnotation, T: OutputBits> LowerInputs<F, T::Shape>
+    for NestedInput<A, &T>
 {
     fn sources(&self) -> Vec<SegmentInput<'_, F>> {
         vec![SegmentInput::from_bits(
             || (self.annotation)().as_str().into(),
-            &self.bits.bits,
+            self.bits.segment_bits(),
         )]
     }
 
-    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<S, Error> {
-        S::from_wires(next_input(given)?.wires()).ok_or(Error::BinaryCircuit(
+    fn bits(&self, given: &mut dyn Iterator<Item = &SegmentBits>) -> Result<T::Shape, Error> {
+        T::Shape::from_wires(next_input(given)?.wires()).ok_or(Error::BinaryCircuit(
             "an input of a segment has another arrangement than its bits",
         ))
     }
@@ -159,6 +159,37 @@ fn next_output(returned: &mut dyn Iterator<Item = SegmentBits>) -> Result<Segmen
         .ok_or(Error::BinaryCircuit("a segment returned too few outputs"))
 }
 
+impl<A, AR, T> LowerOutputs<PassedBits<T::Passed>> for NestedOutput<A, T>
+where
+    A: Fn() -> AR + 'static,
+    AR: CellAnnotation,
+    T: NestedBits,
+    T::Passed: BitShape,
+{
+    fn flat(self) -> Vec<SegmentOutput> {
+        let annotation = self.annotation;
+        vec![SegmentOutput::passed(
+            move || annotation().as_str().into(),
+            &self.bits.bits(),
+        )]
+    }
+
+    fn handles(
+        returned: &mut dyn Iterator<Item = SegmentBits>,
+    ) -> Result<PassedBits<T::Passed>, Error> {
+        let bits = next_output(returned)?;
+        match bits.slots() {
+            None => Ok(PassedBits {
+                bits,
+                _shape: PhantomData,
+            }),
+            Some(_) => Err(Error::BinaryCircuit(
+                "an output of a segment has slots that it was not given",
+            )),
+        }
+    }
+}
+
 impl<A, AR, T> LowerOutputs<AssignedBits<T::Passed>> for PlacedOutput<A, T>
 where
     A: Fn() -> AR + 'static,
@@ -177,8 +208,14 @@ where
     fn handles(
         returned: &mut dyn Iterator<Item = SegmentBits>,
     ) -> Result<AssignedBits<T::Passed>, Error> {
+        let bits = next_output(returned)?;
+        if bits.slots().is_none() {
+            return Err(Error::BinaryCircuit(
+                "an output of a segment has no slots that it was given",
+            ));
+        }
         Ok(AssignedBits {
-            bits: next_output(returned)?,
+            bits,
             _shape: PhantomData,
         })
     }
@@ -253,6 +290,27 @@ lower_tuple!(A, B, C, D, E, G);
 lower_tuple!(A, B, C, D, E, G, H);
 lower_tuple!(A, B, C, D, E, G, H, I);
 
+/// How a layouter of this crate reads an output of an earlier segment, which
+/// an [`OutputBits`] is, without its arrangement.
+///
+/// No gadget names this trait: it is public only as a supertrait.
+pub trait LowerBits {
+    /// The bits of the output.
+    fn segment_bits(&self) -> &SegmentBits;
+}
+
+impl<S> LowerBits for AssignedBits<S> {
+    fn segment_bits(&self) -> &SegmentBits {
+        &self.bits
+    }
+}
+
+impl<S> LowerBits for PassedBits<S> {
+    fn segment_bits(&self) -> &SegmentBits {
+        &self.bits
+    }
+}
+
 /// An input of a segment without its arrangement: a cell, bits that no cell
 /// holds, or bits of an earlier segment.
 ///
@@ -323,8 +381,8 @@ impl<'a, F: Field> SegmentInput<'a, F> {
         }
     }
 
-    /// The bits `bits` of an earlier segment: the segment that takes this
-    /// input reads those bits themselves. It allocates
+    /// The bits `bits` of an earlier segment, with or without slots: the
+    /// segment that takes this input reads those bits themselves. It allocates
     /// no bit and builds no gate.
     ///
     /// A backend rejects bits of a segment that is not earlier, and bits of
@@ -409,12 +467,14 @@ impl<F: Field> fmt::Debug for SegmentInput<'_, F> {
 }
 
 /// An output of a segment without its arrangement: bits that the call gives
-/// consecutive slots to.
+/// consecutive slots to, or bits that only later segments read, which it
+/// gives none.
 ///
 /// No gadget names this type: it is public only for [`LowerOutputs`].
 pub struct SegmentOutput {
     annotation: Box<dyn Fn() -> String>,
     bits: Vec<BinaryWire>,
+    placed: bool,
 }
 
 impl SegmentOutput {
@@ -424,7 +484,23 @@ impl SegmentOutput {
         Self {
             annotation: Box::new(annotation),
             bits: bits.to_vec(),
+            placed: true,
         }
+    }
+
+    /// Names `bits` as an output that only later segments read. It is given
+    /// no slots and builds no gate, so no cell can be assigned from it.
+    pub(crate) fn passed(annotation: impl Fn() -> String + 'static, bits: &[BinaryWire]) -> Self {
+        Self {
+            annotation: Box::new(annotation),
+            bits: bits.to_vec(),
+            placed: false,
+        }
+    }
+
+    /// Whether the output is given slots.
+    pub(crate) fn is_placed(&self) -> bool {
+        self.placed
     }
 
     /// The name of the output.
@@ -446,16 +522,18 @@ impl fmt::Debug for SegmentOutput {
     }
 }
 
-/// A run of bits of a segment, in consecutive slots: an input or an output of
-/// it, or a word of an output.
+/// A run of bits of a segment: an input or an output of it, or a word of an
+/// output. The bits are in consecutive slots, but for an output that only
+/// later segments read, which has none.
 ///
 /// A region is given the word that it assigns a cell from as one. A gadget
-/// holds an output as an [`AssignedBits`].
+/// holds an output as an [`AssignedBits`] or a [`PassedBits`].
 #[derive(Clone, Debug)]
 pub struct SegmentBits {
     pub(super) wires: Vec<BinaryWire>,
     pub(super) segment: usize,
-    pub(super) start: usize,
+    /// The first slot of the run, if the bits occupy one.
+    pub(super) start: Option<usize>,
 }
 
 impl SegmentBits {
@@ -468,7 +546,17 @@ impl SegmentBits {
         Self {
             wires: vec![BinaryWire::default(); slots.len()],
             segment,
-            start: slots.start,
+            start: Some(slots.start),
+        }
+    }
+
+    /// `width` bits without slots of segment `segment` of a binary circuit that
+    /// a backend has kept, as placeholders.
+    pub(crate) fn kept_passed(segment: usize, width: usize) -> Self {
+        Self {
+            wires: vec![BinaryWire::default(); width],
+            segment,
+            start: None,
         }
     }
 
@@ -480,9 +568,9 @@ impl SegmentBits {
     }
 
     /// The slots that these bits occupy in the binary circuit of the builder
-    /// that allocated them.
-    pub(crate) fn slots(&self) -> Range<usize> {
-        self.start..self.start + self.wires.len()
+    /// that allocated them, or `None` if they have no slots.
+    pub(crate) fn slots(&self) -> Option<Range<usize>> {
+        self.start.map(|start| start..start + self.wires.len())
     }
 
     /// The bits of these at `range`, or `None` if there are fewer.
@@ -490,7 +578,7 @@ impl SegmentBits {
         Some(Self {
             wires: self.wires.get(range.clone())?.to_vec(),
             segment: self.segment,
-            start: self.start + range.start,
+            start: self.start.map(|start| start + range.start),
         })
     }
 }
@@ -520,7 +608,7 @@ mod tests {
         witness(&mut builder, "skipped", 3);
         let bits = witness(&mut builder, "bits", 8);
         let run = bits.get(2..6).expect("the run is within the bits");
-        assert_eq!((run.segment(), run.slots()), (bits.segment(), 5..9));
+        assert_eq!((run.segment(), run.slots()), (bits.segment(), Some(5..9)));
         assert_eq!(run.len(), 4);
         assert!(bits.get(6..9).is_none());
     }

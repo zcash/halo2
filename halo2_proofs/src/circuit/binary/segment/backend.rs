@@ -188,13 +188,25 @@ impl BinaryCircuitBuilder {
         Ok(SegmentBits {
             wires,
             segment: self.segment,
-            start,
+            start: Some(start),
         })
     }
 
     /// Gives each bit of an output of a segment a slot of its own, in
-    /// consecutive slots, and names them as the output does.
+    /// consecutive slots, and names them as the output does. The bits of an
+    /// output that only later segments read are given none, and are named.
     pub(crate) fn output_bits(&mut self, output: &SegmentOutput) -> Result<SegmentBits, Error> {
+        if !output.is_placed() {
+            for bit in output.bits() {
+                self.validate(bit).map_err(Error::BinaryCircuit)?;
+            }
+            self.annotate_wires(|| output.annotation(), output.bits());
+            return Ok(SegmentBits {
+                wires: output.bits().to_vec(),
+                segment: self.segment,
+                start: None,
+            });
+        }
         let start = self.bit_count();
         let wires = output
             .bits()
@@ -206,7 +218,7 @@ impl BinaryCircuitBuilder {
         Ok(SegmentBits {
             wires,
             segment: self.segment,
-            start,
+            start: Some(start),
         })
     }
 }
@@ -348,7 +360,10 @@ mod tests {
         let circuit = builder.build();
         for inputs in [[true, true, true], [true, false, true], [true, true, false]] {
             let values = circuit.evaluate(&inputs).unwrap();
-            assert_eq!(values[both.slots().start], inputs.iter().all(|&bit| bit));
+            assert_eq!(
+                values[both.slots().expect("the output has slots").start],
+                inputs.iter().all(|&bit| bit)
+            );
         }
     }
 }

@@ -2,16 +2,15 @@
 //! holds them.
 //!
 //! A gadget names each input and each output of a segment in the call that
-//! builds it. [`cell`], [`witness`], and [`input`] name the inputs of a
-//! segment, and [`placed`] names its outputs. [`Layouter::assign_segment`]
-//! takes and returns arrays and tuples of these, which are a
-//! [`SegmentInputs`] and a [`SegmentOutputs`]. [`input`] and [`output`] name
-//! the inputs and the outputs of a nested segment, and [`Segment::nest`]
-//! takes arrays and tuples of them, which are a [`NestedInputs`] and a
-//! [`NestedOutputs`].
+//! builds it. [`cell`], [`witness`], and [`input`] name inputs, and [`placed`]
+//! and [`output`] name outputs. [`Layouter::assign_segment`] takes and returns
+//! arrays and tuples of these, which are a [`SegmentInputs`] and a
+//! [`SegmentOutputs`]. [`Segment::nest`] takes those that [`input`] and
+//! [`output`] name, which are a [`NestedInputs`] and a [`NestedOutputs`].
 //!
-//! Outside its segment, an output is an [`AssignedBits`] in the arrangement
-//! that the segment returned it in, which is a [`BitShape`].
+//! Outside its segment, an output is an [`AssignedBits`] or a [`PassedBits`]
+//! in the arrangement that the segment returned it in, which is a
+//! [`BitShape`].
 //!
 //! [`Layouter::assign_segment`]: crate::circuit::Layouter::assign_segment
 
@@ -23,7 +22,7 @@ use ff::{Field, PrimeField};
 use super::Segment;
 use super::{
     backend::SegmentAssignment,
-    lowering::{LowerInputs, LowerOutputs, SegmentBits},
+    lowering::{LowerBits, LowerInputs, LowerOutputs, SegmentBits},
 };
 use crate::{
     circuit::{
@@ -72,6 +71,8 @@ where
 /// Names bits that a segment returns, and gives each a slot of its own, in
 /// consecutive slots, so that cells can be assigned from them. `annotation` is
 /// evaluated only by a backend that keeps names.
+///
+/// Bits that only later segments read need no slots: [`output`] names those.
 pub fn placed<A, AR, T>(annotation: A, bits: T) -> PlacedOutput<A, T>
 where
     A: Fn() -> AR,
@@ -128,8 +129,8 @@ pub struct NestedInput<A, T> {
     pub(super) bits: T,
 }
 
-/// Bits that a segment returns, with the name that it has for them. See
-/// [`placed`].
+/// Bits that a segment returns with slots, with the name that it has for
+/// them. See [`placed`].
 #[derive(Clone, Debug)]
 pub struct PlacedOutput<A, T> {
     pub(super) annotation: A,
@@ -161,10 +162,10 @@ impl<F: Field, const N: usize> SegmentInputs<F> for WitnessInput<'_, N> {
     type Bits = Word<N>;
 }
 
-impl<F: Field, A: Fn() -> AR, AR: CellAnnotation, S: BitShape> SegmentInputs<F>
-    for NestedInput<A, &AssignedBits<S>>
+impl<F: Field, A: Fn() -> AR, AR: CellAnnotation, T: OutputBits> SegmentInputs<F>
+    for NestedInput<A, &T>
 {
-    type Bits = S;
+    type Bits = T::Shape;
 }
 
 impl<F: Field> SegmentInputs<F> for () {
@@ -187,11 +188,21 @@ impl<F: Field, T: SegmentInputs<F> + ?Sized> SegmentInputs<F> for &T {
     type Bits = T::Bits;
 }
 
-/// The outputs of a segment: bits that [`placed`] names, or an array or a
-/// tuple of them.
+/// The outputs of a segment: bits that [`output`] names, which have no slots,
+/// bits that [`placed`] names, which have, or an array or a tuple of them.
 pub trait SegmentOutputs: LowerOutputs<<Self as SegmentOutputs>::Handles> {
     /// The outputs outside the segment, without their names.
     type Handles;
+}
+
+impl<A, AR, T> SegmentOutputs for NestedOutput<A, T>
+where
+    A: Fn() -> AR + 'static,
+    AR: CellAnnotation,
+    T: NestedBits,
+    T::Passed: BitShape,
+{
+    type Handles = PassedBits<T::Passed>;
 }
 
 impl<A, AR, T> SegmentOutputs for PlacedOutput<A, T>
@@ -307,9 +318,9 @@ named_tuple!(A, B, C, D, E, F);
 named_tuple!(A, B, C, D, E, F, G);
 named_tuple!(A, B, C, D, E, F, G, H);
 
-/// An output of a segment, outside the segment: a handle to those bits in the
-/// arrangement `S` that the segment returned them in, as an assigned cell is a
-/// handle to a cell of a region.
+/// An output of a segment that has slots, outside the segment: a handle to
+/// those bits in the arrangement `S` that the segment returned them in, as an
+/// assigned cell is a handle to a cell of a region.
 ///
 /// [`Region::assign_advice_from_words`] assigns one that is words to cells.
 /// [`input`] gives the output to a later segment, whose body reads those bits
@@ -351,6 +362,51 @@ impl<S> fmt::Debug for AssignedBits<S> {
             .field("slots", &self.bits.slots())
             .finish()
     }
+}
+
+/// An output of a segment that has no slots, outside the segment: a handle to
+/// those bits in the arrangement `S` that the segment returned them in.
+///
+/// [`input`] gives it to a later segment, whose body reads those bits
+/// themselves, and nothing else takes it: no cell is assigned from it. A
+/// segment returns one with [`output`], which costs nothing, as an output of a
+/// nested segment costs nothing. A segment that is given one and returns it
+/// with [`placed`] gives it slots.
+pub struct PassedBits<S> {
+    pub(super) bits: SegmentBits,
+    pub(super) _shape: PhantomData<fn() -> S>,
+}
+
+impl<S> Clone for PassedBits<S> {
+    fn clone(&self) -> Self {
+        Self {
+            bits: self.bits.clone(),
+            _shape: PhantomData,
+        }
+    }
+}
+
+impl<S> fmt::Debug for PassedBits<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PassedBits")
+            .field("segment", &self.bits.segment())
+            .field("len", &self.bits.len())
+            .finish()
+    }
+}
+
+/// An output of an earlier segment, which a segment can be given as an input.
+pub trait OutputBits: LowerBits {
+    /// The arrangement that the earlier segment returned the bits in.
+    type Shape: BitShape;
+}
+
+impl<S: BitShape> OutputBits for AssignedBits<S> {
+    type Shape = S;
+}
+
+impl<S: BitShape> OutputBits for PassedBits<S> {
+    type Shape = S;
 }
 
 /// An arrangement of bits that a segment takes or returns.

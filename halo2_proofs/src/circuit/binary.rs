@@ -12,9 +12,9 @@ pub(crate) mod word_additions;
 use annotations::Annotations;
 pub use segment::{
     cell, input, output, placed, witness, AssignedBits, BitShape, CellInput, Crossing, Named,
-    NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput, NestedOutputs, PlacedOutput,
-    Segment, SegmentAssignment, SegmentBits, SegmentInputs, SegmentOutputs, WitnessInput,
-    WordAdditions, WordShape,
+    NamedBits, NestedBits, NestedInput, NestedInputs, NestedOutput, NestedOutputs, OutputBits,
+    PassedBits, PlacedOutput, Segment, SegmentAssignment, SegmentBits, SegmentInputs,
+    SegmentOutputs, WitnessInput, WordAdditions, WordShape,
 };
 pub(crate) use segment::{SegmentInput, SegmentOutput};
 use span::Span;
