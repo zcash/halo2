@@ -26,11 +26,13 @@ pub mod constants;
 pub(crate) mod layout_dump;
 pub(super) mod mul;
 pub(super) mod mul_fixed;
+mod simplified_swu;
 pub(super) mod witness_point;
 
 pub use complete_add::{CompleteAddChip, CompleteAddConfig};
 pub use complete_curve::CompleteCurveConfig;
 pub use constants::*;
+pub use simplified_swu::SimplifiedSwuConfig;
 
 // Exposed for Sinsemilla.
 pub(crate) use mul::incomplete::DoubleAndAdd;

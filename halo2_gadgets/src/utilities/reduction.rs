@@ -14,6 +14,11 @@ use super::{
 };
 use bitvec::view::BitViewSized;
 use ff::{Field, FieldBits, PrimeField, PrimeFieldBits};
+#[cfg(feature = "unstable-binary-circuits")]
+use halo2_proofs::circuit::{
+    binary::{AssignedBits, Word},
+    CellAnnotation,
+};
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, Region, Value},
     plonk::{Advice, Column, ConstraintSystem, Error, Expression, Fixed, Selector},
@@ -41,11 +46,12 @@ impl std::ops::Deref for CheckedBit {
 
 /// A cell constrained to hold an integer below 2^64.
 ///
-/// Only this crate constructs this type: the reduction chip from range-checked limbs,
-/// and the BLAKE2b chip from sixteen checked nibbles. A BLAKE2b lane in capture mode
-/// (the `unstable-binary-circuits` feature) returns digest words whose range only the bound
-/// binary circuit enforces. The reduction takes this type instead of an arbitrary
-/// assigned cell, because its integer equalities hold only for limbs below 2^64.
+/// The reduction chip constructs this type from range-checked limbs, and the BLAKE2b
+/// chip from sixteen checked nibbles. A BLAKE2b lane in capture mode and
+/// [`CheckedWord::from_words`] (the `unstable-binary-circuits` feature) assign words
+/// whose range only the binary circuit enforces. The reduction takes this type instead of
+/// an arbitrary assigned cell, because its integer equalities hold only for limbs below
+/// 2^64.
 #[derive(Clone, Debug)]
 pub struct CheckedWord(pub(crate) Cell);
 
@@ -54,6 +60,32 @@ impl std::ops::Deref for CheckedWord {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+#[cfg(feature = "unstable-binary-circuits")]
+impl CheckedWord {
+    /// Assign each of `words`, an output of a segment of the binary circuit, to
+    /// `column`, with the first at `offset` of `region`. Each cell is constrained to
+    /// equal its word, which is what bounds it below 2^64.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Region::assign_advice_from_words`].
+    pub fn from_words<A, AR, const N: usize>(
+        region: &mut Region<'_, pallas::Base>,
+        annotation: A,
+        column: Column<Advice>,
+        offset: usize,
+        words: &AssignedBits<[Word<{ u64::BITS as usize }>; N]>,
+    ) -> Result<[Self; N], Error>
+    where
+        A: Fn() -> AR,
+        AR: CellAnnotation,
+    {
+        let cells = region.assign_advice_from_words(annotation, column, offset, words)?;
+        let words: Vec<_> = cells.into_iter().map(Self).collect();
+        Ok(words.try_into().expect("a cell for each word"))
     }
 }
 
