@@ -53,6 +53,9 @@ use crate::circuit::{
 };
 use placement::{Placed, Placement, RegionPlacement};
 
+mod sweep;
+pub use sweep::{LieOutcome, Replacements, SiteGroup, SweepOutcome};
+
 mod tfp;
 pub use tfp::TracingFloorPlanner;
 
@@ -490,6 +493,8 @@ pub struct AdviceSite {
     offset: usize,
     annotation: String,
     value_type: ValueType,
+    /// What the circuit names the type of the value, if it names it.
+    type_name: Option<String>,
 }
 
 impl AdviceSite {
@@ -722,14 +727,16 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
                 .as_ref()
                 .map(|region| (region.namespaces.clone(), region.name.clone()))
                 .unwrap_or_default();
+            let annotation = annotation();
             sites.push(AdviceSite {
                 namespaces,
                 region,
                 region_name,
                 column,
                 offset,
-                annotation: annotation().as_str().to_owned(),
+                annotation: annotation.as_str().to_owned(),
                 value_type,
+                type_name: annotation.cell_type().map(str::to_owned),
             });
         }
         let cell = ReplacedAdvice {

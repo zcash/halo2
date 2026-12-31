@@ -245,6 +245,15 @@ and this project adheres to Rust's notion of
   that only the cell holds. `MockProver::advice_sites` lists the cells that can
   be replaced, as `halo2_proofs::dev::AdviceSite`, and `MockProver::lied`
   reports whether every lie was told.
+- `halo2_proofs::dev::MockProver::sweep_lies` lies about cells of every group of
+  advice cells that a circuit assigns alike, in both kinds, and returns each
+  group, as a `halo2_proofs::dev::SiteGroup`, with what the constraints made
+  of the lies of each kind, as a `halo2_proofs::dev::SweepOutcome` of two
+  `halo2_proofs::dev::LieOutcome`.
+  `halo2_proofs::dev::Replacements` says what replaces a value: a field
+  element by default, and a value of a type that the circuit names with
+  `CellAnnotation::cell_type` as `Replacements::for_value` says for that name.
+  The sweep panics at a value that nothing replaces.
 - `halo2_proofs::circuit::layouter::RegionLayouter::replaces_advice` and
   `halo2_proofs::plonk::Assignment::replaces_advice`, through which a region asks
   its backend what replaces a value, of a type that it names as a

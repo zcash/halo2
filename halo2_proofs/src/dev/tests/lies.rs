@@ -1,11 +1,15 @@
-use std::marker::PhantomData;
+use std::{collections::BTreeMap, marker::PhantomData};
 
+use ff::PrimeField;
 use pasta_curves::{Fp, Fq};
 
 use super::MockProver;
 use crate::{
-    circuit::{floor_planner::V1, Layouter, SimpleFloorPlanner, Value, ValueType},
-    dev::{AdviceSite, Lie, LieKind, TracingFloorPlanner},
+    circuit::{floor_planner::V1, CellAnnotation, Layouter, SimpleFloorPlanner, Value, ValueType},
+    dev::{
+        AdviceSite, Lie, LieKind, LieOutcome, Replacements, SiteGroup, SweepOutcome,
+        TracingFloorPlanner,
+    },
     plonk::{Advice, Assigned, Circuit, Column, ConstraintSystem, Error, FloorPlanner, Selector},
     poly::Rotation,
 };
@@ -203,9 +207,35 @@ impl From<&Even> for Assigned<Fp> {
     }
 }
 
-/// An even value, which the gate is only enabled for if `enabled`.
+/// Names the cell of an [`Even`], and the type of its value.
+struct EvenCell {
+    names_type: bool,
+}
+
+impl CellAnnotation for EvenCell {
+    fn as_str(&self) -> &str {
+        "even"
+    }
+
+    fn cell_type(&self) -> Option<&str> {
+        self.names_type.then_some("Even")
+    }
+}
+
+/// An even value, which the gate is only enabled for if `enabled`. The circuit
+/// names the type of the value if `names_type`.
 struct Evenness {
     enabled: bool,
+    names_type: bool,
+}
+
+impl Evenness {
+    fn gated(enabled: bool) -> Self {
+        Evenness {
+            enabled,
+            names_type: true,
+        }
+    }
 }
 
 impl Circuit<Fp> for Evenness {
@@ -215,6 +245,7 @@ impl Circuit<Fp> for Evenness {
     fn without_witnesses(&self) -> Self {
         Evenness {
             enabled: self.enabled,
+            names_type: self.names_type,
         }
     }
 
@@ -240,7 +271,14 @@ impl Circuit<Fp> for Evenness {
                 if self.enabled {
                     selector.enable(&mut region, 0)?;
                 }
-                let value = region.assign_advice(|| "even", even, 0, || Value::known(Even(6)))?;
+                let value = region.assign_advice(
+                    || EvenCell {
+                        names_type: self.names_type,
+                    },
+                    even,
+                    0,
+                    || Value::known(Even(6)),
+                )?;
                 let halved = value.value().map(|even| Fp::from(even.0 / 2));
                 region.assign_advice(|| "half", half, 0, || halved)
             },
@@ -251,7 +289,7 @@ impl Circuit<Fp> for Evenness {
 
 #[test]
 fn a_lie_that_is_followed_replaces_a_value_of_its_type() {
-    let circuit = Evenness { enabled: true };
+    let circuit = Evenness::gated(true);
     let sites = MockProver::advice_sites(K, &circuit, vec![]).unwrap();
     let even = &sites[0];
     assert_eq!(even.annotation(), "even");
@@ -266,7 +304,8 @@ fn a_lie_that_is_followed_replaces_a_value_of_its_type() {
     // An odd value is one that the gate rejects, whatever the half is.
     let lie = |enabled| {
         let odd = Lie::followed(even, |even: &Even| Even(even.0 + 1));
-        let prover = MockProver::run_with_lies(K, &Evenness { enabled }, vec![], &[odd]).unwrap();
+        let prover =
+            MockProver::run_with_lies(K, &Evenness::gated(enabled), vec![], &[odd]).unwrap();
         assert!(prover.lied());
         prover.verify().is_ok()
     };
@@ -277,7 +316,7 @@ fn a_lie_that_is_followed_replaces_a_value_of_its_type() {
 #[test]
 #[should_panic(expected = "a lie that is followed replaces a value of the type")]
 fn a_lie_that_is_followed_refuses_another_type() {
-    let sites = MockProver::advice_sites(K, &Evenness { enabled: true }, vec![]).unwrap();
+    let sites = MockProver::advice_sites(K, &Evenness::gated(true), vec![]).unwrap();
     // The circuit computes an `Even` for this cell.
     let _ = Lie::followed(&sites[0], another);
 }
@@ -285,7 +324,7 @@ fn a_lie_that_is_followed_refuses_another_type() {
 #[test]
 fn an_overridden_lie_replaces_the_field_element_of_any_type() {
     for enabled in [true, false] {
-        let circuit = Evenness { enabled };
+        let circuit = Evenness::gated(enabled);
         for site in MockProver::advice_sites(K, &circuit, vec![]).unwrap() {
             // The cell of an `Even` holds a field element.
             let lie = Lie::overridden(&site, another);
@@ -299,7 +338,7 @@ fn an_overridden_lie_replaces_the_field_element_of_any_type() {
 
 #[test]
 fn lies_about_several_cells_are_told_together() {
-    let circuit = Evenness { enabled: true };
+    let circuit = Evenness::gated(true);
     let sites = MockProver::advice_sites(K, &circuit, vec![]).unwrap();
     let accepts = |lies: &[Lie]| {
         let prover = MockProver::run_with_lies(K, &circuit, vec![], lies).unwrap();
@@ -319,7 +358,7 @@ fn lies_about_several_cells_are_told_together() {
 
 #[test]
 fn a_lie_about_an_element_of_another_field_is_not_told() {
-    let circuit = Evenness { enabled: true };
+    let circuit = Evenness::gated(true);
     let sites = MockProver::advice_sites(K, &circuit, vec![]).unwrap();
     let lies = [
         Lie::overridden(&sites[0], another),
@@ -327,4 +366,180 @@ fn a_lie_about_an_element_of_another_field_is_not_told() {
     ];
     let prover = MockProver::run_with_lies(K, &circuit, vec![], &lies).unwrap();
     assert!(!prover.lied());
+}
+
+/// The sweep finds a gadget that does not enable its selector. A check of the
+/// honest witness does not, because that witness still satisfies the circuit.
+#[test]
+fn the_sweep_finds_a_selector_that_is_not_enabled() {
+    let sweep = |enabled| {
+        let circuit = Doubling::<SimpleFloorPlanner>::new(enabled);
+        MockProver::sweep_lies(K, &circuit, vec![], &Replacements::for_field::<Fp>(), 1).unwrap()
+    };
+    // Each cell has a copy, which rejects a lie that only the cell holds.
+    let expected = |double| {
+        BTreeMap::from([
+            (
+                SiteGroup::new(["private"], "input", "input"),
+                SweepOutcome {
+                    // The input is private and nothing is exposed.
+                    followed: LieOutcome::Accepted,
+                    overridden: LieOutcome::Rejected,
+                },
+            ),
+            (
+                SiteGroup::new([""; 0], "doubling", "double"),
+                SweepOutcome {
+                    followed: double,
+                    overridden: LieOutcome::Rejected,
+                },
+            ),
+        ])
+    };
+    assert_eq!(sweep(true), expected(LieOutcome::Rejected));
+    assert_eq!(sweep(false), expected(LieOutcome::Accepted));
+}
+
+fn sweep_evenness(names_type: bool, replacements: &Replacements) -> SweepOutcome {
+    let circuit = Evenness {
+        enabled: true,
+        names_type,
+    };
+    let swept = MockProver::sweep_lies(K, &circuit, vec![], replacements, 1).unwrap();
+    assert_eq!(
+        swept[&SiteGroup::new([""; 0], "even", "half")],
+        SweepOutcome {
+            followed: LieOutcome::Rejected,
+            overridden: LieOutcome::Rejected,
+        },
+    );
+    swept[&SiteGroup::new([""; 0], "even", "even")]
+}
+
+/// The circuit names the type, and the sweep is told what replaces a value of that
+/// name.
+#[test]
+fn the_sweep_replaces_a_value_of_a_type_that_the_circuit_names() {
+    let replacements =
+        Replacements::for_field::<Fp>().for_value("Even", |even: &Even| Even(even.0 + 1));
+    assert_eq!(
+        sweep_evenness(true, &replacements),
+        SweepOutcome {
+            followed: LieOutcome::Rejected,
+            overridden: LieOutcome::Rejected,
+        },
+    );
+}
+
+#[test]
+#[should_panic(
+    expected = "nothing replaces the value \"even\" of the region \"even\", which is of the \
+                type halo2_proofs::dev::tests::lies::Even: the circuit names the type \"Even\", \
+                so say what replaces a value of that name and that type with \
+                `Replacements::for_value`"
+)]
+fn the_sweep_stops_at_a_named_type_that_nothing_replaces() {
+    sweep_evenness(true, &Replacements::for_field::<Fp>());
+}
+
+/// A name says which values a replacement is for, and not what type they are of.
+#[test]
+#[should_panic(expected = "so say what replaces a value of that name and that type")]
+fn the_sweep_stops_at_a_replacement_of_another_type_of_the_name() {
+    let replacements = Replacements::for_field::<Fp>().for_value("Even", |even: &u64| even + 1);
+    sweep_evenness(true, &replacements);
+}
+
+#[test]
+#[should_panic(
+    expected = "the circuit does not name the type, so name it in the annotation of the value"
+)]
+fn the_sweep_stops_at_a_type_that_the_circuit_does_not_name() {
+    let replacements =
+        Replacements::for_field::<Fp>().for_value("Even", |even: &Even| Even(even.0 + 1));
+    sweep_evenness(false, &replacements);
+}
+
+#[test]
+#[should_panic(expected = "the replacements replace no element of the field of the circuit")]
+fn the_sweep_stops_at_replacements_for_another_field() {
+    sweep_evenness(true, &Replacements::for_field::<Fq>());
+}
+
+/// How the witness generation of [`Halving`] takes an odd value.
+#[derive(Clone, Copy)]
+enum Odd {
+    Panics,
+    Fails,
+}
+
+/// An even value and its half, which a gate holds to each other. The witness
+/// generation refuses to halve an odd value.
+struct Halving {
+    odd: Odd,
+}
+
+impl Circuit<Fp> for Halving {
+    type Config = (Column<Advice>, Column<Advice>, Selector);
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn without_witnesses(&self) -> Self {
+        Halving { odd: self.odd }
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        Evenness::configure(meta)
+    }
+
+    fn synthesize(
+        &self,
+        (even, half, selector): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        layouter.assign_region(
+            || "halving",
+            |mut region| {
+                selector.enable(&mut region, 0)?;
+                let value =
+                    region.assign_advice(|| "even", even, 0, || Value::known(Fp::from(6)))?;
+                let is_odd = |value: &&Fp| bool::from(value.is_odd());
+                match self.odd {
+                    Odd::Panics => value.value().assert_if_known(|value| !is_odd(value)),
+                    Odd::Fails => value.value().error_if_known_and(is_odd)?,
+                }
+                let halved = value.value().map(|even| *even * Fp::TWO_INV);
+                region.assign_advice(|| "half", half, 0, || halved)
+            },
+        )?;
+        Ok(())
+    }
+}
+
+/// A lie that the witness generation cannot go on from says nothing of the
+/// constraints, and a lie that only the cell holds does not need it to.
+#[test]
+fn the_sweep_reports_a_lie_that_the_circuit_cannot_follow() {
+    for odd in [Odd::Panics, Odd::Fails] {
+        let replacements = Replacements::for_field::<Fp>();
+        let swept = MockProver::sweep_lies(K, &Halving { odd }, vec![], &replacements, 1).unwrap();
+        assert_eq!(
+            swept,
+            BTreeMap::from([
+                (
+                    SiteGroup::new([""; 0], "halving", "even"),
+                    SweepOutcome {
+                        followed: LieOutcome::NotFollowed,
+                        overridden: LieOutcome::Rejected,
+                    },
+                ),
+                (
+                    SiteGroup::new([""; 0], "halving", "half"),
+                    SweepOutcome {
+                        followed: LieOutcome::Rejected,
+                        overridden: LieOutcome::Rejected,
+                    },
+                ),
+            ]),
+        );
+    }
 }
