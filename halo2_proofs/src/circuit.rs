@@ -1,6 +1,11 @@
 //! Traits and structs for implementing circuit components.
 
-use std::{fmt, marker::PhantomData};
+use std::{
+    any::{self, type_name, TypeId},
+    fmt,
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use ff::Field;
 #[cfg(feature = "unstable-binary-circuits")]
@@ -105,6 +110,37 @@ impl std::ops::Deref for RegionStart {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+/// What replaces a value of `V` that a chip computes for an advice cell.
+pub(crate) type Replace<V> = Arc<dyn Fn(&V) -> V + Send + Sync>;
+
+/// The type of the value that a chip computes for an advice cell.
+///
+/// A region gives this to a backend that tests a circuit, such as [`MockProver`],
+/// which answers with what replaces a value of the type.
+///
+/// [`MockProver`]: crate::dev::MockProver
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValueType {
+    id: TypeId,
+    name: &'static str,
+}
+
+impl fmt::Debug for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl ValueType {
+    /// Returns the type `V`.
+    pub fn of<V: 'static>() -> Self {
+        ValueType {
+            id: TypeId::of::<V>(),
+            name: type_name::<V>(),
+        }
     }
 }
 
@@ -247,6 +283,7 @@ where
             offset,
             || self.value.clone(),
             Some(self.cell()),
+            None,
         )?;
         region.constrain_equal(assigned_cell.cell(), self.cell())?;
 
@@ -308,10 +345,34 @@ impl<'r, F: Field> Region<'r, F> {
     where
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
+        VR: 'static,
         A: Fn() -> AR,
         AR: CellAnnotation,
     {
-        self.assign_advice_with_metadata(annotation, column, offset, to, None)
+        // A backend that tests a circuit answers with a function of this type.
+        let replace = self
+            .replaces_advice(
+                &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
+                column,
+                offset,
+                ValueType::of::<VR>(),
+            )
+            .and_then(|replace| replace.downcast_ref::<Replace<VR>>().cloned());
+        self.assign_advice_with_metadata(annotation, column, offset, to, None, replace)
+    }
+
+    /// Asks the backend for what replaces the value that a chip computes for this
+    /// cell, which is of `value_type`. See
+    /// [`RegionLayouter::replaces_advice`](layouter::RegionLayouter::replaces_advice).
+    pub(crate) fn replaces_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        column: Column<Advice>,
+        offset: usize,
+        value_type: ValueType,
+    ) -> Option<&'v dyn any::Any> {
+        self.region
+            .replaces_advice(annotation, column, offset, value_type)
     }
 
     pub(crate) fn assign_advice_with_metadata<'v, V, VR, A, AR>(
@@ -321,6 +382,7 @@ impl<'r, F: Field> Region<'r, F> {
         offset: usize,
         mut to: V,
         copied_from: Option<Cell>,
+        replace: Option<Replace<VR>>,
     ) -> Result<AssignedCell<VR, F>, Error>
     where
         V: FnMut() -> Value<VR> + 'v,
@@ -334,7 +396,12 @@ impl<'r, F: Field> Region<'r, F> {
             column,
             offset,
             &mut || {
-                let v = to();
+                let mut v = to();
+                if let Some(replace) = &replace {
+                    // The chip reads the replacement back from the cell, so every
+                    // value that it computes from here follows the replacement.
+                    v = v.map(|honest| replace(&honest));
+                }
                 let value_f = v.to_field();
                 value = v;
                 value_f

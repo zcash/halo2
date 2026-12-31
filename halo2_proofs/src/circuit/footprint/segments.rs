@@ -658,7 +658,7 @@ mod tests {
     }
 
     fn proving(circuit: &Chain, key_generation: &RegionRequests<Fp>) -> RegionRequests<Fp> {
-        collect_proving_requests(circuit, config(), key_generation, |_, _| {
+        collect_proving_requests(circuit, config(), key_generation, &[], |_, _| {
             Err(Error::BoundsFailure)
         })
         .unwrap()

@@ -1,4 +1,4 @@
-use std::{fmt, marker::PhantomData};
+use std::{any, fmt, marker::PhantomData};
 
 use ff::Field;
 use tracing::{debug, debug_span, span::EnteredSpan};
@@ -8,7 +8,7 @@ use crate::circuit::binary::{Segment, SegmentBits, SegmentInputs, SegmentOutputs
 use crate::{
     circuit::{
         layouter::RegionLayouter, AssignedCell, Cell, CellAnnotation, Layouter,
-        NamespaceAnnotation, Region, RegionAnnotation, SelectorAnnotation, Table, Value,
+        NamespaceAnnotation, Region, RegionAnnotation, SelectorAnnotation, Table, Value, ValueType,
     },
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
@@ -306,6 +306,17 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         self.0.enable_selector(annotation, selector, offset)
     }
 
+    fn replaces_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        column: Column<Advice>,
+        offset: usize,
+        value_type: ValueType,
+    ) -> Option<&'v dyn any::Any> {
+        self.0
+            .replaces_advice(annotation, column, offset, value_type)
+    }
+
     fn assign_advice<'v, 'ann>(
         &'v mut self,
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
@@ -323,7 +334,7 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         .entered();
         debug!(target: "layouter", "Entered");
         self.0
-            .assign_advice_with_metadata(annotation, column, offset, to, copied_from)
+            .assign_advice_with_metadata(annotation, column, offset, to, copied_from, None)
             .map(debug_value_and_return_cell)
     }
 
@@ -489,6 +500,19 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         let _guard = debug_span!("positioned").entered();
         debug!(target: "query_instance", column = ?column, row = row);
         self.cs.query_instance(column, row)
+    }
+
+    fn replaces_advice<A, AR>(
+        &mut self,
+        annotation: A,
+        cell: Cell,
+        value_type: ValueType,
+    ) -> Option<&dyn any::Any>
+    where
+        A: FnOnce() -> AR,
+        AR: CellAnnotation,
+    {
+        self.cs.replaces_advice(annotation, cell, value_type)
     }
 
     fn assign_advice<V, VR, A, AR>(

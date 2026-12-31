@@ -237,8 +237,22 @@ and this project adheres to Rust's notion of
   one that is an input of an operation. A builder records the names only after
   `BinaryCircuitBuilder::with_annotations`, and any other builder evaluates
   none. The circuit, and so its key digest, is the same either way.
+- `halo2_proofs::dev::MockProver::run_with_lies` runs a circuit and tells it
+  lies, and `MockProver::verify` then succeeds only if the constraints accept
+  them. A `halo2_proofs::dev::Lie` is about one advice cell and says what
+  replaces the value that the circuit computes for it: `Lie::followed` is a lie
+  that the circuit computes every later value from, and `Lie::overridden` is one
+  that only the cell holds. `MockProver::advice_sites` lists the cells that can
+  be replaced, as `halo2_proofs::dev::AdviceSite`, and `MockProver::lied`
+  reports whether every lie was told.
+- `halo2_proofs::circuit::layouter::RegionLayouter::replaces_advice` and
+  `halo2_proofs::plonk::Assignment::replaces_advice`, through which a region asks
+  its backend what replaces a value, of a type that it names as a
+  `halo2_proofs::circuit::ValueType`. Both return `None` by default.
 
 ### Changed
+- **Breaking change:** `halo2_proofs::circuit::Region::assign_advice` requires
+  the type of the value to be `'static`.
 - **Breaking change:** `VerifyFailure::CellNotAssigned` names the gate or the
   lookup that reads the cell. Its `gate: metadata::Gate` field is now
   `user: metadata::CellUser`, and its `gate_offset` field is now

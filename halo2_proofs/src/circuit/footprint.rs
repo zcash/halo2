@@ -66,6 +66,7 @@
 //! are only evaluated for a caller that asks for the record.
 
 use std::{
+    any,
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
@@ -76,7 +77,7 @@ use ff::Field;
 use super::binary::{Segment, SegmentBits, SegmentInputs, SegmentOutputs, WordAdditions};
 use super::{
     layouter::RegionLayouter, Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region,
-    RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value,
+    RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value, ValueType,
 };
 use crate::plonk::{
     Advice, Any, Assigned, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, Selector,
@@ -175,6 +176,15 @@ pub(crate) struct RegionRequests<F> {
 const REGION_OFFSET_BOUND: usize = 1 << 31;
 
 /// Read opaque cell metadata here, without adding public accessors to `Cell`.
+/// An advice cell whose computed value a development backend replaces: its
+/// region in synthesis order, its column, and its offset within the region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplacedAdvice {
+    pub(crate) region: usize,
+    pub(crate) column: Column<Advice>,
+    pub(crate) offset: usize,
+}
+
 pub(crate) fn advice_origin(cell: Cell, row: usize) -> (usize, Option<usize>) {
     (*cell.region_index, row.checked_sub(cell.row_offset))
 }
@@ -269,11 +279,13 @@ pub(crate) fn collect_requests<F: Field, C: Circuit<F>>(
     pass: Pass,
     instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<RegionRequests<F>, Error> {
-    collect(circuit, config, pass, None, None, instance_value)
+    collect(circuit, config, pass, None, None, &[], instance_value)
 }
 
 /// Synthesizes as [`collect_requests`] does in a pass as proving, for a circuit
-/// whose requests in a pass as key generation are `key_generation`.
+/// whose requests in a pass as key generation are `key_generation`. A region
+/// assigns what each of `replaced` gives, as a [`Replace<V>`](super::Replace), for
+/// the value that the circuit computes for its cell.
 ///
 /// A prover has the binary circuit that key generation built. So this pass
 /// evaluates the binary circuit of `key_generation` as it reaches each segment,
@@ -282,6 +294,7 @@ pub(crate) fn collect_proving_requests<F: Field, C: Circuit<F>>(
     circuit: &C,
     config: C::Config,
     key_generation: &RegionRequests<F>,
+    replaced: &[(ReplacedAdvice, &dyn any::Any)],
     instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<RegionRequests<F>, Error> {
     collect(
@@ -290,6 +303,7 @@ pub(crate) fn collect_proving_requests<F: Field, C: Circuit<F>>(
         Pass::Proving,
         None,
         Some(key_generation),
+        replaced,
         instance_value,
     )
 }
@@ -309,6 +323,7 @@ pub(crate) fn collect_annotated<F: Field, C: Circuit<F>>(
         Pass::KeyGeneration,
         Some(&mut record),
         None,
+        &[],
         |_, _| Ok(Value::unknown()),
     )?;
     Ok((requests, record))
@@ -324,6 +339,7 @@ fn collect<F: Field, C: Circuit<F>>(
         expect(unused_variables, reason = "only a binary circuit is evaluated")
     )]
     key_generation: Option<&RegionRequests<F>>,
+    replaced: &[(ReplacedAdvice, &dyn any::Any)],
     mut instance_value: impl FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
 ) -> Result<RegionRequests<F>, Error> {
     let mut requests = RegionRequests {
@@ -353,6 +369,7 @@ fn collect<F: Field, C: Circuit<F>>(
             })
         },
         pass,
+        replaced,
         record,
         namespaces: vec![],
         namespaces_entered: 0,
@@ -378,6 +395,9 @@ struct FootprintLayouter<'a, F: Field> {
     key_evaluation: Option<KeyEvaluation<'a>>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     pass: Pass,
+    /// The advice cells whose computed values each pass replaces, each with
+    /// what replaces its value.
+    replaced: &'a [(ReplacedAdvice, &'a dyn any::Any)],
     /// The annotated record of the layout, when the caller asked for it.
     record: Option<&'a mut LayoutRecord<F>>,
     /// The namespaces that are open, outermost first.
@@ -418,6 +438,7 @@ impl<F: Field> Layouter<F> for FootprintLayouter<'_, F> {
             footprint: &mut footprint,
             instance_value: &mut *self.instance_value,
             pass: self.pass,
+            replaced: self.replaced,
             unusable_offsets: BTreeSet::new(),
             #[cfg(feature = "unstable-binary-circuits")]
             segments: &mut *self.segments,
@@ -609,6 +630,7 @@ struct FootprintRegion<'a, F: Field> {
     footprint: &'a mut RegionFootprint<F>,
     instance_value: &'a mut dyn FnMut(Column<Instance>, usize) -> Result<Value<F>, Error>,
     pass: Pass,
+    replaced: &'a [(ReplacedAdvice, &'a dyn any::Any)],
     /// The offsets used that no row can have.
     unusable_offsets: BTreeSet<usize>,
     #[cfg(feature = "unstable-binary-circuits")]
@@ -683,6 +705,23 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
             self.footprint.selectors.insert((selector.0, offset));
         }
         Ok(())
+    }
+
+    fn replaces_advice<'v, 'ann>(
+        &'v mut self,
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        column: Column<Advice>,
+        offset: usize,
+        _value_type: ValueType,
+    ) -> Option<&'v dyn any::Any> {
+        let cell = ReplacedAdvice {
+            region: *self.index,
+            column,
+            offset,
+        };
+        self.replaced
+            .iter()
+            .find_map(|&(replaced, replace)| (replaced == cell).then_some(replace))
     }
 
     fn assign_advice<'v, 'ann>(
@@ -1354,6 +1393,7 @@ mod tests {
                 footprint: &mut footprint,
                 instance_value: &mut query,
                 pass: Pass::Proving,
+                replaced: &[],
                 unusable_offsets: BTreeSet::new(),
                 #[cfg(feature = "unstable-binary-circuits")]
                 segments: &mut Segments::new(false),
@@ -1401,6 +1441,7 @@ mod tests {
             footprint: &mut footprint,
             instance_value: &mut query,
             pass: Pass::Proving,
+            replaced: &[],
             unusable_offsets: BTreeSet::new(),
             #[cfg(feature = "unstable-binary-circuits")]
             segments: &mut Segments::new(false),
@@ -1445,6 +1486,7 @@ mod tests {
             footprint: &mut footprint,
             instance_value: &mut |_, _| Err(Error::BoundsFailure),
             pass: Pass::Proving,
+            replaced: &[],
             unusable_offsets: BTreeSet::new(),
             #[cfg(feature = "unstable-binary-circuits")]
             segments: &mut Segments::new(false),

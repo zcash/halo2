@@ -1,3 +1,4 @@
+use std::any;
 use std::cmp;
 use std::collections::HashMap;
 use std::fmt;
@@ -10,7 +11,7 @@ use crate::{
         layouter::{RegionColumn, RegionLayouter, RegionShape},
         table_layouter::{compute_table_lengths, SimpleTableLayouter},
         Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionIndex,
-        RegionStart, SelectorAnnotation, Table, TableLayouter, Value,
+        RegionStart, SelectorAnnotation, Table, TableLayouter, Value, ValueType,
     },
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance,
@@ -258,6 +259,23 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F>
             selector,
             *self.layouter.regions[*self.region_index] + offset,
         )
+    }
+
+    fn replaces_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        column: Column<Advice>,
+        offset: usize,
+        value_type: ValueType,
+    ) -> Option<&'v dyn any::Any> {
+        let cell = Cell {
+            region_index: self.region_index,
+            row_offset: offset,
+            column: column.into(),
+        };
+        self.layouter
+            .cs
+            .replaces_advice(annotation, cell, value_type)
     }
 
     fn assign_advice<'v, 'ann>(
