@@ -66,9 +66,13 @@ and this project adheres to Rust's notion of
     does.
   - `ecc::chip::CompleteCurveConfig`: `ecc.complete_curve.sinsemilla_hash`,
     `.blind`, `.sinsemilla_commit`, `.multiply`, and `.multiply_variable`.
+  - `ecc::chip::SimplifiedSwuConfig`: `ecc.simplified_swu.map_to_curve`.
   - `utilities::reduction::ReductionConfig`: `utilities.reduction.reduce`,
     `.base_from_words`, `.base_words`, `.require_base_words`,
     `.require_nonzero`, `.limb_bits`, and `.witness_words`.
+  - `utilities::edwards::Edwards`: `utilities.edwards.coordinate`,
+    `.canonical_coordinate`, `.canonical`, `.nonzero`, `.congruent`, `.point`,
+    `.double`, `.operand`, `.add`, `.mul`, and `.fixed_sum`.
 - `halo2_gadgets::utilities::cond_swap::CondSwapInstructions::swap` is now a
   provided method, implemented with the new required method
   `swap_with_witnesses`. Implementors of the trait must implement the latter.
@@ -89,7 +93,9 @@ and this project adheres to Rust's notion of
   could meet an exceptional case use complete addition. The remaining
   incomplete additions, in Sinsemilla, in the lower fixed-base windows and in
   `multiply_variable_base_field`, are constrained or shown to be
-  non-exceptional without that assumption.
+  non-exceptional without that assumption. A commitment has no witness if its
+  hash is its blinding point or the negative of it, or if its blinding point is
+  the identity.
 - `halo2_gadgets::blake2b`, a BLAKE2b-512 chip over the Pallas base field
   that takes its personalization as a parameter.
 - `halo2_gadgets::utilities::blake3`, a single-chunk BLAKE3 derive-key gadget
@@ -118,6 +124,27 @@ and this project adheres to Rust's notion of
   in both circuits.
 - Dependencies on `num-bigint`, for the witnesses of the reduction, and on
   `blake3`.
+- `halo2_gadgets::ecc::chip::SimplifiedSwuConfig`, the simplified SWU map to
+  iso-Pallas and its isogeny to Pallas, as the Pallas group hash maps each field
+  element that it hashes to.
+- With the `unstable-binary-circuits` feature, for statements that decrypt and
+  hash note data in a binary circuit:
+  - `blake2b::binary::hash_256`, BLAKE2b-256 as the note encryption KDFs use it.
+  - `utilities::blake2s::{salted_hash, salted_hash_block}`, BLAKE2s-256 under a
+    salt and a personalization of segment bits, of a message and of one block
+    whose length a wire gives.
+  - `utilities::chacha20::keystream`, the start of a ChaCha20 block with an
+    all-zero nonce.
+  - `utilities::hash_to_field::hash_to_field`, the two 512-bit integers that the
+    Pasta group hash reduces to field elements.
+  - `utilities::reduction::CheckedWord::from_words`, which assigns the 64-bit
+    words of a segment as words that the reduction takes.
+  - `utilities::blake2s::hash`, BLAKE2s-256 without a salt, as Sapling's
+    `CRH^ivk`, `DiversifyHash` and `PRF^nf` use it.
+  - `utilities::edwards`, arithmetic on a twisted Edwards curve over a field
+    other than the Pallas base field, such as Jubjub, with complete addition,
+    variable-base multiplication and fixed-base sums. Its coordinates are
+    `utilities::foreign_field::ForeignValue`s, whose limbs a segment bounds.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

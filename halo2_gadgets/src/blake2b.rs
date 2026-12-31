@@ -41,7 +41,7 @@ impl CheckedNibble {
 const WORD_BYTES: usize = std::mem::size_of::<u64>();
 
 /// BLAKE2b parameters from RFC 7693, Sections 2.1, 2.6 and 2.7.
-const IV: [u64; 8] = [
+pub(crate) const IV: [u64; 8] = [
     0x6a09e667f3bcc908,
     0xbb67ae8584caa73b,
     0x3c6ef372fe94f82b,
@@ -51,7 +51,7 @@ const IV: [u64; 8] = [
     0x1f83d9abfb41bd6b,
     0x5be0cd19137e2179,
 ];
-const SIGMA: [[usize; 16]; 10] = [
+pub(crate) const SIGMA: [[usize; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
     [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
@@ -79,13 +79,19 @@ const BLOCK_WORDS: usize = 16;
 const BLOCK_BYTES: usize = BLOCK_WORDS * WORD_BYTES;
 /// The number of 64-bit words in a BLAKE2b-512 digest.
 pub const DIGEST_WORDS: usize = IV.len();
-const PARAMETER_WORD: u64 = 0x0101_0040; // Fanout 1, depth 1, no key, 64-byte digest.
+const DIGEST_BYTES: usize = DIGEST_WORDS * WORD_BYTES;
+/// Fanout 1 and depth 1, with no key, before the digest length in the low byte.
+pub(crate) const PARAMETER_WORD: u64 = 0x0101_0000;
 /// The personalization fills the last two words of the parameter block.
 pub const PERSONALIZATION_BYTES: usize = 2 * WORD_BYTES;
 
-fn initial_state(personalization: &[u8; PERSONALIZATION_BYTES]) -> [u64; DIGEST_WORDS] {
+/// The chaining value before the first block of a hash with a digest of `digest_bytes`.
+fn initial_state(
+    digest_bytes: usize,
+    personalization: &[u8; PERSONALIZATION_BYTES],
+) -> [u64; DIGEST_WORDS] {
     let mut initial = IV;
-    initial[0] ^= PARAMETER_WORD;
+    initial[0] ^= PARAMETER_WORD | digest_bytes as u64;
     for (word, personal) in initial[6..]
         .iter_mut()
         .zip(personalization.as_chunks::<WORD_BYTES>().0)
@@ -729,7 +735,8 @@ impl<'r, 'a> Blake2bHasher<'r, 'a> {
         let mut message: Vec<Cell> = preimage.iter().map(|nibble| nibble.0.clone()).collect();
         message.resize(word_count * NIBBLES, self.constants[0].clone());
         let message = message.as_chunks::<NIBBLES>().0;
-        let mut h = initial_state(personalization).map(|word| self.constant_word(word));
+        let mut h =
+            initial_state(DIGEST_BYTES, personalization).map(|word| self.constant_word(word));
         let blocks = message.as_chunks::<BLOCK_WORDS>().0;
         let last = blocks.len() - 1;
         for (index, block) in blocks.iter().enumerate() {

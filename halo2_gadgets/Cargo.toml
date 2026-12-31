@@ -42,9 +42,11 @@ plotters = { workspace = true, optional = true }
 
 [dev-dependencies]
 blake2b_simd.workspace = true
+blake2s_simd.workspace = true
 criterion.workspace = true
 halo2_poseidon = { workspace = true, features = ["test-dependencies"] }
 halo2_proofs = { workspace = true, features = ["unstable-circuit-fixtures"] }
+jubjub.workspace = true
 proptest.workspace = true
 rand = { workspace = true, features = ["thread_rng"] }
 sinsemilla = { workspace = true, features = ["test-dependencies"] }
