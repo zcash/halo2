@@ -1925,6 +1925,7 @@ fn table_inconsistencies(tables: &[TableFootprint]) -> Vec<VerifyFailure> {
 mod tests {
     mod abandoned_region;
     mod advice_ownership;
+    mod composite_advice;
     mod duplicate_assignments;
     mod equality;
     mod lies;

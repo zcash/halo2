@@ -16,7 +16,8 @@ use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Select
 
 pub mod annotation;
 pub use annotation::{
-    CellAnnotation, ComponentId, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
+    CellAnnotation, ComponentId, CompositeAnnotation, NamespaceAnnotation, RegionAnnotation,
+    SelectorAnnotation,
 };
 
 #[cfg(feature = "unstable-binary-circuits")]
@@ -143,6 +144,19 @@ impl ValueType {
         }
     }
 }
+
+/// One cell of a value that [`Region::assign_composite_advice`] assigns across
+/// several: its annotation, its column, its offset, and the function that gives what
+/// it holds.
+///
+/// The annotation is a function of the index of the cell among those of the value,
+/// and what the cell holds is a function of the value and that index.
+pub type CompositeCell<'a, V, VR, CR> = (
+    &'a dyn Fn(usize) -> CR,
+    Column<Advice>,
+    usize,
+    &'a dyn Fn(&V, usize) -> VR,
+);
 
 /// A pointer to a cell within a circuit.
 #[derive(Clone, Copy, Debug)]
@@ -359,6 +373,77 @@ impl<'r, F: Field> Region<'r, F> {
             )
             .and_then(|replace| replace.downcast_ref::<Replace<VR>>().cloned());
         self.assign_advice_with_metadata(annotation, column, offset, to, None, replace)
+    }
+
+    /// Assigns one value across several advice cells, and returns them as an array.
+    ///
+    /// Each entry of `cells` is one cell: its annotation, its column, its offset, and
+    /// the function that gives what the cell holds. The annotation is a function of
+    /// the index of the entry in `cells`, and what the cell holds is a function of
+    /// the value and that index. The cells are assigned in the order of `cells`, each
+    /// as [`Region::assign_advice`] assigns it, and are returned in that order.
+    ///
+    /// Even though `to` has `FnMut` bounds, it is guaranteed to be called at most once.
+    ///
+    /// [`Region::assign_composite_advice_slice`] assigns a number of cells that is
+    /// not known at compile time.
+    pub fn assign_composite_advice<V, VR, A, AR, CR, const N: usize>(
+        &mut self,
+        annotation: A,
+        to: impl FnMut() -> Value<V>,
+        cells: [CompositeCell<'_, V, VR, CR>; N],
+    ) -> Result<[AssignedCell<VR, F>; N], Error>
+    where
+        for<'vr> Assigned<F>: From<&'vr VR>,
+        VR: 'static,
+        A: Fn() -> AR,
+        AR: CompositeAnnotation,
+        CR: CellAnnotation,
+    {
+        let assigned = self.assign_composite_advice_slice(annotation, to, &cells)?;
+        Ok(assigned
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one cell is assigned for each entry")))
+    }
+
+    /// Assigns one value across several advice cells, and returns them as a vector.
+    ///
+    /// This is [`Region::assign_composite_advice`] for a number of cells that is not
+    /// known at compile time: `cells` holds the same entries, and the cells are
+    /// assigned and returned in its order.
+    ///
+    /// Even though `to` has `FnMut` bounds, it is guaranteed to be called at most once.
+    pub fn assign_composite_advice_slice<V, VR, A, AR, CR>(
+        &mut self,
+        annotation: A,
+        mut to: impl FnMut() -> Value<V>,
+        cells: &[CompositeCell<'_, V, VR, CR>],
+    ) -> Result<Vec<AssignedCell<VR, F>>, Error>
+    where
+        for<'vr> Assigned<F>: From<&'vr VR>,
+        VR: 'static,
+        A: Fn() -> AR,
+        AR: CompositeAnnotation,
+        CR: CellAnnotation,
+    {
+        // No backend is told of the value yet, so nothing asks for its annotation.
+        let _ = annotation;
+        let mut value = None;
+        cells
+            .iter()
+            .enumerate()
+            .map(|(index, &(cell_annotation, column, offset, part))| {
+                self.assign_advice(
+                    || cell_annotation(index),
+                    column,
+                    offset,
+                    || {
+                        let value = value.get_or_insert_with(&mut to).as_ref();
+                        value.map(|value| part(value, index))
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Asks the backend for what replaces the value that a chip computes for this

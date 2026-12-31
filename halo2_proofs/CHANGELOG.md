@@ -245,6 +245,12 @@ and this project adheres to Rust's notion of
   that only the cell holds. `MockProver::advice_sites` lists the cells that can
   be replaced, as `halo2_proofs::dev::AdviceSite`, and `MockProver::lied`
   reports whether every lie was told.
+- `halo2_proofs::circuit::Region::assign_composite_advice` assigns one value
+  across several advice cells, in the order in which the cells are given, and
+  returns them as an array. `Region::assign_composite_advice_slice` assigns a
+  number of cells that is not known at compile time, and returns them as a
+  vector. Each cell is a `halo2_proofs::circuit::CompositeCell`.
+  `halo2_proofs::circuit::CompositeAnnotation` describes the value.
 - `halo2_proofs::dev::MockProver::sweep_lies` lies about cells of every group of
   advice cells that a circuit assigns alike, in both kinds, and returns each
   group, as a `halo2_proofs::dev::SiteGroup`, with what the constraints made
