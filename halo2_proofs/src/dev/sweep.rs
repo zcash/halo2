@@ -70,13 +70,16 @@ impl Replacements {
     /// `replace` returns for it.
     ///
     /// A circuit names the type of the value of a cell with
-    /// [`CellAnnotation::cell_type`](crate::circuit::CellAnnotation::cell_type).
+    /// [`CellAnnotation::cell_type`](crate::circuit::CellAnnotation::cell_type),
+    /// and that of a value that a region assigns across several cells with
+    /// [`CompositeAnnotation::value_type`](crate::circuit::CompositeAnnotation::value_type).
     /// One name may be that of several types, such as arrays of several lengths,
     /// each of which is replaced only by what is given for it.
     ///
-    /// A value whose type the circuit does not name, or names as nothing that
-    /// these replace, is replaced only if it is a field element, and
-    /// [`MockProver::sweep_lies`] panics at any other.
+    /// The value of a cell whose type the circuit does not name, or names as
+    /// nothing that these replace, is replaced only if it is a field element, and
+    /// [`MockProver::sweep_lies`] panics at any other. A value across several cells
+    /// is replaced only by its name.
     pub fn for_value<V: 'static>(
         mut self,
         name: impl Into<String>,
@@ -105,7 +108,12 @@ impl Replacements {
                 .type_name
                 .as_ref()
                 .and_then(|name| self.named.get(&(name.clone(), site.value_type)))
-                .or_else(|| self.of_field.get(&site.value_type))
+                // A value across several cells is replaced only by its name.
+                .or_else(|| {
+                    self.of_field
+                        .get(&site.value_type)
+                        .filter(|_| !site.composite)
+                })
                 .unwrap_or_else(|| panic!("{}", Unreplaced(site))),
         };
         Lie {
@@ -113,6 +121,7 @@ impl Replacements {
                 region: site.region,
                 column: site.column,
                 offset: site.offset,
+                composite: site.composite,
             },
             kind,
             replace: replace.clone(),
@@ -150,11 +159,17 @@ impl<F: VartimeField + Ord> MockProver<F> {
     /// with what the constraints made of the lies about it.
     ///
     /// A group is the cells of [`Self::advice_sites`] that share the namespaces of
-    /// their region, its name, and their annotation, as the rows of a gadget do. The lies replace
-    /// the first and the last cell of each group, and others between them that
-    /// follow no period of a gadget's rows, up to `lies_per_group`. Each cell is
-    /// lied about in both kinds, as [`Lie::followed`] and [`Lie::overridden`] are,
-    /// with what `replacements` gives for its value.
+    /// their region, its name, and their annotation, as the rows of a gadget do.
+    /// The lies replace the first and the last cell of each group, and others
+    /// between them that follow no period of a gadget's rows, up to
+    /// `lies_per_group`. Each cell is lied about in both kinds, as
+    /// [`Lie::followed`] and [`Lie::overridden`] are, with what `replacements`
+    /// gives for its value.
+    ///
+    /// The values that regions assign across several cells are grouped likewise,
+    /// apart from the cells, if the circuit names their type. Each is replaced as
+    /// [`Lie::followed`] replaces it. The cells of every such value are cells of
+    /// the sweep too, whether or not the circuit names the type of the value.
     ///
     /// A circuit under this sweep should expose nothing, so that a lie that is
     /// followed about one of its private inputs is accepted, and one about a
@@ -169,9 +184,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
     /// when no lie is told.
     ///
     /// Panics if `replacements` replaces no element of the field of the circuit, or
-    /// no value of the type of a cell that is lied about. The value of a cell that
-    /// is not a field element is replaced only if the circuit names its type, and
-    /// `replacements` says what replaces a value of that name and that type.
+    /// no value of the type of a cell or of a value that is lied about. The value
+    /// of a cell that is not a field element, and a value across several cells
+    /// whose type the circuit names, are replaced only if `replacements` says what
+    /// replaces a value of that name and that type.
     ///
     /// A panic of the circuit under a lie is caught, and is an outcome of the
     /// sweep. The panic hook still runs, so each one is printed.
@@ -181,14 +197,19 @@ impl<F: VartimeField + Ord> MockProver<F> {
         instance: Vec<Vec<F>>,
         replacements: &Replacements,
         lies_per_group: usize,
-    ) -> Result<BTreeMap<SiteGroup, SweepOutcome>, Error> {
+    ) -> Result<SweptLies, Error> {
         let honest = Self::run_replacing(k, circuit, instance.clone(), vec![], true)?;
         honest.assert_satisfied();
         let sites = honest.advice_sites.unwrap_or_default();
 
-        let mut groups = BTreeMap::<SiteGroup, Vec<&AdviceSite>>::new();
+        let mut groups = BTreeMap::<(bool, SiteGroup), Vec<&AdviceSite>>::new();
         for site in &sites {
-            groups.entry(SiteGroup::of(site)).or_default().push(site);
+            // The cells of a value whose type the circuit does not name are lied
+            // about, and the value is not.
+            if !site.composite || site.type_name.is_some() {
+                let group = (site.composite, SiteGroup::of(site));
+                groups.entry(group).or_default().push(site);
+            }
         }
         let mut lies: Vec<_> = groups
             .iter()
@@ -201,7 +222,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
             // replaces stops the sweep before it starts.
             .map(|(group, site)| {
                 let lie = |kind| replacements.lie(site, kind, ValueType::of::<F>());
-                let lies = [lie(LieKind::Followed), lie(LieKind::Overridden)];
+                // Each cell of a value across several cells is a site of its own
+                // for a lie that only a cell holds.
+                let overridden = (!site.composite).then(|| lie(LieKind::Overridden));
+                let lies = (lie(LieKind::Followed), overridden);
                 (group, lies, SweepOutcome::REJECTED)
             })
             .collect();
@@ -211,26 +235,34 @@ impl<F: VartimeField + Ord> MockProver<F> {
         multicore::scope(|scope| {
             for lies in lies.chunks_mut(chunk) {
                 scope.spawn(move |_| {
-                    for (_, [followed, overridden], outcome) in lies {
+                    for (_, (followed, overridden), outcome) in lies {
                         let lie = |lie: &Lie| Self::lie_outcome(k, circuit, instance, lie);
                         *outcome = SweepOutcome {
                             followed: lie(followed),
-                            overridden: lie(overridden),
+                            overridden: overridden.as_ref().map_or(LieOutcome::Rejected, lie),
                         };
                     }
                 });
             }
         });
 
-        let mut outcomes = BTreeMap::new();
-        for (group, _, outcome) in lies {
-            let of_group = outcomes.entry(group.clone()).or_insert(outcome);
-            *of_group = SweepOutcome {
-                followed: of_group.followed.or(outcome.followed),
-                overridden: of_group.overridden.or(outcome.overridden),
-            };
+        let mut swept = SweptLies::default();
+        for ((composite, group), _, outcome) in lies {
+            if *composite {
+                let of_group = swept
+                    .composites
+                    .entry(group.clone())
+                    .or_insert(outcome.followed);
+                *of_group = of_group.or(outcome.followed);
+            } else {
+                let of_group = swept.cells.entry(group.clone()).or_insert(outcome);
+                *of_group = SweepOutcome {
+                    followed: of_group.followed.or(outcome.followed),
+                    overridden: of_group.overridden.or(outcome.overridden),
+                };
+            }
         }
-        Ok(outcomes)
+        Ok(swept)
     }
 
     /// Tells one lie, and returns what the constraints made of it.
@@ -252,8 +284,21 @@ impl<F: VartimeField + Ord> MockProver<F> {
     }
 }
 
+/// What [`MockProver::sweep_lies`] found of a circuit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweptLies {
+    /// Each group of cells, with what the constraints made of the lies of each
+    /// kind about them.
+    pub cells: BTreeMap<SiteGroup, SweepOutcome>,
+    /// Each group of values that a region assigns across several cells, and whose
+    /// type the circuit names, with what the constraints made of their
+    /// replacements.
+    pub composites: BTreeMap<SiteGroup, LieOutcome>,
+}
+
 /// The advice cells of a circuit that share the namespaces of their region, its
-/// name, and their annotation.
+/// name, and their annotation, or the values assigned across several cells that
+/// share them.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SiteGroup {
     namespaces: Vec<String>,
@@ -301,7 +346,7 @@ impl SweepOutcome {
 }
 
 /// What the constraints of a circuit made of the lies of one kind about a group of
-/// cells.
+/// cells, or of values assigned across several cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LieOutcome {
     /// The constraints rejected every lie.

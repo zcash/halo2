@@ -7,8 +7,9 @@ use tracing::{debug, debug_span, span::EnteredSpan};
 use crate::circuit::binary::{Segment, SegmentBits, SegmentInputs, SegmentOutputs, WordAdditions};
 use crate::{
     circuit::{
-        layouter::RegionLayouter, AssignedCell, Cell, CellAnnotation, Layouter,
-        NamespaceAnnotation, Region, RegionAnnotation, SelectorAnnotation, Table, Value, ValueType,
+        layouter::RegionLayouter, AssignedCell, Cell, CellAnnotation, CompositeAnnotation,
+        Layouter, NamespaceAnnotation, Region, RegionAnnotation, SelectorAnnotation, Table, Value,
+        ValueType,
     },
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, ConstraintSystem, Error, Fixed,
@@ -306,6 +307,17 @@ impl<'r, F: Field> RegionLayouter<F> for TracingRegion<'r, F> {
         self.0.enable_selector(annotation, selector, offset)
     }
 
+    fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        value_type: ValueType,
+        cells: &[(Column<Advice>, usize)],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+        self.0
+            .composite_advice(annotation, value_type, cells, replace)
+    }
+
     fn replaces_advice<'v, 'ann>(
         &'v mut self,
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
@@ -500,6 +512,20 @@ impl<'cs, F: Field, CS: Assignment<F>> Assignment<F> for TracingAssignment<'cs, 
         let _guard = debug_span!("positioned").entered();
         debug!(target: "query_instance", column = ?column, row = row);
         self.cs.query_instance(column, row)
+    }
+
+    fn composite_advice<A, AR>(
+        &mut self,
+        annotation: A,
+        value_type: ValueType,
+        cells: &[Cell],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) where
+        A: FnOnce() -> AR,
+        AR: CompositeAnnotation,
+    {
+        self.cs
+            .composite_advice(annotation, value_type, cells, replace)
     }
 
     fn replaces_advice<A, AR>(

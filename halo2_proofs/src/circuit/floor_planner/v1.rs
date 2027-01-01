@@ -6,8 +6,9 @@ use crate::{
     circuit::{
         layouter::{RegionColumn, RegionLayouter, RegionShape},
         table_layouter::{compute_table_lengths, SimpleTableLayouter},
-        Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionIndex,
-        RegionStart, SelectorAnnotation, Table, TableLayouter, Value, ValueType,
+        Cell, CellAnnotation, CompositeAnnotation, Layouter, NamespaceAnnotation, Region,
+        RegionAnnotation, RegionIndex, RegionStart, SelectorAnnotation, Table, TableLayouter,
+        Value, ValueType,
     },
     plonk::{
         Advice, Any, Assigned, Assignment, Circuit, Column, Error, Fixed, FloorPlanner, Instance,
@@ -372,6 +373,26 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F> for V1Region<'r
             selector,
             *self.plan.regions[*self.region_index] + offset,
         )
+    }
+
+    fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        value_type: ValueType,
+        cells: &[(Column<Advice>, usize)],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+        let cells: Vec<_> = cells
+            .iter()
+            .map(|&(column, offset)| Cell {
+                region_index: self.region_index,
+                row_offset: offset,
+                column: column.into(),
+            })
+            .collect();
+        self.plan
+            .cs
+            .composite_advice(annotation, value_type, &cells, replace)
     }
 
     fn replaces_advice<'v, 'ann>(

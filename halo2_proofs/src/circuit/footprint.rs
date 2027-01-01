@@ -76,8 +76,9 @@ use ff::Field;
 #[cfg(feature = "unstable-binary-circuits")]
 use super::binary::{Segment, SegmentBits, SegmentInputs, SegmentOutputs, WordAdditions};
 use super::{
-    layouter::RegionLayouter, Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region,
-    RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value, ValueType,
+    layouter::RegionLayouter, Cell, CellAnnotation, CompositeAnnotation, Layouter,
+    NamespaceAnnotation, Region, RegionAnnotation, RegionIndex, SelectorAnnotation, Table,
+    TableLayouter, Value, ValueType,
 };
 use crate::plonk::{
     Advice, Any, Assigned, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, Selector,
@@ -177,12 +178,15 @@ const REGION_OFFSET_BOUND: usize = 1 << 31;
 
 /// Read opaque cell metadata here, without adding public accessors to `Cell`.
 /// An advice cell whose computed value a development backend replaces: its
-/// region in synthesis order, its column, and its offset within the region.
+/// region in synthesis order, its column, and its offset within the region. If
+/// `composite`, it is the first cell of a value that the region assigns across
+/// several cells, and the backend replaces that value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReplacedAdvice {
     pub(crate) region: usize,
     pub(crate) column: Column<Advice>,
     pub(crate) offset: usize,
+    pub(crate) composite: bool,
 }
 
 pub(crate) fn advice_origin(cell: Cell, row: usize) -> (usize, Option<usize>) {
@@ -707,6 +711,31 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
         Ok(())
     }
 
+    fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        _annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        _value_type: ValueType,
+        cells: &[(Column<Advice>, usize)],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+        let Some(&(column, offset)) = cells.first() else {
+            return;
+        };
+        let value = ReplacedAdvice {
+            region: *self.index,
+            column,
+            offset,
+            composite: true,
+        };
+        let replacement = self
+            .replaced
+            .iter()
+            .find_map(|&(replaced, replacement)| (replaced == value).then_some(replacement));
+        if let Some(replacement) = replacement {
+            replace(replacement);
+        }
+    }
+
     fn replaces_advice<'v, 'ann>(
         &'v mut self,
         _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
@@ -718,6 +747,7 @@ impl<F: Field> RegionLayouter<F> for FootprintRegion<'_, F> {
             region: *self.index,
             column,
             offset,
+            composite: false,
         };
         self.replaced
             .iter()

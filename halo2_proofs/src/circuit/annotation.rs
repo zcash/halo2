@@ -63,6 +63,15 @@ impl<T: CellAnnotation + ?Sized> CellAnnotation for Box<T> {
 pub trait CompositeAnnotation {
     /// The human-readable name of the value.
     fn as_str(&self) -> &str;
+
+    /// The type of the value, if the caller names it.
+    ///
+    /// Two values of one shape, such as two pairs of field elements, need not be of
+    /// one type: a name says which of them a value is. The default returns `None`,
+    /// which leaves the value opaque.
+    fn value_type(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl CompositeAnnotation for str {
@@ -86,6 +95,10 @@ impl CompositeAnnotation for &str {
 impl<T: CompositeAnnotation + ?Sized> CompositeAnnotation for Box<T> {
     fn as_str(&self) -> &str {
         (**self).as_str()
+    }
+
+    fn value_type(&self) -> Option<&str> {
+        (**self).value_type()
     }
 }
 

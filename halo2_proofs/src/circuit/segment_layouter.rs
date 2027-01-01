@@ -21,8 +21,8 @@ use super::{
     footprint::SegmentRequests,
     layouter::RegionLayouter,
     table_layouter::{compute_table_lengths, SimpleTableLayouter},
-    Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionIndex,
-    SelectorAnnotation, Table, TableLayouter, Value, ValueType,
+    Cell, CellAnnotation, CompositeAnnotation, Layouter, NamespaceAnnotation, Region,
+    RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value, ValueType,
 };
 use crate::plonk::{
     Advice, Assigned, Assignment, Column, ConstraintSystem, Error, Fixed, Instance, Selector,
@@ -268,6 +268,26 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F>
         self.layouter.cs.enable_selector(annotation, selector, row)
     }
 
+    fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        value_type: ValueType,
+        cells: &[(Column<Advice>, usize)],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+        let cells: Vec<_> = cells
+            .iter()
+            .map(|&(column, offset)| Cell {
+                region_index: self.region_index,
+                row_offset: offset,
+                column: column.into(),
+            })
+            .collect();
+        self.layouter
+            .cs
+            .composite_advice(annotation, value_type, &cells, replace)
+    }
+
     fn replaces_advice<'v, 'ann>(
         &'v mut self,
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
@@ -431,6 +451,8 @@ mod tests {
         w: Value<u32>,
         expected: Value<u64>,
         defect: Option<Defect>,
+        /// Whether `a` is assigned as a value that a test can have differ.
+        composite: bool,
     }
 
     /// A way in which the circuit is not sound to use.
@@ -458,6 +480,7 @@ mod tests {
                 w: Value::known(w),
                 expected: Value::known(u64::from((a as u32).wrapping_add(7).wrapping_add(w))),
                 defect: None,
+                composite: false,
             }
         }
     }
@@ -537,12 +560,16 @@ mod tests {
             let (a, b) = layouter.assign_region(
                 || "operands",
                 |mut region| {
-                    let a = region.assign_advice(
-                        || "a",
-                        config.operands,
-                        0,
-                        || self.a.map(Fp::from),
-                    )?;
+                    let a = if self.composite {
+                        let [a] = region.assign_composite_advice(
+                            || "operand",
+                            || self.a,
+                            [(&|_| "a", config.operands, 0, &|a: &u64, _| Fp::from(*a))],
+                        )?;
+                        a
+                    } else {
+                        region.assign_advice(|| "a", config.operands, 0, || self.a.map(Fp::from))?
+                    };
                     let b = region.assign_advice_from_constant(
                         || "b",
                         config.operands,
@@ -771,6 +798,28 @@ mod tests {
             matches!(failures[..], [VerifyFailure::SegmentInputOutOfRange { .. }]),
             "{failures:?}",
         );
+    }
+
+    #[test]
+    fn a_segment_follows_a_lie_about_a_value_that_holds_its_input() {
+        // The sum of the operand before `a`, which no honest witness reaches.
+        let circuit = Sum {
+            expected: Sum::of(4, 9).expected,
+            composite: true,
+            ..Sum::of(5, 9)
+        };
+        assert!(MockProver::run(8, &circuit, vec![])
+            .unwrap()
+            .verify()
+            .is_err());
+
+        let sites = MockProver::advice_sites(8, &circuit, vec![]).unwrap();
+        let names: Vec<_> = sites.iter().map(|site| site.annotation()).collect();
+        assert_eq!(names, ["operand", "a", "expected"]);
+        let before = Lie::followed(&sites[0], |a: &u64| a - 1);
+        let prover = MockProver::run_with_lies(8, &circuit, vec![], &[before]).unwrap();
+        assert!(prover.lied());
+        assert_eq!(prover.verify(), Ok(()));
     }
 
     #[test]

@@ -383,6 +383,9 @@ impl<'r, F: Field> Region<'r, F> {
     /// the value and that index. The cells are assigned in the order of `cells`, each
     /// as [`Region::assign_advice`] assigns it, and are returned in that order.
     ///
+    /// The backend is told that the cells hold one value, which `annotation`
+    /// describes.
+    ///
     /// Even though `to` has `FnMut` bounds, it is guaranteed to be called at most once.
     ///
     /// [`Region::assign_composite_advice_slice`] assigns a number of cells that is
@@ -395,6 +398,7 @@ impl<'r, F: Field> Region<'r, F> {
     ) -> Result<[AssignedCell<VR, F>; N], Error>
     where
         for<'vr> Assigned<F>: From<&'vr VR>,
+        V: 'static,
         VR: 'static,
         A: Fn() -> AR,
         AR: CompositeAnnotation,
@@ -421,14 +425,33 @@ impl<'r, F: Field> Region<'r, F> {
     ) -> Result<Vec<AssignedCell<VR, F>>, Error>
     where
         for<'vr> Assigned<F>: From<&'vr VR>,
+        V: 'static,
         VR: 'static,
         A: Fn() -> AR,
         AR: CompositeAnnotation,
         CR: CellAnnotation,
     {
-        // No backend is told of the value yet, so nothing asks for its annotation.
-        let _ = annotation;
+        let coordinates: Vec<_> = cells
+            .iter()
+            .map(|&(_, column, offset, _)| (column, offset))
+            .collect();
         let mut value = None;
+        // A backend that tests a circuit calls this, and the cells then hold what
+        // it replaces the value with.
+        let mut replace = |replace: &dyn any::Any| {
+            let Some(replace) = replace.downcast_ref::<Replace<V>>() else {
+                return false;
+            };
+            let honest: Value<V> = value.take().unwrap_or_else(&mut to);
+            value = Some(honest.map(|honest| replace(&honest)));
+            true
+        };
+        self.region.composite_advice(
+            &|| Box::new(annotation()) as Box<dyn CompositeAnnotation + '_>,
+            ValueType::of::<V>(),
+            &coordinates,
+            &mut replace,
+        );
         cells
             .iter()
             .enumerate()
@@ -444,6 +467,20 @@ impl<'r, F: Field> Region<'r, F> {
                 )
             })
             .collect()
+    }
+
+    /// Tells the backend that the region is about to assign one value across
+    /// `cells`. See
+    /// [`RegionLayouter::composite_advice`](layouter::RegionLayouter::composite_advice).
+    pub(crate) fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        value_type: ValueType,
+        cells: &[(Column<Advice>, usize)],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+        self.region
+            .composite_advice(annotation, value_type, cells, replace)
     }
 
     /// Asks the backend for what replaces the value that a chip computes for this

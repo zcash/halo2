@@ -374,7 +374,9 @@ fn a_lie_about_an_element_of_another_field_is_not_told() {
 fn the_sweep_finds_a_selector_that_is_not_enabled() {
     let sweep = |enabled| {
         let circuit = Doubling::<SimpleFloorPlanner>::new(enabled);
-        MockProver::sweep_lies(K, &circuit, vec![], &Replacements::for_field::<Fp>(), 1).unwrap()
+        MockProver::sweep_lies(K, &circuit, vec![], &Replacements::for_field::<Fp>(), 1)
+            .unwrap()
+            .cells
     };
     // Each cell has a copy, which rejects a lie that only the cell holds.
     let expected = |double| {
@@ -405,7 +407,9 @@ fn sweep_evenness(names_type: bool, replacements: &Replacements) -> SweepOutcome
         enabled: true,
         names_type,
     };
-    let swept = MockProver::sweep_lies(K, &circuit, vec![], replacements, 1).unwrap();
+    let swept = MockProver::sweep_lies(K, &circuit, vec![], replacements, 1)
+        .unwrap()
+        .cells;
     assert_eq!(
         swept[&SiteGroup::new([""; 0], "even", "half")],
         SweepOutcome {
@@ -521,7 +525,9 @@ impl Circuit<Fp> for Halving {
 fn the_sweep_reports_a_lie_that_the_circuit_cannot_follow() {
     for odd in [Odd::Panics, Odd::Fails] {
         let replacements = Replacements::for_field::<Fp>();
-        let swept = MockProver::sweep_lies(K, &Halving { odd }, vec![], &replacements, 1).unwrap();
+        let swept = MockProver::sweep_lies(K, &Halving { odd }, vec![], &replacements, 1)
+            .unwrap()
+            .cells;
         assert_eq!(
             swept,
             BTreeMap::from([

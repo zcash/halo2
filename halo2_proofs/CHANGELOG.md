@@ -250,7 +250,17 @@ and this project adheres to Rust's notion of
   returns them as an array. `Region::assign_composite_advice_slice` assigns a
   number of cells that is not known at compile time, and returns them as a
   vector. Each cell is a `halo2_proofs::circuit::CompositeCell`.
-  `halo2_proofs::circuit::CompositeAnnotation` describes the value.
+  `halo2_proofs::circuit::CompositeAnnotation` describes the value, and names
+  its type with `CompositeAnnotation::value_type`.
+- `halo2_proofs::circuit::layouter::RegionLayouter::composite_advice` and
+  `halo2_proofs::plonk::Assignment::composite_advice` tell a backend of a value
+  that a region assigns across several advice cells. Both are provided methods
+  that do nothing.
+- `halo2_proofs::dev::MockProver::advice_sites` lists such a value before its
+  cells. `Lie::followed` about one replaces the whole value.
+  `MockProver::sweep_lies` returns a `halo2_proofs::dev::SweptLies`, which holds
+  the groups of cells, and the groups of such values whose type the circuit
+  names, each with a `LieOutcome`.
 - `halo2_proofs::dev::MockProver::sweep_lies` lies about cells of every group of
   advice cells that a circuit assigns alike, in both kinds, and returns each
   group, as a `halo2_proofs::dev::SiteGroup`, with what the constraints made

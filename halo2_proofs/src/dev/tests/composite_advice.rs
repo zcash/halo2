@@ -1,10 +1,11 @@
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeMap};
 
 use pasta_curves::Fp;
 
 use super::MockProver;
 use crate::{
     circuit::{CompositeAnnotation, CompositeCell, Layouter, SimpleFloorPlanner, Value},
+    dev::{AdviceSite, Lie, LieOutcome, Replacements, SiteGroup, SweepOutcome, SweptLies},
     plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Expression, Selector},
     poly::Rotation,
 };
@@ -24,6 +25,10 @@ impl CompositeAnnotation for PairAnnotation {
     fn as_str(&self) -> &str {
         "pair"
     }
+
+    fn value_type(&self) -> Option<&str> {
+        Some("Pair")
+    }
 }
 
 /// How a circuit assigns the two cells of its pair.
@@ -33,14 +38,16 @@ enum Assignment {
     Separate,
     /// As one value, the number first.
     Composite,
-    /// As one value, the double first.
+    /// As one value, the double first, with an annotation that only names it.
     CompositeReversed,
 }
 
-/// A pair in two cells of a row, which a gate holds to each other.
+/// A pair in two cells of a row, which a gate holds to each other. If `bound`,
+/// the number is also held to that of an honest pair.
 struct Pairing {
     pair: Value<Pair>,
     assignment: Assignment,
+    bound: bool,
 }
 
 impl Circuit<Fp> for Pairing {
@@ -51,12 +58,16 @@ impl Circuit<Fp> for Pairing {
         Pairing {
             pair: Value::unknown(),
             assignment: self.assignment,
+            bound: self.bound,
         }
     }
 
     fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
         let (number, double, selector) =
             (meta.advice_column(), meta.advice_column(), meta.selector());
+        let constants = meta.fixed_column();
+        meta.enable_constant(constants);
+        meta.enable_equality(number);
         meta.create_gate("double", |meta| {
             let q = meta.query_selector(selector);
             let number = meta.query_advice(number, Rotation::cur());
@@ -88,7 +99,7 @@ impl Circuit<Fp> for Pairing {
                         region.assign_advice(|| "double", double, 0, of(|p| Fp::from(p.double)))?;
                     }
                     Assignment::Composite => {
-                        let [_number, _double] = region.assign_composite_advice(
+                        let [number, _double] = region.assign_composite_advice(
                             || PairAnnotation,
                             pair,
                             [
@@ -96,6 +107,9 @@ impl Circuit<Fp> for Pairing {
                                 (&|_| "double", double, 0, &|pair, _| Fp::from(pair.double)),
                             ],
                         )?;
+                        if self.bound {
+                            region.constrain_constant(number.cell(), Fp::from(NUMBER))?;
+                        }
                     }
                     Assignment::CompositeReversed => {
                         region.assign_composite_advice(
@@ -115,10 +129,16 @@ impl Circuit<Fp> for Pairing {
     }
 }
 
+const NUMBER: u64 = 3;
+
 fn pairing(double: u64, assignment: Assignment) -> Pairing {
     Pairing {
-        pair: Value::known(Pair { number: 3, double }),
+        pair: Value::known(Pair {
+            number: NUMBER,
+            double,
+        }),
         assignment,
+        bound: false,
     }
 }
 
@@ -154,8 +174,12 @@ fn a_composite_assigns_its_cells_in_the_order_given() {
         names
     };
     assert_eq!(order(Assignment::Separate), ["number", "double"]);
-    assert_eq!(order(Assignment::Composite), ["number", "double"]);
-    assert_eq!(order(Assignment::CompositeReversed), ["double", "number"]);
+    // The value is listed before its cells.
+    assert_eq!(order(Assignment::Composite), ["pair", "number", "double"]);
+    assert_eq!(
+        order(Assignment::CompositeReversed),
+        ["pair", "double", "number"]
+    );
 }
 
 /// A number in a column of bits, least significant first, which a gate holds to
@@ -239,7 +263,139 @@ fn a_cell_of_a_composite_knows_its_index() {
 
         let sites = MockProver::advice_sites(K, &circuit, vec![]).unwrap();
         let names: Vec<_> = sites.iter().map(|site| site.annotation()).collect();
-        let expected: Vec<_> = (0..8).map(|index| format!("bit {index}")).collect();
+        let bits = (0..8).map(|index| format!("bit {index}"));
+        let expected: Vec<_> = std::iter::once("number".to_owned()).chain(bits).collect();
         assert_eq!(names, expected);
     }
+}
+
+/// Returns the site that `circuit` annotates with `name`.
+fn site(circuit: &Pairing, name: &str) -> AdviceSite {
+    let sites = MockProver::advice_sites(K, circuit, vec![]).unwrap();
+    let mut named = sites.into_iter().filter(|site| site.annotation() == name);
+    let site = named.next().unwrap();
+    assert!(named.next().is_none());
+    site
+}
+
+/// Returns whether the constraints of `circuit` accept `lie`.
+fn accepts(circuit: &Pairing, lie: Lie) -> bool {
+    let prover = MockProver::run_with_lies(K, circuit, vec![], &[lie]).unwrap();
+    assert!(prover.lied());
+    prover.verify().is_ok()
+}
+
+fn another(value: &Fp) -> Fp {
+    *value + Fp::from(1)
+}
+
+fn another_pair(pair: &Pair) -> Pair {
+    Pair {
+        number: pair.number + 1,
+        double: pair.double + 2,
+    }
+}
+
+#[test]
+fn the_cells_of_a_composite_follow_its_replacement_together() {
+    let private = pairing(6, Assignment::Composite);
+    // The gate holds the cells to each other, and a lie about one of them breaks it.
+    for cell in ["number", "double"] {
+        assert!(!accepts(
+            &private,
+            Lie::followed(&site(&private, cell), another)
+        ));
+        assert!(!accepts(
+            &private,
+            Lie::overridden(&site(&private, cell), another)
+        ));
+    }
+    // Another pair is still a pair, and nothing holds this one to any other.
+    let pair = site(&private, "pair");
+    assert!(accepts(&private, Lie::followed(&pair, another_pair)));
+    // A value that is no pair is what the test says it is.
+    let offset = 3;
+    let unpaired = Lie::followed(&pair, move |pair: &Pair| Pair {
+        number: pair.number + offset,
+        double: pair.double,
+    });
+    assert!(!accepts(&private, unpaired));
+
+    let bound = Pairing {
+        bound: true,
+        ..pairing(6, Assignment::Composite)
+    };
+    assert!(!accepts(
+        &bound,
+        Lie::followed(&site(&bound, "pair"), another_pair)
+    ));
+}
+
+#[test]
+#[should_panic(expected = "a lie that is followed replaces a value of the type")]
+fn a_lie_about_a_composite_replaces_a_value_of_its_type() {
+    let circuit = pairing(6, Assignment::Composite);
+    let _ = Lie::followed(&site(&circuit, "pair"), another);
+}
+
+#[test]
+#[should_panic(expected = "a lie that only a cell holds is about one cell")]
+fn no_lie_that_only_a_cell_holds_is_about_a_composite() {
+    let circuit = pairing(6, Assignment::Composite);
+    let _ = Lie::overridden(&site(&circuit, "pair"), another);
+}
+
+fn rejected_cells() -> BTreeMap<SiteGroup, SweepOutcome> {
+    let rejected = SweepOutcome {
+        followed: LieOutcome::Rejected,
+        overridden: LieOutcome::Rejected,
+    };
+    BTreeMap::from([
+        (SiteGroup::new([""; 0], "pairing", "number"), rejected),
+        (SiteGroup::new([""; 0], "pairing", "double"), rejected),
+    ])
+}
+
+#[test]
+fn the_sweep_replaces_a_composite_of_a_type_that_the_circuit_names() {
+    let replacements = Replacements::for_field::<Fp>().for_value("Pair", another_pair);
+    let sweep =
+        |circuit: &Pairing| MockProver::sweep_lies(K, circuit, vec![], &replacements, 1).unwrap();
+    let expected = |pair| SweptLies {
+        cells: rejected_cells(),
+        composites: BTreeMap::from([(SiteGroup::new([""; 0], "pairing", "pair"), pair)]),
+    };
+
+    let private = pairing(6, Assignment::Composite);
+    assert_eq!(sweep(&private), expected(LieOutcome::Accepted));
+    let bound = Pairing {
+        bound: true,
+        ..pairing(6, Assignment::Composite)
+    };
+    assert_eq!(sweep(&bound), expected(LieOutcome::Rejected));
+}
+
+#[test]
+fn the_sweep_lies_only_about_the_cells_of_a_composite_whose_type_is_not_named() {
+    // The annotation of this pair does not name its type.
+    let unnamed = pairing(6, Assignment::CompositeReversed);
+    let replacements = Replacements::for_field::<Fp>().for_value("Pair", another_pair);
+    let swept = MockProver::sweep_lies(K, &unnamed, vec![], &replacements, 1).unwrap();
+    let expected = SweptLies {
+        cells: rejected_cells(),
+        composites: BTreeMap::new(),
+    };
+    assert_eq!(swept, expected);
+}
+
+#[test]
+#[should_panic(
+    expected = "nothing replaces the value \"pair\" of the region \"pairing\", which is of the \
+                type halo2_proofs::dev::tests::composite_advice::Pair: the circuit names the \
+                type \"Pair\", so say what replaces a value of that name and that type with \
+                `Replacements::for_value`"
+)]
+fn the_sweep_stops_at_a_named_composite_that_nothing_replaces() {
+    let circuit = pairing(6, Assignment::Composite);
+    let _ = MockProver::sweep_lies(K, &circuit, vec![], &Replacements::for_field::<Fp>(), 1);
 }

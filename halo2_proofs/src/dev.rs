@@ -23,7 +23,7 @@ use crate::{
 };
 
 pub use crate::circuit::{
-    CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
+    CellAnnotation, CompositeAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
 };
 
 pub mod metadata;
@@ -54,7 +54,7 @@ use crate::circuit::{
 use placement::{Placed, Placement, RegionPlacement};
 
 mod sweep;
-pub use sweep::{LieOutcome, Replacements, SiteGroup, SweepOutcome};
+pub use sweep::{LieOutcome, Replacements, SiteGroup, SweepOutcome, SweptLies};
 
 mod tfp;
 pub use tfp::TracingFloorPlanner;
@@ -480,7 +480,7 @@ pub struct MockProver<F: Field> {
 }
 
 /// An advice cell whose value a chip computes, as a region of the circuit assigns
-/// it.
+/// it, or a value that a region assigns across several advice cells.
 ///
 /// [`MockProver::advice_sites`] lists these, and a [`Lie`] replaces the value of
 /// one.
@@ -495,6 +495,9 @@ pub struct AdviceSite {
     value_type: ValueType,
     /// What the circuit names the type of the value, if it names it.
     type_name: Option<String>,
+    /// Whether this is a value that the region assigns across several cells, of
+    /// which `column` and `offset` are the first.
+    composite: bool,
 }
 
 impl AdviceSite {
@@ -514,17 +517,19 @@ impl AdviceSite {
         &self.region_name
     }
 
-    /// Returns the column of the cell.
+    /// Returns the column of the cell, or of the first cell of a value that is
+    /// assigned across several.
     pub fn column(&self) -> Column<Advice> {
         self.column
     }
 
-    /// Returns the offset of the cell from the start of its region.
+    /// Returns the offset of the cell from the start of its region, or that of the
+    /// first cell of a value that is assigned across several.
     pub fn offset(&self) -> usize {
         self.offset
     }
 
-    /// Returns the annotation that the circuit assigned the cell with.
+    /// Returns the annotation that the circuit assigned the cell or the value with.
     pub fn annotation(&self) -> &str {
         &self.annotation
     }
@@ -555,6 +560,10 @@ impl Lie {
     /// and the circuit computes every later value from it, as a prover would who
     /// lies about one value and follows the rules from there.
     ///
+    /// If `site` is a value that a region assigns across several cells, `replace`
+    /// replaces the whole value, and every one of its cells holds its part of the
+    /// replacement.
+    ///
     /// If the constraints accept the lie, none of them holds the cell to what
     /// the circuit computes for it. The witness generation of the circuit has to
     /// go on from the replacement, which it cannot do from every value.
@@ -584,10 +593,19 @@ impl Lie {
     /// If the constraints accept the lie, none of them reads the cell in a way
     /// that depends on its value. A constraint that only relates the cell to a
     /// later value rejects this lie, and would not reject one that was followed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `site` is a value that a region assigns across several cells: each
+    /// of its cells is a site of its own for a lie that only a cell holds.
     pub fn overridden<F: Field>(
         site: &AdviceSite,
         replace: impl Fn(&F) -> F + Send + Sync + 'static,
     ) -> Self {
+        assert!(
+            !site.composite,
+            "a lie that only a cell holds is about one cell",
+        );
         Lie::new(site, LieKind::Overridden, replace)
     }
 
@@ -602,6 +620,7 @@ impl Lie {
                 region: site.region,
                 column: site.column,
                 offset: site.offset,
+                composite: site.composite,
             },
             kind,
             replace: Arc::new(replace),
@@ -709,6 +728,58 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
             .ok_or(Error::BoundsFailure)
     }
 
+    fn composite_advice<A, AR>(
+        &mut self,
+        annotation: A,
+        value_type: ValueType,
+        cells: &[circuit::Cell],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) where
+        A: FnOnce() -> AR,
+        AR: CompositeAnnotation,
+    {
+        let Some((first, Ok(column))) = cells
+            .first()
+            .map(|cell| (cell, Column::<Advice>::try_from(cell.column())))
+        else {
+            return;
+        };
+        let (region, offset) = (*first.region_index(), first.row_offset());
+        if let Some(sites) = &mut self.advice_sites {
+            let (namespaces, region_name) = self
+                .current_region
+                .as_ref()
+                .map(|region| (region.namespaces.clone(), region.name.clone()))
+                .unwrap_or_default();
+            let annotation = annotation();
+            sites.push(AdviceSite {
+                namespaces,
+                region,
+                region_name,
+                column,
+                offset,
+                annotation: annotation.as_str().to_owned(),
+                value_type,
+                type_name: annotation.value_type().map(str::to_owned),
+                composite: true,
+            });
+        }
+        let value = ReplacedAdvice {
+            region,
+            column,
+            offset,
+            composite: true,
+        };
+        let lie = self
+            .lies
+            .iter()
+            .enumerate()
+            .find_map(|(index, lie)| Some((index, lie.about(value, LieKind::Followed)?)));
+        if let Some((lie, replacement)) = lie {
+            self.lied[lie] = replace(replacement);
+        }
+    }
+
     fn replaces_advice<A, AR>(
         &mut self,
         annotation: A,
@@ -737,12 +808,14 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
                 annotation: annotation.as_str().to_owned(),
                 value_type,
                 type_name: annotation.cell_type().map(str::to_owned),
+                composite: false,
             });
         }
         let cell = ReplacedAdvice {
             region,
             column,
             offset,
+            composite: false,
         };
         let (lie, replace) = self
             .lies
@@ -783,6 +856,7 @@ impl<F: VartimeField> Assignment<F> for MockProver<F> {
                 region: *cell.region_index(),
                 column,
                 offset: cell.row_offset(),
+                composite: false,
             };
             let lie = self.lies.iter().enumerate().find_map(|(index, lie)| {
                 let replace = lie.about(overridden, LieKind::Overridden)?;
@@ -938,6 +1012,10 @@ impl<F: VartimeField + Ord> MockProver<F> {
     /// [`Region::assign_advice`](crate::circuit::Region::assign_advice). A cell that
     /// is a copy of another, or that is bound to a constant or to an instance
     /// cell, is not among them: an equality constraint holds its value.
+    ///
+    /// A value that a region assigns across several cells with
+    /// [`Region::assign_composite_advice`](crate::circuit::Region::assign_composite_advice)
+    /// is listed before its cells, which are listed as any others are.
     ///
     /// Returns the errors that [`Self::run`] does.
     pub fn advice_sites<ConcreteCircuit: Circuit<F>>(
