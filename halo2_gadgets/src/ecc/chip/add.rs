@@ -1,4 +1,4 @@
-use super::EccPoint;
+use super::{coordinate, CurvePoint, EccPoint};
 
 use group::ff::PrimeField;
 use halo2_proofs::{
@@ -294,13 +294,15 @@ impl Config {
                     }
                 });
 
-        // Assign x_r
-        let x_r = r.map(|r| r.0);
-        let x_r_cell = region.assign_advice(|| "x_r", self.x_qr, offset + 1, || x_r)?;
-
-        // Assign y_r
-        let y_r = r.map(|r| r.1);
-        let y_r_cell = region.assign_advice(|| "y_r", self.y_qr, offset + 1, || y_r)?;
+        // Assign x_r and y_r
+        let [x_r_cell, y_r_cell] = region.assign_composite_advice(
+            || CurvePoint("sum"),
+            || r,
+            [
+                (&|_| "x_r", self.x_qr, offset + 1, &coordinate),
+                (&|_| "y_r", self.y_qr, offset + 1, &coordinate),
+            ],
+        )?;
 
         let result = EccPoint::from_coordinates_unchecked(x_r_cell, y_r_cell);
 

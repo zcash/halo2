@@ -10,7 +10,7 @@ use arrayvec::ArrayVec;
 use ff::PrimeField;
 use group::{CurveAffine as _, GroupEncoding};
 use halo2_proofs::{
-    circuit::{AssignedCell, Chip, Layouter, Value},
+    circuit::{AssignedCell, Chip, CompositeAnnotation, Layouter, Value},
     plonk::{Advice, Assigned, Column, ConstraintSystem, Error, Fixed},
 };
 use pasta_curves::{arithmetic::CurveAffine, pallas};
@@ -50,6 +50,36 @@ pub enum CircuitVersion {
     InsecureUnanchoredBase,
     /// The fixed circuit, which anchors the incomplete-addition base to the real base.
     AnchoredBase,
+}
+
+/// The coordinates of a curve point, or (0, 0) for the identity.
+type Coordinates = (Assigned<pallas::Base>, Assigned<pallas::Base>);
+
+/// What [`CurvePoint`] names the type of its value.
+const POINT: &str = "halo2_gadgets::ecc::chip::Point";
+
+/// Describes the coordinates of a curve point that a region assigns to two cells as
+/// one value.
+struct CurvePoint(&'static str);
+
+impl CompositeAnnotation for CurvePoint {
+    fn as_str(&self) -> &str {
+        self.0
+    }
+
+    fn value_type(&self) -> Option<&str> {
+        Some(POINT)
+    }
+}
+
+/// Returns the x-coordinate of `point` for the index 0, and its y-coordinate for the
+/// index 1.
+fn coordinate(point: &Coordinates, index: usize) -> Assigned<pallas::Base> {
+    if index == 0 {
+        point.0
+    } else {
+        point.1
+    }
 }
 
 /// A curve point represented in affine (x, y) coordinates, or the
@@ -831,5 +861,68 @@ where
         base: &Self::Var,
     ) -> Result<Self::ScalarVar, Error> {
         Ok(ScalarVar::BaseFieldElem(base.clone()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use group::{Curve, Group};
+    use halo2_proofs::dev::Replacements;
+    use pasta_curves::{
+        arithmetic::{self, CurveAffine},
+        pallas,
+    };
+
+    use super::{Coordinates, POINT};
+
+    /// Returns `replacements` with what replaces a curve point that the chip
+    /// assigns as its two coordinates: another point.
+    pub(crate) fn replacing_points(replacements: Replacements) -> Replacements {
+        replacements.for_value(POINT, another_point)
+    }
+
+    /// Returns the coordinates of another point than the one at `(x, y)`. It is not
+    /// the identity, so that it is another value where the point is never the
+    /// identity too.
+    fn another_point((x, y): &Coordinates) -> Coordinates {
+        let point = if x.is_zero_vartime() && y.is_zero_vartime() {
+            pallas::Point::identity()
+        } else {
+            pallas::Affine::from_xy(x.evaluate(), y.evaluate())
+                .unwrap()
+                .into()
+        };
+        let generator = pallas::Point::generator();
+        let another = if point == -generator {
+            generator
+        } else {
+            point + generator
+        };
+        let coordinates = another.to_affine().coordinates().unwrap();
+        (coordinates.x().into(), coordinates.y().into())
+    }
+
+    fn coordinates(point: pallas::Point) -> Coordinates {
+        let zero = pallas::Base::zero().into();
+        Option::from(point.to_affine().coordinates()).map_or(
+            (zero, zero),
+            |xy: arithmetic::Coordinates<pallas::Affine>| (xy.x().into(), xy.y().into()),
+        )
+    }
+
+    #[test]
+    fn another_point_is_a_point_that_is_not_the_identity() {
+        let generator = pallas::Point::generator();
+        let identity = coordinates(pallas::Point::identity());
+        for point in [pallas::Point::identity(), generator, -generator] {
+            let point = coordinates(point);
+            let another = another_point(&point);
+            let evaluate = |(x, y): Coordinates| (x.evaluate(), y.evaluate());
+            assert_ne!(evaluate(another), evaluate(point));
+            assert_ne!(evaluate(another), evaluate(identity));
+            assert!(bool::from(
+                pallas::Affine::from_xy(another.0.evaluate(), another.1.evaluate()).is_some()
+            ));
+        }
     }
 }

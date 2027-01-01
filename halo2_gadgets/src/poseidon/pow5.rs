@@ -3,7 +3,7 @@ use std::iter;
 
 use group::ff::Field;
 use halo2_proofs::{
-    circuit::{AssignedCell, Cell, Chip, Layouter, Region, Value},
+    circuit::{AssignedCell, Cell, Chip, CompositeCell, Layouter, Region, Value},
     plonk::{
         Advice, Any, Column, ConstraintSystem, Constraints, Error, Expression, Fixed, Selector,
     },
@@ -354,39 +354,50 @@ impl<
                         }
                         _ => panic!("Input is not padded"),
                     };
-                    let var = region.assign_advice(
-                        || format!("load input_{i}"),
-                        config.state[i],
-                        1,
-                        || value,
-                    )?;
-                    region.constrain_equal(cell, var.cell())?;
-
-                    Ok(StateWord(var))
+                    Ok((cell, value))
                 };
-                let input: Result<Vec<_>, Error> = input
+                let loaded: Result<Vec<_>, Error> = input
                     .expose_inner()
                     .iter()
                     .enumerate()
                     .map(load_input_word)
                     .collect();
-                let input = input?;
+                let loaded = loaded?;
+
+                let word = |words: &Vec<F>, i: usize| words[i];
+                let input_name = |i| format!("load input_{i}");
+                let input_words: Value<Vec<F>> = loaded.iter().map(|(_, value)| *value).collect();
+                let input: [_; RATE] = region.assign_composite_advice(
+                    || "input",
+                    || input_words.clone(),
+                    std::array::from_fn(|i| -> CompositeCell<'_, _, _, _> {
+                        (&input_name, config.state[i], 1, &word)
+                    }),
+                )?;
+                for ((cell, _), var) in loaded.iter().zip(&input) {
+                    region.constrain_equal(*cell, var.cell())?;
+                }
 
                 // Constrain the output.
-                let constrain_output_word = |i: usize| {
-                    let value = initial_state[i].0.value().copied()
-                        + input
-                            .get(i)
-                            .map(|word| word.0.value().cloned())
-                            // The capacity element is never altered by the input.
-                            .unwrap_or_else(|| Value::known(F::ZERO));
-                    region
-                        .assign_advice(|| format!("load output_{i}"), config.state[i], 2, || value)
-                        .map(StateWord)
-                };
-
-                let output: Result<Vec<_>, Error> = (0..WIDTH).map(constrain_output_word).collect();
-                output.map(|output| output.try_into().unwrap())
+                let output_name = |i| format!("load output_{i}");
+                let output_words: Value<Vec<F>> = (0..WIDTH)
+                    .map(|i| {
+                        initial_state[i].0.value().copied()
+                            + input
+                                .get(i)
+                                .map(|word| word.value().cloned())
+                                // The capacity element is never altered by the input.
+                                .unwrap_or_else(|| Value::known(F::ZERO))
+                    })
+                    .collect();
+                let output: [_; WIDTH] = region.assign_composite_advice(
+                    || "output",
+                    || output_words.clone(),
+                    std::array::from_fn(|i| -> CompositeCell<'_, _, _, _> {
+                        (&output_name, config.state[i], 2, &word)
+                    }),
+                )?;
+                Ok(output.map(StateWord))
             },
         )
     }
@@ -572,19 +583,17 @@ impl<F: Field, const WIDTH: usize> Pow5State<F, WIDTH> {
         // Compute the next round's state.
         let (next_round, next_state) = round_fn(region)?;
 
-        let next_state_word = |i: usize| {
-            let value = next_state[i];
-            let var = region.assign_advice(
-                || format!("round_{next_round} state_{i}"),
-                config.state[i],
-                offset + 1,
-                || value,
-            )?;
-            Ok(StateWord(var))
-        };
-
-        let next_state: Result<Vec<_>, _> = (0..WIDTH).map(next_state_word).collect();
-        next_state.map(|next_state| Pow5State(next_state.try_into().unwrap()))
+        let name = |i| format!("round_{next_round} state_{i}");
+        let word = |state: &Vec<F>, i: usize| state[i];
+        let next_state: Value<Vec<F>> = next_state.into_iter().collect();
+        let next_state: [_; WIDTH] = region.assign_composite_advice(
+            || format!("round_{next_round} state"),
+            || next_state.clone(),
+            std::array::from_fn(|i| -> CompositeCell<'_, _, _, _> {
+                (&name, config.state[i], offset + 1, &word)
+            }),
+        )?;
+        Ok(Pow5State(next_state.map(StateWord)))
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{EccPoint, NonIdentityEccPoint};
+use super::{coordinate, CurvePoint, EccPoint, NonIdentityEccPoint};
 
 use group::CurveAffine as _;
 
@@ -91,13 +91,14 @@ impl Config {
         offset: usize,
         region: &mut Region<'_, pallas::Base>,
     ) -> Result<Coordinates, Error> {
-        // Assign `x` value
-        let x_val = value.map(|value| value.0);
-        let x_var = region.assign_advice(|| "x", self.x, offset, || x_val)?;
-
-        // Assign `y` value
-        let y_val = value.map(|value| value.1);
-        let y_var = region.assign_advice(|| "y", self.y, offset, || y_val)?;
+        let [x_var, y_var] = region.assign_composite_advice(
+            || CurvePoint("point"),
+            || value,
+            [
+                (&|_| "x", self.x, offset, &coordinate),
+                (&|_| "y", self.y, offset, &coordinate),
+            ],
+        )?;
 
         Ok((x_var, y_var))
     }

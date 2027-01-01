@@ -120,27 +120,30 @@ impl<F: PrimeField> CondSwapInstructions<F> for CondSwapChip<F> {
                 let swap_val = swap.map(|swap| F::from(swap as u64));
                 let swap_flag = region.assign_advice(|| "swap", config.swap, 0, || swap_val)?;
 
-                // Conditionally swap a
-                let a_swapped = {
-                    let a_swapped = a
-                        .value()
+                // Conditionally swap a and b
+                let swapped =
+                    a.value()
                         .zip(b.value())
                         .zip(swap)
-                        .map(|((a, b), swap)| if swap { b } else { a })
-                        .cloned();
-                    region.assign_advice(|| "a_swapped", config.a_swapped, 0, || a_swapped)?
-                };
-
-                // Conditionally swap b
-                let b_swapped = {
-                    let b_swapped = a
-                        .value()
-                        .zip(b.value())
-                        .zip(swap)
-                        .map(|((a, b), swap)| if swap { a } else { b })
-                        .cloned();
-                    region.assign_advice(|| "b_swapped", config.b_swapped, 0, || b_swapped)?
-                };
+                        .map(|((a, b), swap)| if swap { (*b, *a) } else { (*a, *b) });
+                let [a_swapped, b_swapped] = region.assign_composite_advice(
+                    || "swapped pair",
+                    || swapped,
+                    [
+                        (
+                            &|_| "a_swapped",
+                            config.a_swapped,
+                            0,
+                            &|pair: &(F, F), _| pair.0,
+                        ),
+                        (
+                            &|_| "b_swapped",
+                            config.b_swapped,
+                            0,
+                            &|pair: &(F, F), _| pair.1,
+                        ),
+                    ],
+                )?;
 
                 // Return swapped pair, and the witnessed element and flag.
                 Ok(((a_swapped, b_swapped), (b, swap_flag)))
@@ -173,33 +176,35 @@ impl<F: PrimeField> CondSwapInstructions<F> for CondSwapChip<F> {
                 // Copy `choice` value
                 let choice = choice.copy_advice(|| "copy choice", &mut region, config.swap, 0)?;
 
-                let a_swapped = left
-                    .value()
-                    .zip(right.value())
-                    .zip(choice.value())
-                    .map(|((left, right), choice)| {
+                let swapped = left.value().zip(right.value()).zip(choice.value()).map(
+                    |((left, right), choice)| {
                         if *choice == F::from(0_u64) {
-                            left
+                            (*left, *right)
                         } else {
-                            right
+                            (*right, *left)
                         }
-                    })
-                    .cloned();
-                let b_swapped = left
-                    .value()
-                    .zip(right.value())
-                    .zip(choice.value())
-                    .map(|((left, right), choice)| {
-                        if *choice == F::from(0_u64) {
-                            right
-                        } else {
-                            left
-                        }
-                    })
-                    .cloned();
+                    },
+                );
 
-                region.assign_advice(|| "out b_swap", self.config.b_swapped, 0, || b_swapped)?;
-                region.assign_advice(|| "out a_swap", self.config.a_swapped, 0, || a_swapped)
+                let [_, a_swapped] = region.assign_composite_advice(
+                    || "swapped pair",
+                    || swapped,
+                    [
+                        (
+                            &|_| "out b_swap",
+                            self.config.b_swapped,
+                            0,
+                            &|pair: &(F, F), _| pair.1,
+                        ),
+                        (
+                            &|_| "out a_swap",
+                            self.config.a_swapped,
+                            0,
+                            &|pair: &(F, F), _| pair.0,
+                        ),
+                    ],
+                )?;
+                Ok(a_swapped)
             },
         )
     }

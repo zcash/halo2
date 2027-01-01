@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::NonIdentityEccPoint;
+use super::{coordinate, CurvePoint, NonIdentityEccPoint};
 use halo2_proofs::{
     circuit::Region,
     plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Selector},
@@ -130,11 +130,14 @@ impl Config {
             });
 
         // Assign the sum to `x_qr`, `y_qr` columns in the next row
-        let x_r = r.map(|r| r.0);
-        let x_r_var = region.assign_advice(|| "x_r", self.x_qr, offset + 1, || x_r)?;
-
-        let y_r = r.map(|r| r.1);
-        let y_r_var = region.assign_advice(|| "y_r", self.y_qr, offset + 1, || y_r)?;
+        let [x_r_var, y_r_var] = region.assign_composite_advice(
+            || CurvePoint("sum"),
+            || r,
+            [
+                (&|_| "x_r", self.x_qr, offset + 1, &coordinate),
+                (&|_| "y_r", self.y_qr, offset + 1, &coordinate),
+            ],
+        )?;
 
         let result = NonIdentityEccPoint::from_coordinates_unchecked(x_r_var, y_r_var);
 

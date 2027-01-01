@@ -4,7 +4,7 @@ use crate::utilities::{decompose_word, range_check};
 use arrayvec::ArrayVec;
 use ff::PrimeField;
 use halo2_proofs::{
-    circuit::{AssignedCell, Layouter, Region, Value},
+    circuit::{AssignedCell, CompositeCell, Layouter, Region, Value},
     plonk::{ConstraintSystem, Constraints, Error, Selector},
     poly::Rotation,
 };
@@ -91,29 +91,31 @@ impl<Fixed: FixedPoints<pallas::Affine>> Config<Fixed> {
             decompose_word::<pallas::Scalar>(&scalar, SCALAR_NUM_BITS, FIXED_BASE_WINDOW_SIZE)
         });
 
-        // Transpose `Value<Vec<u8>>` into `Vec<Value<pallas::Base>>`.
-        let scalar_windows = scalar_windows
-            .map(|windows| {
-                windows
-                    .into_iter()
-                    .map(|window| pallas::Base::from(window as u64))
-            })
-            .transpose_vec(NUM_WINDOWS);
+        let scalar_windows = scalar_windows.map(|windows| {
+            assert_eq!(windows.len(), NUM_WINDOWS);
+            windows
+        });
 
         // Store the scalar decomposition
-        let mut windows: ArrayVec<AssignedCell<pallas::Base, pallas::Base>, NUM_WINDOWS> =
-            ArrayVec::new();
-        for (idx, window) in scalar_windows.into_iter().enumerate() {
-            let window_cell = region.assign_advice(
-                || format!("k[{:?}]", offset + idx),
-                self.super_config.window,
-                offset + idx,
-                || window,
-            )?;
-            windows.push(window_cell);
-        }
+        let name = |idx| format!("k[{:?}]", offset + idx);
+        let window = |windows: &Vec<u8>, idx: usize| pallas::Base::from(windows[idx] as u64);
+        let cells: Vec<CompositeCell<'_, _, _, _>> = (0..NUM_WINDOWS)
+            .map(|idx| {
+                (
+                    &name as _,
+                    self.super_config.window,
+                    offset + idx,
+                    &window as _,
+                )
+            })
+            .collect();
+        let windows = region.assign_composite_advice_slice(
+            || "scalar windows",
+            || scalar_windows.clone(),
+            &cells,
+        )?;
 
-        Ok(windows)
+        Ok(windows.into_iter().collect())
     }
 
     pub fn assign(

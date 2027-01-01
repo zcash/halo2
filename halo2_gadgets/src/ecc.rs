@@ -763,13 +763,16 @@ impl<C: CurveAffine, EccChip: EccInstructions<C>> FixedPointShort<C, EccChip> {
 #[cfg(test)]
 pub(crate) mod tests {
     use ff::PrimeField;
-    use group::{CurveAffine as _, Group};
+    use group::{Curve, CurveAffine as _, Group};
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
     use std::{marker::PhantomData, sync::LazyLock};
 
     use halo2_proofs::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
-        dev::MockProver,
+        dev::{
+            LieOutcome::{Accepted, NotFollowed, Rejected},
+            MockProver, Replacements, SiteGroup,
+        },
         plonk::{Circuit, ConstraintSystem, Error},
     };
     use pasta_curves::{arithmetic::CurveExt, pallas};
@@ -785,8 +788,12 @@ pub(crate) mod tests {
         test_circuits::test_utils::{
             test_against_stored_circuit, test_against_stored_transcription,
         },
-        utilities::lookup_range_check::{
-            PallasLookupRangeCheck, PallasLookupRangeCheck4_5BConfig, PallasLookupRangeCheckConfig,
+        utilities::{
+            lookup_range_check::{
+                LookupRangeCheck, PallasLookupRangeCheck, PallasLookupRangeCheck4_5BConfig,
+                PallasLookupRangeCheckConfig,
+            },
+            UtilitiesInstructions,
         },
     };
 
@@ -1130,6 +1137,101 @@ pub(crate) mod tests {
 
             Ok(())
         }
+    }
+
+    /// Multiplies a point by a scalar, adds the product to the point, and adds another
+    /// point to it.
+    struct PointsCircuit;
+
+    impl Circuit<pallas::Base> for PointsCircuit {
+        type Config = EccConfig<TestFixedBases, PallasLookupRangeCheckConfig>;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            PointsCircuit
+        }
+
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            MyEccCircuit::<PallasLookupRangeCheckConfig>::configure(meta)
+        }
+
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            let chip = EccChip::construct(config.clone(), CircuitVersion::AnchoredBase);
+            config.lookup_config.load_range_check_table(&mut layouter)?;
+
+            let base = super::NonIdentityPoint::new(
+                chip.clone(),
+                layouter.namespace(|| "base"),
+                Value::known(pallas::Affine::generator()),
+            )?;
+            let scalar = chip.load_private(
+                layouter.namespace(|| "scalar"),
+                config.advices[0],
+                Value::known(pallas::Base::from(5)),
+            )?;
+            let scalar = super::ScalarVar::from_base(
+                chip.clone(),
+                layouter.namespace(|| "scalar of the curve"),
+                &scalar,
+            )?;
+            let (product, _) = base.mul(layouter.namespace(|| "multiply"), scalar)?;
+            product.add(layouter.namespace(|| "add"), &base)?;
+
+            let other = super::NonIdentityPoint::new(
+                chip,
+                layouter.namespace(|| "other"),
+                Value::known((pallas::Point::generator() * pallas::Scalar::from(3)).to_affine()),
+            )?;
+            base.add_incomplete(layouter.namespace(|| "add incomplete"), &other)?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn accepts_no_other_point_where_the_chip_computes_one() {
+        let swept = MockProver::sweep_lies(
+            11,
+            &PointsCircuit,
+            vec![],
+            &super::chip::tests::replacing_points(Replacements::for_field::<pallas::Base>()),
+            2,
+        )
+        .unwrap();
+        let followed = |namespaces: &[&str], region_name, annotation| {
+            let group = SiteGroup::new(namespaces.iter().copied(), region_name, annotation);
+            swept.composites[&group]
+        };
+        let multiply = (
+            &["multiply", "variable-base scalar mul"],
+            "variable-base scalar mul",
+        );
+        let add = (&["add", "ecc.add"], "complete point addition");
+        let add_incomplete = (
+            &["add incomplete", "ecc.add_incomplete"],
+            "incomplete point addition",
+        );
+
+        // The points that the circuit witnesses are its private inputs.
+        for input in ["base", "other"] {
+            let region_name = "witness non-identity point";
+            assert_eq!(followed(&[input], region_name, "point"), Accepted);
+        }
+
+        assert_eq!(followed(multiply.0, multiply.1, "base"), Rejected);
+        assert_eq!(
+            followed(add_incomplete.0, add_incomplete.1, "sum"),
+            Rejected
+        );
+
+        // In a test build the chip checks each of these against the arithmetic of the
+        // curve, and its witness generation stops at another point.
+        assert_eq!(followed(multiply.0, multiply.1, "LSB addend"), NotFollowed);
+        assert_eq!(followed(multiply.0, multiply.1, "sum"), NotFollowed);
+        assert_eq!(followed(add.0, add.1, "sum"), NotFollowed);
     }
 
     #[test]

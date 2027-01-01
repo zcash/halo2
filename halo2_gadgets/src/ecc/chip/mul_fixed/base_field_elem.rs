@@ -323,22 +323,24 @@ impl<Fixed: FixedPoints<pallas::Affine>, Lookup: PallasLookupRangeCheck> Config<
                     // Decompose α into three pieces,
                     //     α = α_0 (252 bits)  || α_1 (2 bits) || α_2 (1 bit).
                     // We only need to witness α_1 and α_2. α_0 is derived in the gate.
-                    // Witness α_1 = α[252..=253]
-                    let alpha_1 = alpha.value().map(|alpha| bitrange_subset(alpha, 252..254));
-                    region.assign_advice(
-                        || "α_1 = α[252..=253]",
-                        self.canon_advices[1],
-                        offset,
-                        || alpha_1,
-                    )?;
-
-                    // Witness the MSB α_2 = α[254]
-                    let alpha_2 = alpha.value().map(|alpha| bitrange_subset(alpha, 254..255));
-                    region.assign_advice(
-                        || "α_2 = α[254]",
-                        self.canon_advices[2],
-                        offset,
-                        || alpha_2,
+                    // Witness α_1 = α[252..=253], and the MSB α_2 = α[254]
+                    region.assign_composite_advice(
+                        || "high bits of α",
+                        || alpha.value().copied(),
+                        [
+                            (
+                                &|_| "α_1 = α[252..=253]",
+                                self.canon_advices[1],
+                                offset,
+                                &|alpha: &pallas::Base, _| bitrange_subset(alpha, 252..254),
+                            ),
+                            (
+                                &|_| "α_2 = α[254]",
+                                self.canon_advices[2],
+                                offset,
+                                &|alpha: &pallas::Base, _| bitrange_subset(alpha, 254..255),
+                            ),
+                        ],
                     )?;
                 }
 
