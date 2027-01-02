@@ -1,4 +1,6 @@
-use super::{add, CircuitVersion, EccPoint, NonIdentityEccPoint, ScalarVar, T_Q};
+use super::{
+    add, coordinate, CircuitVersion, CurvePoint, EccPoint, NonIdentityEccPoint, ScalarVar, T_Q,
+};
 use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
     {bool_check, ternary},
@@ -170,17 +172,18 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
         base: &NonIdentityEccPoint,
     ) -> Result<(Cell, Cell), Error> {
         let mut assign_row = |row| {
-            let x = region.assign_advice(
-                || "x_p",
-                self.lo_config.double_and_add.x_p,
-                row,
-                || base.x.value().cloned(),
-            )?;
-            let y = region.assign_advice(
-                || "y_p",
-                self.lo_config.y_p,
-                row,
-                || base.y.value().cloned(),
+            let [x, y] = region.assign_composite_advice(
+                || CurvePoint("base"),
+                || base.x.value().cloned().zip(base.y.value().cloned()),
+                [
+                    (
+                        &|_| "x_p",
+                        self.lo_config.double_and_add.x_p,
+                        row,
+                        &coordinate,
+                    ),
+                    (&|_| "y_p", self.lo_config.y_p, row, &coordinate),
+                ],
             )?;
             Ok::<_, Error>((x.cell(), y.cell()))
         };
@@ -408,8 +411,14 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
             }
         });
 
-        let x_cell = region.assign_advice(|| "x", self.add_config.x_p, offset, || x)?;
-        let y_cell = region.assign_advice(|| "y", self.add_config.y_p, offset, || y)?;
+        let [x_cell, y_cell] = region.assign_composite_advice(
+            || CurvePoint("LSB addend"),
+            || x.zip(y),
+            [
+                (&|_| "x", self.add_config.x_p, offset, &coordinate),
+                (&|_| "y", self.add_config.y_p, offset, &coordinate),
+            ],
+        )?;
 
         let p = EccPoint::from_coordinates_unchecked(x_cell, y_cell);
 

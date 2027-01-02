@@ -1,5 +1,6 @@
 //! Implementations of common circuit layouters.
 
+use std::any;
 use std::cmp;
 use std::collections::HashSet;
 use std::fmt;
@@ -11,7 +12,9 @@ pub use super::table_layouter::TableLayouter;
 
 #[cfg(feature = "unstable-binary-circuits")]
 use super::binary::SegmentBits;
-use super::{Cell, CellAnnotation, RegionIndex, SelectorAnnotation, Value};
+use super::{
+    Cell, CellAnnotation, CompositeAnnotation, RegionIndex, SelectorAnnotation, Value, ValueType,
+};
 use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Selector};
 
 /// Helper trait for implementing a custom [`Layouter`].
@@ -52,6 +55,54 @@ pub trait RegionLayouter<F: Field>: fmt::Debug {
         selector: &Selector,
         offset: usize,
     ) -> Result<(), Error>;
+
+    /// Returns what the backend replaces the value with that a chip computes for
+    /// the advice cell at `offset` of `column`, which the region is about to assign
+    /// with a value of `value_type`.
+    ///
+    /// The answer is an `Arc<dyn Fn(&V) -> V + Send + Sync>` for the type `V` that
+    /// `value_type` is. The region assigns what the function returns for the value
+    /// that the chip computed, and the chip goes on with it, as a prover would who
+    /// lies about that value and follows the rules from there.
+    ///
+    /// Only a backend that tests a circuit replaces a value, as
+    /// [`MockProver::run_with_lies`] does. A backend that creates proofs returns
+    /// `None`.
+    ///
+    /// [`MockProver::run_with_lies`]: crate::dev::MockProver::run_with_lies
+    fn replaces_advice<'v, 'ann>(
+        &'v mut self,
+        _annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        _column: Column<Advice>,
+        _offset: usize,
+        _value_type: ValueType,
+    ) -> Option<&'v dyn any::Any> {
+        None
+    }
+
+    /// Tells the backend that the region is about to assign one value, of
+    /// `value_type`, across the advice cells at each column and offset of `cells`,
+    /// in that order.
+    ///
+    /// `annotation` describes the value. The cells themselves follow, each through
+    /// [`RegionLayouter::assign_advice`].
+    ///
+    /// A backend that tests a circuit calls `replace` to have the region assign
+    /// another value in place of the one that the chip computed, as
+    /// [`MockProver::run_with_lies`] does. The backend gives it what replaces the
+    /// value, as [`RegionLayouter::replaces_advice`] returns it for a cell, and it
+    /// returns whether that is a function of a value of `value_type`. A backend
+    /// that creates proofs does not call it.
+    ///
+    /// [`MockProver::run_with_lies`]: crate::dev::MockProver::run_with_lies
+    fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        _annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        _value_type: ValueType,
+        _cells: &[(Column<Advice>, usize)],
+        _replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+    }
 
     /// Assign an advice column value (witness).
     ///

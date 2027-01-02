@@ -36,7 +36,7 @@
 
 use ff::PrimeFieldBits;
 use halo2_proofs::{
-    circuit::{AssignedCell, Region, Value},
+    circuit::{AssignedCell, CompositeCell, Region, Value},
     plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Selector},
     poly::Rotation,
 };
@@ -188,39 +188,40 @@ impl<F: PrimeFieldBits + VartimeField, const WINDOW_NUM_BITS: usize>
         // Decompose base field element into K-bit words.
         let words = z_0
             .value()
-            .map(|word| super::decompose_word::<F>(word, word_num_bits, WINDOW_NUM_BITS))
-            .transpose_vec(num_windows);
+            .map(|word| super::decompose_word::<F>(word, word_num_bits, WINDOW_NUM_BITS));
 
-        // Initialize empty vector to store running sum values [z_0, ..., z_W].
-        let mut zs: Vec<AssignedCell<F, F>> = vec![z_0.clone()];
-        let mut z = z_0;
-
-        // Assign running sum `z_{i+1}` = (z_i - k_i) / (2^K) for i = 0..=n-1.
+        // Compute running sum `z_{i+1}` = (z_i - k_i) / (2^K) for i = 0..=n-1.
         // Outside of this helper, z_0 = alpha must have already been loaded into the
         // `z` column at `offset`.
-        let two_pow_k_inv = Value::known(
-            F::from(1 << WINDOW_NUM_BITS as u64)
-                .invert_vartime()
-                .unwrap(),
-        );
-        for (i, word) in words.iter().enumerate() {
-            // z_next = (z_cur - word) / (2^K)
-            let z_next = {
-                let z_cur_val = z.value().copied();
-                let word = word.map(|word| F::from(word as u64));
-                let z_next_val = (z_cur_val - word) * two_pow_k_inv;
-                region.assign_advice(
-                    || format!("z_{:?}", i + 1),
-                    self.z,
-                    offset + i + 1,
-                    || z_next_val,
-                )?
-            };
+        let two_pow_k_inv = F::from(1 << WINDOW_NUM_BITS as u64)
+            .invert_vartime()
+            .unwrap();
+        let running_sum: Value<Vec<F>> = z_0.value().zip(words).map(|(z_0, words)| {
+            assert_eq!(words.len(), num_windows);
+            words
+                .into_iter()
+                .scan(*z_0, |z, word| {
+                    // z_next = (z_cur - word) / (2^K)
+                    *z = (*z - F::from(word as u64)) * two_pow_k_inv;
+                    Some(*z)
+                })
+                .collect()
+        });
 
-            // Update `z`.
-            z = z_next;
-            zs.push(z.clone());
-        }
+        // Assign the running sum values [z_1, ..., z_W].
+        let name = |i: usize| format!("z_{:?}", i + 1);
+        let z = |running_sum: &Vec<F>, i: usize| running_sum[i];
+        let cells: Vec<CompositeCell<'_, _, _, _>> = (0..num_windows)
+            .map(|i| (&name as _, self.z, offset + i + 1, &z as _))
+            .collect();
+        let assigned = region.assign_composite_advice_slice(
+            || "running sum",
+            || running_sum.clone(),
+            &cells,
+        )?;
+
+        // Store the running sum values [z_0, ..., z_W].
+        let zs: Vec<AssignedCell<F, F>> = std::iter::once(z_0).chain(assigned).collect();
         assert_eq!(zs.len(), num_windows + 1);
 
         if strict {

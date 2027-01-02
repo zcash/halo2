@@ -8,7 +8,7 @@ use crate::{
 
 use ff::Field;
 use halo2_proofs::{
-    circuit::{AssignedCell, Chip, Region, Value},
+    circuit::{AssignedCell, Chip, CompositeCell, Region, Value},
     plonk::{Assigned, Error},
 };
 
@@ -378,9 +378,6 @@ where
                 .collect()
         });
 
-        // Convert `words` from `Value<Vec<u32>>` to `Vec<Value<u32>>`
-        let words = words.transpose_vec(piece.num_words());
-
         // Decompose message piece into `K`-bit pieces with a running sum `z`.
         let zs = {
             let mut zs = Vec::with_capacity(piece.num_words() + 1);
@@ -401,22 +398,32 @@ where
             // For a message piece m = m_1 + 2^K m_2 + ... + 2^{K(n-1)} m_n}, initialize z_0 = m.
             // We end up with z_n = 0. (z_n is not directly encoded as a cell value;
             // it is implicitly taken as 0 by adjusting the definition of m_{i+1}.)
-            let mut z = piece.field_elem();
-            let inv_2_k = Value::known(pallas::Base::from_repr(INV_TWO_POW_K).unwrap());
+            let inv_2_k = pallas::Base::from_repr(INV_TWO_POW_K).unwrap();
+            let num_words = piece.num_words();
 
             // We do not assign the final z_n as it is constrained to be zero.
-            for (idx, word) in words[0..(words.len() - 1)].iter().enumerate() {
-                let word = word.map(|word| pallas::Base::from(word as u64));
-                // z_{i + 1} = (z_i - m_{i + 1}) / 2^K
-                z = (z - word) * inv_2_k;
-                let cell = region.assign_advice(
-                    || format!("z_{:?}", idx + 1),
-                    config.bits,
-                    offset + idx + 1,
-                    || z,
-                )?;
-                zs.push(cell)
-            }
+            let running_sum: Value<Vec<pallas::Base>> =
+                piece.field_elem().zip(words).map(|(piece, words)| {
+                    assert_eq!(words.len(), num_words);
+                    words[..num_words - 1]
+                        .iter()
+                        .scan(piece, |z, word| {
+                            // z_{i + 1} = (z_i - m_{i + 1}) / 2^K
+                            *z = (*z - pallas::Base::from(*word as u64)) * inv_2_k;
+                            Some(*z)
+                        })
+                        .collect()
+                });
+            let name = |idx: usize| format!("z_{:?}", idx + 1);
+            let z = |running_sum: &Vec<pallas::Base>, idx: usize| running_sum[idx];
+            let cells: Vec<CompositeCell<'_, _, _, _>> = (0..num_words - 1)
+                .map(|idx| (&name as _, config.bits, offset + idx + 1, &z as _))
+                .collect();
+            zs.extend(region.assign_composite_advice_slice(
+                || "running sum",
+                || running_sum.clone(),
+                &cells,
+            )?);
 
             zs
         };

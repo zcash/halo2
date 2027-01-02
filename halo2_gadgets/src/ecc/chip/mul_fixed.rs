@@ -1,6 +1,6 @@
 use super::{
-    add, add_incomplete, EccBaseFieldElemFixed, EccScalarFixed, EccScalarFixedShort, FixedPoint,
-    NonIdentityEccPoint, FIXED_BASE_WINDOW_SIZE, H,
+    add, add_incomplete, coordinate, CurvePoint, EccBaseFieldElemFixed, EccScalarFixed,
+    EccScalarFixedShort, FixedPoint, NonIdentityEccPoint, FIXED_BASE_WINDOW_SIZE, H,
 };
 use crate::utilities::decompose_running_sum::RunningSumConfig;
 
@@ -262,28 +262,29 @@ impl<FixedPoints: super::FixedPoints<pallas::Affine>> Config<FixedPoints> {
             let mul_b = window_scalar.map(|scalar| base_value * scalar);
             let mul_b = mul_b.map(|mul_b| mul_b.to_affine_vartime().coordinates().unwrap());
 
-            let x = mul_b.map(|mul_b| {
-                let x = *mul_b.x();
+            let mul_b = mul_b.map(|mul_b| {
+                let (x, y) = (*mul_b.x(), *mul_b.y());
                 assert!(x != pallas::Base::zero());
-                x.into()
-            });
-            let x = region.assign_advice(
-                || format!("mul_b_x, window {w}"),
-                self.add_config.x_p,
-                offset + w,
-                || x,
-            )?;
-
-            let y = mul_b.map(|mul_b| {
-                let y = *mul_b.y();
                 assert!(y != pallas::Base::zero());
-                y.into()
+                (x.into(), y.into())
             });
-            let y = region.assign_advice(
-                || format!("mul_b_y, window {w}"),
-                self.add_config.y_p,
-                offset + w,
-                || y,
+            let [x, y] = region.assign_composite_advice(
+                || CurvePoint("mul_b"),
+                || mul_b,
+                [
+                    (
+                        &|_| format!("mul_b_x, window {w}"),
+                        self.add_config.x_p,
+                        offset + w,
+                        &coordinate,
+                    ),
+                    (
+                        &|_| format!("mul_b_y, window {w}"),
+                        self.add_config.y_p,
+                        offset + w,
+                        &coordinate,
+                    ),
+                ],
             )?;
 
             NonIdentityEccPoint::from_coordinates_unchecked(x, y)

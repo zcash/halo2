@@ -12,7 +12,7 @@
 //! [`SegmentRequests`]) has the slots of each output, and the value of each
 //! cell that is assigned from bits.
 
-use std::{fmt, marker::PhantomData};
+use std::{any, fmt, marker::PhantomData};
 
 use ff::Field;
 
@@ -21,8 +21,8 @@ use super::{
     footprint::SegmentRequests,
     layouter::RegionLayouter,
     table_layouter::{compute_table_lengths, SimpleTableLayouter},
-    Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation, RegionIndex,
-    SelectorAnnotation, Table, TableLayouter, Value,
+    Cell, CellAnnotation, CompositeAnnotation, Layouter, NamespaceAnnotation, Region,
+    RegionAnnotation, RegionIndex, SelectorAnnotation, Table, TableLayouter, Value, ValueType,
 };
 use crate::plonk::{
     Advice, Assigned, Assignment, Column, ConstraintSystem, Error, Fixed, Instance, Selector,
@@ -268,6 +268,43 @@ impl<'r, 'a, F: Field, CS: Assignment<F> + 'a> RegionLayouter<F>
         self.layouter.cs.enable_selector(annotation, selector, row)
     }
 
+    fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        value_type: ValueType,
+        cells: &[(Column<Advice>, usize)],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+        let cells: Vec<_> = cells
+            .iter()
+            .map(|&(column, offset)| Cell {
+                region_index: self.region_index,
+                row_offset: offset,
+                column: column.into(),
+            })
+            .collect();
+        self.layouter
+            .cs
+            .composite_advice(annotation, value_type, &cells, replace)
+    }
+
+    fn replaces_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        column: Column<Advice>,
+        offset: usize,
+        value_type: ValueType,
+    ) -> Option<&'v dyn any::Any> {
+        let cell = Cell {
+            region_index: self.region_index,
+            row_offset: offset,
+            column: column.into(),
+        };
+        self.layouter
+            .cs
+            .replaces_advice(annotation, cell, value_type)
+    }
+
     fn assign_advice<'v, 'ann>(
         &'v mut self,
         annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
@@ -393,7 +430,7 @@ mod tests {
             },
             floor_planner, AssignedCell, Layouter, Value,
         },
-        dev::{FailureLocation, MockProver, VerifyFailure},
+        dev::{AdviceSite, FailureLocation, Lie, MockProver, VerifyFailure},
         plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Selector},
         poly::Rotation,
     };
@@ -414,6 +451,8 @@ mod tests {
         w: Value<u32>,
         expected: Value<u64>,
         defect: Option<Defect>,
+        /// Whether `a` is assigned as a value that a test can have differ.
+        composite: bool,
     }
 
     /// A way in which the circuit is not sound to use.
@@ -441,6 +480,7 @@ mod tests {
                 w: Value::known(w),
                 expected: Value::known(u64::from((a as u32).wrapping_add(7).wrapping_add(w))),
                 defect: None,
+                composite: false,
             }
         }
     }
@@ -520,12 +560,16 @@ mod tests {
             let (a, b) = layouter.assign_region(
                 || "operands",
                 |mut region| {
-                    let a = region.assign_advice(
-                        || "a",
-                        config.operands,
-                        0,
-                        || self.a.map(Fp::from),
-                    )?;
+                    let a = if self.composite {
+                        let [a] = region.assign_composite_advice(
+                            || "operand",
+                            || self.a,
+                            [(&|_| "a", config.operands, 0, &|a: &u64, _| Fp::from(*a))],
+                        )?;
+                        a
+                    } else {
+                        region.assign_advice(|| "a", config.operands, 0, || self.a.map(Fp::from))?
+                    };
                     let b = region.assign_advice_from_constant(
                         || "b",
                         config.operands,
@@ -701,6 +745,81 @@ mod tests {
             .verify()
             .err()
             .unwrap_or_default()
+    }
+
+    /// A lie about a cell that a segment takes reaches the segment: the binary
+    /// circuit computes from the lie, and the cell holds the bits that it was
+    /// given.
+    #[test]
+    fn a_segment_follows_a_lie_about_its_input() {
+        let predecessor = |value: &Fp| *value - Fp::from(1);
+        let followed = |site: &AdviceSite| Lie::followed(site, predecessor);
+        let overridden = |site: &AdviceSite| Lie::overridden(site, predecessor);
+        let run = |circuit: &Sum, lie: Option<(&str, &dyn Fn(&AdviceSite) -> Lie)>| {
+            let sites = MockProver::advice_sites(8, circuit, vec![]).unwrap();
+            // The cell that is assigned from bits and the cell that is bound to a
+            // constant are not among them.
+            let names: Vec<_> = sites.iter().map(|site| site.annotation()).collect();
+            assert_eq!(names, ["a", "expected"]);
+            match lie {
+                None => MockProver::run(8, circuit, vec![]),
+                Some((name, lie)) => {
+                    let site = sites.iter().find(|site| site.annotation() == name).unwrap();
+                    MockProver::run_with_lies(8, circuit, vec![], &[lie(site)])
+                }
+            }
+            .unwrap()
+            .verify()
+        };
+
+        // The sum of the replacement of `a`, which no honest witness reaches.
+        let lied = Sum {
+            expected: Sum::of(4, 9).expected,
+            ..Sum::of(5, 9)
+        };
+        assert!(run(&lied, None).is_err());
+        assert_eq!(run(&lied, Some(("a", &followed))), Ok(()));
+
+        // The honest sum, which the lie leaves only the gate to reject.
+        let honest = Sum::of(5, 9);
+        assert_eq!(run(&honest, None), Ok(()));
+        for name in ["a", "expected"] {
+            let failures = run(&honest, Some((name, &followed))).unwrap_err();
+            assert!(
+                matches!(failures[..], [VerifyFailure::ConstraintNotSatisfied { .. }]),
+                "{failures:?}",
+            );
+        }
+
+        // A lie that only the cell holds leaves the segment the bits of the value
+        // that the circuit computed, which the cell no longer holds.
+        let failures = run(&honest, Some(("a", &overridden))).unwrap_err();
+        assert!(
+            matches!(failures[..], [VerifyFailure::SegmentInputOutOfRange { .. }]),
+            "{failures:?}",
+        );
+    }
+
+    #[test]
+    fn a_segment_follows_a_lie_about_a_value_that_holds_its_input() {
+        // The sum of the operand before `a`, which no honest witness reaches.
+        let circuit = Sum {
+            expected: Sum::of(4, 9).expected,
+            composite: true,
+            ..Sum::of(5, 9)
+        };
+        assert!(MockProver::run(8, &circuit, vec![])
+            .unwrap()
+            .verify()
+            .is_err());
+
+        let sites = MockProver::advice_sites(8, &circuit, vec![]).unwrap();
+        let names: Vec<_> = sites.iter().map(|site| site.annotation()).collect();
+        assert_eq!(names, ["operand", "a", "expected"]);
+        let before = Lie::followed(&sites[0], |a: &u64| a - 1);
+        let prover = MockProver::run_with_lies(8, &circuit, vec![], &[before]).unwrap();
+        assert!(prover.lied());
+        assert_eq!(prover.verify(), Ok(()));
     }
 
     #[test]

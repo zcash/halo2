@@ -55,6 +55,53 @@ impl<T: CellAnnotation + ?Sized> CellAnnotation for Box<T> {
     }
 }
 
+/// Describes a value that a region assigns across several cells.
+///
+/// The cells that hold a curve point, or the limbs of an integer, are assigned from
+/// one value. This is not a cell: it says what the cells hold together, and each of
+/// them has a [`CellAnnotation`] of its own.
+pub trait CompositeAnnotation {
+    /// The human-readable name of the value.
+    fn as_str(&self) -> &str;
+
+    /// The type of the value, if the caller names it.
+    ///
+    /// Two values of one shape, such as two pairs of field elements, need not be of
+    /// one type: a name says which of them a value is. The default returns `None`,
+    /// which leaves the value opaque.
+    fn value_type(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl CompositeAnnotation for str {
+    fn as_str(&self) -> &str {
+        self
+    }
+}
+
+impl CompositeAnnotation for String {
+    fn as_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl CompositeAnnotation for &str {
+    fn as_str(&self) -> &str {
+        self
+    }
+}
+
+impl<T: CompositeAnnotation + ?Sized> CompositeAnnotation for Box<T> {
+    fn as_str(&self) -> &str {
+        (**self).as_str()
+    }
+
+    fn value_type(&self) -> Option<&str> {
+        (**self).value_type()
+    }
+}
+
 /// Describes the activation of a selector at a given offset.
 ///
 /// This is not a cell: it records that a gate was turned on at an offset.

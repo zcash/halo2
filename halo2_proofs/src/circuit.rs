@@ -1,6 +1,11 @@
 //! Traits and structs for implementing circuit components.
 
-use std::{fmt, marker::PhantomData};
+use std::{
+    any::{self, type_name, TypeId},
+    fmt,
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use ff::Field;
 #[cfg(feature = "unstable-binary-circuits")]
@@ -11,7 +16,8 @@ use crate::plonk::{Advice, Any, Assigned, Column, Error, Fixed, Instance, Select
 
 pub mod annotation;
 pub use annotation::{
-    CellAnnotation, ComponentId, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
+    CellAnnotation, ComponentId, CompositeAnnotation, NamespaceAnnotation, RegionAnnotation,
+    SelectorAnnotation,
 };
 
 #[cfg(feature = "unstable-binary-circuits")]
@@ -107,6 +113,50 @@ impl std::ops::Deref for RegionStart {
         &self.0
     }
 }
+
+/// What replaces a value of `V` that a chip computes for an advice cell.
+pub(crate) type Replace<V> = Arc<dyn Fn(&V) -> V + Send + Sync>;
+
+/// The type of the value that a chip computes for an advice cell.
+///
+/// A region gives this to a backend that tests a circuit, such as [`MockProver`],
+/// which answers with what replaces a value of the type.
+///
+/// [`MockProver`]: crate::dev::MockProver
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValueType {
+    id: TypeId,
+    name: &'static str,
+}
+
+impl fmt::Debug for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl ValueType {
+    /// Returns the type `V`.
+    pub fn of<V: 'static>() -> Self {
+        ValueType {
+            id: TypeId::of::<V>(),
+            name: type_name::<V>(),
+        }
+    }
+}
+
+/// One cell of a value that [`Region::assign_composite_advice`] assigns across
+/// several: its annotation, its column, its offset, and the function that gives what
+/// it holds.
+///
+/// The annotation is a function of the index of the cell among those of the value,
+/// and what the cell holds is a function of the value and that index.
+pub type CompositeCell<'a, V, VR, CR> = (
+    &'a dyn Fn(usize) -> CR,
+    Column<Advice>,
+    usize,
+    &'a dyn Fn(&V, usize) -> VR,
+);
 
 /// A pointer to a cell within a circuit.
 #[derive(Clone, Copy, Debug)]
@@ -247,6 +297,7 @@ where
             offset,
             || self.value.clone(),
             Some(self.cell()),
+            None,
         )?;
         region.constrain_equal(assigned_cell.cell(), self.cell())?;
 
@@ -308,10 +359,142 @@ impl<'r, F: Field> Region<'r, F> {
     where
         V: FnMut() -> Value<VR> + 'v,
         for<'vr> Assigned<F>: From<&'vr VR>,
+        VR: 'static,
         A: Fn() -> AR,
         AR: CellAnnotation,
     {
-        self.assign_advice_with_metadata(annotation, column, offset, to, None)
+        // A backend that tests a circuit answers with a function of this type.
+        let replace = self
+            .replaces_advice(
+                &|| Box::new(annotation()) as Box<dyn CellAnnotation + '_>,
+                column,
+                offset,
+                ValueType::of::<VR>(),
+            )
+            .and_then(|replace| replace.downcast_ref::<Replace<VR>>().cloned());
+        self.assign_advice_with_metadata(annotation, column, offset, to, None, replace)
+    }
+
+    /// Assigns one value across several advice cells, and returns them as an array.
+    ///
+    /// Each entry of `cells` is one cell: its annotation, its column, its offset, and
+    /// the function that gives what the cell holds. The annotation is a function of
+    /// the index of the entry in `cells`, and what the cell holds is a function of
+    /// the value and that index. The cells are assigned in the order of `cells`, each
+    /// as [`Region::assign_advice`] assigns it, and are returned in that order.
+    ///
+    /// The backend is told that the cells hold one value, which `annotation`
+    /// describes.
+    ///
+    /// Even though `to` has `FnMut` bounds, it is guaranteed to be called at most once.
+    ///
+    /// [`Region::assign_composite_advice_slice`] assigns a number of cells that is
+    /// not known at compile time.
+    pub fn assign_composite_advice<V, VR, A, AR, CR, const N: usize>(
+        &mut self,
+        annotation: A,
+        to: impl FnMut() -> Value<V>,
+        cells: [CompositeCell<'_, V, VR, CR>; N],
+    ) -> Result<[AssignedCell<VR, F>; N], Error>
+    where
+        for<'vr> Assigned<F>: From<&'vr VR>,
+        V: 'static,
+        VR: 'static,
+        A: Fn() -> AR,
+        AR: CompositeAnnotation,
+        CR: CellAnnotation,
+    {
+        let assigned = self.assign_composite_advice_slice(annotation, to, &cells)?;
+        Ok(assigned
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one cell is assigned for each entry")))
+    }
+
+    /// Assigns one value across several advice cells, and returns them as a vector.
+    ///
+    /// This is [`Region::assign_composite_advice`] for a number of cells that is not
+    /// known at compile time: `cells` holds the same entries, and the cells are
+    /// assigned and returned in its order.
+    ///
+    /// Even though `to` has `FnMut` bounds, it is guaranteed to be called at most once.
+    pub fn assign_composite_advice_slice<V, VR, A, AR, CR>(
+        &mut self,
+        annotation: A,
+        mut to: impl FnMut() -> Value<V>,
+        cells: &[CompositeCell<'_, V, VR, CR>],
+    ) -> Result<Vec<AssignedCell<VR, F>>, Error>
+    where
+        for<'vr> Assigned<F>: From<&'vr VR>,
+        V: 'static,
+        VR: 'static,
+        A: Fn() -> AR,
+        AR: CompositeAnnotation,
+        CR: CellAnnotation,
+    {
+        let coordinates: Vec<_> = cells
+            .iter()
+            .map(|&(_, column, offset, _)| (column, offset))
+            .collect();
+        let mut value = None;
+        // A backend that tests a circuit calls this, and the cells then hold what
+        // it replaces the value with.
+        let mut replace = |replace: &dyn any::Any| {
+            let Some(replace) = replace.downcast_ref::<Replace<V>>() else {
+                return false;
+            };
+            let honest: Value<V> = value.take().unwrap_or_else(&mut to);
+            value = Some(honest.map(|honest| replace(&honest)));
+            true
+        };
+        self.region.composite_advice(
+            &|| Box::new(annotation()) as Box<dyn CompositeAnnotation + '_>,
+            ValueType::of::<V>(),
+            &coordinates,
+            &mut replace,
+        );
+        cells
+            .iter()
+            .enumerate()
+            .map(|(index, &(cell_annotation, column, offset, part))| {
+                self.assign_advice(
+                    || cell_annotation(index),
+                    column,
+                    offset,
+                    || {
+                        let value = value.get_or_insert_with(&mut to).as_ref();
+                        value.map(|value| part(value, index))
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Tells the backend that the region is about to assign one value across
+    /// `cells`. See
+    /// [`RegionLayouter::composite_advice`](layouter::RegionLayouter::composite_advice).
+    pub(crate) fn composite_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CompositeAnnotation + 'ann> + 'v),
+        value_type: ValueType,
+        cells: &[(Column<Advice>, usize)],
+        replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) {
+        self.region
+            .composite_advice(annotation, value_type, cells, replace)
+    }
+
+    /// Asks the backend for what replaces the value that a chip computes for this
+    /// cell, which is of `value_type`. See
+    /// [`RegionLayouter::replaces_advice`](layouter::RegionLayouter::replaces_advice).
+    pub(crate) fn replaces_advice<'v, 'ann>(
+        &'v mut self,
+        annotation: &'v (dyn Fn() -> Box<dyn CellAnnotation + 'ann> + 'v),
+        column: Column<Advice>,
+        offset: usize,
+        value_type: ValueType,
+    ) -> Option<&'v dyn any::Any> {
+        self.region
+            .replaces_advice(annotation, column, offset, value_type)
     }
 
     pub(crate) fn assign_advice_with_metadata<'v, V, VR, A, AR>(
@@ -321,6 +504,7 @@ impl<'r, F: Field> Region<'r, F> {
         offset: usize,
         mut to: V,
         copied_from: Option<Cell>,
+        replace: Option<Replace<VR>>,
     ) -> Result<AssignedCell<VR, F>, Error>
     where
         V: FnMut() -> Value<VR> + 'v,
@@ -334,7 +518,12 @@ impl<'r, F: Field> Region<'r, F> {
             column,
             offset,
             &mut || {
-                let v = to();
+                let mut v = to();
+                if let Some(replace) = &replace {
+                    // The chip reads the replacement back from the cell, so every
+                    // value that it computes from here follows the replacement.
+                    v = v.map(|honest| replace(&honest));
+                }
                 let value_f = v.to_field();
                 value = v;
                 value_f

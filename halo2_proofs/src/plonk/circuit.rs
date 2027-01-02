@@ -2,6 +2,7 @@ use core::cmp::max;
 use core::ops::{Add, Mul};
 use ff::Field;
 use std::{
+    any,
     convert::TryFrom,
     ops::{Neg, Sub},
 };
@@ -9,8 +10,8 @@ use std::{
 use super::{lookup, permutation, Assigned, Error};
 use crate::{
     circuit::{
-        Cell, CellAnnotation, Layouter, NamespaceAnnotation, Region, RegionAnnotation,
-        SelectorAnnotation, Value,
+        Cell, CellAnnotation, CompositeAnnotation, Layouter, NamespaceAnnotation, Region,
+        RegionAnnotation, SelectorAnnotation, Value, ValueType,
     },
     poly::Rotation,
 };
@@ -381,6 +382,44 @@ pub trait Assignment<F: Field> {
     ///
     /// Returns the cell's value, if known.
     fn query_instance(&self, column: Column<Instance>, row: usize) -> Result<Value<F>, Error>;
+
+    /// Tells this backend that a region is about to assign one value, of
+    /// `value_type`, across the advice cells `cells`, in that order.
+    ///
+    /// A backend that tests a circuit calls `replace` to have the region assign
+    /// another value in place of the one that the chip computed. See
+    /// [`RegionLayouter::composite_advice`](crate::circuit::layouter::RegionLayouter::composite_advice).
+    fn composite_advice<A, AR>(
+        &mut self,
+        _annotation: A,
+        _value_type: ValueType,
+        _cells: &[Cell],
+        _replace: &mut dyn FnMut(&dyn any::Any) -> bool,
+    ) where
+        A: FnOnce() -> AR,
+        AR: CompositeAnnotation,
+    {
+    }
+
+    /// Returns what this backend replaces the value with that a chip computes for
+    /// `cell`, an advice cell that a region is about to assign with a value of
+    /// `value_type`.
+    ///
+    /// The answer is an `Arc<dyn Fn(&V) -> V + Send + Sync>` for the type `V` that
+    /// `value_type` is. Only a backend that tests a circuit replaces a value. See
+    /// [`RegionLayouter::replaces_advice`](crate::circuit::layouter::RegionLayouter::replaces_advice).
+    fn replaces_advice<A, AR>(
+        &mut self,
+        _annotation: A,
+        _cell: Cell,
+        _value_type: ValueType,
+    ) -> Option<&dyn any::Any>
+    where
+        A: FnOnce() -> AR,
+        AR: CellAnnotation,
+    {
+        None
+    }
 
     /// Assign an advice column value (witness).
     ///

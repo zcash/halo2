@@ -4,7 +4,7 @@ use crate::utilities::bool_check;
 
 use group::ff::PrimeField;
 use halo2_proofs::{
-    circuit::{Cell, Region, Value},
+    circuit::{Cell, CompositeCell, Region, Value},
     plonk::{
         Advice, Column, ConstraintSystem, Constraints, Error, Expression, Selector, VirtualCells,
     },
@@ -270,7 +270,7 @@ impl<const NUM_BITS: usize> Config<NUM_BITS> {
         }
 
         // Initialise double-and-add
-        let (mut x_a, mut y_a, mut z) = {
+        let (mut x_a, mut y_a, z) = {
             // Initialise the running `z` sum for the scalar bits.
             let z = acc.2.copy_advice(|| "starting z", region, self.z, offset)?;
 
@@ -294,20 +294,33 @@ impl<const NUM_BITS: usize> Config<NUM_BITS> {
         // Increase offset by 1; we used row 0 for initializing `z`.
         let offset = offset + 1;
 
-        // Initialise vector to store all interstitial `z` running sum values.
-        let mut zs: Vec<Z<pallas::Base>> = Vec::with_capacity(bits.len());
+        // Assign all interstitial `z` running sum values.
+        let running_sum: Value<Vec<pallas::Base>> = z
+            .value()
+            .zip(bits.iter().copied().collect::<Value<Vec<_>>>())
+            .map(|(z, bits)| {
+                bits.into_iter()
+                    .scan(*z, |z, k| {
+                        // z_{i} = 2 * z_{i+1} + k_i
+                        // https://p.z.cash/halo2-0.1:ecc-var-mul-witness-scalar?partial
+                        *z = pallas::Base::from(2) * *z + pallas::Base::from(k as u64);
+                        Some(*z)
+                    })
+                    .collect()
+            });
+        let name = |_| "z";
+        let z_i = |running_sum: &Vec<pallas::Base>, row: usize| running_sum[row];
+        let cells: Vec<CompositeCell<'_, _, _, _>> = (0..bits.len())
+            .map(|row| (&name as _, self.z, row + offset, &z_i as _))
+            .collect();
+        let zs: Vec<Z<pallas::Base>> = region
+            .assign_composite_advice_slice(|| "running sum", || running_sum.clone(), &cells)?
+            .into_iter()
+            .map(Z)
+            .collect();
 
         // Incomplete addition
         for (row, k) in bits.iter().enumerate() {
-            // z_{i} = 2 * z_{i+1} + k_i
-            // https://p.z.cash/halo2-0.1:ecc-var-mul-witness-scalar?partial
-            let z_val = z
-                .value()
-                .zip(k.as_ref())
-                .map(|(z_val, k)| pallas::Base::from(2) * z_val + pallas::Base::from(*k as u64));
-            z = region.assign_advice(|| "z", self.z, row + offset, || z_val)?;
-            zs.push(Z(z.clone()));
-
             // q_mul_2 enforces constancy, not equality to the supplied base. Anchor the
             // parent's first loop row at the same point in each half's copy sequence as
             // before. The historical unanchored circuit must not emit these constraints.

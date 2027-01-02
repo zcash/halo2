@@ -2,7 +2,7 @@
 //! words.
 
 use halo2_proofs::{
-    circuit::{AssignedCell, Layouter, Region},
+    circuit::{AssignedCell, CompositeCell, Layouter, Region},
     plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Selector, TableColumn},
     poly::Rotation,
 };
@@ -201,10 +201,7 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
                     .map(|word| F::from(lebs2ip::<K>(&(word.try_into().unwrap()))))
                     .collect::<Vec<_>>()
             })
-            .transpose_vec(num_words)
         };
-
-        let mut zs = vec![element.clone()];
 
         // Assign cumulative sum such that
         //          z_i = 2^{K}⋅z_{i + 1} + a_i
@@ -212,31 +209,38 @@ pub trait LookupRangeCheck<F: PrimeFieldBits + VartimeField, const K: usize>:
         //
         // For `element` = a_0 + 2^10 a_1 + ... + 2^{120} a_{12}}, initialize z_0 = `element`.
         // If `element` fits in 130 bits, we end up with z_{13} = 0.
-        let mut z = element;
         let inv_two_pow_k = F::from(1u64 << K).invert_vartime().unwrap();
-        for (idx, word) in words.iter().enumerate() {
+        let running_sum: Value<Vec<F>> = element.value().zip(words).map(|(element, words)| {
+            assert_eq!(words.len(), num_words);
+            words
+                .into_iter()
+                .scan(*element, |z, word| {
+                    // z_next = (z_cur - m_cur) / 2^K
+                    *z = (*z - word) * inv_two_pow_k;
+                    Some(*z)
+                })
+                .collect()
+        });
+
+        for idx in 0..num_words {
             // Enable q_lookup on this row
             self.config().q_lookup.enable(region, idx)?;
             // Enable q_running on this row
             self.config().q_running.enable(region, idx)?;
-
-            // z_next = (z_cur - m_cur) / 2^K
-            z = {
-                let z_val = z
-                    .value()
-                    .zip(*word)
-                    .map(|(z, word)| (*z - word) * inv_two_pow_k);
-
-                // Assign z_next
-                region.assign_advice(
-                    || format!("z_{:?}", idx + 1),
-                    self.config().running_sum,
-                    idx + 1,
-                    || z_val,
-                )?
-            };
-            zs.push(z.clone());
         }
+
+        // Assign each z_next
+        let name = |idx: usize| format!("z_{:?}", idx + 1);
+        let z = |running_sum: &Vec<F>, idx: usize| running_sum[idx];
+        let cells: Vec<CompositeCell<'_, _, _, _>> = (0..num_words)
+            .map(|idx| (&name as _, self.config().running_sum, idx + 1, &z as _))
+            .collect();
+        let assigned = region.assign_composite_advice_slice(
+            || "running sum",
+            || running_sum.clone(),
+            &cells,
+        )?;
+        let zs: Vec<_> = std::iter::once(element).chain(assigned).collect();
 
         if strict {
             // Constrain the final `z` to be zero.

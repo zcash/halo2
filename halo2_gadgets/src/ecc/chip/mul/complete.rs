@@ -3,7 +3,7 @@ use super::{COMPLETE_RANGE, X, Y, Z};
 use crate::utilities::{bool_check, ternary};
 
 use halo2_proofs::{
-    circuit::{Region, Value},
+    circuit::{CompositeCell, Region, Value},
     plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Expression, Selector},
     poly::Rotation,
 };
@@ -112,7 +112,7 @@ impl Config {
         let mut acc = EccPoint::from_coordinates_unchecked(x_a.0, y_a.0);
 
         // Copy running sum `z` from incomplete addition
-        let mut z = {
+        let z = {
             let z = z.copy_advice(
                 || "Copy `z` running sum from incomplete addition",
                 region,
@@ -122,8 +122,37 @@ impl Config {
             Z(z)
         };
 
-        // Store interstitial running sum `z`s in vector
-        let mut zs: Vec<Z<pallas::Base>> = Vec::with_capacity(bits.len());
+        // Assign interstitial running sum `z`s, and store them in vector
+        let running_sum: Value<Vec<pallas::Base>> = z
+            .value()
+            .zip(bits.iter().copied().collect::<Value<Vec<_>>>())
+            .map(|(z, bits)| {
+                bits.into_iter()
+                    .scan(*z, |z, k| {
+                        // z_next = z_cur * 2 + k_next
+                        *z = *z * pallas::Base::from(2) + pallas::Base::from(k as u64);
+                        Some(*z)
+                    })
+                    .collect()
+            });
+        let name = |_| "z";
+        let z_i = |running_sum: &Vec<pallas::Base>, iter: usize| running_sum[iter];
+        // Each iteration uses 2 rows (two complete additions)
+        let cells: Vec<CompositeCell<'_, _, _, _>> = (0..bits.len())
+            .map(|iter| {
+                (
+                    &name as _,
+                    self.z_complete,
+                    2 * iter + offset + 2,
+                    &z_i as _,
+                )
+            })
+            .collect();
+        let zs: Vec<Z<pallas::Base>> = region
+            .assign_composite_advice_slice(|| "running sum", || running_sum.clone(), &cells)?
+            .into_iter()
+            .map(Z)
+            .collect();
 
         // Complete addition
         for (iter, k) in bits.iter().enumerate() {
@@ -135,17 +164,6 @@ impl Config {
             // | U_x | U_y | acc_x | acc_y | z_{i + 1}  | row + offset
             // |acc_x|acc_y|acc+U_x|acc+U_y| base_y     |
             // |     |     | res_x | res_y | z_i        |
-
-            // Update `z`.
-            z = {
-                // z_next = z_cur * 2 + k_next
-                let z_val = z.value() * Value::known(pallas::Base::from(2))
-                    + k.map(|k| pallas::Base::from(k as u64));
-                let z_cell =
-                    region.assign_advice(|| "z", self.z_complete, row + offset + 2, || z_val)?;
-                Z(z_cell)
-            };
-            zs.push(z.clone());
 
             // Assign `y_p` for complete addition.
             let y_p = {
