@@ -20,9 +20,7 @@ use crate::{
     },
 };
 
-pub use crate::circuit::{
-    CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation,
-};
+use crate::circuit::{CellAnnotation, NamespaceAnnotation, RegionAnnotation, SelectorAnnotation};
 
 pub mod metadata;
 

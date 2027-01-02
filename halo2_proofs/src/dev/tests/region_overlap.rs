@@ -517,6 +517,76 @@ fn regions_at_different_rows_do_not_have_the_selectors_of_each_other() {
     );
 }
 
+/// A gate with the polynomials `q1 * a` and `q2 * b`, and two regions that a floor
+/// planner places at one row: the first enables `q1` and assigns `a`, and the second
+/// enables `q2` and assigns `b`.
+struct TwoPolynomialsCircuit<P>(PhantomData<P>);
+
+impl<P: FloorPlanner> Circuit<Fp> for TwoPolynomialsCircuit<P> {
+    type Config = (Column<Advice>, Column<Advice>, Selector, Selector);
+    type FloorPlanner = P;
+
+    fn without_witnesses(&self) -> Self {
+        Self(PhantomData)
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let config = (
+            meta.advice_column(),
+            meta.advice_column(),
+            meta.selector(),
+            meta.selector(),
+        );
+        meta.create_gate("two polynomials", |meta| {
+            let a = meta.query_advice(config.0, Rotation::cur());
+            let b = meta.query_advice(config.1, Rotation::cur());
+            let q1 = meta.query_selector(config.2);
+            let q2 = meta.query_selector(config.3);
+            vec![q1 * a, q2 * b]
+        });
+        config
+    }
+
+    fn synthesize(
+        &self,
+        (a, b, q1, q2): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        for (name, column, selector) in [("first", a, q1), ("second", b, q2)] {
+            layouter.assign_region(
+                || name,
+                |mut region| {
+                    selector.enable(&mut region, 0)?;
+                    region
+                        .assign_advice(|| name, column, 0, || Value::known(Fp::ZERO))
+                        .map(|_| ())
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn regions_at_one_row_do_not_have_the_selectors_of_the_other_polynomials_of_a_gate() {
+    assert_eq!(
+        MockProver::run(
+            4,
+            &TwoPolynomialsCircuit::<SimpleFloorPlanner>(PhantomData),
+            vec![]
+        )
+        .unwrap()
+        .verify(),
+        Ok(())
+    );
+    assert_eq!(
+        MockProver::run(4, &TwoPolynomialsCircuit::<V1>(PhantomData), vec![])
+            .unwrap()
+            .verify(),
+        Ok(())
+    );
+}
+
 /// A floor planner that places every region at the first row. It places only
 /// selectors.
 struct EveryRegionAtTheFirstRow;
