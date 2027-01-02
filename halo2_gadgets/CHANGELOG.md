@@ -13,6 +13,27 @@ and this project adheres to Rust's notion of
   transcriptions of this crate's test circuits. Tests fail if a stored
   transcription differs from what its test circuit renders to. See
   `lean/README.md`.
+- `Halo2/Gadgets/Ecc/AddCompact.lean` of the Lean library states the gate
+  `complete Pallas addition`, and proves that it adds the points that its operands
+  hold and that every two points satisfy it.
+- `Halo2/Gadgets/Utilities/Reduction.lean` of the Lean library states the
+  instructions of `utilities::reduction::ReductionConfig`, and proves what each
+  establishes of the integers that its limbs encode and that the limbs of those
+  integers satisfy it.
+- `Halo2/Gadgets/Ecc/CompleteCurve/Mul.lean` of the Lean library states `multiply`
+  and `multiply_variable` of `ecc::chip::CompleteCurveConfig`, and proves that the
+  result of each holds the multiple of its base by the integer of its scalar bits
+  and that the cells of every such multiplication satisfy it.
+- `Halo2/Gadgets/Ecc/CompleteCurve/Sinsemilla.lean` of the Lean library states
+  `sinsemilla_hash`, `blind`, and `sinsemilla_commit` of
+  `ecc::chip::CompleteCurveConfig`, and proves that the output of each holds the
+  Sinsemilla hash or commitment of its message and that the cells of every
+  message whose hash is a point satisfy it.
+- `Halo2/Gadgets/Blake2b/` and `Halo2/Gadgets/Blake3/` of the Lean library
+  specify BLAKE2b-512 with a personalization and BLAKE3 of one chunk, which the
+  BLAKE2b chip and the BLAKE3 gadget compute, check them against test vectors,
+  and give each from the steps and the message words of a transcription of a
+  binary circuit. Nothing is proved of the chip or the gadget yet.
 - `halo2_gadgets::ecc`:
   - `Point::declare`, `NonIdentityPoint::declare`, and `ScalarFixed::declare`
     mark a gadget value as a witness to the circuit's statement, declaring it

@@ -877,6 +877,43 @@ variant, and Poseidon hashes of other lengths. `CondSwap.Mux` has no check, sinc
 no fixture exercises it. The check of `Commit` takes the contract of its fixed-base
 multiplication as a hypothesis.
 
+Some gadgets of the Hinoki circuits are stated and not yet in the table, since no
+fixture exercises them:
+
+- `Ecc/AddCompact.lean` is the gate `complete Pallas addition` that
+  `CompleteAddChip` and `CompleteCurveChip` configure for `add`. It has `sound` and
+  `complete`, and its contract implies that of `Add`.
+- `Utilities/Reduction.lean` is `ReductionConfig`: `Bits`, `Reduce`,
+  `RequireBaseWords`, `BaseFromWords`, `BaseWords`, and `RequireNonzero`, over the
+  parts `Carries` (`Utilities/Reduction/Carries.lean`) and `Canonical`
+  (`Utilities/Reduction/Canonical.lean`). Each has `sound`. `Reduce`,
+  `RequireBaseWords`, and `BaseWords` have `complete`; `Bits`, `BaseFromWords`, and
+  `RequireNonzero` have `assignment_constraints` in its place, and `RequireNonzero`
+  has no `Contract`: its `sound` concludes that the cell is not zero.
+- `Ecc/CompleteCurve/Mul.lean` is the scalar multiplications of `CompleteCurveConfig`
+  over checked bits: `MultiplyVariable` and `Multiply`, over the gates
+  `SelectVariable` and `Window` (`Ecc/CompleteCurve/Mul/{SelectVariable,Window}.lean`).
+  Each has `sound` and `complete`. `Multiply.sound` takes as the hypothesis
+  `WindowTable` what the coefficients that the regions fix say of the generator.
+  `Multiply.Cert.windowTable` (`Ecc/CompleteCurve/Mul/Sound/Cert.lean`) proves it of
+  a table of numbers `t` and the generator with the coordinates `b`, if
+  `Cert.check b c m t = true` for a certificate `c`.
+- `Ecc/CompleteCurve/Sinsemilla.lean` is the Sinsemilla instructions of
+  `CompleteCurveConfig`: `SinsemillaHash`, `Blind`, and `SinsemillaCommit`.
+  `SinsemillaHash` has `sound` and `complete`. Its contract is not conditional on
+  the hash: the hash of the message is a point, and the output holds it. `Blind` and
+  `SinsemillaCommit` have a `Contract` and `sound` from the contracts of their
+  parts, and neither `Constraints` nor `complete`.
+- `Blake2b/` and `Blake3/` are the hash functions that the BLAKE2b chip and the
+  BLAKE3 gadget compute in a binary circuit. Neither has an interface module, a
+  `Contract`, `sound`, or `complete`. `Spec.lean` is the specification, and
+  `Words.lean` the same functions over machine words, with the operations in the
+  order in which a circuit computes them. `Steps.lean` gives the functions of
+  `Words.lean` from the equations of the steps that a binary transcription names,
+  and `Message.lean` gives the blocks and the hash of the specification from the
+  words in which the circuit holds the message. `Blake2b/Range.lean` bounds the
+  words and the hash of BLAKE2b.
+
 ## Adding a gadget or an instruction
 
 1. Write `Halo2/Gadgets/<Gadget>/<Op>.lean` with `Contract`, `Constraints`,
